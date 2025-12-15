@@ -1,0 +1,458 @@
+"""
+Tenant Database Provisioning Service
+Handles creation of tenant databases/schemas and initial setup
+"""
+from typing import Optional, Tuple
+from uuid import UUID, uuid4
+from datetime import datetime, timedelta
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import text
+import bcrypt
+import json
+
+from app.config import settings
+from app.models.tenant import Tenant, TenantStatus, IsolationType
+from app.schemas.tenant import TenantRegisterRequest
+
+
+class ProvisioningService:
+    """
+    Service for provisioning tenant databases and schemas.
+    Supports both DATABASE isolation (separate database) and SCHEMA isolation.
+    """
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    def _hash_password(self, password: str) -> str:
+        """Hash password using bcrypt"""
+        salt = bcrypt.gensalt()
+        return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+
+    def _generate_database_name(self, subdomain: str) -> str:
+        """Generate unique database name from subdomain"""
+        # Clean subdomain and add prefix
+        clean_name = subdomain.replace('-', '_').lower()
+        return f"tenant_{clean_name}"
+
+    def _generate_schema_name(self, subdomain: str) -> str:
+        """Generate schema name from subdomain"""
+        clean_name = subdomain.replace('-', '_').lower()
+        return f"tenant_{clean_name}"
+
+    async def check_subdomain_available(self, subdomain: str) -> Tuple[bool, str]:
+        """
+        Check if subdomain is available.
+        Returns (available, message)
+        """
+        subdomain = subdomain.lower().strip()
+
+        # Check in database
+        result = await self.db.execute(
+            text("SELECT id FROM tenants WHERE subdomain = :subdomain"),
+            {"subdomain": subdomain}
+        )
+        if result.fetchone():
+            return False, f"Subdomain '{subdomain}' is already taken"
+
+        return True, f"Subdomain '{subdomain}' is available"
+
+    async def check_email_available(self, email: str) -> Tuple[bool, str]:
+        """
+        Check if admin email is available.
+        """
+        # Check in tenants table
+        result = await self.db.execute(
+            text("SELECT id FROM tenants WHERE admin_email = :email"),
+            {"email": email}
+        )
+        if result.fetchone():
+            return False, "Email is already registered"
+
+        return True, "Email is available"
+
+    async def create_tenant_record(
+        self,
+        data: TenantRegisterRequest,
+        isolation_type: IsolationType = IsolationType.DATABASE,
+    ) -> Tenant:
+        """
+        Create tenant record with PROVISIONING status.
+        """
+        tenant_id = uuid4()
+        database_name = self._generate_database_name(data.subdomain)
+        schema_name = self._generate_schema_name(data.subdomain) if isolation_type == IsolationType.SCHEMA else None
+        password_hash = self._hash_password(data.admin_password)
+
+        # Set trial dates (14 days trial)
+        trial_start = datetime.utcnow()
+        trial_end = trial_start + timedelta(days=14)
+
+        result = await self.db.execute(
+            text("""
+                INSERT INTO tenants (
+                    id, name, subdomain, status, isolation_type,
+                    database_name, schema_name, database_host, database_port,
+                    admin_email, admin_name, password,
+                    phone_number, company_size, plan_id,
+                    trial_start_date, trial_end_date,
+                    user_limit, storage_limit_gb,
+                    created_at, updated_at
+                ) VALUES (
+                    :id, :name, :subdomain, :status, :isolation_type,
+                    :database_name, :schema_name, :database_host, :database_port,
+                    :admin_email, :admin_name, :password,
+                    :phone_number, :company_size, :plan_id,
+                    :trial_start_date, :trial_end_date,
+                    :user_limit, :storage_limit_gb,
+                    :created_at, :updated_at
+                )
+                RETURNING id, name, subdomain, status, admin_email, admin_name
+            """),
+            {
+                "id": tenant_id,
+                "name": data.company_name,
+                "subdomain": data.subdomain.lower(),
+                "status": TenantStatus.PROVISIONING.value,
+                "isolation_type": isolation_type.value,
+                "database_name": database_name,
+                "schema_name": schema_name,
+                "database_host": settings.DATABASE_HOST,
+                "database_port": settings.DATABASE_PORT,
+                "admin_email": data.admin_email,
+                "admin_name": data.admin_name,
+                "password": password_hash,
+                "phone_number": data.phone_number,
+                "company_size": data.company_size,
+                "plan_id": data.plan_id or 1,  # Default plan
+                "trial_start_date": trial_start,
+                "trial_end_date": trial_end,
+                "user_limit": 50,  # Default
+                "storage_limit_gb": 50,  # Default
+                "created_at": datetime.utcnow(),
+                "updated_at": datetime.utcnow(),
+            }
+        )
+        await self.db.commit()
+
+        row = result.fetchone()
+        tenant = Tenant()
+        tenant.id = row[0]
+        tenant.name = row[1]
+        tenant.subdomain = row[2]
+        tenant.status = row[3]
+        tenant.admin_email = row[4]
+        tenant.admin_name = row[5]
+        tenant.database_name = database_name
+
+        return tenant
+
+    async def provision_database(self, tenant: Tenant) -> bool:
+        """
+        Create dedicated database for tenant (DATABASE isolation).
+        """
+        database_name = tenant.database_name
+        if not database_name:
+            return False
+
+        try:
+            # Connect to postgres database to create new database
+            admin_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/postgres"
+            engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+
+            async with engine.connect() as conn:
+                # Check if database exists
+                result = await conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :db_name"),
+                    {"db_name": database_name}
+                )
+                if not result.fetchone():
+                    # Create database
+                    await conn.execute(text(f'CREATE DATABASE "{database_name}"'))
+                    print(f"[PROVISIONING] Created database: {database_name}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error creating database {database_name}: {e}")
+            return False
+
+    async def provision_schema(self, tenant: Tenant) -> bool:
+        """
+        Create schema for tenant in shared database (SCHEMA isolation).
+        """
+        schema_name = tenant.schema_name
+        if not schema_name:
+            return False
+
+        try:
+            await self.db.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
+            await self.db.commit()
+            print(f"[PROVISIONING] Created schema: {schema_name}")
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error creating schema {schema_name}: {e}")
+            return False
+
+    async def apply_migrations(self, tenant: Tenant) -> bool:
+        """
+        Apply database migrations to tenant database/schema.
+        Creates the users table and other necessary tables.
+        """
+        database_name = tenant.database_name
+        if not database_name:
+            return False
+
+        try:
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                # Create users table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        email VARCHAR(255) NOT NULL UNIQUE,
+                        password VARCHAR(255),
+                        password_hash VARCHAR(255),
+                        full_name VARCHAR(255) NOT NULL,
+                        avatar_url TEXT,
+                        phone VARCHAR(50),
+                        job_title VARCHAR(255),
+                        department VARCHAR(255),
+                        role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
+                        permissions JSONB DEFAULT '{}',
+                        is_active BOOLEAN DEFAULT TRUE,
+                        is_verified BOOLEAN DEFAULT FALSE,
+                        verification_token VARCHAR(255),
+                        last_login TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create job_descriptions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS job_descriptions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        title VARCHAR(500) NOT NULL,
+                        description TEXT,
+                        requirements TEXT,
+                        location VARCHAR(255),
+                        employment_type VARCHAR(100),
+                        experience_level VARCHAR(100),
+                        salary_range VARCHAR(100),
+                        skills JSONB DEFAULT '[]',
+                        status VARCHAR(50) DEFAULT 'draft',
+                        created_by UUID REFERENCES users(id),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create resumes table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resumes (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        candidate_name VARCHAR(255),
+                        candidate_email VARCHAR(255),
+                        candidate_phone VARCHAR(50),
+                        file_name VARCHAR(500),
+                        file_path TEXT,
+                        file_size INTEGER,
+                        parsed_data JSONB DEFAULT '{}',
+                        skills JSONB DEFAULT '[]',
+                        experience_years INTEGER,
+                        education JSONB DEFAULT '[]',
+                        status VARCHAR(50) DEFAULT 'pending',
+                        folder_id UUID,
+                        uploaded_by UUID REFERENCES users(id),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create assessments table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessments (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        title VARCHAR(500) NOT NULL,
+                        description TEXT,
+                        job_description_id UUID REFERENCES job_descriptions(id),
+                        assessment_type VARCHAR(100),
+                        duration_minutes INTEGER DEFAULT 60,
+                        passing_score INTEGER DEFAULT 70,
+                        questions JSONB DEFAULT '[]',
+                        status VARCHAR(50) DEFAULT 'draft',
+                        created_by UUID REFERENCES users(id),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create folders table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS folders (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT,
+                        color VARCHAR(50),
+                        parent_id UUID REFERENCES folders(id),
+                        created_by UUID REFERENCES users(id),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                print(f"[PROVISIONING] Applied migrations to database: {database_name}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error applying migrations to {database_name}: {e}")
+            return False
+
+    async def create_admin_user(self, tenant: Tenant, password: str) -> bool:
+        """
+        Create admin user in tenant's database.
+        """
+        database_name = tenant.database_name
+        if not database_name:
+            return False
+
+        try:
+            password_hash = self._hash_password(password)
+
+            # Default admin permissions
+            permissions = {
+                'can_create_jd': True,
+                'can_manage_jd': True,
+                'can_upload_resumes': True,
+                'can_view_resumes': True,
+                'can_access_internal_db': True,
+                'can_create_assessments': True,
+                'can_view_analytics': True,
+                'can_manage_settings': True,
+                'can_manage_users': True,
+            }
+
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text("""
+                        INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
+                        VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE)
+                        ON CONFLICT (email) DO NOTHING
+                    """),
+                    {
+                        "id": uuid4(),
+                        "email": tenant.admin_email,
+                        "password": password,  # Plain text for 'password' column
+                        "password_hash": password_hash,  # Bcrypt hash
+                        "full_name": tenant.admin_name,
+                        "role": "admin",
+                        "permissions": json.dumps(permissions),
+                    }
+                )
+                print(f"[PROVISIONING] Created admin user: {tenant.admin_email}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error creating admin user: {e}")
+            return False
+
+    async def update_tenant_status(self, tenant_id: UUID, status: TenantStatus, error_message: str = None) -> None:
+        """
+        Update tenant status after provisioning.
+        """
+        if error_message:
+            await self.db.execute(
+                text("""
+                    UPDATE tenants
+                    SET status = :status, onboarding_data = :onboarding_data, updated_at = :updated_at
+                    WHERE id = :id
+                """),
+                {
+                    "id": tenant_id,
+                    "status": status.value,
+                    "onboarding_data": json.dumps({"error": error_message}),
+                    "updated_at": datetime.utcnow(),
+                }
+            )
+        else:
+            await self.db.execute(
+                text("""
+                    UPDATE tenants
+                    SET status = :status, activated_at = :activated_at, updated_at = :updated_at
+                    WHERE id = :id
+                """),
+                {
+                    "id": tenant_id,
+                    "status": status.value,
+                    "activated_at": datetime.utcnow() if status == TenantStatus.ACTIVE else None,
+                    "updated_at": datetime.utcnow(),
+                }
+            )
+        await self.db.commit()
+
+    async def provision_tenant(
+        self,
+        data: TenantRegisterRequest,
+        isolation_type: IsolationType = IsolationType.DATABASE,
+    ) -> Tuple[Tenant, bool, str]:
+        """
+        Full provisioning flow for a new tenant.
+        Returns (tenant, success, message)
+        """
+        # 1. Validate subdomain
+        available, msg = await self.check_subdomain_available(data.subdomain)
+        if not available:
+            return None, False, msg
+
+        # 2. Validate email
+        available, msg = await self.check_email_available(data.admin_email)
+        if not available:
+            return None, False, msg
+
+        # 3. Create tenant record
+        tenant = await self.create_tenant_record(data, isolation_type)
+
+        try:
+            # 4. Provision database or schema
+            if isolation_type == IsolationType.DATABASE:
+                if not await self.provision_database(tenant):
+                    await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create database")
+                    return tenant, False, "Failed to create database"
+            else:
+                if not await self.provision_schema(tenant):
+                    await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create schema")
+                    return tenant, False, "Failed to create schema"
+
+            # 5. Apply migrations
+            if not await self.apply_migrations(tenant):
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to apply migrations")
+                return tenant, False, "Failed to apply migrations"
+
+            # 6. Create admin user
+            if not await self.create_admin_user(tenant, data.admin_password):
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create admin user")
+                return tenant, False, "Failed to create admin user"
+
+            # 7. Mark as ACTIVE
+            await self.update_tenant_status(tenant.id, TenantStatus.ACTIVE)
+            tenant.status = TenantStatus.ACTIVE.value
+
+            return tenant, True, "Tenant provisioned successfully"
+
+        except Exception as e:
+            await self.update_tenant_status(tenant.id, TenantStatus.FAILED, str(e))
+            return tenant, False, f"Provisioning failed: {str(e)}"

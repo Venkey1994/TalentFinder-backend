@@ -1,0 +1,114 @@
+"""
+Job Description Models
+"""
+from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL
+from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.orm import relationship
+from datetime import datetime
+import uuid
+import enum
+
+from app.database import Base
+
+# Note: pgvector support requires installing the extension on PostgreSQL server
+# try:
+#     from pgvector.sqlalchemy import Vector
+#     HAS_PGVECTOR = True
+# except ImportError:
+#     HAS_PGVECTOR = False
+
+
+class JDStatus(str, enum.Enum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+    ARCHIVED = "archived"
+    DISABLED = "disabled"
+
+
+class JobLevel(str, enum.Enum):
+    JUNIOR = "junior"
+    MID = "mid"
+    SENIOR = "senior"
+    ARCHITECT = "architect"
+    LEAD = "lead"
+    MANAGER = "manager"
+
+
+class CreationMethod(str, enum.Enum):
+    MANUAL = "manual"
+    AI_GENERATED = "ai_generated"
+
+
+class JobDescription(Base):
+    __tablename__ = "job_descriptions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+
+    # Basic Info
+    title = Column(String(255), nullable=False)
+    description = Column(Text, nullable=False)
+    department = Column(String(100))
+    location = Column(String(255))
+    employment_type = Column(String(50))  # full-time, part-time, contract
+    remote_type = Column(String(50))  # remote, hybrid, onsite
+
+    # LLM Extracted Parameters
+    must_have_skills = Column(JSONB, default=[])
+    nice_to_have_skills = Column(JSONB, default=[])
+    education_requirements = Column(JSONB, default={})
+    certifications = Column(JSONB, default=[])
+    experience_min = Column(Integer)
+    experience_max = Column(Integer)
+    domain_keywords = Column(JSONB, default=[])
+    job_level = Column(Enum(JobLevel))
+    industry_type = Column(String(100))
+
+    # Salary
+    salary_min = Column(DECIMAL(12, 2))
+    salary_max = Column(DECIMAL(12, 2))
+    salary_currency = Column(String(10), default="USD")
+    compensation_type = Column(String(20))  # hourly, daily, monthly, yearly
+
+    # Additional
+    assessment_guidance = Column(Text)
+    internal_comments = Column(Text)
+    coding_required = Column(Boolean, default=False)
+    supported_languages = Column(JSONB, default=[])  # For coding assessment
+    allow_overqualified = Column(Boolean, default=True)
+
+    # Metadata
+    creation_method = Column(Enum(CreationMethod), default=CreationMethod.MANUAL)
+    status = Column(Enum(JDStatus), default=JDStatus.DRAFT)
+    published_at = Column(DateTime)
+
+    # Vector embedding for AI Talent Match (requires pgvector extension)
+    # embedding = Column(Vector(1536))
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # Relationships
+    # tenant relationship removed for multi-db
+    # created_by_user relationship removed for multi-db
+    locations = relationship("JDLocation", back_populates="job_description", cascade="all, delete-orphan")
+    resume_scores = relationship("ResumeScore", back_populates="job_description", cascade="all, delete-orphan")
+    assessments = relationship("Assessment", back_populates="job_description", cascade="all, delete-orphan")
+    ai_match_sessions = relationship("AITalentMatchSession", back_populates="job_description", cascade="all, delete-orphan")
+
+
+class JDLocation(Base):
+    __tablename__ = "jd_locations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="CASCADE"), nullable=False)
+    location = Column(String(255), nullable=False)
+    city = Column(String(100))
+    state = Column(String(100))
+    country = Column(String(100))
+    is_primary = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    job_description = relationship("JobDescription", back_populates="locations")

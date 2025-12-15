@@ -1,0 +1,281 @@
+"""
+FastAPI Dependencies
+Multi-tenant database support
+"""
+from fastapi import Depends, HTTPException, status, Request
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from typing import Callable, Optional
+from uuid import UUID
+from dataclasses import dataclass
+
+from app.database import get_db
+from app.config import settings
+from app.models.user import User, UserRole
+from app.models.tenant_user import TenantUser
+from app.tenant_db import TenantDatabaseManager
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login/form")
+
+
+@dataclass
+class TenantContext:
+    """
+    Holds tenant database info for current request.
+    Used for routing to correct tenant database/schema.
+    """
+    tenant_id: UUID
+    tenant_subdomain: Optional[str] = None
+    database_name: Optional[str] = None
+    schema_name: Optional[str] = None
+    database_host: Optional[str] = None
+    database_port: Optional[int] = None
+    isolation_type: Optional[str] = None  # 'DATABASE' or 'SCHEMA'
+
+
+@dataclass
+class CurrentUser:
+    """Represents current authenticated user (tenant admin or regular user)"""
+    id: UUID
+    tenant_id: UUID
+    email: str
+    name: str
+    role: str
+    is_tenant_admin: bool  # True if logged in via tenants table
+    # Permissions
+    can_create_jd: bool = True
+    can_manage_jd: bool = True
+    can_upload_resumes: bool = True
+    can_view_resumes: bool = True
+    can_access_internal_db: bool = True
+    can_create_assessments: bool = True
+    can_view_analytics: bool = True
+    can_manage_settings: bool = True
+    can_manage_users: bool = True
+    # Tenant database info
+    database_name: Optional[str] = None
+    database_host: Optional[str] = None
+    database_port: Optional[int] = None
+    schema_name: Optional[str] = None
+    isolation_type: Optional[str] = None
+    tenant_subdomain: Optional[str] = None
+
+    def to_tenant_context(self) -> TenantContext:
+        """Convert to TenantContext for database routing"""
+        return TenantContext(
+            tenant_id=self.tenant_id,
+            tenant_subdomain=self.tenant_subdomain,
+            database_name=self.database_name,
+            schema_name=self.schema_name,
+            database_host=self.database_host,
+            database_port=self.database_port,
+            isolation_type=self.isolation_type,
+        )
+
+
+async def get_token_payload(token: str = Depends(oauth2_scheme)) -> dict:
+    """Extract and validate JWT token payload"""
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+        if payload.get("sub") is None:
+            raise credentials_exception
+        return payload
+    except JWTError:
+        raise credentials_exception
+
+
+async def get_current_user(
+    payload: dict = Depends(get_token_payload),
+    db: AsyncSession = Depends(get_db),
+) -> CurrentUser:
+    """
+    Get current authenticated user.
+    Supports both tenant admin login and regular user login.
+    """
+    user_id = payload.get("sub")
+    tenant_id = payload.get("tenant_id")
+    db_name = payload.get("db_name")
+    db_host = payload.get("db_host")
+    db_port = payload.get("db_port")
+
+    # If user_id == tenant_id, this is a tenant admin login
+    if user_id == tenant_id:
+        # Get tenant info from main database
+        from app.models.tenant import Tenant
+        result = await db.execute(
+            select(Tenant).where(Tenant.id == UUID(tenant_id))
+        )
+        tenant = result.scalar_one_or_none()
+
+        if not tenant:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Tenant not found",
+            )
+
+        return CurrentUser(
+            id=tenant.id,
+            tenant_id=tenant.id,
+            email=tenant.admin_email,
+            name=tenant.admin_name or tenant.name,
+            role="tenant_admin",
+            is_tenant_admin=True,
+            can_create_jd=True,
+            can_manage_jd=True,
+            can_upload_resumes=True,
+            can_view_resumes=True,
+            can_access_internal_db=True,
+            can_create_assessments=True,
+            can_view_analytics=True,
+            can_manage_settings=True,
+            can_manage_users=True,
+            database_name=db_name,
+            database_host=db_host,
+            database_port=db_port,
+        )
+
+    # Regular user login - get user from tenant's database
+    if db_name:
+        # Tenant databases use TenantUser model (different schema)
+        async with TenantDatabaseManager.get_tenant_session(db_name, db_host, db_port) as tenant_db:
+            result = await tenant_db.execute(
+                select(TenantUser).where(TenantUser.id == UUID(user_id), TenantUser.is_active == True)
+            )
+            tenant_user = result.scalar_one_or_none()
+
+        if not tenant_user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found",
+            )
+
+        # Get permissions from JSON or defaults
+        perms = tenant_user.permissions or tenant_user.get_default_permissions()
+
+        # Map tenant role to main role format
+        role_str = tenant_user.role if isinstance(tenant_user.role, str) else tenant_user.role.value
+        if role_str == "admin":
+            role_str = "tenant_admin"
+
+        return CurrentUser(
+            id=tenant_user.id,
+            tenant_id=UUID(tenant_id),  # Use tenant_id from token
+            email=tenant_user.email,
+            name=tenant_user.full_name,
+            role=role_str,
+            is_tenant_admin=False,
+            can_create_jd=perms.get('can_create_jd', False),
+            can_manage_jd=perms.get('can_manage_jd', False),
+            can_upload_resumes=perms.get('can_upload_resumes', False),
+            can_view_resumes=perms.get('can_view_resumes', True),
+            can_access_internal_db=perms.get('can_access_internal_db', False),
+            can_create_assessments=perms.get('can_create_assessments', False),
+            can_view_analytics=perms.get('can_view_analytics', False),
+            can_manage_settings=perms.get('can_manage_settings', False),
+            can_manage_users=perms.get('can_manage_users', False),
+            database_name=db_name,
+            database_host=db_host,
+            database_port=db_port,
+        )
+    else:
+        # Fallback to main database
+        result = await db.execute(
+            select(User).where(User.id == UUID(user_id), User.is_active == True)
+        )
+        user = result.scalar_one_or_none()
+
+        if not user:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="User not found",
+            )
+
+        return CurrentUser(
+            id=user.id,
+            tenant_id=user.tenant_id,
+            email=user.email,
+            name=user.name,
+            role=user.role,
+            is_tenant_admin=False,
+            can_create_jd=user.can_create_jd,
+            can_manage_jd=user.can_manage_jd,
+            can_upload_resumes=user.can_upload_resumes,
+            can_view_resumes=user.can_view_resumes,
+            can_access_internal_db=user.can_access_internal_db,
+            can_create_assessments=user.can_create_assessments,
+            can_view_analytics=user.can_view_analytics,
+            can_manage_settings=user.can_manage_settings,
+            can_manage_users=user.can_manage_users,
+            database_name=db_name,
+            database_host=db_host,
+            database_port=db_port,
+        )
+
+
+async def get_tenant_db(
+    current_user: CurrentUser = Depends(get_current_user),
+) -> AsyncSession:
+    """
+    Get database session for current tenant.
+    Uses tenant-specific database if available.
+    """
+    if current_user.database_name:
+        session_maker = await TenantDatabaseManager.get_session_maker(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        )
+        async with session_maker() as session:
+            yield session
+    else:
+        # Fallback to main database
+        from app.database import AsyncSessionLocal
+        async with AsyncSessionLocal() as session:
+            yield session
+
+
+def require_permission(permission: str) -> Callable:
+    """
+    Dependency factory to require a specific permission.
+    """
+    async def permission_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        # Tenant admin has all permissions
+        if current_user.is_tenant_admin:
+            return current_user
+
+        if not getattr(current_user, permission, False):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: {permission.replace('can_', '').replace('_', ' ')}",
+            )
+        return current_user
+
+    return permission_checker
+
+
+def require_tenant_admin(
+    current_user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """
+    Dependency to require tenant admin role.
+    """
+    if current_user.role != "tenant_admin" and not current_user.is_tenant_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant admin access required",
+        )
+    return current_user

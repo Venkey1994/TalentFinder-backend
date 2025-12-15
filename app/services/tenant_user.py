@@ -1,0 +1,479 @@
+"""
+Tenant User Service
+Service for managing users in tenant-isolated databases
+Uses raw SQL to handle varying schemas across different tenant databases
+"""
+from typing import Optional, List, Dict, Any
+from uuid import UUID, uuid4
+from datetime import datetime
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+import json
+import bcrypt
+
+from app.schemas.user import UserCreate, UserUpdate
+
+
+class TenantUserService:
+    """
+    Service for managing users in tenant databases.
+    Uses raw SQL because tenant databases have varying schemas.
+    """
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    def _hash_password(self, password: str) -> str:
+        """Hash password using bcrypt"""
+        salt = bcrypt.gensalt()
+        return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+
+    async def _get_password_column(self) -> str:
+        """Detect which password column exists in this tenant's users table"""
+        # Query information_schema to find ALL password-like columns
+        try:
+            result = await self.db.execute(text("""
+                SELECT column_name, is_nullable
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                AND table_name = 'users'
+                AND column_name IN ('hashed_password', 'password_hash', 'password')
+            """))
+            rows = result.fetchall()
+            print(f"[DEBUG] Found password columns: {rows}")
+
+            if rows:
+                # Prefer NOT NULL columns, but pick based on what exists
+                not_null_cols = [r[0] for r in rows if r[1] == 'NO']
+                all_cols = [r[0] for r in rows]
+
+                # Priority: use NOT NULL column if exists
+                if not_null_cols:
+                    # Pick first NOT NULL column found
+                    col = not_null_cols[0]
+                    print(f"[DEBUG] Using NOT NULL password column: {col}")
+                    return col
+                elif all_cols:
+                    # Use any column that exists
+                    col = all_cols[0]
+                    print(f"[DEBUG] Using password column: {col}")
+                    return col
+
+        except Exception as e:
+            print(f"[DEBUG] information_schema query failed: {e}")
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
+
+        # Fallback: try each column by attempting a SELECT
+        for col in ['password', 'hashed_password', 'password_hash']:
+            try:
+                result = await self.db.execute(
+                    text(f"SELECT {col} FROM users LIMIT 1")
+                )
+                print(f"[DEBUG] Fallback detected password column: {col}")
+                return col
+            except Exception as e:
+                print(f"[DEBUG] Column {col} not found: {e}")
+                try:
+                    await self.db.rollback()
+                except Exception:
+                    pass
+                continue
+
+        print("[DEBUG] Using default password column: password")
+        return 'password'  # Default to 'password'
+
+    async def get_user_by_id(self, user_id: UUID) -> Optional[Dict[str, Any]]:
+        """Get user by ID"""
+        try:
+            pwd_col = await self._get_password_column()
+            sql = text(f"""
+                SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
+                       phone, role, permissions, is_active, last_login, created_at
+                FROM users WHERE id = :id
+            """)
+            result = await self.db.execute(sql, {"id": user_id})
+            row = result.fetchone()
+            if row:
+                return self._row_to_dict(row)
+            return None
+        except Exception:
+            return None
+
+    async def get_user_by_email(self, email: str) -> Optional[Dict[str, Any]]:
+        """Get user by email"""
+        try:
+            pwd_col = await self._get_password_column()
+            sql = text(f"""
+                SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
+                       phone, role, permissions, is_active, last_login, created_at
+                FROM users WHERE email = :email
+            """)
+            result = await self.db.execute(sql, {"email": email})
+            row = result.fetchone()
+            if row:
+                return self._row_to_dict(row)
+            return None
+        except Exception:
+            return None
+
+    def _row_to_dict(self, row) -> Dict[str, Any]:
+        """Convert database row to dictionary"""
+        perms = row[7] if row[7] else {}
+        if isinstance(perms, str):
+            perms = json.loads(perms)
+
+        # Normalize role - convert uppercase and map admin -> tenant_admin
+        role_value = row[6]
+        if role_value:
+            role_lower = role_value.lower()
+            # Map tenant DB roles back to main API roles
+            if role_lower == "admin":
+                role_value = "tenant_admin"
+            elif role_lower in ["tenant_admin", "recruiter", "viewer"]:
+                role_value = role_lower
+            else:
+                role_value = "recruiter"  # Default
+        else:
+            role_value = "recruiter"
+
+        return {
+            "id": row[0],
+            "email": row[1],
+            "password_hash": row[2],
+            "full_name": row[3],
+            "avatar_url": row[4],
+            "phone": row[5],
+            "role": role_value,
+            "permissions": perms,
+            "is_active": row[8],
+            "last_login": row[9],
+            "created_at": row[10],
+        }
+
+    async def list_users(
+        self,
+        role: Optional[str] = None,
+        search: Optional[str] = None,
+        is_active: Optional[bool] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> List[Dict[str, Any]]:
+        """List all users in the tenant database"""
+        try:
+            pwd_col = await self._get_password_column()
+
+            conditions = []
+            params = {}
+
+            if role:
+                conditions.append("role = :role")
+                params["role"] = role
+
+            if is_active is not None:
+                conditions.append("is_active = :is_active")
+                params["is_active"] = is_active
+
+            if search:
+                conditions.append("(full_name ILIKE :search OR email ILIKE :search)")
+                params["search"] = f"%{search}%"
+
+            where_clause = " AND ".join(conditions) if conditions else "1=1"
+            offset = (page - 1) * page_size
+
+            sql = text(f"""
+                SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
+                       phone, role, permissions, is_active, last_login, created_at
+                FROM users
+                WHERE {where_clause}
+                ORDER BY created_at DESC
+                LIMIT :limit OFFSET :offset
+            """)
+            params["limit"] = page_size
+            params["offset"] = offset
+
+            result = await self.db.execute(sql, params)
+            rows = result.fetchall()
+            return [self._row_to_dict(row) for row in rows]
+        except Exception as e:
+            print(f"Error listing users: {e}")
+            return []
+
+    def _map_role(self, role) -> str:
+        """Map main DB roles to tenant DB roles (lowercase for tenant DB)"""
+        if role is None:
+            return "recruiter"
+        role_str = role.lower() if isinstance(role, str) else role.value.lower()
+        if role_str == "tenant_admin":
+            return "admin"
+        elif role_str in ["admin", "recruiter", "viewer"]:
+            return role_str
+        return "recruiter"  # Default
+
+    def _build_permissions(self, data: UserCreate) -> dict:
+        """Build permissions JSON from individual permission flags"""
+        return {
+            'can_create_jd': data.can_create_jd,
+            'can_manage_jd': data.can_manage_jd,
+            'can_upload_resumes': data.can_upload_resumes,
+            'can_view_resumes': data.can_view_resumes,
+            'can_access_internal_db': data.can_access_internal_db,
+            'can_create_assessments': data.can_create_assessments,
+            'can_view_analytics': data.can_view_analytics,
+            'can_manage_settings': data.can_manage_settings,
+            'can_manage_users': data.can_manage_users,
+        }
+
+    async def create_user(self, data: UserCreate) -> Dict[str, Any]:
+        """Create a new user in tenant database"""
+        # Check which password columns exist
+        has_password_col = False
+        has_password_hash_col = False
+        try:
+            schema_result = await self.db.execute(text("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'users'
+                AND column_name IN ('password', 'password_hash', 'hashed_password')
+            """))
+            cols = [row[0] for row in schema_result.fetchall()]
+            print(f"[DEBUG] Password columns in users table: {cols}")
+            has_password_col = 'password' in cols
+            has_password_hash_col = 'password_hash' in cols or 'hashed_password' in cols
+        except Exception as e:
+            print(f"[DEBUG] Could not query schema: {e}")
+
+        role_value = self._map_role(data.role)
+        permissions = self._build_permissions(data)
+
+        # Ensure password is provided
+        if not data.password:
+            raise ValueError("Password is required")
+
+        password_hashed = self._hash_password(data.password)
+
+        # Debug logging
+        print(f"[DEBUG] ========== CREATE USER ==========")
+        print(f"[DEBUG] Email: {data.email}")
+        print(f"[DEBUG] Has 'password' column: {has_password_col}")
+        print(f"[DEBUG] Has 'password_hash' column: {has_password_hash_col}")
+        print(f"[DEBUG] Original password length: {len(data.password)}")
+        print(f"[DEBUG] Hashed password: {password_hashed[:30]}...")
+        print(f"[DEBUG] Role: {role_value}")
+
+        user_id = uuid4()
+        now = datetime.utcnow()
+
+        # Build SQL based on which columns exist
+        if has_password_col and has_password_hash_col:
+            # Both columns exist - store plain in 'password', hash in 'password_hash'
+            sql_str = """
+                INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at)
+                VALUES (:id, :email, :password_plain, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at)
+                RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
+            """
+            params = {
+                "id": user_id,
+                "email": data.email,
+                "password_plain": data.password,  # Original password
+                "password_hash": password_hashed,  # Hashed password
+                "full_name": data.name,
+                "phone": data.phone,
+                "role": role_value,
+                "permissions": json.dumps(permissions),
+                "is_active": True,
+                "created_at": now,
+                "updated_at": now,
+            }
+            print(f"[DEBUG] Storing BOTH: password (plain) and password_hash (bcrypt)")
+        elif has_password_hash_col:
+            # Only password_hash column - store hash
+            pwd_col = 'password_hash' if 'password_hash' in cols else 'hashed_password'
+            sql_str = f"""
+                INSERT INTO users (id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at)
+                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at)
+                RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
+            """
+            params = {
+                "id": user_id,
+                "email": data.email,
+                "password_hash": password_hashed,
+                "full_name": data.name,
+                "phone": data.phone,
+                "role": role_value,
+                "permissions": json.dumps(permissions),
+                "is_active": True,
+                "created_at": now,
+                "updated_at": now,
+            }
+            print(f"[DEBUG] Storing hash in {pwd_col}")
+        else:
+            # Only password column - store hash there
+            sql_str = """
+                INSERT INTO users (id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at)
+                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at)
+                RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
+            """
+            params = {
+                "id": user_id,
+                "email": data.email,
+                "password_hash": password_hashed,
+                "full_name": data.name,
+                "phone": data.phone,
+                "role": role_value,
+                "permissions": json.dumps(permissions),
+                "is_active": True,
+                "created_at": now,
+                "updated_at": now,
+            }
+            print(f"[DEBUG] Storing hash in password column")
+
+        sql = text(sql_str)
+
+        try:
+            result = await self.db.execute(sql, params)
+            await self.db.commit()
+
+            row = result.fetchone()
+            print(f"[DEBUG] User created successfully: {row[0]}")
+
+            # Verify what was actually stored
+            try:
+                if has_password_col and has_password_hash_col:
+                    verify_result = await self.db.execute(
+                        text("SELECT id, email, password, password_hash FROM users WHERE id = :id"),
+                        {"id": user_id}
+                    )
+                    verify_row = verify_result.fetchone()
+                    if verify_row:
+                        print(f"[DEBUG] VERIFICATION - password column: {verify_row[2][:20] if verify_row[2] else 'NULL'}...")
+                        print(f"[DEBUG] VERIFICATION - password_hash column: {verify_row[3][:20] if verify_row[3] else 'NULL'}...")
+                else:
+                    verify_result = await self.db.execute(
+                        text("SELECT id, email, password FROM users WHERE id = :id"),
+                        {"id": user_id}
+                    )
+                    verify_row = verify_result.fetchone()
+                    if verify_row:
+                        print(f"[DEBUG] VERIFICATION - password: {verify_row[2][:30] if verify_row[2] else 'NULL'}...")
+            except Exception as ve:
+                print(f"[DEBUG] VERIFICATION ERROR: {ve}")
+
+            # Normalize role for API response (map admin -> tenant_admin)
+            db_role = row[4]
+            if db_role:
+                role_lower = db_role.lower()
+                if role_lower == "admin":
+                    api_role = "tenant_admin"
+                elif role_lower in ["tenant_admin", "recruiter", "viewer"]:
+                    api_role = role_lower
+                else:
+                    api_role = "recruiter"
+            else:
+                api_role = "recruiter"
+
+            return {
+                "id": row[0],
+                "email": row[1],
+                "full_name": row[2],
+                "phone": row[3],
+                "role": api_role,
+                "permissions": permissions,
+                "is_active": row[6],
+                "created_at": row[7],
+                "avatar_url": None,
+                "last_login": None,
+            }
+        except Exception as e:
+            print(f"[DEBUG] Error creating user: {e}")
+            await self.db.rollback()
+            raise
+
+    async def update_user(self, user_id: UUID, data: UserUpdate) -> Optional[Dict[str, Any]]:
+        """Update a user in tenant database"""
+        existing = await self.get_user_by_id(user_id)
+        if not existing:
+            return None
+
+        update_data = data.model_dump(exclude_unset=True)
+        set_clauses = []
+        params = {"id": user_id}
+
+        if "password" in update_data:
+            pwd_col = await self._get_password_column()
+            set_clauses.append(f"{pwd_col} = :password")
+            params["password"] = self._hash_password(update_data.pop("password"))
+
+        if "name" in update_data:
+            set_clauses.append("full_name = :full_name")
+            params["full_name"] = update_data.pop("name")
+
+        if "email" in update_data:
+            set_clauses.append("email = :email")
+            params["email"] = update_data["email"]
+
+        if "phone" in update_data:
+            set_clauses.append("phone = :phone")
+            params["phone"] = update_data["phone"]
+
+        if "avatar_url" in update_data:
+            set_clauses.append("avatar_url = :avatar_url")
+            params["avatar_url"] = update_data["avatar_url"]
+
+        if "is_active" in update_data:
+            set_clauses.append("is_active = :is_active")
+            params["is_active"] = update_data["is_active"]
+
+        if "role" in update_data and update_data["role"]:
+            set_clauses.append("role = :role")
+            params["role"] = self._map_role(update_data["role"])
+
+        # Handle permissions
+        permission_keys = [
+            'can_create_jd', 'can_manage_jd', 'can_upload_resumes',
+            'can_view_resumes', 'can_access_internal_db', 'can_create_assessments',
+            'can_view_analytics', 'can_manage_settings', 'can_manage_users'
+        ]
+
+        current_perms = existing.get("permissions", {})
+        perms_updated = False
+        for key in permission_keys:
+            if key in update_data:
+                current_perms[key] = update_data[key]
+                perms_updated = True
+
+        if perms_updated:
+            set_clauses.append("permissions = :permissions")
+            params["permissions"] = json.dumps(current_perms)
+
+        set_clauses.append("updated_at = :updated_at")
+        params["updated_at"] = datetime.utcnow()
+
+        if set_clauses:
+            sql = text(f"UPDATE users SET {', '.join(set_clauses)} WHERE id = :id")
+            await self.db.execute(sql, params)
+            await self.db.commit()
+
+        return await self.get_user_by_id(user_id)
+
+    async def delete_user(self, user_id: UUID) -> bool:
+        """Soft delete a user"""
+        try:
+            sql = text("UPDATE users SET is_active = false WHERE id = :id")
+            await self.db.execute(sql, {"id": user_id})
+            await self.db.commit()
+            return True
+        except Exception:
+            return False
+
+    async def activate_user(self, user_id: UUID) -> bool:
+        """Reactivate a user"""
+        try:
+            sql = text("UPDATE users SET is_active = true WHERE id = :id")
+            await self.db.execute(sql, {"id": user_id})
+            await self.db.commit()
+            return True
+        except Exception:
+            return False

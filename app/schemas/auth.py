@@ -1,0 +1,88 @@
+"""
+Authentication Schemas
+"""
+from pydantic import BaseModel, EmailStr, Field
+from typing import Optional
+from uuid import UUID
+from datetime import datetime
+from app.models.user import UserRole
+
+
+class LoginRequest(BaseModel):
+    subdomain: str = Field(..., min_length=3, max_length=50)
+    email: EmailStr
+    password: str = Field(..., min_length=6)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int
+
+
+class PermissionsResponse(BaseModel):
+    can_create_jd: bool
+    can_manage_jd: bool
+    can_upload_resumes: bool
+    can_view_resumes: bool
+    can_access_internal_db: bool
+    can_create_assessments: bool
+    can_view_analytics: bool
+    can_manage_settings: bool
+    can_manage_users: bool
+
+
+class UserResponse(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    email: str
+    name: str
+    role: UserRole
+    phone: Optional[str] = None
+    avatar_url: Optional[str] = None
+    is_active: bool
+    permissions: PermissionsResponse
+    last_login: Optional[datetime] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class LoginResponse(BaseModel):
+    user: UserResponse
+    tenant_name: str
+    tokens: TokenResponse
+
+
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=6)
+    name: str = Field(..., min_length=2, max_length=255)
+    role: UserRole = UserRole.VIEWER
+    phone: Optional[str] = None
+
+
+class UserUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=2, max_length=255)
+    phone: Optional[str] = None
+    role: Optional[UserRole] = None
+    is_active: Optional[bool] = None
+    # Permission overrides
+    can_create_jd: Optional[bool] = None
+    can_manage_jd: Optional[bool] = None
+    can_upload_resumes: Optional[bool] = None
+    can_view_resumes: Optional[bool] = None
+    can_access_internal_db: Optional[bool] = None
+    can_create_assessments: Optional[bool] = None
+    can_view_analytics: Optional[bool] = None
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str = Field(..., min_length=6)

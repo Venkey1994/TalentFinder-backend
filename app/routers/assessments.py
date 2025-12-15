@@ -1,0 +1,402 @@
+"""
+Assessment Router
+"""
+from fastapi import APIRouter, Depends, HTTPException, status, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Optional, List
+from uuid import UUID
+
+from app.database import get_db
+from app.schemas.assessment import (
+    AssessmentCreate,
+    AssessmentUpdate,
+    AssessmentResponse,
+    AssessmentListResponse,
+    InvitationCreate,
+    BulkInvitationCreate,
+    InvitationResponse,
+    InvitationListResponse,
+    AssessmentAttemptResponse,
+    AssessmentResultsListResponse,
+    CandidateAssessmentInfo,
+    CandidateAssessmentStart,
+    AssessmentProgressResponse,
+    CandidateAnswerSubmit,
+)
+from app.services.assessment import AssessmentService
+from app.services.subscription import SubscriptionService
+from app.dependencies import get_current_user, require_permission
+from app.models.user import User
+from app.models.assessment import AssessmentStatus
+
+router = APIRouter()
+
+
+# ==================== RECRUITER ENDPOINTS ====================
+
+@router.get("", response_model=AssessmentListResponse)
+async def list_assessments(
+    jd_id: Optional[UUID] = None,
+    status: Optional[AssessmentStatus] = None,
+    search: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    List all assessments for the tenant.
+    """
+    assessment_service = AssessmentService(db)
+    return await assessment_service.list_assessments(
+        tenant_id=current_user.tenant_id,
+        jd_id=jd_id,
+        status=status,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/{assessment_id}", response_model=AssessmentResponse)
+async def get_assessment(
+    assessment_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get a specific assessment by ID.
+    """
+    assessment_service = AssessmentService(db)
+    assessment = await assessment_service.get_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    return assessment
+
+
+@router.post("", response_model=AssessmentResponse, status_code=status.HTTP_201_CREATED)
+async def create_assessment(
+    request: AssessmentCreate,
+    current_user: User = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create a new assessment.
+
+    - Duration is fixed at 30 minutes
+    - Section percentages must sum to 100%
+    - Coding is enabled only if JD requires coding skills
+    """
+    # Validate percentages
+    total = 0
+    if request.hr_enabled:
+        total += request.hr_percentage
+    if request.technical_enabled:
+        total += request.technical_percentage
+    if request.coding_enabled:
+        total += request.coding_percentage
+
+    if total != 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Section percentages must sum to 100%",
+        )
+
+    assessment_service = AssessmentService(db)
+    return await assessment_service.create_assessment(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        data=request,
+    )
+
+
+@router.put("/{assessment_id}", response_model=AssessmentResponse)
+async def update_assessment(
+    assessment_id: UUID,
+    request: AssessmentUpdate,
+    current_user: User = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Update an assessment (only drafts can be updated).
+    """
+    assessment_service = AssessmentService(db)
+    assessment = await assessment_service.update_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        data=request,
+    )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found or cannot be updated",
+        )
+
+    return assessment
+
+
+@router.post("/{assessment_id}/publish", response_model=AssessmentResponse)
+async def publish_assessment(
+    assessment_id: UUID,
+    current_user: User = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Publish an assessment, making it available for invitations.
+    """
+    assessment_service = AssessmentService(db)
+    assessment = await assessment_service.publish_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    return assessment
+
+
+@router.delete("/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_assessment(
+    assessment_id: UUID,
+    current_user: User = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Delete an assessment (only drafts can be deleted).
+    """
+    assessment_service = AssessmentService(db)
+    success = await assessment_service.delete_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot delete published assessments",
+        )
+
+
+# ==================== INVITATION ENDPOINTS ====================
+
+@router.post("/{assessment_id}/invite", response_model=InvitationResponse)
+async def invite_candidate(
+    assessment_id: UUID,
+    request: InvitationCreate,
+    current_user: User = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Invite a single candidate for an assessment.
+
+    **Consumes 1 Assessment Unit upon completion**
+    """
+    # Check unit availability
+    subscription_service = SubscriptionService(db)
+    has_units = await subscription_service.has_available_units(
+        tenant_id=current_user.tenant_id,
+        unit_type="assessments",
+        count=1,
+    )
+
+    if not has_units:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail="Insufficient Assessment units",
+        )
+
+    assessment_service = AssessmentService(db)
+    return await assessment_service.create_invitation(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        data=request,
+    )
+
+
+@router.post("/{assessment_id}/invite/bulk", response_model=List[InvitationResponse])
+async def bulk_invite_candidates(
+    assessment_id: UUID,
+    request: BulkInvitationCreate,
+    current_user: User = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Invite multiple candidates for an assessment.
+    """
+    # Check unit availability
+    subscription_service = SubscriptionService(db)
+    has_units = await subscription_service.has_available_units(
+        tenant_id=current_user.tenant_id,
+        unit_type="assessments",
+        count=len(request.candidates),
+    )
+
+    if not has_units:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=f"Insufficient Assessment units. Need {len(request.candidates)} units.",
+        )
+
+    assessment_service = AssessmentService(db)
+    return await assessment_service.create_bulk_invitations(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        candidates=request.candidates,
+    )
+
+
+@router.get("/{assessment_id}/invitations", response_model=InvitationListResponse)
+async def list_invitations(
+    assessment_id: UUID,
+    status: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    List all invitations for an assessment.
+    """
+    assessment_service = AssessmentService(db)
+    return await assessment_service.list_invitations(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/{assessment_id}/results", response_model=AssessmentResultsListResponse)
+async def list_assessment_results(
+    assessment_id: UUID,
+    passed: Optional[bool] = None,
+    score_min: Optional[float] = None,
+    score_max: Optional[float] = None,
+    search: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    List completed assessment results.
+    """
+    assessment_service = AssessmentService(db)
+    return await assessment_service.list_results(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        passed=passed,
+        score_min=score_min,
+        score_max=score_max,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+
+# ==================== CANDIDATE ENDPOINTS (PUBLIC) ====================
+
+@router.get("/candidate/{token}", response_model=CandidateAssessmentInfo)
+async def get_candidate_assessment_info(
+    token: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get assessment info for candidate (before starting).
+    This is a PUBLIC endpoint - no auth required.
+    """
+    assessment_service = AssessmentService(db)
+    info = await assessment_service.get_candidate_assessment_info(token)
+
+    if not info:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found or expired",
+        )
+
+    return info
+
+
+@router.post("/candidate/start", response_model=AssessmentProgressResponse)
+async def start_candidate_assessment(
+    request: CandidateAssessmentStart,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Start the assessment (candidate accepts consent).
+    Generates questions in real-time using AI.
+    This is a PUBLIC endpoint.
+    """
+    assessment_service = AssessmentService(db)
+    progress = await assessment_service.start_assessment(
+        token=request.invitation_token,
+        consent_accepted=request.consent_accepted,
+    )
+
+    if not progress:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not start assessment",
+        )
+
+    return progress
+
+
+@router.post("/candidate/answer")
+async def submit_candidate_answer(
+    request: CandidateAnswerSubmit,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Submit answer for a question.
+    Auto-saves progress.
+    """
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.submit_answer(
+        question_id=request.question_id,
+        answer=request.answer,
+    )
+
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not submit answer",
+        )
+
+    return result
+
+
+@router.post("/candidate/{attempt_id}/complete")
+async def complete_candidate_assessment(
+    attempt_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Complete the assessment (manual submit or auto-submit at 30 min).
+    """
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.complete_assessment(attempt_id)
+
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not complete assessment",
+        )
+
+    return result

@@ -1,0 +1,126 @@
+"""
+Folder Router
+"""
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import List
+from uuid import UUID
+
+from app.database import get_db
+from app.schemas.resume import FolderCreate, FolderUpdate, FolderResponse
+from app.services.folder import FolderService
+from app.dependencies import get_current_user, require_permission
+from app.models.user import User
+
+router = APIRouter()
+
+
+@router.get("", response_model=List[FolderResponse])
+async def list_folders(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    List all folders for the current user.
+    Returns hierarchical folder structure.
+    """
+    folder_service = FolderService(db)
+    return await folder_service.list_folders(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+    )
+
+
+@router.get("/{folder_id}", response_model=FolderResponse)
+async def get_folder(
+    folder_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get a specific folder with its resumes count.
+    """
+    folder_service = FolderService(db)
+    folder = await folder_service.get_folder(
+        folder_id=folder_id,
+        user_id=current_user.id,
+    )
+
+    if not folder:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Folder not found",
+        )
+
+    return folder
+
+
+@router.post("", response_model=FolderResponse, status_code=status.HTTP_201_CREATED)
+async def create_folder(
+    request: FolderCreate,
+    current_user: User = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create a new folder.
+    Folders are user-specific (My Resumes).
+    """
+    folder_service = FolderService(db)
+    return await folder_service.create_folder(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        name=request.name,
+        parent_id=request.parent_id,
+    )
+
+
+@router.put("/{folder_id}", response_model=FolderResponse)
+async def update_folder(
+    folder_id: UUID,
+    request: FolderUpdate,
+    current_user: User = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Update folder name or move to different parent.
+    """
+    folder_service = FolderService(db)
+    folder = await folder_service.update_folder(
+        folder_id=folder_id,
+        user_id=current_user.id,
+        name=request.name,
+        parent_id=request.parent_id,
+    )
+
+    if not folder:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Folder not found",
+        )
+
+    return folder
+
+
+@router.delete("/{folder_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_folder(
+    folder_id: UUID,
+    move_resumes_to: UUID = None,
+    current_user: User = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Delete a folder.
+    Resumes in the folder will be moved to the specified folder or root.
+    """
+    folder_service = FolderService(db)
+    success = await folder_service.delete_folder(
+        folder_id=folder_id,
+        user_id=current_user.id,
+        move_resumes_to=move_resumes_to,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Folder not found",
+        )

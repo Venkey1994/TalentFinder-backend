@@ -1,0 +1,105 @@
+"""
+TalentFlow API - Main Application
+"""
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from contextlib import asynccontextmanager
+
+from app.config import settings
+from app.database import init_db
+from app.routers import (
+    auth,
+    tenants,
+    users,
+    job_descriptions,
+    resumes,
+    folders,
+    ai_talent_match,
+    resume_scoring,
+    assessments,
+    reports,
+    signup,
+    migrations,
+)
+from app.middleware import TenantMiddleware
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup and shutdown events"""
+    # Startup
+    await init_db()
+    yield
+    # Shutdown logic (if needed)
+    pass
+
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    version=settings.APP_VERSION,
+    description="""
+    TalentFlow Recruitment Management System API
+
+    ## Features
+    - Authentication: JWT-based auth with RBAC
+    - Job Descriptions with AI support
+    - Resume management & parsing
+    - AI Talent Match (vector search)
+    - Resume Scoring (LLM powered)
+    - Assessments
+    """,
+    lifespan=lifespan,
+)
+
+# ---------------------------
+# CORS CONFIGURATION (Correct)
+# ---------------------------
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Allow all frontend origins
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------------------------
+# TENANT MIDDLEWARE
+# ---------------------------
+app.add_middleware(TenantMiddleware)
+
+# ---------------------------
+# Health Check
+# ---------------------------
+@app.get("/health", tags=["Health"])
+async def health_check():
+    return {"status": "healthy", "version": settings.APP_VERSION}
+
+
+# ---------------------------
+# ROUTERS
+# ---------------------------
+app.include_router(auth.router, prefix="/api/v1/auth", tags=["Authentication"])
+app.include_router(signup.router, prefix="/api/v1/signup", tags=["Signup & Registration"])
+app.include_router(tenants.router, prefix="/api/v1/tenants", tags=["Tenants"])
+app.include_router(users.router, prefix="/api/v1/users", tags=["Users"])
+app.include_router(job_descriptions.router, prefix="/api/v1/jd", tags=["Job Descriptions"])
+app.include_router(resumes.router, prefix="/api/v1/resumes", tags=["Resumes"])
+app.include_router(folders.router, prefix="/api/v1/folders", tags=["Folders"])
+app.include_router(ai_talent_match.router, prefix="/api/v1/ai-match", tags=["AI Talent Match"])
+app.include_router(resume_scoring.router, prefix="/api/v1/scoring", tags=["Resume Scoring"])
+app.include_router(assessments.router, prefix="/api/v1/assessments", tags=["Assessments"])
+app.include_router(reports.router, prefix="/api/v1/reports", tags=["Reports & Exports"])
+app.include_router(migrations.router, prefix="/api/v1/migrations", tags=["Database Migrations"])
+
+
+# ---------------------------
+# LOCAL DEVELOPMENT ENTRY
+# ---------------------------
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=8001,
+        reload=True
+    )

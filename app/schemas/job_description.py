@@ -1,0 +1,173 @@
+"""
+Job Description Schemas
+"""
+from pydantic import BaseModel, Field
+from typing import Optional, List
+from uuid import UUID
+from datetime import datetime
+from decimal import Decimal
+from app.models.job_description import JDStatus, JobLevel, CreationMethod
+
+
+class LocationSchema(BaseModel):
+    city: str
+    state: Optional[str] = None
+    country: Optional[str] = None
+    radius_km: Optional[int] = None
+    is_required: bool = False
+
+
+class JDCreate(BaseModel):
+    title: str = Field(..., min_length=2, max_length=255)
+    description: str = Field(..., min_length=10)
+    department: Optional[str] = None
+    location: Optional[str] = None
+    employment_type: Optional[str] = None
+    remote_type: Optional[str] = None
+
+    # Can be provided manually or extracted by LLM
+    must_have_skills: List[str] = []
+    nice_to_have_skills: List[str] = []
+    education_requirements: Optional[dict] = None
+    certifications: List[str] = []
+    experience_min: Optional[int] = None
+    experience_max: Optional[int] = None
+    domain_keywords: List[str] = []
+    job_level: Optional[JobLevel] = None
+    industry_type: Optional[str] = None
+
+    # Salary
+    salary_min: Optional[Decimal] = None
+    salary_max: Optional[Decimal] = None
+    salary_currency: str = "USD"
+    compensation_type: Optional[str] = None
+
+    # Additional
+    assessment_guidance: Optional[str] = None
+    internal_comments: Optional[str] = None
+    coding_required: bool = False
+    supported_languages: List[str] = []
+    allow_overqualified: bool = True
+
+    # Locations
+    locations: List[LocationSchema] = []
+
+
+class JDUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=2, max_length=255)
+    description: Optional[str] = None
+    department: Optional[str] = None
+    location: Optional[str] = None
+    employment_type: Optional[str] = None
+    remote_type: Optional[str] = None
+
+    must_have_skills: Optional[List[str]] = None
+    nice_to_have_skills: Optional[List[str]] = None
+    education_requirements: Optional[dict] = None
+    certifications: Optional[List[str]] = None
+    experience_min: Optional[int] = None
+    experience_max: Optional[int] = None
+    domain_keywords: Optional[List[str]] = None
+    job_level: Optional[JobLevel] = None
+    industry_type: Optional[str] = None
+
+    salary_min: Optional[Decimal] = None
+    salary_max: Optional[Decimal] = None
+    salary_currency: Optional[str] = None
+    compensation_type: Optional[str] = None
+
+    assessment_guidance: Optional[str] = None
+    internal_comments: Optional[str] = None
+    coding_required: Optional[bool] = None
+    supported_languages: Optional[List[str]] = None
+    allow_overqualified: Optional[bool] = None
+
+    status: Optional[JDStatus] = None
+    locations: Optional[List[LocationSchema]] = None
+
+
+class JDResponse(BaseModel):
+    id: UUID
+    tenant_id: UUID
+    created_by: UUID
+    created_by_name: Optional[str] = None
+
+    title: str
+    description: str
+    department: Optional[str] = None
+    location: Optional[str] = None
+    employment_type: Optional[str] = None
+    remote_type: Optional[str] = None
+
+    must_have_skills: List[str] = []
+    nice_to_have_skills: List[str] = []
+    education_requirements: Optional[dict] = None
+    certifications: List[str] = []
+    experience_min: Optional[int] = None
+    experience_max: Optional[int] = None
+    domain_keywords: List[str] = []
+    job_level: Optional[JobLevel] = None
+    industry_type: Optional[str] = None
+
+    salary_min: Optional[Decimal] = None
+    salary_max: Optional[Decimal] = None
+    salary_currency: str = "USD"
+    compensation_type: Optional[str] = None
+
+    assessment_guidance: Optional[str] = None
+    internal_comments: Optional[str] = None
+    coding_required: bool = False
+    supported_languages: List[str] = []
+    allow_overqualified: bool = True
+
+    creation_method: CreationMethod
+    status: JDStatus
+    published_at: Optional[datetime] = None
+
+    locations: List[LocationSchema] = []
+
+    # Stats
+    applicants_count: int = 0
+    scored_resumes_count: int = 0
+    assessments_count: int = 0
+
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class JDListResponse(BaseModel):
+    items: List[JDResponse]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class JDGenerateRequest(BaseModel):
+    """Request for AI-based JD generation"""
+    prompt: str = Field(..., min_length=10, description="Brief description of the job role")
+
+
+class JDExtractedParams(BaseModel):
+    """LLM extracted parameters from JD"""
+    must_have_skills: List[str] = []
+    nice_to_have_skills: List[str] = []
+    education_requirements: Optional[dict] = None
+    certifications: List[str] = []
+    experience_min: Optional[int] = None
+    experience_max: Optional[int] = None
+    domain_keywords: List[str] = []
+    job_level: Optional[str] = None
+    industry_type: Optional[str] = None
+    coding_required: bool = False
+    suggested_languages: List[str] = []
+
+
+class JDGenerateResponse(BaseModel):
+    """Response from AI JD generation"""
+    title: str
+    description: str
+    extracted_params: JDExtractedParams
