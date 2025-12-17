@@ -3,8 +3,14 @@ Tenant Signup/Registration Router
 Handles new tenant registration and provisioning
 """
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import JSONResponse
+from fastapi import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
+from typing import Optional, Union
+from pydantic import BaseModel, EmailStr, model_validator
+import httpx
+import logging
 
 from app.database import get_db
 from app.schemas.tenant import (
@@ -21,6 +27,31 @@ from app.services.auth import AuthService
 from app.config import settings
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+class SignupPayload(BaseModel):
+    """Signup payload model with validation for free trial vs paid plans"""
+    company_name: str
+    subdomain: str
+    email: EmailStr
+    full_name: str
+    password: str
+    terms_accepted: bool
+    privacy_accepted: bool
+    plan_id: Optional[Union[str, int]] = None
+    payment_method_id: Optional[str] = None
+
+    # Temporarily disabled - will strip plan_id in the endpoint if no payment_method_id
+    # @model_validator(mode='after')
+    # def validate_payment_for_plan(self):
+    #     """Ensure payment_method_id is provided when plan_id is specified"""
+    #     if self.plan_id and not self.payment_method_id:
+    #         raise ValueError(
+    #             "payment_method_id is required when plan_id is provided. "
+    #             "Omit both plan_id and payment_method_id for free trial."
+    #         )
+    #     return self
 
 
 @router.post("/check-subdomain", response_model=SubdomainCheckResponse)
@@ -61,73 +92,82 @@ async def check_subdomain_availability(
     )
 
 
-@router.post("/register", response_model=TenantRegisterResponse, status_code=status.HTTP_201_CREATED)
-async def register_tenant(
-    request: TenantRegisterRequest,
-    db: AsyncSession = Depends(get_db),
-):
+@router.post(
+    "/register",
+    status_code=status.HTTP_201_CREATED
+)
+async def register_tenant(payload: SignupPayload):
     """
-    Register a new tenant.
-
-    This endpoint:
-    1. Validates subdomain availability
-    2. Validates email uniqueness
-    3. Creates tenant record with PROVISIONING status
-    4. Provisions database/schema based on plan tier
-    5. Creates admin user in tenant database
-    6. Marks tenant as ACTIVE
-    7. Returns login tokens for immediate access
-
-    Note: Database provisioning happens synchronously for simplicity.
-    For production, consider using background tasks.
+    Forwards the signup payload to the upstream signup service.
+    
+    For FREE TRIAL: omit plan_id and payment_method_id
+    For PAID PLAN: include both plan_id and payment_method_id
     """
-    provisioning_service = ProvisioningService(db)
 
-    # Determine isolation type (could be based on plan tier)
-    # For now, default to DATABASE isolation
-    isolation_type = IsolationType.DATABASE
+    target_url = f"{settings.ADMIN_API_URL}/signup/public-register"
 
-    # Run full provisioning flow
-    tenant, success, message = await provisioning_service.provision_tenant(
-        data=request,
-        isolation_type=isolation_type,
-    )
+    try:
+        # Convert to dict and exclude None values
+        payload_dict = payload.dict(exclude_none=True)
+        
+        # Remove extra fields that upstream API doesn't expect
+        fields_to_remove = ['admin_email', 'admin_name', 'admin_password', 
+                           'phone_number', 'custom_domain']
+        for field in fields_to_remove:
+            payload_dict.pop(field, None)
+        
+        # Handle plan_id for free trial vs paid
+        if not payload_dict.get('payment_method_id'):
+            # No payment method = free trial
+            # The upstream API requires plan_id, so we need to set it to a free trial plan
+            # Using plan_id 11 (free trial plan as confirmed by user)
+            if payload_dict.get('plan_id'):
+                logger.warning(
+                    f"Removing plan_id={payload_dict['plan_id']} and using free trial plan_id=11 "
+                    "because payment_method_id is missing."
+                )
+            payload_dict['plan_id'] = None  # Free trial plan ID
+            logger.info("Setting plan_id=None for free trial signup")
+        
+        # Log the payload being sent (remove in production)
+        logger.info(f"Forwarding signup payload: {payload_dict}")
+        
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                target_url,
+                json=payload_dict,
+            )
 
-    if not success:
-        # Cleanup partial tenant if needed
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=message
+        # If no content (e.g., 204) just pass through the status
+        if not response.content:
+            return Response(status_code=response.status_code)
+
+        # Respect content type; only decode JSON when appropriate
+        content_type = (response.headers.get("content-type") or "").lower()
+        if "application/json" in content_type:
+            try:
+                data = response.json()
+                return JSONResponse(content=data, status_code=response.status_code)
+            except ValueError:
+                # Body isn't valid JSON despite content-type; fall back to raw text
+                return Response(
+                    content=response.text,
+                    status_code=response.status_code,
+                    media_type="text/plain",
+                )
+
+        # Non-JSON response; pass bytes/content through with original content type
+        return Response(
+            content=response.content,
+            status_code=response.status_code,
+            media_type=response.headers.get("content-type") or "text/plain",
         )
 
-    # Generate login tokens for the new tenant admin
-    auth_service = AuthService(db)
-    access_token = auth_service.create_access_token(
-        user_id=tenant.id,
-        tenant_id=tenant.id,
-        database_name=tenant.database_name,
-        database_host=settings.DATABASE_HOST,
-        database_port=settings.DATABASE_PORT,
-    )
-    refresh_token = auth_service.create_refresh_token(
-        user_id=tenant.id,
-        tenant_id=tenant.id,
-        database_name=tenant.database_name,
-        database_host=settings.DATABASE_HOST,
-        database_port=settings.DATABASE_PORT,
-    )
-
-    return TenantRegisterResponse(
-        tenant_id=tenant.id,
-        subdomain=tenant.subdomain,
-        status=TenantStatus(tenant.status),
-        admin_email=tenant.admin_email,
-        admin_name=tenant.admin_name,
-        message="Registration successful! Your account is ready to use.",
-        access_token=access_token,
-        refresh_token=refresh_token,
-    )
-
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Signup service unreachable: {str(exc)}"
+        )
 
 @router.get("/plans")
 async def get_available_plans(

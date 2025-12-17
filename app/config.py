@@ -42,6 +42,9 @@ class Settings(BaseSettings):
     # Redis (for Celery)
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # Admin/Upstream API
+    ADMIN_API_URL: str = "https://talentflowapi.mo.vc/api/v1"
+
     # File Storage
     UPLOAD_DIR: str = "./uploads"
     MAX_FILE_SIZE_MB: int = 10
