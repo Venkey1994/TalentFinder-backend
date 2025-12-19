@@ -1,0 +1,429 @@
+"""
+RBAC Router - API endpoints for Role-Based Access Control
+All data stored in tenant database
+"""
+from fastapi import APIRouter, Depends, HTTPException, status, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import List, Optional
+from uuid import UUID
+
+from app.dependencies import get_current_user, CurrentUser, require_tenant_admin, get_tenant_db
+from app.services.rbac import RBACService
+from app.schemas.rbac import (
+    PermissionResponse, PermissionListResponse,
+    RoleCreate, RoleUpdate, RoleResponse, RoleListItem, RoleListResponse,
+    UserRoleAssignment, UserRolesResponse, UserRoleResponse,
+    AuditLogResponse, AuditLogEntry,
+    PermissionCheckRequest, PermissionCheckResponse
+)
+from app.models.rbac import PERMISSION_MODULES
+
+router = APIRouter()
+
+
+# ============================================
+# Permission Endpoints
+# ============================================
+
+@router.get("/permissions", response_model=PermissionListResponse)
+async def list_permissions(
+    module: Optional[str] = None,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """
+    Get all available permissions.
+    Optionally filter by module (jd, resumes, users, etc.)
+    """
+    if module:
+        permissions = await RBACService.get_permissions_by_module(db, module)
+    else:
+        permissions = await RBACService.get_all_permissions(db)
+
+    return PermissionListResponse(
+        permissions=[PermissionResponse.model_validate(p) for p in permissions],
+        total=len(permissions)
+    )
+
+
+@router.get("/permissions/modules")
+async def list_permission_modules(
+    current_user: CurrentUser = Depends(get_current_user)
+):
+    """Get list of permission modules with display names"""
+    return PERMISSION_MODULES
+
+
+# ============================================
+# Role Endpoints
+# ============================================
+
+@router.get("/roles", response_model=RoleListResponse)
+async def list_roles(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Get all roles for the current tenant"""
+    roles = await RBACService.get_roles(db)
+    return RoleListResponse(roles=roles, total=len(roles))
+
+
+@router.get("/roles/{role_id}", response_model=RoleResponse)
+async def get_role(
+    role_id: int,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Get a specific role with its permissions"""
+    role = await RBACService.get_role_by_id(db, role_id)
+    if not role:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Role not found"
+        )
+
+    # Get parent role name
+    parent_name = None
+    if role.parent_role_id:
+        parent_role = await RBACService.get_role_by_id(db, role.parent_role_id)
+        if parent_role:
+            parent_name = parent_role.name
+
+    # Build response
+    permissions = [
+        {
+            "id": rp.permission.id,
+            "code": rp.permission.code,
+            "name": rp.permission.name,
+            "module": rp.permission.module,
+            "action": rp.permission.action,
+        }
+        for rp in role.role_permissions
+    ]
+
+    return RoleResponse(
+        id=role.id,
+        tenant_id=None,
+        code=role.code,
+        name=role.name,
+        description=role.description,
+        is_system=role.is_system,
+        is_default=role.is_default,
+        priority=role.priority,
+        parent_role_id=role.parent_role_id,
+        parent_role_name=parent_name,
+        permissions=permissions,
+        user_count=len([ur for ur in role.user_roles if ur.is_active]),
+        created_at=role.created_at,
+        updated_at=role.updated_at,
+    )
+
+
+@router.post("/roles", response_model=RoleResponse, status_code=status.HTTP_201_CREATED)
+async def create_role(
+    role_data: RoleCreate,
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Create a new role (tenant admin only)"""
+    try:
+        role = await RBACService.create_role(
+            db,
+            role_data,
+            current_user.id,
+            current_user.name
+        )
+
+        return RoleResponse(
+            id=role.id,
+            tenant_id=None,
+            code=role.code,
+            name=role.name,
+            description=role.description,
+            is_system=role.is_system,
+            is_default=role.is_default,
+            priority=role.priority,
+            parent_role_id=role.parent_role_id,
+            permissions=[],
+            user_count=0,
+            created_at=role.created_at,
+            updated_at=role.updated_at,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+
+
+@router.put("/roles/{role_id}", response_model=RoleResponse)
+async def update_role(
+    role_id: int,
+    role_data: RoleUpdate,
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Update an existing role (tenant admin only)"""
+    role = await RBACService.update_role(
+        db,
+        role_id,
+        role_data,
+        current_user.id,
+        current_user.name
+    )
+
+    if not role:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Role not found"
+        )
+
+    # Reload role with permissions
+    role = await RBACService.get_role_by_id(db, role_id)
+
+    permissions = [
+        {
+            "id": rp.permission.id,
+            "code": rp.permission.code,
+            "name": rp.permission.name,
+            "module": rp.permission.module,
+            "action": rp.permission.action,
+        }
+        for rp in role.role_permissions
+    ]
+
+    return RoleResponse(
+        id=role.id,
+        tenant_id=None,
+        code=role.code,
+        name=role.name,
+        description=role.description,
+        is_system=role.is_system,
+        is_default=role.is_default,
+        priority=role.priority,
+        parent_role_id=role.parent_role_id,
+        permissions=permissions,
+        user_count=len([ur for ur in role.user_roles if ur.is_active]),
+        created_at=role.created_at,
+        updated_at=role.updated_at,
+    )
+
+
+@router.delete("/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_role(
+    role_id: int,
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Delete a role (tenant admin only, system roles cannot be deleted)"""
+    try:
+        deleted = await RBACService.delete_role(
+            db,
+            role_id,
+            current_user.id,
+            current_user.name
+        )
+
+        if not deleted:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Role not found"
+            )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
+
+
+# ============================================
+# User Role Endpoints
+# ============================================
+
+@router.get("/users/{user_id}/roles", response_model=UserRolesResponse)
+async def get_user_roles(
+    user_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Get roles assigned to a user"""
+    user_roles = await RBACService.get_user_roles(db, user_id)
+    permissions = await RBACService.get_user_permissions(db, user_id)
+
+    roles = [
+        UserRoleResponse(
+            id=ur.id,
+            role_id=ur.role_id,
+            role_code=ur.role.code,
+            role_name=ur.role.name,
+            assigned_at=ur.assigned_at,
+            expires_at=ur.expires_at,
+            is_active=ur.is_active,
+        )
+        for ur in user_roles
+    ]
+
+    return UserRolesResponse(
+        user_id=user_id,
+        roles=roles,
+        effective_permissions=list(permissions)
+    )
+
+
+@router.put("/users/{user_id}/roles", response_model=UserRolesResponse)
+async def assign_user_roles(
+    user_id: UUID,
+    assignment: UserRoleAssignment,
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Assign roles to a user (replaces existing roles)"""
+    user_roles = await RBACService.assign_roles_to_user(
+        db,
+        user_id,
+        assignment.role_ids,
+        current_user.id,
+        current_user.name,
+        assignment.expires_at
+    )
+
+    # Reload to get full role data
+    user_roles = await RBACService.get_user_roles(db, user_id)
+    permissions = await RBACService.get_user_permissions(db, user_id)
+
+    roles = [
+        UserRoleResponse(
+            id=ur.id,
+            role_id=ur.role_id,
+            role_code=ur.role.code,
+            role_name=ur.role.name,
+            assigned_at=ur.assigned_at,
+            expires_at=ur.expires_at,
+            is_active=ur.is_active,
+        )
+        for ur in user_roles
+    ]
+
+    return UserRolesResponse(
+        user_id=user_id,
+        roles=roles,
+        effective_permissions=list(permissions)
+    )
+
+
+# ============================================
+# Permission Check Endpoints
+# ============================================
+
+@router.get("/me/permissions")
+async def get_my_permissions(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Get current user's effective permissions"""
+    # Tenant admin has all permissions
+    if current_user.is_tenant_admin:
+        all_permissions = await RBACService.get_all_permissions(db)
+        return {
+            "user_id": str(current_user.id),
+            "is_tenant_admin": True,
+            "permissions": [p.code for p in all_permissions],
+            "roles": ["tenant_admin"]
+        }
+
+    # Get from RBAC tables
+    permissions = await RBACService.get_user_permissions(db, current_user.id)
+    user_roles = await RBACService.get_user_roles(db, current_user.id)
+
+    # If no RBAC roles, fall back to legacy permissions
+    if not user_roles:
+        legacy_perms = []
+        if current_user.can_create_jd:
+            legacy_perms.append("jd:create")
+        if current_user.can_manage_jd:
+            legacy_perms.extend(["jd:read", "jd:update", "jd:delete"])
+        if current_user.can_upload_resumes:
+            legacy_perms.append("resumes:create")
+        if current_user.can_view_resumes:
+            legacy_perms.append("resumes:read")
+        if current_user.can_access_internal_db:
+            legacy_perms.append("internal_db:read")
+        if current_user.can_create_assessments:
+            legacy_perms.extend(["assessments:create", "assessments:read", "assessments:update"])
+        if current_user.can_view_analytics:
+            legacy_perms.append("analytics:read")
+        if current_user.can_manage_settings:
+            legacy_perms.extend(["settings:read", "settings:update"])
+        if current_user.can_manage_users:
+            legacy_perms.extend(["users:read", "users:create", "users:update", "users:delete"])
+
+        return {
+            "user_id": str(current_user.id),
+            "is_tenant_admin": False,
+            "permissions": list(set(legacy_perms)),
+            "roles": [current_user.role],
+            "legacy_mode": True
+        }
+
+    return {
+        "user_id": str(current_user.id),
+        "is_tenant_admin": False,
+        "permissions": list(permissions),
+        "roles": [ur.role.code for ur in user_roles]
+    }
+
+
+@router.post("/check-permissions", response_model=PermissionCheckResponse)
+async def check_permissions(
+    request: PermissionCheckRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Check if current user has specific permissions"""
+    user_permissions = await RBACService.get_user_permissions(db, current_user.id)
+
+    # Tenant admin has all permissions
+    if current_user.is_tenant_admin:
+        result = {code: True for code in request.permission_codes}
+    else:
+        result = {code: code in user_permissions for code in request.permission_codes}
+
+    user_roles = await RBACService.get_user_roles(db, current_user.id)
+
+    return PermissionCheckResponse(
+        user_id=current_user.id,
+        permissions=result,
+        roles=[ur.role.code for ur in user_roles] if user_roles else [current_user.role]
+    )
+
+
+# ============================================
+# Audit Log Endpoints
+# ============================================
+
+@router.get("/audit-logs", response_model=AuditLogResponse)
+async def get_audit_logs(
+    page: int = 1,
+    page_size: int = 50,
+    entity_type: Optional[str] = None,
+    entity_id: Optional[str] = None,
+    action: Optional[str] = None,
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """Get RBAC audit logs (tenant admin only)"""
+    logs, total = await RBACService.get_audit_logs(
+        db,
+        page=page,
+        page_size=page_size,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        action=action
+    )
+
+    return AuditLogResponse(
+        logs=[AuditLogEntry.model_validate(log) for log in logs],
+        total=total,
+        page=page,
+        page_size=page_size
+    )

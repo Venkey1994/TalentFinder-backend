@@ -21,6 +21,8 @@ from app.routers import (
     signup,
     migrations,
     company_settings,
+    rbac,
+    master_data,
 )
 from app.middleware import TenantMiddleware
 
@@ -92,6 +94,8 @@ app.include_router(assessments.router, prefix="/api/v1/assessments", tags=["Asse
 app.include_router(reports.router, prefix="/api/v1/reports", tags=["Reports & Exports"])
 app.include_router(migrations.router, prefix="/api/v1/migrations", tags=["Database Migrations"])
 app.include_router(company_settings.router, prefix="/api/v1/settings", tags=["Company Settings"])
+app.include_router(rbac.router, prefix="/api/v1/rbac", tags=["RBAC - Role Based Access Control"])
+app.include_router(master_data.router, prefix="/api/v1/master-data", tags=["Master Data"])
 
 
 # ---------------------------

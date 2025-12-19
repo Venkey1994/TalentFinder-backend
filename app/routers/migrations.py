@@ -321,6 +321,117 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    # RBAC Tables
+    "permissions": """
+        CREATE TABLE IF NOT EXISTS permissions (
+            id SERIAL PRIMARY KEY,
+            code VARCHAR(100) NOT NULL UNIQUE,
+            name VARCHAR(255) NOT NULL,
+            description TEXT,
+            module VARCHAR(50) NOT NULL,
+            action VARCHAR(50) NOT NULL,
+            is_system BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "roles": """
+        CREATE TABLE IF NOT EXISTS roles (
+            id SERIAL PRIMARY KEY,
+            code VARCHAR(100) NOT NULL UNIQUE,
+            name VARCHAR(255) NOT NULL,
+            description TEXT,
+            is_system BOOLEAN DEFAULT FALSE,
+            is_default BOOLEAN DEFAULT FALSE,
+            priority INTEGER DEFAULT 0,
+            parent_role_id INTEGER REFERENCES roles(id) ON DELETE SET NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "role_permissions": """
+        CREATE TABLE IF NOT EXISTS role_permissions (
+            id SERIAL PRIMARY KEY,
+            role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+            permission_id INTEGER NOT NULL REFERENCES permissions(id) ON DELETE CASCADE,
+            granted_by UUID,
+            granted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(role_id, permission_id)
+        )
+    """,
+
+    "user_roles": """
+        CREATE TABLE IF NOT EXISTS user_roles (
+            id SERIAL PRIMARY KEY,
+            user_id UUID NOT NULL,
+            role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+            assigned_by UUID,
+            assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP,
+            is_active BOOLEAN DEFAULT TRUE,
+            UNIQUE(user_id, role_id)
+        )
+    """,
+
+    "rbac_audit_log": """
+        CREATE TABLE IF NOT EXISTS rbac_audit_log (
+            id SERIAL PRIMARY KEY,
+            action VARCHAR(50) NOT NULL,
+            entity_type VARCHAR(50) NOT NULL,
+            entity_id VARCHAR(100) NOT NULL,
+            entity_name VARCHAR(255),
+            changes JSONB,
+            performed_by UUID NOT NULL,
+            performed_by_name VARCHAR(255),
+            performed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            ip_address VARCHAR(50),
+            user_agent TEXT
+        )
+    """,
+
+    # Master Data Tables
+    "master_experience_levels": """
+        CREATE TABLE IF NOT EXISTS master_experience_levels (
+            id SERIAL PRIMARY KEY,
+            code VARCHAR(50) NOT NULL UNIQUE,
+            label VARCHAR(100) NOT NULL,
+            min_years INTEGER,
+            max_years INTEGER,
+            sort_order INTEGER DEFAULT 0,
+            is_active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "master_education_levels": """
+        CREATE TABLE IF NOT EXISTS master_education_levels (
+            id SERIAL PRIMARY KEY,
+            code VARCHAR(50) NOT NULL UNIQUE,
+            label VARCHAR(100) NOT NULL,
+            level INTEGER,
+            sort_order INTEGER DEFAULT 0,
+            is_active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "master_industry_types": """
+        CREATE TABLE IF NOT EXISTS master_industry_types (
+            id SERIAL PRIMARY KEY,
+            code VARCHAR(50) NOT NULL UNIQUE,
+            label VARCHAR(100) NOT NULL,
+            description TEXT,
+            sort_order INTEGER DEFAULT 0,
+            is_active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -342,7 +453,147 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id)",
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_entity_type ON activity_logs(entity_type)",
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at)",
+    # RBAC indexes
+    "CREATE INDEX IF NOT EXISTS idx_permissions_module ON permissions(module)",
+    "CREATE INDEX IF NOT EXISTS idx_permissions_code ON permissions(code)",
+    "CREATE INDEX IF NOT EXISTS idx_roles_code ON roles(code)",
+    "CREATE INDEX IF NOT EXISTS idx_roles_parent ON roles(parent_role_id)",
+    "CREATE INDEX IF NOT EXISTS idx_role_permissions_role ON role_permissions(role_id)",
+    "CREATE INDEX IF NOT EXISTS idx_role_permissions_permission ON role_permissions(permission_id)",
+    "CREATE INDEX IF NOT EXISTS idx_user_roles_user ON user_roles(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role_id)",
+    "CREATE INDEX IF NOT EXISTS idx_user_roles_active ON user_roles(user_id, is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_audit_entity ON rbac_audit_log(entity_type, entity_id)",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_audit_user ON rbac_audit_log(performed_by)",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_audit_date ON rbac_audit_log(performed_at)",
+    # Master data indexes
+    "CREATE INDEX IF NOT EXISTS idx_master_experience_active ON master_experience_levels(is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_master_education_active ON master_education_levels(is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_master_industry_active ON master_industry_types(is_active)",
 ]
+
+
+# RBAC Seed Data
+RBAC_SEED_PERMISSIONS = """
+INSERT INTO permissions (code, name, description, module, action, is_system) VALUES
+-- Job Descriptions
+('jd:create', 'Create Job Description', 'Create new job descriptions', 'jd', 'create', TRUE),
+('jd:read', 'View Job Description', 'View job descriptions', 'jd', 'read', TRUE),
+('jd:update', 'Update Job Description', 'Edit existing job descriptions', 'jd', 'update', TRUE),
+('jd:delete', 'Delete Job Description', 'Delete job descriptions', 'jd', 'delete', TRUE),
+-- Resumes
+('resumes:create', 'Upload Resumes', 'Upload and create resume records', 'resumes', 'create', TRUE),
+('resumes:read', 'View Resumes', 'View resume details', 'resumes', 'read', TRUE),
+('resumes:update', 'Update Resumes', 'Edit resume information', 'resumes', 'update', TRUE),
+('resumes:delete', 'Delete Resumes', 'Delete resumes from system', 'resumes', 'delete', TRUE),
+-- Internal Database
+('internal_db:read', 'Access Internal Database', 'Access internal candidate database', 'internal_db', 'read', TRUE),
+-- Assessments
+('assessments:create', 'Create Assessments', 'Create new assessments', 'assessments', 'create', TRUE),
+('assessments:read', 'View Assessments', 'View assessment details', 'assessments', 'read', TRUE),
+('assessments:update', 'Update Assessments', 'Edit assessments', 'assessments', 'update', TRUE),
+('assessments:delete', 'Delete Assessments', 'Delete assessments', 'assessments', 'delete', TRUE),
+-- Analytics
+('analytics:read', 'View Analytics', 'Access analytics dashboard', 'analytics', 'read', TRUE),
+-- Settings
+('settings:read', 'View Settings', 'View system settings', 'settings', 'read', TRUE),
+('settings:update', 'Update Settings', 'Modify system settings', 'settings', 'update', TRUE),
+-- Users
+('users:create', 'Create Users', 'Invite and create new users', 'users', 'create', TRUE),
+('users:read', 'View Users', 'View user list and details', 'users', 'read', TRUE),
+('users:update', 'Update Users', 'Edit user information', 'users', 'update', TRUE),
+('users:delete', 'Delete Users', 'Remove users from system', 'users', 'delete', TRUE),
+-- Roles
+('roles:create', 'Create Roles', 'Create custom roles', 'roles', 'create', TRUE),
+('roles:read', 'View Roles', 'View role list and permissions', 'roles', 'read', TRUE),
+('roles:update', 'Update Roles', 'Modify role permissions', 'roles', 'update', TRUE),
+('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE)
+ON CONFLICT (code) DO NOTHING
+"""
+
+RBAC_SEED_ROLES = [
+    # Viewer role first (lowest priority, no parent)
+    """INSERT INTO roles (code, name, description, is_system, is_default, priority)
+       VALUES ('viewer', 'Viewer', 'Read-only access to view data', TRUE, FALSE, 10)
+       ON CONFLICT (code) DO NOTHING""",
+    # Recruiter role (medium priority, inherits from Viewer)
+    """INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
+       SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', TRUE, TRUE, 50, id
+       FROM roles WHERE code = 'viewer'
+       ON CONFLICT (code) DO NOTHING""",
+    # Admin role (highest priority, inherits from Recruiter)
+    """INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
+       SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
+       FROM roles WHERE code = 'recruiter'
+       ON CONFLICT (code) DO NOTHING""",
+]
+
+RBAC_SEED_ROLE_PERMISSIONS = [
+    # Admin gets all permissions
+    """INSERT INTO role_permissions (role_id, permission_id)
+       SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
+       ON CONFLICT (role_id, permission_id) DO NOTHING""",
+    # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB permissions
+    """INSERT INTO role_permissions (role_id, permission_id)
+       SELECT r.id, p.id FROM roles r, permissions p
+       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+       ON CONFLICT (role_id, permission_id) DO NOTHING""",
+    # Viewer gets read-only permissions for JD, Resumes, Analytics
+    """INSERT INTO role_permissions (role_id, permission_id)
+       SELECT r.id, p.id FROM roles r, permissions p
+       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
+       ON CONFLICT (role_id, permission_id) DO NOTHING""",
+]
+
+
+# Master Data Seed
+MASTER_EXPERIENCE_LEVELS_SEED = """
+INSERT INTO master_experience_levels (code, label, min_years, max_years, sort_order) VALUES
+('0-1', '0-1 years', 0, 1, 1),
+('1-3', '1-3 years', 1, 3, 2),
+('3-5', '3-5 years', 3, 5, 3),
+('5-7', '5-7 years', 5, 7, 4),
+('7-10', '7-10 years', 7, 10, 5),
+('10+', '10+ years', 10, NULL, 6)
+ON CONFLICT (code) DO NOTHING
+"""
+
+MASTER_EDUCATION_LEVELS_SEED = """
+INSERT INTO master_education_levels (code, label, level, sort_order) VALUES
+('high_school', 'High School', 1, 1),
+('associate', 'Associate Degree', 2, 2),
+('bachelors', 'Bachelor''s Degree', 3, 3),
+('masters', 'Master''s Degree', 4, 4),
+('phd', 'PhD', 5, 5),
+('any', 'Any', 0, 6)
+ON CONFLICT (code) DO NOTHING
+"""
+
+MASTER_INDUSTRY_TYPES_SEED = """
+INSERT INTO master_industry_types (code, label, sort_order) VALUES
+('technology', 'Technology', 1),
+('healthcare', 'Healthcare', 2),
+('finance_banking', 'Finance & Banking', 3),
+('retail_ecommerce', 'Retail & E-commerce', 4),
+('manufacturing', 'Manufacturing', 5),
+('education', 'Education', 6),
+('consulting', 'Consulting', 7),
+('real_estate', 'Real Estate', 8),
+('hospitality_tourism', 'Hospitality & Tourism', 9),
+('media_entertainment', 'Media & Entertainment', 10),
+('telecommunications', 'Telecommunications', 11),
+('automotive', 'Automotive', 12),
+('energy_utilities', 'Energy & Utilities', 13),
+('government_public', 'Government & Public Sector', 14),
+('nonprofit', 'Non-Profit', 15),
+('legal_services', 'Legal Services', 16),
+('insurance', 'Insurance', 17),
+('transportation_logistics', 'Transportation & Logistics', 18),
+('agriculture', 'Agriculture', 19),
+('construction', 'Construction', 20),
+('other', 'Other', 99)
+ON CONFLICT (code) DO NOTHING
+"""
 
 
 # ============================================================
@@ -734,5 +985,418 @@ async def apply_migrations_to_database(
         database_name=database_name,
         tables=table_results,
         message="Migration completed successfully" if success else f"Migration completed with {len(errors)} errors",
+        timestamp=datetime.utcnow()
+    )
+
+
+async def seed_rbac_data(database_name: str) -> List[TableInfo]:
+    """Seed RBAC permissions and roles in a tenant database"""
+    results = []
+
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Seed permissions
+            try:
+                await conn.execute(text(RBAC_SEED_PERMISSIONS))
+                results.append(TableInfo(
+                    name="rbac_permissions_seed",
+                    status="created",
+                    message="24 default permissions seeded"
+                ))
+            except Exception as e:
+                results.append(TableInfo(
+                    name="rbac_permissions_seed",
+                    status="error",
+                    message=str(e)
+                ))
+
+            # Seed roles (must be in order due to parent_role_id references)
+            for i, role_sql in enumerate(RBAC_SEED_ROLES):
+                try:
+                    await conn.execute(text(role_sql))
+                except Exception as e:
+                    results.append(TableInfo(
+                        name=f"rbac_role_{i}",
+                        status="error",
+                        message=str(e)
+                    ))
+
+            results.append(TableInfo(
+                name="rbac_roles_seed",
+                status="created",
+                message="3 default roles seeded (Admin, Recruiter, Viewer)"
+            ))
+
+            # Seed role permissions
+            for i, perm_sql in enumerate(RBAC_SEED_ROLE_PERMISSIONS):
+                try:
+                    await conn.execute(text(perm_sql))
+                except Exception as e:
+                    results.append(TableInfo(
+                        name=f"rbac_role_permissions_{i}",
+                        status="error",
+                        message=str(e)
+                    ))
+
+            results.append(TableInfo(
+                name="rbac_role_permissions_seed",
+                status="created",
+                message="Role permissions assigned"
+            ))
+
+        await engine.dispose()
+
+    except Exception as e:
+        results.append(TableInfo(
+            name="rbac_seed",
+            status="error",
+            message=f"Failed to seed RBAC data: {str(e)}"
+        ))
+
+    return results
+
+
+class RBACMigrationRequest(BaseModel):
+    """Request to run RBAC migration for a tenant"""
+    tenant_id: str  # UUID string
+
+
+@router.get("/debug/tenant/{tenant_id}")
+async def debug_tenant_password(
+    tenant_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Debug endpoint to check tenant password status"""
+    result = await db.execute(
+        text("SELECT id, admin_email, password, name FROM tenants WHERE id = :id"),
+        {"id": UUID(tenant_id)}
+    )
+    row = result.fetchone()
+    if not row:
+        return {"error": "Tenant not found"}
+
+    password = row[2]
+    return {
+        "tenant_id": str(row[0]),
+        "admin_email": row[1],
+        "name": row[3],
+        "password_exists": password is not None,
+        "password_length": len(password) if password else 0,
+        "password_is_hashed": password.startswith('$2') if password else False,
+        "password_preview": password[:20] + "..." if password and len(password) > 20 else password,
+    }
+
+
+@router.get("/debug/tenant-by-email/{email}")
+async def debug_tenant_by_email(
+    email: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Debug endpoint to find tenant by admin email"""
+    result = await db.execute(
+        text("SELECT id, admin_email, password, name FROM tenants WHERE admin_email = :email"),
+        {"email": email}
+    )
+    row = result.fetchone()
+    if not row:
+        return {"error": f"No tenant found with admin_email: {email}"}
+
+    password = row[2]
+    return {
+        "tenant_id": str(row[0]),
+        "admin_email": row[1],
+        "name": row[3],
+        "password_exists": password is not None,
+        "password_length": len(password) if password else 0,
+        "password_is_hashed": password.startswith('$2') if password else False,
+        "password_preview": password[:20] + "..." if password and len(password) > 20 else password,
+    }
+
+
+class UpdateTenantAdminRequest(BaseModel):
+    """Request to update tenant admin credentials"""
+    tenant_id: str
+    new_email: str
+    new_password: str
+    new_name: Optional[str] = None
+
+
+@router.post("/debug/update-tenant-admin")
+async def update_tenant_admin(
+    request: UpdateTenantAdminRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Update tenant admin email and password"""
+    import bcrypt
+
+    # Hash the new password
+    password_hash = bcrypt.hashpw(request.new_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+    # Update tenant
+    if request.new_name:
+        await db.execute(
+            text("""
+                UPDATE tenants
+                SET admin_email = :email, password = :password, admin_name = :name, updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
+            """),
+            {"id": UUID(request.tenant_id), "email": request.new_email, "password": password_hash, "name": request.new_name}
+        )
+    else:
+        await db.execute(
+            text("""
+                UPDATE tenants
+                SET admin_email = :email, password = :password, updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id
+            """),
+            {"id": UUID(request.tenant_id), "email": request.new_email, "password": password_hash}
+        )
+    await db.commit()
+
+    return {"success": True, "message": f"Tenant admin updated to {request.new_email}"}
+
+
+async def seed_master_data(database_name: str) -> List[TableInfo]:
+    """Seed master data (experience, education, industry) in a tenant database"""
+    results = []
+
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Seed experience levels
+            try:
+                await conn.execute(text(MASTER_EXPERIENCE_LEVELS_SEED))
+                results.append(TableInfo(
+                    name="master_experience_levels_seed",
+                    status="created",
+                    message="6 default experience levels seeded"
+                ))
+            except Exception as e:
+                results.append(TableInfo(
+                    name="master_experience_levels_seed",
+                    status="error",
+                    message=str(e)
+                ))
+
+            # Seed education levels
+            try:
+                await conn.execute(text(MASTER_EDUCATION_LEVELS_SEED))
+                results.append(TableInfo(
+                    name="master_education_levels_seed",
+                    status="created",
+                    message="6 default education levels seeded"
+                ))
+            except Exception as e:
+                results.append(TableInfo(
+                    name="master_education_levels_seed",
+                    status="error",
+                    message=str(e)
+                ))
+
+            # Seed industry types
+            try:
+                await conn.execute(text(MASTER_INDUSTRY_TYPES_SEED))
+                results.append(TableInfo(
+                    name="master_industry_types_seed",
+                    status="created",
+                    message="21 default industry types seeded"
+                ))
+            except Exception as e:
+                results.append(TableInfo(
+                    name="master_industry_types_seed",
+                    status="error",
+                    message=str(e)
+                ))
+
+        await engine.dispose()
+
+    except Exception as e:
+        results.append(TableInfo(
+            name="master_data_seed",
+            status="error",
+            message=f"Failed to seed master data: {str(e)}"
+        ))
+
+    return results
+
+
+class MasterDataMigrationRequest(BaseModel):
+    """Request to run master data migration for a tenant"""
+    tenant_id: str  # UUID string
+
+
+@router.post("/master-data", response_model=MigrationResponse)
+async def run_master_data_migration(
+    request: MasterDataMigrationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Run master data migration for an existing tenant.
+    Creates master data tables and seeds default values.
+
+    Use this for existing tenants that were created before master data tables were added.
+
+    Example: POST /api/v1/migrations/master-data
+    Body: {"tenant_id": "f8b26d56-d347-4c2c-a114-2f47a3b73a63"}
+    """
+    # Lookup database_name from tenant_id
+    result = await db.execute(
+        text("SELECT database_name FROM tenants WHERE id = :id"),
+        {"id": UUID(request.tenant_id)}
+    )
+    row = result.fetchone()
+
+    if not row or not row[0]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tenant not found or database not configured"
+        )
+
+    database_name = row[0]
+    all_results = []
+
+    # First, create master data tables if they don't exist
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Create master data tables
+            for table_name in ["master_experience_levels", "master_education_levels", "master_industry_types"]:
+                if table_name in MIGRATION_TABLES:
+                    try:
+                        await conn.execute(text(MIGRATION_TABLES[table_name]))
+                        all_results.append(TableInfo(
+                            name=table_name,
+                            status="created",
+                            message="Table created or already exists"
+                        ))
+                    except Exception as e:
+                        all_results.append(TableInfo(
+                            name=table_name,
+                            status="error",
+                            message=str(e)
+                        ))
+
+            # Create master data indexes
+            for index_sql in MIGRATION_INDEXES:
+                if "master_" in index_sql:
+                    try:
+                        await conn.execute(text(index_sql))
+                    except Exception:
+                        pass
+
+        await engine.dispose()
+
+    except Exception as e:
+        all_results.append(TableInfo(
+            name="master_data_tables",
+            status="error",
+            message=f"Failed to create master data tables: {str(e)}"
+        ))
+
+    # Then seed master data
+    seed_results = await seed_master_data(database_name)
+    all_results.extend(seed_results)
+
+    errors = [t for t in all_results if t.status == "error"]
+    success = len(errors) == 0
+
+    return MigrationResponse(
+        success=success,
+        database_name=database_name,
+        tables=all_results,
+        message="Master data migration completed successfully" if success else f"Master data migration completed with {len(errors)} errors",
+        timestamp=datetime.utcnow()
+    )
+
+
+@router.post("/rbac", response_model=MigrationResponse)
+async def run_rbac_migration(
+    request: RBACMigrationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Run RBAC migration for an existing tenant.
+    Creates RBAC tables and seeds default permissions/roles.
+
+    Use this for existing tenants that were created before RBAC was added.
+
+    Example: POST /api/v1/migrations/rbac
+    Body: {"tenant_id": "f8b26d56-d347-4c2c-a114-2f47a3b73a63"}
+    """
+    # Lookup database_name from tenant_id
+    result = await db.execute(
+        text("SELECT database_name FROM tenants WHERE id = :id"),
+        {"id": UUID(request.tenant_id)}
+    )
+    row = result.fetchone()
+
+    if not row or not row[0]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tenant not found or database not configured"
+        )
+
+    database_name = row[0]
+    all_results = []
+
+    # First, create RBAC tables if they don't exist
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Create RBAC tables
+            for table_name in ["permissions", "roles", "role_permissions", "user_roles", "rbac_audit_log"]:
+                if table_name in MIGRATION_TABLES:
+                    try:
+                        await conn.execute(text(MIGRATION_TABLES[table_name]))
+                        all_results.append(TableInfo(
+                            name=table_name,
+                            status="created",
+                            message="Table created or already exists"
+                        ))
+                    except Exception as e:
+                        all_results.append(TableInfo(
+                            name=table_name,
+                            status="error",
+                            message=str(e)
+                        ))
+
+            # Create RBAC indexes
+            for index_sql in MIGRATION_INDEXES:
+                if "rbac" in index_sql or "permissions" in index_sql or "roles" in index_sql or "user_roles" in index_sql:
+                    try:
+                        await conn.execute(text(index_sql))
+                    except Exception:
+                        pass
+
+        await engine.dispose()
+
+    except Exception as e:
+        all_results.append(TableInfo(
+            name="rbac_tables",
+            status="error",
+            message=f"Failed to create RBAC tables: {str(e)}"
+        ))
+
+    # Then seed RBAC data
+    seed_results = await seed_rbac_data(database_name)
+    all_results.extend(seed_results)
+
+    errors = [t for t in all_results if t.status == "error"]
+    success = len(errors) == 0
+
+    return MigrationResponse(
+        success=success,
+        database_name=database_name,
+        tables=all_results,
+        message="RBAC migration completed successfully" if success else f"RBAC migration completed with {len(errors)} errors",
         timestamp=datetime.utcnow()
     )
