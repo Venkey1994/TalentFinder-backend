@@ -112,17 +112,17 @@ class AuthService:
         )
         return result.scalar_one_or_none()
 
-    async def login(self, subdomain: str, email: str, password: str) -> Optional[LoginResponse]:
+    async def login(self, email: str, password: str) -> Optional[LoginResponse]:
         """
-        Login with subdomain + email + password.
-        1. Find tenant by subdomain
-        2. Check if email matches tenant admin_email (tenant admin login)
-        3. Otherwise, check tenant's users table
+        Login with email + password.
+        1. Find tenant by admin_email in landlord DB
+        2. Verify password
+        3. If not tenant admin, check tenant's users table
         """
-        # Step 1: Find tenant by subdomain
-        tenant = await self.get_tenant_by_subdomain(subdomain)
+        # Step 1: Find tenant by admin email
+        tenant = await self.get_tenant_by_admin_email(email)
         if not tenant:
-            print(f"[DEBUG] Login - Tenant not found for subdomain: {subdomain}")
+            print(f"[DEBUG] Login - Tenant not found for email: {email}")
             return None
 
         print(f"[DEBUG] Login - Found tenant: {tenant.name} (ID: {tenant.id})")
@@ -278,10 +278,12 @@ class AuthService:
                     import json
                     perms = json.loads(perms)
 
-                # Map role
-                role_str = user_row[6] or 'recruiter'
+                # Map role (handle uppercase/lowercase variants)
+                role_str = (user_row[6] or 'recruiter').lower()
                 if role_str == "admin":
                     role_str = "tenant_admin"
+                elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
+                    role_str = "tenant_admin"  # Default to tenant_admin for unknown roles
 
                 return LoginResponse(
                     user=UserResponse(
