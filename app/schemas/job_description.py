@@ -6,15 +6,20 @@ from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
-from app.models.job_description import JDStatus, JobLevel, CreationMethod
+from app.models.job_description import JDStatus  # Keep for router enum parameter
 
 
 class LocationSchema(BaseModel):
-    city: str
+    city: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = None
     radius_km: Optional[int] = None
     is_required: bool = False
+    location: Optional[str] = None
+    is_primary: bool = False
+
+    class Config:
+        from_attributes = True
 
 
 class JDCreate(BaseModel):
@@ -33,7 +38,7 @@ class JDCreate(BaseModel):
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
     domain_keywords: List[str] = []
-    job_level: Optional[JobLevel] = None
+    job_level: Optional[str] = None
     industry_type: Optional[str] = None
 
     # Salary
@@ -68,7 +73,7 @@ class JDUpdate(BaseModel):
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
     domain_keywords: Optional[List[str]] = None
-    job_level: Optional[JobLevel] = None
+    job_level: Optional[str] = None
     industry_type: Optional[str] = None
 
     salary_min: Optional[Decimal] = None
@@ -82,7 +87,7 @@ class JDUpdate(BaseModel):
     supported_languages: Optional[List[str]] = None
     allow_overqualified: Optional[bool] = None
 
-    status: Optional[JDStatus] = None
+    status: Optional[str] = None
     locations: Optional[List[LocationSchema]] = None
 
 
@@ -106,7 +111,7 @@ class JDResponse(BaseModel):
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
     domain_keywords: List[str] = []
-    job_level: Optional[JobLevel] = None
+    job_level: Optional[str] = None
     industry_type: Optional[str] = None
 
     salary_min: Optional[Decimal] = None
@@ -120,8 +125,8 @@ class JDResponse(BaseModel):
     supported_languages: List[str] = []
     allow_overqualified: bool = True
 
-    creation_method: CreationMethod
-    status: JDStatus
+    creation_method: str = "manual"
+    status: str = "draft"
     published_at: Optional[datetime] = None
 
     locations: List[LocationSchema] = []
