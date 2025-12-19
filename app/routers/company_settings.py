@@ -796,3 +796,351 @@ async def update_payment_status(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to update payment status: {str(e)}"
         )
+
+
+# =============================================
+# PAYMENT METHODS ENDPOINTS
+# =============================================
+
+class PaymentMethodCreate(BaseModel):
+    """Request model for adding a payment method"""
+    card_type: str  # visa, mastercard, amex, etc.
+    cardholder_name: str
+    card_last_four: str
+    expiry_month: int
+    expiry_year: int
+    is_default: bool = False
+    billing_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_zip: Optional[str] = None
+    billing_country: Optional[str] = None
+
+
+class PaymentMethodResponse(BaseModel):
+    """Response model for payment method"""
+    id: UUID
+    card_type: str
+    cardholder_name: str
+    card_last_four: str
+    expiry_month: int
+    expiry_year: int
+    is_default: bool
+    billing_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_zip: Optional[str] = None
+    billing_country: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+async def ensure_payment_methods_table(tenant_db):
+    """Create payment_methods table if it doesn't exist"""
+    check_sql = text("""
+        SELECT EXISTS (
+            SELECT FROM information_schema.tables
+            WHERE table_name = 'payment_methods'
+        )
+    """)
+    result = await tenant_db.execute(check_sql)
+    table_exists = result.scalar()
+
+    if not table_exists:
+        create_sql = text("""
+            CREATE TABLE payment_methods (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                card_type VARCHAR(50) NOT NULL,
+                cardholder_name VARCHAR(255) NOT NULL,
+                card_last_four VARCHAR(4) NOT NULL,
+                expiry_month INTEGER NOT NULL,
+                expiry_year INTEGER NOT NULL,
+                is_default BOOLEAN DEFAULT false,
+                billing_address VARCHAR(500),
+                billing_city VARCHAR(100),
+                billing_zip VARCHAR(20),
+                billing_country VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await tenant_db.execute(create_sql)
+        await tenant_db.commit()
+
+
+@router.get("/payment-methods", response_model=list[PaymentMethodResponse])
+async def get_payment_methods(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Get all payment methods for the tenant"""
+    if not current_user.database_name:
+        return []
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            await ensure_payment_methods_table(tenant_db)
+
+            sql = text("""
+                SELECT id, card_type, cardholder_name, card_last_four,
+                       expiry_month, expiry_year, is_default,
+                       billing_address, billing_city, billing_zip, billing_country,
+                       created_at
+                FROM payment_methods
+                WHERE tenant_id = :tenant_id
+                ORDER BY is_default DESC, created_at DESC
+            """)
+            result = await tenant_db.execute(sql, {"tenant_id": current_user.tenant_id})
+            rows = result.fetchall()
+
+            return [
+                PaymentMethodResponse(
+                    id=row[0],
+                    card_type=row[1],
+                    cardholder_name=row[2],
+                    card_last_four=row[3],
+                    expiry_month=row[4],
+                    expiry_year=row[5],
+                    is_default=row[6],
+                    billing_address=row[7],
+                    billing_city=row[8],
+                    billing_zip=row[9],
+                    billing_country=row[10],
+                    created_at=row[11],
+                )
+                for row in rows
+            ]
+
+    except Exception as e:
+        print(f"[DEBUG] Error getting payment methods: {e}")
+        return []
+
+
+@router.post("/payment-methods", response_model=PaymentMethodResponse)
+async def add_payment_method(
+    payment_method: PaymentMethodCreate,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Add a new payment method"""
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            await ensure_payment_methods_table(tenant_db)
+
+            # If this is set as default, unset other defaults
+            if payment_method.is_default:
+                await tenant_db.execute(
+                    text("UPDATE payment_methods SET is_default = false WHERE tenant_id = :tenant_id"),
+                    {"tenant_id": current_user.tenant_id}
+                )
+
+            # Check if this is the first payment method (make it default)
+            count_sql = text("SELECT COUNT(*) FROM payment_methods WHERE tenant_id = :tenant_id")
+            count_result = await tenant_db.execute(count_sql, {"tenant_id": current_user.tenant_id})
+            count = count_result.scalar()
+            is_default = payment_method.is_default or count == 0
+
+            sql = text("""
+                INSERT INTO payment_methods (
+                    tenant_id, card_type, cardholder_name, card_last_four,
+                    expiry_month, expiry_year, is_default,
+                    billing_address, billing_city, billing_zip, billing_country
+                )
+                VALUES (
+                    :tenant_id, :card_type, :cardholder_name, :card_last_four,
+                    :expiry_month, :expiry_year, :is_default,
+                    :billing_address, :billing_city, :billing_zip, :billing_country
+                )
+                RETURNING id, card_type, cardholder_name, card_last_four,
+                          expiry_month, expiry_year, is_default,
+                          billing_address, billing_city, billing_zip, billing_country,
+                          created_at
+            """)
+
+            result = await tenant_db.execute(sql, {
+                "tenant_id": current_user.tenant_id,
+                "card_type": payment_method.card_type,
+                "cardholder_name": payment_method.cardholder_name,
+                "card_last_four": payment_method.card_last_four,
+                "expiry_month": payment_method.expiry_month,
+                "expiry_year": payment_method.expiry_year,
+                "is_default": is_default,
+                "billing_address": payment_method.billing_address,
+                "billing_city": payment_method.billing_city,
+                "billing_zip": payment_method.billing_zip,
+                "billing_country": payment_method.billing_country,
+            })
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if row:
+                return PaymentMethodResponse(
+                    id=row[0],
+                    card_type=row[1],
+                    cardholder_name=row[2],
+                    card_last_four=row[3],
+                    expiry_month=row[4],
+                    expiry_year=row[5],
+                    is_default=row[6],
+                    billing_address=row[7],
+                    billing_city=row[8],
+                    billing_zip=row[9],
+                    billing_country=row[10],
+                    created_at=row[11],
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to add payment method"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error adding payment method: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to add payment method: {str(e)}"
+        )
+
+
+@router.delete("/payment-methods/{method_id}")
+async def delete_payment_method(
+    method_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Delete a payment method"""
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Check if this was the default method
+            check_sql = text("""
+                SELECT is_default FROM payment_methods
+                WHERE id = :id AND tenant_id = :tenant_id
+            """)
+            result = await tenant_db.execute(check_sql, {
+                "id": method_id,
+                "tenant_id": current_user.tenant_id
+            })
+            row = result.fetchone()
+
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment method not found"
+                )
+
+            was_default = row[0]
+
+            # Delete the payment method
+            delete_sql = text("""
+                DELETE FROM payment_methods
+                WHERE id = :id AND tenant_id = :tenant_id
+            """)
+            await tenant_db.execute(delete_sql, {
+                "id": method_id,
+                "tenant_id": current_user.tenant_id
+            })
+
+            # If deleted method was default, set the most recent one as default
+            if was_default:
+                set_default_sql = text("""
+                    UPDATE payment_methods
+                    SET is_default = true
+                    WHERE tenant_id = :tenant_id
+                    AND id = (
+                        SELECT id FROM payment_methods
+                        WHERE tenant_id = :tenant_id
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                    )
+                """)
+                await tenant_db.execute(set_default_sql, {"tenant_id": current_user.tenant_id})
+
+            await tenant_db.commit()
+
+            return {"message": "Payment method deleted successfully"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error deleting payment method: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete payment method: {str(e)}"
+        )
+
+
+@router.put("/payment-methods/{method_id}/default")
+async def set_default_payment_method(
+    method_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Set a payment method as default"""
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Unset all defaults
+            await tenant_db.execute(
+                text("UPDATE payment_methods SET is_default = false WHERE tenant_id = :tenant_id"),
+                {"tenant_id": current_user.tenant_id}
+            )
+
+            # Set the new default
+            sql = text("""
+                UPDATE payment_methods
+                SET is_default = true, updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id AND tenant_id = :tenant_id
+                RETURNING id
+            """)
+            result = await tenant_db.execute(sql, {
+                "id": method_id,
+                "tenant_id": current_user.tenant_id
+            })
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment method not found"
+                )
+
+            return {"message": "Default payment method updated successfully"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error setting default payment method: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to set default payment method: {str(e)}"
+        )
