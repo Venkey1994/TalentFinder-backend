@@ -54,6 +54,14 @@ class Settings(BaseSettings):
     def ALLOWED_FILE_TYPES_LIST(self) -> list:
         return [ft.strip() for ft in self.ALLOWED_FILE_TYPES.split(",")]
 
+    # SMTP Email Configuration
+    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_PORT: int = 587
+    SMTP_USER: str = "xmediaflutterflow1@gmail.com"
+    SMTP_PASSWORD: str = "pmdp ogzz zhax enph"
+    SMTP_FROM_NAME: str = "TalentFlow"
+    SMTP_FROM_EMAIL: str = "xmediaflutterflow1@gmail.com"
+
     # CORS (comma-separated string in .env, converted to list)
     CORS_ORIGINS: str = "http://localhost:3000,http://localhost:3001,http://localhost:5173"
 
