@@ -1,12 +1,29 @@
 """
 Job Description Schemas
 """
-from pydantic import BaseModel, Field
-from typing import Optional, List
+from pydantic import BaseModel, Field, field_validator
+from typing import Optional, List, Any
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
 from app.models.job_description import JDStatus  # Keep for router enum parameter
+
+
+def parse_int_or_none(v: Any) -> Optional[int]:
+    """Parse a value to int, returning None for invalid values like 'Not Specified'"""
+    if v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        # Handle "Not Specified" or similar strings
+        if v.lower() in ("not specified", "none", "n/a", "na", ""):
+            return None
+        try:
+            return int(v)
+        except ValueError:
+            return None
+    return None
 
 
 class LocationSchema(BaseModel):
@@ -139,6 +156,12 @@ class JDResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    @field_validator('experience_min', 'experience_max', mode='before')
+    @classmethod
+    def parse_experience(cls, v):
+        """Convert 'Not Specified' and other invalid values to None"""
+        return parse_int_or_none(v)
+
     class Config:
         from_attributes = True
 
@@ -169,6 +192,12 @@ class JDExtractedParams(BaseModel):
     industry_type: Optional[str] = None
     coding_required: bool = False
     suggested_languages: List[str] = []
+
+    @field_validator('experience_min', 'experience_max', mode='before')
+    @classmethod
+    def parse_experience(cls, v):
+        """Convert 'Not Specified' and other invalid values to None"""
+        return parse_int_or_none(v)
 
 
 class JDGenerateResponse(BaseModel):
