@@ -16,7 +16,7 @@ class Settings(BaseSettings):
     # Database
     DATABASE_HOST: str = "143.1.1.102"
     DATABASE_PORT: int = 5432
-    DATABASE_NAME: str = "talentflow_recruiter"
+    DATABASE_NAME: str = "talentflow_landlord"
     DATABASE_USER: str = "talentflow"
     DATABASE_PASSWORD: str = "test1234"
 
