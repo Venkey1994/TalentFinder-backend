@@ -16,6 +16,7 @@ from app.models.assessment import (
     AssessmentQuestion,
 )
 from app.models.audit import AuditLog
+from app.models.email_verification import EmailVerification
 
 __all__ = [
     # Tenant
@@ -53,4 +54,6 @@ __all__ = [
     "AssessmentQuestion",
     # Audit
     "AuditLog",
+    # Email Verification
+    "EmailVerification",
 ]

@@ -1,7 +1,7 @@
 """
 User Management Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List, Dict, Any
 from uuid import UUID
@@ -11,6 +11,8 @@ from app.schemas.auth import UserResponse, PermissionsResponse
 from app.schemas.user import UserCreate, UserUpdate
 from app.services.user import UserService
 from app.services.tenant_user import TenantUserService
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User, UserRole
 
@@ -106,8 +108,10 @@ async def get_user(
 @router.post("", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def create_user(
     request: UserCreate,
+    req: Request,
     current_user: CurrentUser = Depends(require_permission("can_manage_users")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
 ):
     """
     Create a new user within the tenant.
@@ -123,6 +127,23 @@ async def create_user(
         )
 
     user = await user_service.create_user(data=request)
+
+    # Log audit
+    try:
+        await log_audit(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_CREATE,
+            entity_type="user",
+            entity_id=user.get("id"),
+            details={"email": request.email, "name": request.name, "role": request.role.value if request.role else None},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
     return dict_to_response(user, current_user.tenant_id)
 
 
@@ -130,8 +151,10 @@ async def create_user(
 async def update_user(
     user_id: UUID,
     request: UserUpdate,
+    req: Request,
     current_user: CurrentUser = Depends(require_permission("can_manage_users")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
 ):
     """
     Update a user's information and permissions.
@@ -148,14 +171,35 @@ async def update_user(
             detail="User not found",
         )
 
+    # Log audit
+    try:
+        update_data = request.model_dump(exclude_unset=True)
+        if "password" in update_data:
+            update_data["password"] = "***"  # Don't log password
+        await log_audit(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_UPDATE,
+            entity_type="user",
+            entity_id=user_id,
+            details={"updated_fields": list(update_data.keys()), "email": user.get("email")},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
     return dict_to_response(user, current_user.tenant_id)
 
 
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def deactivate_user(
     user_id: UUID,
+    req: Request,
     current_user: CurrentUser = Depends(require_permission("can_manage_users")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
 ):
     """
     Deactivate a user (soft delete).
@@ -167,6 +211,10 @@ async def deactivate_user(
         )
 
     user_service = TenantUserService(db)
+
+    # Get user info before deactivation for audit
+    user_info = await user_service.get_user_by_id(user_id=user_id)
+
     success = await user_service.delete_user(user_id=user_id)
 
     if not success:
@@ -175,12 +223,30 @@ async def deactivate_user(
             detail="User not found",
         )
 
+    # Log audit
+    try:
+        await log_audit(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_DEACTIVATE,
+            entity_type="user",
+            entity_id=user_id,
+            details={"email": user_info.get("email") if user_info else None},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
 
 @router.post("/{user_id}/activate")
 async def activate_user(
     user_id: UUID,
+    req: Request,
     current_user: CurrentUser = Depends(require_permission("can_manage_users")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
 ):
     """
     Reactivate a deactivated user.
@@ -193,5 +259,24 @@ async def activate_user(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+
+    # Get user info for audit
+    user_info = await user_service.get_user_by_id(user_id=user_id)
+
+    # Log audit
+    try:
+        await log_audit(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_ACTIVATE,
+            entity_type="user",
+            entity_id=user_id,
+            details={"email": user_info.get("email") if user_info else None},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
 
     return {"message": "User activated successfully"}

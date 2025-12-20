@@ -1,0 +1,276 @@
+"""
+Audit Trail Router
+Provides endpoints for viewing and filtering audit logs
+"""
+from fastapi import APIRouter, Depends, HTTPException, status, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Optional, List
+from uuid import UUID
+from datetime import datetime
+import math
+
+from app.database import get_db
+from app.dependencies import get_current_user, require_tenant_admin, get_tenant_db, CurrentUser
+from app.services.audit import AuditService
+from app.schemas.audit import (
+    AuditLogResponse,
+    AuditLogListResponse,
+    AuditStatsResponse,
+    AuditActionFilter,
+    EntityTypeFilter,
+)
+from app.models.audit import AuditAction
+
+router = APIRouter()
+
+
+@router.get("", response_model=AuditLogListResponse)
+async def list_audit_logs(
+    action: Optional[AuditActionFilter] = Query(None, description="Filter by action type"),
+    entity_type: Optional[EntityTypeFilter] = Query(None, description="Filter by entity type"),
+    entity_id: Optional[UUID] = Query(None, description="Filter by entity ID"),
+    user_id: Optional[UUID] = Query(None, description="Filter by user who performed action"),
+    start_date: Optional[datetime] = Query(None, description="Filter by start date"),
+    end_date: Optional[datetime] = Query(None, description="Filter by end date"),
+    ip_address: Optional[str] = Query(None, description="Filter by IP address"),
+    search: Optional[str] = Query(None, description="Search in details"),
+    page: int = Query(1, ge=1, description="Page number"),
+    page_size: int = Query(50, ge=1, le=100, description="Items per page"),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get paginated list of audit logs with optional filters.
+    Only tenant admins can access this endpoint.
+    """
+    audit_service = AuditService(db)
+
+    # Convert filter enums to model enums
+    action_enum = None
+    if action:
+        try:
+            action_enum = AuditAction(action.value)
+        except ValueError:
+            pass
+
+    logs, total = await audit_service.get_audit_logs(
+        tenant_id=current_user.tenant_id,
+        action=action_enum,
+        entity_type=entity_type.value if entity_type else None,
+        entity_id=entity_id,
+        user_id=user_id,
+        start_date=start_date,
+        end_date=end_date,
+        ip_address=ip_address,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+
+    return AuditLogListResponse(
+        items=[AuditLogResponse(**log) for log in logs],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get("/stats", response_model=AuditStatsResponse)
+async def get_audit_stats(
+    days: int = Query(30, ge=1, le=365, description="Number of days to include in stats"),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get audit statistics for the tenant.
+    Only tenant admins can access this endpoint.
+    """
+    audit_service = AuditService(db)
+    stats = await audit_service.get_audit_stats(
+        tenant_id=current_user.tenant_id,
+        days=days,
+    )
+    return AuditStatsResponse(**stats)
+
+
+@router.get("/recent", response_model=List[AuditLogResponse])
+async def get_recent_activity(
+    limit: int = Query(20, ge=1, le=100, description="Number of recent logs to return"),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get the most recent audit activity.
+    Only tenant admins can access this endpoint.
+    """
+    audit_service = AuditService(db)
+    logs = await audit_service.get_recent_activity(
+        tenant_id=current_user.tenant_id,
+        limit=limit,
+    )
+    return [AuditLogResponse(**log) for log in logs]
+
+
+@router.get("/entity/{entity_type}/{entity_id}", response_model=AuditLogListResponse)
+async def get_entity_history(
+    entity_type: EntityTypeFilter,
+    entity_id: UUID,
+    page: int = Query(1, ge=1, description="Page number"),
+    page_size: int = Query(20, ge=1, le=100, description="Items per page"),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get the audit history for a specific entity.
+    Only tenant admins can access this endpoint.
+    """
+    audit_service = AuditService(db)
+
+    logs, total = await audit_service.get_entity_history(
+        tenant_id=current_user.tenant_id,
+        entity_type=entity_type.value,
+        entity_id=entity_id,
+        page=page,
+        page_size=page_size,
+    )
+
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+
+    return AuditLogListResponse(
+        items=[AuditLogResponse(**log) for log in logs],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get("/user/{user_id}", response_model=AuditLogListResponse)
+async def get_user_activity(
+    user_id: UUID,
+    days: int = Query(30, ge=1, le=365, description="Number of days to look back"),
+    page: int = Query(1, ge=1, description="Page number"),
+    page_size: int = Query(50, ge=1, le=100, description="Items per page"),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get all audit activity for a specific user.
+    Only tenant admins can access this endpoint.
+    """
+    audit_service = AuditService(db)
+
+    logs, total = await audit_service.get_user_activity(
+        tenant_id=current_user.tenant_id,
+        user_id=user_id,
+        days=days,
+        page=page,
+        page_size=page_size,
+    )
+
+    total_pages = math.ceil(total / page_size) if total > 0 else 1
+
+    return AuditLogListResponse(
+        items=[AuditLogResponse(**log) for log in logs],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get("/{audit_id}", response_model=AuditLogResponse)
+async def get_audit_log(
+    audit_id: UUID,
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get a single audit log entry by ID.
+    Only tenant admins can access this endpoint.
+    """
+    audit_service = AuditService(db)
+
+    logs, total = await audit_service.get_audit_logs(
+        tenant_id=current_user.tenant_id,
+        page=1,
+        page_size=1,
+    )
+
+    # Find the specific log
+    from sqlalchemy import select
+    from app.models.audit import AuditLog
+
+    query = select(AuditLog).where(
+        AuditLog.id == audit_id,
+        AuditLog.tenant_id == current_user.tenant_id,
+    )
+    result = await db.execute(query)
+    log = result.scalar_one_or_none()
+
+    if not log:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Audit log not found",
+        )
+
+    # Get user info
+    from app.models.user import User
+    user = None
+    if log.user_id:
+        user_query = select(User).where(User.id == log.user_id)
+        user_result = await db.execute(user_query)
+        user = user_result.scalar_one_or_none()
+
+    return AuditLogResponse(
+        id=str(log.id),
+        tenant_id=str(log.tenant_id),
+        user_id=str(log.user_id) if log.user_id else None,
+        user_name=user.name if user else "System",
+        user_email=user.email if user else None,
+        action=log.action.value,
+        action_label=audit_service._get_action_label(log.action),
+        entity_type=log.entity_type,
+        entity_id=str(log.entity_id) if log.entity_id else None,
+        details=log.details or {},
+        ip_address=log.ip_address,
+        user_agent=log.user_agent,
+        units_consumed=log.units_consumed or 0,
+        unit_type=log.unit_type,
+        created_at=log.created_at.isoformat() if log.created_at else None,
+    )
+
+
+@router.get("/actions/list")
+async def list_available_actions(
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Get list of all available audit action types.
+    Useful for populating filter dropdowns in the UI.
+    """
+    return {
+        "actions": [
+            {"value": action.value, "label": action.value.replace("_", " ").title()}
+            for action in AuditAction
+        ]
+    }
+
+
+@router.get("/entities/list")
+async def list_entity_types(
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Get list of all available entity types.
+    Useful for populating filter dropdowns in the UI.
+    """
+    return {
+        "entity_types": [
+            {"value": entity.value, "label": entity.value.replace("_", " ").title()}
+            for entity in EntityTypeFilter
+        ]
+    }
