@@ -1,8 +1,9 @@
 """
 Resume and Folder Models
+Updated with vector embedding support and parsed fields
 """
-from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL
-from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL, Float
+from sqlalchemy.dialects.postgresql import UUID, JSONB, ARRAY
 from sqlalchemy.orm import relationship
 from datetime import datetime
 import uuid
@@ -18,12 +19,19 @@ class ResumeSource(str, enum.Enum):
     AI_MATCH = "ai_match"
 
 
+class ResumeStatus(str, enum.Enum):
+    PROCESSING = "processing"
+    PARSED = "parsed"
+    READY = "ready"
+    ERROR = "error"
+
+
 class Folder(Base):
     __tablename__ = "folders"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
-    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False)  # No FK - references landlord DB
+    created_by = Column(UUID(as_uuid=True), nullable=False)  # No FK - references landlord DB
     name = Column(String(255), nullable=False)
     parent_id = Column(UUID(as_uuid=True), ForeignKey("folders.id", ondelete="CASCADE"))
     resume_count = Column(Integer, default=0)
@@ -31,8 +39,6 @@ class Folder(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
-    # tenant relationship removed for multi-db
-    # created_by_user relationship removed for multi-db
     parent = relationship("Folder", remote_side=[id], backref="children")
     resumes = relationship("Resume", back_populates="folder")
 
@@ -41,25 +47,31 @@ class Resume(Base):
     __tablename__ = "resumes"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
-    uploaded_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False)  # No FK - references landlord DB
+    uploaded_by = Column(UUID(as_uuid=True), nullable=False)  # No FK - references landlord DB
     folder_id = Column(UUID(as_uuid=True), ForeignKey("folders.id", ondelete="SET NULL"))
 
-    # Candidate Info
+    # Candidate Info (parsed from resume)
     candidate_name = Column(String(255))
     candidate_email = Column(String(255))
     phone = Column(String(50))
     current_title = Column(String(255))
     current_company = Column(String(255))
     previous_company = Column(String(255))
-
-    # Parsed Data
-    skills = Column(JSONB, default=[])
-    education = Column(JSONB, default=[])
-    experience_years = Column(DECIMAL(4, 1))
-    certifications = Column(JSONB, default=[])
     location = Column(String(255))
     notice_period = Column(String(50))
+
+    # Professional Summary
+    professional_summary = Column(Text)
+
+    # Parsed Data (JSONB for flexibility)
+    skills = Column(JSONB, default=[])
+    technical_skills = Column(JSONB, default=[])
+    soft_skills = Column(JSONB, default=[])
+    education = Column(JSONB, default=[])
+    experience = Column(JSONB, default=[])
+    certifications = Column(JSONB, default=[])
+    experience_years = Column(DECIMAL(4, 1))
 
     # File Info
     file_name = Column(String(255), nullable=False)
@@ -70,23 +82,26 @@ class Resume(Base):
 
     # Text & Embedding
     extracted_text = Column(Text)
-    # embedding = Column(Vector(1536))  # Requires pgvector extension
+    # Vector embedding for similarity search (1536 dimensions for text-embedding-3-large)
+    # Note: Requires pgvector extension: CREATE EXTENSION IF NOT EXISTS vector;
+    # Column type should be: embedding vector(1536)
+    # For now using JSONB to store embedding as array until pgvector is set up
+    embedding = Column(JSONB)  # Store as JSON array, will migrate to vector type
 
     # Metadata
     status = Column(String(20), default="processing")
-    source = Column(Enum(ResumeSource), default=ResumeSource.MANUAL_UPLOAD)
+    source = Column(String(50), default="manual_upload")  # manual_upload, bulk_upload, api_import, ai_match
     version = Column(Integer, default=1)
     parent_resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
     is_duplicate = Column(Boolean, default=False)
     duplicate_of = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
+    is_valid_resume = Column(Boolean, default=False)
 
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
-    # tenant relationship removed for multi-db
-    # uploaded_by_user relationship removed for multi-db
     folder = relationship("Folder", back_populates="resumes")
     scores = relationship("ResumeScore", back_populates="resume", cascade="all, delete-orphan")
     parent_resume = relationship("Resume", remote_side=[id], foreign_keys=[parent_resume_id])
@@ -97,8 +112,8 @@ class ResumeUploadBatch(Base):
     __tablename__ = "resume_upload_batches"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
-    uploaded_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False)  # No FK - references landlord DB
+    uploaded_by = Column(UUID(as_uuid=True), nullable=False)  # No FK - references landlord DB
     batch_name = Column(String(255))
     total_files = Column(Integer, nullable=False)
     completed = Column(Integer, default=0)

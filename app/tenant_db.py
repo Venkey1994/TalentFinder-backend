@@ -1,11 +1,13 @@
 """
 Tenant Database Manager
 Handles dynamic connections to tenant-specific databases
+With auto-migration support
 """
-from typing import Optional, Dict
+from typing import Optional, Dict, Set
 from uuid import UUID
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, AsyncEngine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
 from contextlib import asynccontextmanager
 
 from app.config import settings
@@ -16,6 +18,7 @@ class TenantDatabaseManager:
 
     _engines: Dict[str, AsyncEngine] = {}
     _session_makers: Dict[str, sessionmaker] = {}
+    _migrated_databases: Set[str] = set()  # Track which DBs have been migrated this session
 
 
     @classmethod
@@ -65,9 +68,103 @@ class TenantDatabaseManager:
         return cls._session_makers[cache_key]
 
     @classmethod
+    async def run_auto_migration(cls, database_name: str, database_host: str = None, database_port: int = None) -> bool:
+        """
+        Run essential migrations on tenant database if not already done.
+        Only runs once per database per application session.
+        """
+        cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}"
+
+        # Skip if already migrated this session
+        if cache_key in cls._migrated_databases:
+            return True
+
+        print(f"[AUTO-MIGRATION] Running migrations for: {database_name}")
+
+        # ALTER TABLE statements to ensure all required columns exist
+        ALTER_STATEMENTS = [
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS phone VARCHAR(50)",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_title VARCHAR(255)",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_company VARCHAR(255)",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS previous_company VARCHAR(255)",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS location VARCHAR(255)",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS notice_period VARCHAR(50)",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]'",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]'",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]'",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64)",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS embedding JSONB",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS parent_resume_id UUID",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT 'manual_upload'",
+        ]
+
+        # Fix source column type if it's enum (convert to varchar)
+        FIX_STATEMENTS = [
+            "ALTER TABLE resumes ALTER COLUMN source TYPE VARCHAR(50) USING source::text",
+        ]
+
+        # Index statements
+        INDEX_STATEMENTS = [
+            "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_id ON resumes(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active)",
+            "CREATE INDEX IF NOT EXISTS idx_resumes_uploaded_by ON resumes(uploaded_by)",
+            "CREATE INDEX IF NOT EXISTS idx_resumes_file_hash ON resumes(file_hash)",
+            "CREATE INDEX IF NOT EXISTS idx_resumes_status ON resumes(status)",
+        ]
+
+        try:
+            engine = await cls.get_engine(database_name, database_host, database_port)
+
+            async with engine.begin() as conn:
+                # Run ALTER TABLE statements
+                success_count = 0
+                for stmt in ALTER_STATEMENTS:
+                    try:
+                        await conn.execute(text(stmt))
+                        success_count += 1
+                    except Exception:
+                        pass  # Column may already exist or table doesn't exist
+
+                # Run FIX statements (fix column types)
+                for stmt in FIX_STATEMENTS:
+                    try:
+                        await conn.execute(text(stmt))
+                    except Exception:
+                        pass  # May fail if column doesn't exist or is already correct type
+
+                # Run INDEX statements
+                for stmt in INDEX_STATEMENTS:
+                    try:
+                        await conn.execute(text(stmt))
+                    except Exception:
+                        pass  # Index may already exist
+
+                print(f"[AUTO-MIGRATION] Applied {success_count} column updates to {database_name}")
+
+            # Mark as migrated
+            cls._migrated_databases.add(cache_key)
+            return True
+
+        except Exception as e:
+            print(f"[AUTO-MIGRATION] Error migrating {database_name}: {e}")
+            return False
+
+    @classmethod
     @asynccontextmanager
     async def get_tenant_session(cls, database_name: str, database_host: str = None, database_port: int = None):
-        """Get async session for tenant database"""
+        """Get async session for tenant database with auto-migration"""
+        # Run auto-migration on first connection
+        await cls.run_auto_migration(database_name, database_host, database_port)
+
         session_maker = await cls.get_session_maker(database_name, database_host, database_port)
         async with session_maker() as session:
             try:
@@ -82,6 +179,7 @@ class TenantDatabaseManager:
             await engine.dispose()
         cls._engines.clear()
         cls._session_makers.clear()
+        cls._migrated_databases.clear()
 
 
     @classmethod

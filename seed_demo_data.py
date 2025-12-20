@@ -1,17 +1,28 @@
 """
 TalentFlow Demo Data Seed Script
 Run this to create demo users and tenant for testing Sprint 1
+
+Requires .env file with database configuration.
 """
 import asyncio
 import bcrypt
+import os
+import sys
 from uuid import uuid4
 from datetime import datetime
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import text
 
-# Database connection - update if needed
-DATABASE_URL = "postgresql+asyncpg://talentflow:test1234@143.1.1.102:5432/talentflow_recruiter"
+# Add app directory to path for config import
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from app.config import settings
+
+# Database connection - uses environment variables from .env
+# Override database name for tenant database if specified
+TENANT_DB_NAME = os.getenv("SEED_DATABASE_NAME", "talentflow_recruiter")
+DATABASE_URL = settings.get_tenant_database_url(TENANT_DB_NAME)
 
 def hash_password(password: str) -> str:
     """Hash password using bcrypt"""

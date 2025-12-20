@@ -7,6 +7,7 @@ python-multipart==0.0.6
 sqlalchemy==2.0.25
 asyncpg==0.29.0
 psycopg2-binary==2.9.9
+psycopg[binary]>=3.1.0
 alembic==1.13.1
 
 # Vector Database (pgvector)
@@ -25,7 +26,9 @@ email-validator==2.1.0
 # AI/ML
 openai==1.12.0
 sentence-transformers==2.2.2
-numpy==1.24.4
+numpy==1.26.3
+agno>=2.0.0
+pypdf>=4.0.0
 
 # File Processing
 python-docx==1.1.0

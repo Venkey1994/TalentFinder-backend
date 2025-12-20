@@ -6,7 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
 
-from app.database import get_db
 from app.schemas.resume import (
     ResumeResponse,
     ResumeListResponse,
@@ -16,8 +15,16 @@ from app.schemas.resume import (
     ResumeVersionResponse,
 )
 from app.services.resume import ResumeService
-from app.dependencies import get_current_user, require_permission
-from app.models.user import User
+from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+
+# Import RAG assistant only if available
+try:
+    from app.services.rag_assistant import search_resumes_sync
+    RAG_AVAILABLE = True
+except ImportError:
+    RAG_AVAILABLE = False
+    search_resumes_sync = None
 
 router = APIRouter()
 
@@ -33,8 +40,8 @@ async def list_resumes(
     location: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     List resumes with filtering and search.
@@ -53,25 +60,32 @@ async def list_resumes(
     resume_service = ResumeService(db)
     skills_list = skills.split(",") if skills else None
 
-    return await resume_service.list_resumes(
+    items, total = await resume_service.list_resumes(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id if source == "my-resumes" else None,
         folder_id=folder_id,
         search=search,
         skills=skills_list,
-        experience_min=experience_min,
-        experience_max=experience_max,
-        location=location,
         page=page,
         page_size=page_size,
+    )
+
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return ResumeListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
     )
 
 
 @router.get("/{resume_id}", response_model=ResumeResponse)
 async def get_resume(
     resume_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get a specific resume by ID.
@@ -96,18 +110,31 @@ async def get_resume(
 async def upload_single_resume(
     file: UploadFile = File(...),
     folder_id: Optional[UUID] = Form(None),
-    current_user: User = Depends(require_permission("can_upload_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Upload a single resume file.
     Supports PDF, DOC, DOCX formats.
     """
+    # Validate file type
+    allowed_types = ['application/pdf', 'application/msword',
+                     'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
+    if file.content_type not in allowed_types:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid file type. Allowed: PDF, DOC, DOCX"
+        )
+
+    # Read file content
+    file_content = await file.read()
+
     resume_service = ResumeService(db)
     return await resume_service.upload_resume(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        file=file,
+        file_name=file.filename,
+        file_content=file_content,
         folder_id=folder_id,
     )
 
@@ -116,27 +143,51 @@ async def upload_single_resume(
 async def upload_bulk_resumes(
     files: List[UploadFile] = File(...),
     folder_id: Optional[UUID] = Form(None),
-    current_user: User = Depends(require_permission("can_upload_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Upload multiple resume files at once.
     Returns a batch ID to track progress.
     """
+    allowed_types = ['application/pdf', 'application/msword',
+                     'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
+
     resume_service = ResumeService(db)
-    return await resume_service.upload_bulk_resumes(
+
+    # Create batch
+    batch = await resume_service.create_upload_batch(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        files=files,
-        folder_id=folder_id,
+        file_count=len(files),
+    )
+
+    # Process each file
+    for file in files:
+        if file.content_type not in allowed_types:
+            continue  # Skip invalid files
+
+        file_content = await file.read()
+        await resume_service.upload_resume(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_name=file.filename,
+            file_content=file_content,
+            folder_id=folder_id,
+        )
+
+    # Return batch status
+    return await resume_service.get_batch_status(
+        batch_id=batch.id,
+        tenant_id=current_user.tenant_id,
     )
 
 
 @router.get("/upload/batch/{batch_id}", response_model=UploadBatchResponse)
 async def get_upload_batch_status(
     batch_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get the status of a bulk upload batch.
@@ -159,8 +210,8 @@ async def get_upload_batch_status(
 @router.post("/upload/resolve-duplicate")
 async def resolve_duplicate(
     request: DuplicateResolutionRequest,
-    current_user: User = Depends(require_permission("can_upload_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Resolve a duplicate resume.
@@ -186,8 +237,8 @@ async def resolve_duplicate(
 async def move_resume_to_folder(
     resume_id: UUID,
     folder_id: Optional[UUID] = None,
-    current_user: User = Depends(require_permission("can_upload_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Move a resume to a different folder.
@@ -212,8 +263,8 @@ async def move_resume_to_folder(
 @router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_resume(
     resume_id: UUID,
-    current_user: User = Depends(require_permission("can_upload_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Delete a resume.
@@ -235,8 +286,8 @@ async def delete_resume(
 @router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])
 async def get_resume_versions(
     resume_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get all versions of a resume.
@@ -251,8 +302,8 @@ async def get_resume_versions(
 @router.get("/{resume_id}/download")
 async def download_resume(
     resume_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Download the resume file.
@@ -272,3 +323,156 @@ async def download_resume(
         )
 
     return FileResponse(file_path)
+
+
+@router.get("/stats/summary")
+async def get_resume_stats(
+    source: Optional[str] = Query(None, description="my-resumes or internal-db"),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get resume statistics (total, by status).
+    """
+    resume_service = ResumeService(db)
+    stats = await resume_service.get_resume_stats(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id if source == "my-resumes" else None,
+    )
+    return stats
+
+
+@router.post("/{resume_id}/reprocess", response_model=ResumeResponse)
+async def reprocess_resume(
+    resume_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Reprocess a resume (re-parse and regenerate embedding).
+    Useful if parsing failed or needs refresh.
+    """
+    resume_service = ResumeService(db)
+    resume = await resume_service.reprocess_resume(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found or could not be reprocessed",
+        )
+
+    return resume
+
+
+@router.post("/search/semantic")
+async def semantic_search_resumes(
+    query: str = Query(..., description="Job description or search query"),
+    num_results: int = Query(10, ge=1, le=50, description="Number of results to return"),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Search resumes using AI-powered semantic search.
+
+    Uses the Agno RAG assistant to find candidates matching the query.
+    Supports natural language queries like job descriptions or skill requirements.
+    """
+    if not RAG_AVAILABLE or not is_knowledge_base_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Semantic search is not available. Agno/Phi package not installed.",
+        )
+
+    try:
+        result = search_resumes_sync(
+            query=query,
+            tenant_id=str(current_user.tenant_id),
+            num_results=num_results,
+        )
+        return result
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Semantic search failed: {str(e)}",
+        )
+
+
+@router.post("/knowledge-base/reload")
+async def reload_knowledge_base(
+    recreate: bool = Query(False, description="Recreate vector tables (drops existing data)"),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+):
+    """
+    Reload all resumes into the knowledge base.
+
+    Use this to rebuild the vector index after bulk changes.
+    Warning: If recreate=True, all existing vector data will be deleted.
+    """
+    if not is_knowledge_base_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Knowledge base is not available. Agno/Phi package not installed.",
+        )
+
+    try:
+        kb_service = get_knowledge_base_service(str(current_user.tenant_id))
+        if kb_service:
+            kb_service.load_resumes(recreate=recreate)
+        return {"message": "Knowledge base reloaded successfully", "recreate": recreate}
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Knowledge base reload failed: {str(e)}",
+        )
+
+
+@router.get("/knowledge-base/search")
+async def search_knowledge_base(
+    query: str = Query(..., description="Search query"),
+    num_documents: int = Query(10, ge=1, le=100, description="Number of documents to return"),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Direct search on the knowledge base without AI interpretation.
+
+    Returns raw document chunks matching the query.
+    Faster than semantic search but less intelligent.
+    """
+    if not is_knowledge_base_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Knowledge base is not available. Agno/Phi package not installed.",
+        )
+
+    try:
+        kb_service = get_knowledge_base_service(str(current_user.tenant_id))
+        if not kb_service:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Knowledge base service not available.",
+            )
+
+        results = kb_service.search(query=query, num_documents=num_documents)
+
+        # Convert results to JSON-serializable format
+        formatted_results = []
+        for doc in results:
+            formatted_results.append({
+                "content": doc.content if hasattr(doc, 'content') else str(doc),
+                "metadata": doc.meta_data if hasattr(doc, 'meta_data') else {},
+            })
+
+        return {
+            "query": query,
+            "num_results": len(formatted_results),
+            "results": formatted_results,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Knowledge base search failed: {str(e)}",
+        )

@@ -2,7 +2,7 @@
 Tenant Signup/Registration Router
 Handles new tenant registration and provisioning
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.responses import JSONResponse
 from fastapi import Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,7 +24,7 @@ from app.schemas.tenant import (
 )
 from app.services.provisioning import ProvisioningService
 from app.services.auth import AuthService
-from app.services.email import send_otp_email, verify_otp, store_otp, generate_otp
+from app.services.email import send_otp_email_db, verify_otp_db
 from app.config import settings
 
 router = APIRouter()
@@ -112,14 +112,19 @@ async def check_subdomain_availability(
     "/register",
     status_code=status.HTTP_201_CREATED
 )
-async def register_tenant(payload: SignupPayload):
+async def register_tenant(
+    payload: SignupPayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
     """
     Step 1: Register tenant and send verification email.
     The actual tenant creation happens after email verification.
+    OTP is stored in database (email_verifications table).
     """
     email_lower = payload.email.lower()
 
-    # Store registration data temporarily
+    # Store registration data temporarily (in-memory for now, consider Redis for production)
     pending_registrations[email_lower] = {
         "company_name": payload.company_name,
         "subdomain": payload.subdomain,
@@ -134,8 +139,18 @@ async def register_tenant(payload: SignupPayload):
         "created_at": datetime.utcnow().isoformat(),
     }
 
-    # Send verification email
-    success, message = await send_otp_email(payload.email, payload.full_name)
+    # Get request info for tracking
+    ip_address = request.client.host if request.client else None
+    user_agent = request.headers.get("user-agent")
+
+    # Send verification email (stores OTP in database)
+    success, message = await send_otp_email_db(
+        db=db,
+        email=payload.email,
+        full_name=payload.full_name,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
 
     if not success:
         # Clean up pending registration
@@ -155,19 +170,117 @@ async def register_tenant(payload: SignupPayload):
 
 
 @router.post("/verify-email")
-async def verify_email(request: VerifyEmailRequest):
+async def verify_email(
+    request: VerifyEmailRequest,
+    db: AsyncSession = Depends(get_db),
+):
     """
-    Step 2: Verify email with OTP code and complete registration.
+    Step 2: Verify email with OTP code.
+    OTP is verified against database (email_verifications table).
+    Registration completion happens separately after terms acceptance.
     """
     email_lower = request.email.lower()
 
-    # Verify OTP
-    success, message = verify_otp(request.email, request.code)
+    # Verify OTP from database
+    success, message = await verify_otp_db(db, request.email, request.code)
 
     if not success:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=message
+        )
+
+    # Check if we have pending registration data
+    registration_data = pending_registrations.get(email_lower)
+
+    if not registration_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data not found. Please register again."
+        )
+
+    logger.info(f"Email verified successfully for {request.email}")
+
+    return {
+        "message": "Email verified successfully",
+        "email": request.email,
+        "verified": True
+    }
+
+
+@router.post("/resend-verification")
+async def resend_verification(
+    request: ResendVerificationRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Resend verification code to email.
+    OTP is stored in database (email_verifications table).
+    """
+    email_lower = request.email.lower()
+
+    # Check if there's a pending registration
+    if email_lower not in pending_registrations:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No pending registration found for this email. Please register first."
+        )
+
+    registration_data = pending_registrations[email_lower]
+
+    # Get request info for tracking
+    ip_address = req.client.host if req.client else None
+    user_agent = req.headers.get("user-agent")
+
+    # Send new verification email (stores OTP in database)
+    success, message = await send_otp_email_db(
+        db=db,
+        email=request.email,
+        full_name=registration_data.get("full_name", ""),
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send verification email: {message}"
+        )
+
+    logger.info(f"Verification email resent to {request.email}")
+
+    return {
+        "message": "Verification code sent successfully",
+        "email": request.email
+    }
+
+
+class CompleteRegistrationRequest(BaseModel):
+    """Complete registration request after email verification"""
+    email: EmailStr
+
+
+@router.post("/complete-registration")
+async def complete_registration(
+    request: CompleteRegistrationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Step 3: Complete registration after email verification and terms acceptance.
+    Forwards to upstream signup service to create tenant.
+    """
+    email_lower = request.email.lower()
+
+    # Check if email was verified in database
+    from app.services.email import EmailVerificationService
+    verification_service = EmailVerificationService(db)
+    is_verified = await verification_service.is_email_verified(email_lower)
+
+    if not is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email not verified. Please verify your email first."
         )
 
     # Get pending registration data
@@ -195,10 +308,11 @@ async def verify_email(request: VerifyEmailRequest):
         }
 
         # Handle plan_id for free trial vs paid
+        # plan_id 1 = Free Trial (required by upstream)
         if not registration_data.get('payment_method_id'):
-            payload_dict['plan_id'] = None  # Free trial
+            payload_dict['plan_id'] = 1  # Free trial plan
         else:
-            payload_dict['plan_id'] = registration_data.get('plan_id')
+            payload_dict['plan_id'] = registration_data.get('plan_id') or 1
             payload_dict['payment_method_id'] = registration_data['payment_method_id']
 
         logger.info(f"Completing registration for {registration_data['email']}")
@@ -217,8 +331,9 @@ async def verify_email(request: VerifyEmailRequest):
             try:
                 error_data = response.json()
                 error_detail = error_data.get("detail", error_detail)
-            except:
-                pass
+                logger.error(f"Upstream registration failed: status={response.status_code}, response={error_data}")
+            except Exception as e:
+                logger.error(f"Upstream registration failed: status={response.status_code}, body={response.text}, parse_error={e}")
             raise HTTPException(
                 status_code=response.status_code,
                 detail=error_detail
@@ -228,18 +343,20 @@ async def verify_email(request: VerifyEmailRequest):
         try:
             data = response.json()
             return {
-                "message": "Email verified and account created successfully",
+                "message": "Account created successfully",
                 "email": registration_data["email"],
                 "full_name": registration_data["full_name"],
                 "tenant_id": data.get("tenant_id"),
+                "subdomain": registration_data["subdomain"],
                 "access_token": data.get("access_token"),
                 "refresh_token": data.get("refresh_token"),
             }
         except:
             return {
-                "message": "Email verified and account created successfully",
+                "message": "Account created successfully",
                 "email": registration_data["email"],
                 "full_name": registration_data["full_name"],
+                "subdomain": registration_data["subdomain"],
             }
 
     except httpx.RequestError as exc:
@@ -248,38 +365,6 @@ async def verify_email(request: VerifyEmailRequest):
             detail=f"Signup service unreachable: {str(exc)}"
         )
 
-
-@router.post("/resend-verification")
-async def resend_verification(request: ResendVerificationRequest):
-    """
-    Resend verification code to email.
-    """
-    email_lower = request.email.lower()
-
-    # Check if there's a pending registration
-    if email_lower not in pending_registrations:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No pending registration found for this email. Please register first."
-        )
-
-    registration_data = pending_registrations[email_lower]
-
-    # Send new verification email
-    success, message = await send_otp_email(request.email, registration_data.get("full_name", ""))
-
-    if not success:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to send verification email: {message}"
-        )
-
-    logger.info(f"Verification email resent to {request.email}")
-
-    return {
-        "message": "Verification code sent successfully",
-        "email": request.email
-    }
 
 @router.get("/plans")
 async def get_available_plans(

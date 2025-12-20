@@ -14,6 +14,10 @@ from app.routers import (
     assessments,
     reports,
     migrations,
+    company_settings,
+    rbac,
+    master_data,
+    audits,
 )
 
 __all__ = [
@@ -29,4 +33,8 @@ __all__ = [
     "assessments",
     "reports",
     "migrations",
+    "company_settings",
+    "rbac",
+    "master_data",
+    "audits",
 ]

@@ -130,35 +130,84 @@ MIGRATION_TABLES = {
     "resumes": """
         CREATE TABLE IF NOT EXISTS resumes (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            uploaded_by UUID,
             candidate_name VARCHAR(255),
             candidate_email VARCHAR(255),
-            candidate_phone VARCHAR(50),
-            candidate_location VARCHAR(255),
-            candidate_linkedin VARCHAR(500),
+            phone VARCHAR(50),
+            current_title VARCHAR(255),
+            current_company VARCHAR(255),
+            previous_company VARCHAR(255),
+            location VARCHAR(255),
+            notice_period VARCHAR(50),
+            professional_summary TEXT,
+            skills JSONB DEFAULT '[]',
+            technical_skills JSONB DEFAULT '[]',
+            soft_skills JSONB DEFAULT '[]',
+            education JSONB DEFAULT '[]',
+            experience JSONB DEFAULT '[]',
+            certifications JSONB DEFAULT '[]',
+            experience_years DECIMAL(4,1),
             file_name VARCHAR(500),
             file_path TEXT,
-            file_url TEXT,
             file_size INTEGER,
             file_type VARCHAR(50),
-            parsed_data JSONB DEFAULT '{}',
-            raw_text TEXT,
-            summary TEXT,
-            skills JSONB DEFAULT '[]',
-            experience JSONB DEFAULT '[]',
-            experience_years DECIMAL(4,1),
-            education JSONB DEFAULT '[]',
-            certifications JSONB DEFAULT '[]',
-            languages JSONB DEFAULT '[]',
-            status VARCHAR(50) DEFAULT 'pending',
-            source VARCHAR(100),
-            tags JSONB DEFAULT '[]',
-            notes TEXT,
-            rating INTEGER,
+            file_hash VARCHAR(64),
+            extracted_text TEXT,
+            embedding JSONB,
+            status VARCHAR(50) DEFAULT 'processing',
+            source VARCHAR(100) DEFAULT 'manual_upload',
+            version INTEGER DEFAULT 1,
+            parent_resume_id UUID,
+            is_duplicate BOOLEAN DEFAULT FALSE,
+            duplicate_of UUID,
+            is_valid_resume BOOLEAN DEFAULT FALSE,
+            is_active BOOLEAN DEFAULT TRUE,
             folder_id UUID REFERENCES folders(id) ON DELETE SET NULL,
-            job_description_id UUID REFERENCES job_descriptions(id) ON DELETE SET NULL,
-            uploaded_by UUID REFERENCES users(id),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "ai_talent_match_sessions": """
+        CREATE TABLE IF NOT EXISTS ai_talent_match_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            run_by UUID NOT NULL,
+            jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+            search_query TEXT,
+            min_similarity DECIMAL(3,2) DEFAULT 0.5,
+            max_results INTEGER DEFAULT 50,
+            total_matches INTEGER DEFAULT 0,
+            shortlisted INTEGER DEFAULT 0,
+            rejected INTEGER DEFAULT 0,
+            status VARCHAR(20) DEFAULT 'processing',
+            error_message TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            completed_at TIMESTAMP
+        )
+    """,
+
+    "ai_talent_match_results": """
+        CREATE TABLE IF NOT EXISTS ai_talent_match_results (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            session_id UUID NOT NULL REFERENCES ai_talent_match_sessions(id) ON DELETE CASCADE,
+            resume_id UUID NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+            similarity_score DECIMAL(5,4) NOT NULL,
+            ai_score DECIMAL(5,2),
+            final_score DECIMAL(5,2),
+            match_reasons JSONB DEFAULT '[]',
+            concerns JSONB DEFAULT '[]',
+            recommendation TEXT,
+            candidate_name VARCHAR(255),
+            candidate_title VARCHAR(255),
+            candidate_skills JSONB,
+            experience_years DECIMAL(4,1),
+            rank INTEGER,
+            status VARCHAR(20) DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(session_id, resume_id)
         )
     """,
 
@@ -470,6 +519,19 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_master_experience_active ON master_experience_levels(is_active)",
     "CREATE INDEX IF NOT EXISTS idx_master_education_active ON master_education_levels(is_active)",
     "CREATE INDEX IF NOT EXISTS idx_master_industry_active ON master_industry_types(is_active)",
+    # Resume features indexes
+    "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_id ON resumes(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_resumes_uploaded_by ON resumes(uploaded_by)",
+    "CREATE INDEX IF NOT EXISTS idx_resumes_experience_years ON resumes(experience_years)",
+    "CREATE INDEX IF NOT EXISTS idx_resumes_file_hash ON resumes(file_hash)",
+    # AI Talent Match indexes
+    "CREATE INDEX IF NOT EXISTS idx_match_sessions_tenant ON ai_talent_match_sessions(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_match_sessions_jd ON ai_talent_match_sessions(jd_id)",
+    "CREATE INDEX IF NOT EXISTS idx_match_sessions_status ON ai_talent_match_sessions(status)",
+    "CREATE INDEX IF NOT EXISTS idx_match_results_session ON ai_talent_match_results(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_match_results_resume ON ai_talent_match_results(resume_id)",
+    "CREATE INDEX IF NOT EXISTS idx_match_results_status ON ai_talent_match_results(status)",
 ]
 
 
@@ -649,6 +711,32 @@ async def run_migrations(database_name: str) -> List[TableInfo]:
     """Run all migrations on a database"""
     results = []
 
+    # ALTER TABLE statements to add new columns to existing tables
+    ALTER_TABLE_STATEMENTS = [
+        # Add new columns to resumes table
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS phone VARCHAR(50)",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_title VARCHAR(255)",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_company VARCHAR(255)",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS previous_company VARCHAR(255)",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS location VARCHAR(255)",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS notice_period VARCHAR(50)",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]'",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]'",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]'",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64)",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS embedding JSONB",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS parent_resume_id UUID",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE",
+    ]
+
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
         engine = create_async_engine(tenant_url)
@@ -669,6 +757,22 @@ async def run_migrations(database_name: str) -> List[TableInfo]:
                         status="error",
                         message=str(e)
                     ))
+
+            # Run ALTER TABLE statements to add new columns
+            alter_success = 0
+            alter_errors = 0
+            for alter_sql in ALTER_TABLE_STATEMENTS:
+                try:
+                    await conn.execute(text(alter_sql))
+                    alter_success += 1
+                except Exception:
+                    alter_errors += 1  # Column may already exist
+
+            results.append(TableInfo(
+                name="resume_columns_update",
+                status="created" if alter_errors == 0 else "exists",
+                message=f"Added {alter_success} new columns to resumes table"
+            ))
 
             # Create indexes
             for index_sql in MIGRATION_INDEXES:
@@ -1062,6 +1166,178 @@ async def seed_rbac_data(database_name: str) -> List[TableInfo]:
 class RBACMigrationRequest(BaseModel):
     """Request to run RBAC migration for a tenant"""
     tenant_id: str  # UUID string
+
+
+class ResumeFeaturesRequest(BaseModel):
+    """Request to run resume features migration for a tenant"""
+    tenant_id: str  # UUID string
+
+
+# Resume Features Migration SQL
+RESUME_FEATURES_MIGRATION = """
+-- Add new columns to resumes table for AI parsing and embedding
+ALTER TABLE resumes
+ADD COLUMN IF NOT EXISTS professional_summary TEXT,
+ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]',
+ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]',
+ADD COLUMN IF NOT EXISTS embedding JSONB,
+ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
+
+-- Rename columns if they exist with different names
+DO $$
+BEGIN
+    -- Check if experience column exists, if not add it
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_name = 'resumes' AND column_name = 'experience') THEN
+        ALTER TABLE resumes ADD COLUMN experience JSONB DEFAULT '[]';
+    END IF;
+END $$;
+
+-- Create indexes for better search performance
+CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active);
+CREATE INDEX IF NOT EXISTS idx_resumes_status_new ON resumes(status);
+CREATE INDEX IF NOT EXISTS idx_resumes_experience ON resumes(experience_years);
+"""
+
+AI_MATCH_MIGRATION = """
+-- Create AI Talent Match Sessions table if not exists
+CREATE TABLE IF NOT EXISTS ai_talent_match_sessions (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL,
+    run_by UUID NOT NULL,
+    jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+    search_query TEXT,
+    min_similarity DECIMAL(3,2) DEFAULT 0.5,
+    max_results INTEGER DEFAULT 50,
+    total_matches INTEGER DEFAULT 0,
+    shortlisted INTEGER DEFAULT 0,
+    rejected INTEGER DEFAULT 0,
+    status VARCHAR(20) DEFAULT 'processing',
+    error_message TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    completed_at TIMESTAMP
+);
+
+-- Create AI Talent Match Results table if not exists
+CREATE TABLE IF NOT EXISTS ai_talent_match_results (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    session_id UUID NOT NULL REFERENCES ai_talent_match_sessions(id) ON DELETE CASCADE,
+    resume_id UUID NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+    similarity_score DECIMAL(5,4) NOT NULL,
+    ai_score DECIMAL(5,2),
+    final_score DECIMAL(5,2),
+    match_reasons JSONB DEFAULT '[]',
+    concerns JSONB DEFAULT '[]',
+    recommendation TEXT,
+    candidate_name VARCHAR(255),
+    candidate_title VARCHAR(255),
+    candidate_skills JSONB,
+    experience_years DECIMAL(4,1),
+    rank INTEGER,
+    status VARCHAR(20) DEFAULT 'pending',
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(session_id, resume_id)
+);
+
+-- Create indexes for AI match tables
+CREATE INDEX IF NOT EXISTS idx_match_sessions_tenant ON ai_talent_match_sessions(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_match_sessions_jd ON ai_talent_match_sessions(jd_id);
+CREATE INDEX IF NOT EXISTS idx_match_sessions_status ON ai_talent_match_sessions(status);
+CREATE INDEX IF NOT EXISTS idx_match_results_session ON ai_talent_match_results(session_id);
+CREATE INDEX IF NOT EXISTS idx_match_results_resume ON ai_talent_match_results(resume_id);
+CREATE INDEX IF NOT EXISTS idx_match_results_status ON ai_talent_match_results(status);
+"""
+
+
+@router.post("/resume-features", response_model=MigrationResponse)
+async def run_resume_features_migration(
+    request: ResumeFeaturesRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Run resume features migration for an existing tenant.
+    Adds new columns for AI parsing and vector embedding support.
+
+    This adds:
+    - professional_summary, technical_skills, soft_skills columns
+    - embedding column for vector search
+    - is_valid_resume flag
+    - AI Talent Match tables
+
+    Example: POST /api/v1/migrations/resume-features
+    Body: {"tenant_id": "f8b26d56-d347-4c2c-a114-2f47a3b73a63"}
+    """
+    # Lookup database_name from tenant_id
+    result = await db.execute(
+        text("SELECT database_name FROM tenants WHERE id = :id"),
+        {"id": UUID(request.tenant_id)}
+    )
+    row = result.fetchone()
+
+    if not row or not row[0]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tenant not found or database not configured"
+        )
+
+    database_name = row[0]
+    all_results = []
+
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Run resume features migration
+            try:
+                await conn.execute(text(RESUME_FEATURES_MIGRATION))
+                all_results.append(TableInfo(
+                    name="resume_columns",
+                    status="created",
+                    message="Added professional_summary, technical_skills, soft_skills, embedding, is_valid_resume columns"
+                ))
+            except Exception as e:
+                all_results.append(TableInfo(
+                    name="resume_columns",
+                    status="error",
+                    message=str(e)
+                ))
+
+            # Run AI match tables migration
+            try:
+                await conn.execute(text(AI_MATCH_MIGRATION))
+                all_results.append(TableInfo(
+                    name="ai_talent_match_tables",
+                    status="created",
+                    message="Created ai_talent_match_sessions and ai_talent_match_results tables"
+                ))
+            except Exception as e:
+                all_results.append(TableInfo(
+                    name="ai_talent_match_tables",
+                    status="error",
+                    message=str(e)
+                ))
+
+        await engine.dispose()
+
+    except Exception as e:
+        all_results.append(TableInfo(
+            name="connection",
+            status="error",
+            message=f"Failed to connect to database: {str(e)}"
+        ))
+
+    errors = [t for t in all_results if t.status == "error"]
+    success = len(errors) == 0
+
+    return MigrationResponse(
+        success=success,
+        database_name=database_name,
+        tables=all_results,
+        message="Resume features migration completed successfully" if success else f"Migration completed with {len(errors)} errors",
+        timestamp=datetime.utcnow()
+    )
 
 
 @router.get("/debug/tenant/{tenant_id}")
