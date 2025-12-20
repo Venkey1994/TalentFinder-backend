@@ -15,7 +15,11 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 # In-memory storage for OTP codes (use Redis in production)
+<<<<<<< HEAD
 otp_storage: Dict[str, Dict] = {}
+=======
+otp_storage: dict[str, dict] = {}
+>>>>>>> fd7c373a3322e451c9b100baa503ee6435b693b7
 
 
 def generate_otp(length: int = 6) -> str:
