@@ -1,0 +1,1146 @@
+"""
+Company Settings Router
+Handles company settings from tenant database
+"""
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+from datetime import datetime, timedelta
+from typing import Optional
+from pydantic import BaseModel
+from uuid import UUID
+
+from app.dependencies import get_current_user, CurrentUser
+from app.tenant_db import TenantDatabaseManager
+
+router = APIRouter()
+
+
+class CompanySettingsResponse(BaseModel):
+    """Response model for company settings"""
+    id: Optional[UUID] = None
+    tenant_id: Optional[UUID] = None
+    current_plan_id: Optional[int] = None
+    current_plan_name: Optional[str] = None
+    subscription_status: str = "trial"
+    plan_start_date: Optional[datetime] = None
+    plan_expiry_date: Optional[datetime] = None
+    last_synced_at: Optional[datetime] = None
+    status: str = "trial"
+    max_seats: int = 5
+    max_jobs: int = 5
+    max_resume_uploads: int = 100
+    max_resume_searches: int = 100
+    max_assessments: int = 10
+    max_ai_interviews: int = 10
+    storage_limit_gb: int = 5
+    # Trial info
+    trial_start_date: Optional[datetime] = None
+    trial_end_date: Optional[datetime] = None
+    # Selected plan info
+    selected_plan_id: Optional[int] = None
+    selected_plan_name: Optional[str] = None
+    selected_plan_price: Optional[int] = None
+    # Payment info
+    payment_status: str = "none"
+    payment_attempted_at: Optional[datetime] = None
+    payment_reference: Optional[str] = None
+    payment_method: Optional[str] = None
+    # Billing info
+    cardholder_name: Optional[str] = None
+    card_last_four: Optional[str] = None
+    card_expiry: Optional[str] = None
+    billing_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_zip: Optional[str] = None
+    billing_country: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class CompanySettingsCreate(BaseModel):
+    """Create model for company settings"""
+    tenant_id: UUID
+    current_plan_id: Optional[int] = None
+    current_plan_name: Optional[str] = "Free Trial"
+    subscription_status: str = "trial"
+    status: str = "trial"
+    plan_expiry_date: Optional[datetime] = None
+    max_seats: int = 5
+    max_jobs: int = 5
+    max_resume_uploads: int = 100
+    max_resume_searches: int = 100
+    max_assessments: int = 10
+    max_ai_interviews: int = 10
+    storage_limit_gb: int = 5
+
+
+class SelectPlanRequest(BaseModel):
+    """Request model for selecting a plan"""
+    plan_id: int
+    plan_name: str
+    plan_price: int  # Price in cents
+    # Plan quotas
+    max_seats: Optional[int] = 5
+    max_jobs: Optional[int] = 5
+    max_resume_uploads: Optional[int] = 100
+    max_resume_searches: Optional[int] = 100
+    max_assessments: Optional[int] = 10
+    max_ai_interviews: Optional[int] = 10
+    storage_limit_gb: Optional[int] = 5
+    # Payment/Billing information
+    cardholder_name: Optional[str] = None
+    card_last_four: Optional[str] = None
+    card_expiry: Optional[str] = None
+    billing_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_zip: Optional[str] = None
+    billing_country: Optional[str] = None
+
+
+class PaymentStatusRequest(BaseModel):
+    """Request model for updating payment status"""
+    payment_status: str  # pending, success, failed
+    payment_reference: Optional[str] = None
+    payment_method: Optional[str] = None
+
+
+@router.get("/company-settings", response_model=CompanySettingsResponse)
+async def get_company_settings(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get company settings from tenant database.
+    Returns subscription status, plan info, and quotas.
+    """
+    # Check if user has tenant database info
+    if not current_user.database_name:
+        # Return default trial settings
+        return CompanySettingsResponse(
+            tenant_id=current_user.tenant_id,
+            subscription_status="trial",
+            status="trial",
+            current_plan_name="Free Trial",
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # First check if table exists
+            check_sql = text("""
+                SELECT EXISTS (
+                    SELECT FROM information_schema.tables
+                    WHERE table_name = 'company_settings'
+                )
+            """)
+            result = await tenant_db.execute(check_sql)
+            table_exists = result.scalar()
+
+            if not table_exists:
+                # Create the table if it doesn't exist
+                create_sql = text("""
+                    CREATE TABLE IF NOT EXISTS company_settings (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL UNIQUE,
+                        current_plan_id INTEGER,
+                        current_plan_name VARCHAR(255),
+                        subscription_status VARCHAR(50) NOT NULL DEFAULT 'trial',
+                        plan_start_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        plan_expiry_date TIMESTAMP,
+                        last_synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        status VARCHAR(50) NOT NULL DEFAULT 'trial',
+                        max_seats INTEGER DEFAULT 5,
+                        max_jobs INTEGER DEFAULT 5,
+                        max_resume_uploads INTEGER DEFAULT 100,
+                        max_resume_searches INTEGER DEFAULT 100,
+                        max_assessments INTEGER DEFAULT 10,
+                        max_ai_interviews INTEGER DEFAULT 10,
+                        storage_limit_gb INTEGER DEFAULT 5,
+                        trial_start_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        trial_end_date TIMESTAMP,
+                        selected_plan_id INTEGER,
+                        selected_plan_name VARCHAR(255),
+                        selected_plan_price INTEGER,
+                        payment_status VARCHAR(50) DEFAULT 'none',
+                        payment_attempted_at TIMESTAMP,
+                        payment_reference VARCHAR(255),
+                        payment_method VARCHAR(100),
+                        cardholder_name VARCHAR(255),
+                        card_last_four VARCHAR(4),
+                        card_expiry VARCHAR(7),
+                        billing_address VARCHAR(500),
+                        billing_city VARCHAR(100),
+                        billing_zip VARCHAR(20),
+                        billing_country VARCHAR(100),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                await tenant_db.execute(create_sql)
+                await tenant_db.commit()
+            else:
+                # Add new columns if they don't exist (migration)
+                alter_sql = text("""
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='trial_start_date') THEN
+                            ALTER TABLE company_settings ADD COLUMN trial_start_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='trial_end_date') THEN
+                            ALTER TABLE company_settings ADD COLUMN trial_end_date TIMESTAMP;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='selected_plan_id') THEN
+                            ALTER TABLE company_settings ADD COLUMN selected_plan_id INTEGER;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='selected_plan_name') THEN
+                            ALTER TABLE company_settings ADD COLUMN selected_plan_name VARCHAR(255);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='selected_plan_price') THEN
+                            ALTER TABLE company_settings ADD COLUMN selected_plan_price INTEGER;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='payment_status') THEN
+                            ALTER TABLE company_settings ADD COLUMN payment_status VARCHAR(50) DEFAULT 'none';
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='payment_attempted_at') THEN
+                            ALTER TABLE company_settings ADD COLUMN payment_attempted_at TIMESTAMP;
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='payment_reference') THEN
+                            ALTER TABLE company_settings ADD COLUMN payment_reference VARCHAR(255);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='payment_method') THEN
+                            ALTER TABLE company_settings ADD COLUMN payment_method VARCHAR(100);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='cardholder_name') THEN
+                            ALTER TABLE company_settings ADD COLUMN cardholder_name VARCHAR(255);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='card_last_four') THEN
+                            ALTER TABLE company_settings ADD COLUMN card_last_four VARCHAR(4);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='card_expiry') THEN
+                            ALTER TABLE company_settings ADD COLUMN card_expiry VARCHAR(7);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='billing_address') THEN
+                            ALTER TABLE company_settings ADD COLUMN billing_address VARCHAR(500);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='billing_city') THEN
+                            ALTER TABLE company_settings ADD COLUMN billing_city VARCHAR(100);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='billing_zip') THEN
+                            ALTER TABLE company_settings ADD COLUMN billing_zip VARCHAR(20);
+                        END IF;
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='billing_country') THEN
+                            ALTER TABLE company_settings ADD COLUMN billing_country VARCHAR(100);
+                        END IF;
+                    END $$;
+                """)
+                await tenant_db.execute(alter_sql)
+                await tenant_db.commit()
+
+            # Try to get existing settings
+            sql = text("""
+                SELECT id, tenant_id, current_plan_id, current_plan_name,
+                       subscription_status, plan_start_date, plan_expiry_date,
+                       last_synced_at, status, max_seats, max_jobs,
+                       max_resume_uploads, max_resume_searches, max_assessments,
+                       max_ai_interviews, storage_limit_gb,
+                       trial_start_date, trial_end_date,
+                       selected_plan_id, selected_plan_name, selected_plan_price,
+                       payment_status, payment_attempted_at, payment_reference, payment_method,
+                       cardholder_name, card_last_four, card_expiry,
+                       billing_address, billing_city, billing_zip, billing_country,
+                       created_at, updated_at
+                FROM company_settings
+                WHERE tenant_id = :tenant_id
+                LIMIT 1
+            """)
+            result = await tenant_db.execute(sql, {"tenant_id": current_user.tenant_id})
+            row = result.fetchone()
+
+            if row:
+                return CompanySettingsResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    current_plan_id=row[2],
+                    current_plan_name=row[3],
+                    subscription_status=row[4] or "trial",
+                    plan_start_date=row[5],
+                    plan_expiry_date=row[6],
+                    last_synced_at=row[7],
+                    status=row[8] or "trial",
+                    max_seats=row[9] or 5,
+                    max_jobs=row[10] or 5,
+                    max_resume_uploads=row[11] or 100,
+                    max_resume_searches=row[12] or 100,
+                    max_assessments=row[13] or 10,
+                    max_ai_interviews=row[14] or 10,
+                    storage_limit_gb=row[15] or 5,
+                    trial_start_date=row[16],
+                    trial_end_date=row[17],
+                    selected_plan_id=row[18],
+                    selected_plan_name=row[19],
+                    selected_plan_price=row[20],
+                    payment_status=row[21] or "none",
+                    payment_attempted_at=row[22],
+                    payment_reference=row[23],
+                    payment_method=row[24],
+                    cardholder_name=row[25],
+                    card_last_four=row[26],
+                    card_expiry=row[27],
+                    billing_address=row[28],
+                    billing_city=row[29],
+                    billing_zip=row[30],
+                    billing_country=row[31],
+                    created_at=row[32],
+                    updated_at=row[33],
+                )
+            else:
+                # Create default settings with 14-day trial
+                trial_end = datetime.utcnow() + timedelta(days=14)
+                insert_sql = text("""
+                    INSERT INTO company_settings (
+                        tenant_id, current_plan_name, subscription_status, status,
+                        plan_start_date, max_seats, max_jobs, max_resume_uploads,
+                        max_resume_searches, max_assessments, max_ai_interviews, storage_limit_gb,
+                        trial_start_date, trial_end_date, payment_status
+                    )
+                    VALUES (
+                        :tenant_id, 'Free Trial', 'trial', 'trial',
+                        CURRENT_TIMESTAMP, 5, 5, 100, 100, 10, 10, 5,
+                        CURRENT_TIMESTAMP, :trial_end_date, 'none'
+                    )
+                    RETURNING id, tenant_id, current_plan_id, current_plan_name,
+                              subscription_status, plan_start_date, plan_expiry_date,
+                              last_synced_at, status, max_seats, max_jobs,
+                              max_resume_uploads, max_resume_searches, max_assessments,
+                              max_ai_interviews, storage_limit_gb,
+                              trial_start_date, trial_end_date,
+                              selected_plan_id, selected_plan_name, selected_plan_price,
+                              payment_status, payment_attempted_at, payment_reference, payment_method,
+                              cardholder_name, card_last_four, card_expiry,
+                              billing_address, billing_city, billing_zip, billing_country,
+                              created_at, updated_at
+                """)
+                result = await tenant_db.execute(insert_sql, {
+                    "tenant_id": current_user.tenant_id,
+                    "trial_end_date": trial_end
+                })
+                row = result.fetchone()
+                await tenant_db.commit()
+
+                if row:
+                    return CompanySettingsResponse(
+                        id=row[0],
+                        tenant_id=row[1],
+                        current_plan_id=row[2],
+                        current_plan_name=row[3],
+                        subscription_status=row[4] or "trial",
+                        plan_start_date=row[5],
+                        plan_expiry_date=row[6],
+                        last_synced_at=row[7],
+                        status=row[8] or "trial",
+                        max_seats=row[9] or 5,
+                        max_jobs=row[10] or 5,
+                        max_resume_uploads=row[11] or 100,
+                        max_resume_searches=row[12] or 100,
+                        max_assessments=row[13] or 10,
+                        max_ai_interviews=row[14] or 10,
+                        storage_limit_gb=row[15] or 5,
+                        trial_start_date=row[16],
+                        trial_end_date=row[17],
+                        selected_plan_id=row[18],
+                        selected_plan_name=row[19],
+                        selected_plan_price=row[20],
+                        payment_status=row[21] or "none",
+                        payment_attempted_at=row[22],
+                        payment_reference=row[23],
+                        payment_method=row[24],
+                        cardholder_name=row[25],
+                        card_last_four=row[26],
+                        card_expiry=row[27],
+                        billing_address=row[28],
+                        billing_city=row[29],
+                        billing_zip=row[30],
+                        billing_country=row[31],
+                        created_at=row[32],
+                        updated_at=row[33],
+                    )
+
+                # Fallback
+                return CompanySettingsResponse(
+                    tenant_id=current_user.tenant_id,
+                    subscription_status="trial",
+                    status="trial",
+                    current_plan_name="Free Trial",
+                )
+
+    except Exception as e:
+        print(f"[DEBUG] Error getting company settings: {e}")
+        # Return default trial settings on error
+        return CompanySettingsResponse(
+            tenant_id=current_user.tenant_id,
+            subscription_status="trial",
+            status="trial",
+            current_plan_name="Free Trial",
+        )
+
+
+@router.put("/company-settings", response_model=CompanySettingsResponse)
+async def update_company_settings(
+    settings_data: CompanySettingsCreate,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Update company settings in tenant database.
+    Only tenant admins can update settings.
+    """
+    if not current_user.is_tenant_admin and current_user.role != "tenant_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only tenant admins can update company settings"
+        )
+
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Update or insert settings
+            sql = text("""
+                INSERT INTO company_settings (
+                    tenant_id, current_plan_id, current_plan_name, subscription_status,
+                    status, plan_expiry_date, max_seats, max_jobs, max_resume_uploads,
+                    max_resume_searches, max_assessments, max_ai_interviews, storage_limit_gb,
+                    last_synced_at, updated_at
+                )
+                VALUES (
+                    :tenant_id, :current_plan_id, :current_plan_name, :subscription_status,
+                    :status, :plan_expiry_date, :max_seats, :max_jobs, :max_resume_uploads,
+                    :max_resume_searches, :max_assessments, :max_ai_interviews, :storage_limit_gb,
+                    CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                )
+                ON CONFLICT (tenant_id) DO UPDATE SET
+                    current_plan_id = EXCLUDED.current_plan_id,
+                    current_plan_name = EXCLUDED.current_plan_name,
+                    subscription_status = EXCLUDED.subscription_status,
+                    status = EXCLUDED.status,
+                    plan_expiry_date = EXCLUDED.plan_expiry_date,
+                    max_seats = EXCLUDED.max_seats,
+                    max_jobs = EXCLUDED.max_jobs,
+                    max_resume_uploads = EXCLUDED.max_resume_uploads,
+                    max_resume_searches = EXCLUDED.max_resume_searches,
+                    max_assessments = EXCLUDED.max_assessments,
+                    max_ai_interviews = EXCLUDED.max_ai_interviews,
+                    storage_limit_gb = EXCLUDED.storage_limit_gb,
+                    last_synced_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING id, tenant_id, current_plan_id, current_plan_name,
+                          subscription_status, plan_start_date, plan_expiry_date,
+                          last_synced_at, status, max_seats, max_jobs,
+                          max_resume_uploads, max_resume_searches, max_assessments,
+                          max_ai_interviews, storage_limit_gb, created_at, updated_at
+            """)
+
+            result = await tenant_db.execute(sql, {
+                "tenant_id": settings_data.tenant_id,
+                "current_plan_id": settings_data.current_plan_id,
+                "current_plan_name": settings_data.current_plan_name,
+                "subscription_status": settings_data.subscription_status,
+                "status": settings_data.status,
+                "plan_expiry_date": settings_data.plan_expiry_date,
+                "max_seats": settings_data.max_seats,
+                "max_jobs": settings_data.max_jobs,
+                "max_resume_uploads": settings_data.max_resume_uploads,
+                "max_resume_searches": settings_data.max_resume_searches,
+                "max_assessments": settings_data.max_assessments,
+                "max_ai_interviews": settings_data.max_ai_interviews,
+                "storage_limit_gb": settings_data.storage_limit_gb,
+            })
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if row:
+                return CompanySettingsResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    current_plan_id=row[2],
+                    current_plan_name=row[3],
+                    subscription_status=row[4],
+                    plan_start_date=row[5],
+                    plan_expiry_date=row[6],
+                    last_synced_at=row[7],
+                    status=row[8],
+                    max_seats=row[9],
+                    max_jobs=row[10],
+                    max_resume_uploads=row[11],
+                    max_resume_searches=row[12],
+                    max_assessments=row[13],
+                    max_ai_interviews=row[14],
+                    storage_limit_gb=row[15],
+                    created_at=row[16],
+                    updated_at=row[17],
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to update company settings"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error updating company settings: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update company settings: {str(e)}"
+        )
+
+
+@router.post("/select-plan", response_model=CompanySettingsResponse)
+async def select_plan(
+    plan_data: SelectPlanRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Select a plan and set status to pending_payment.
+    Flow: Trial -> Select Plan -> Pending Payment -> Payment Success/Fail
+    """
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Update settings with selected plan, pending payment status, and billing info
+            sql = text("""
+                UPDATE company_settings
+                SET selected_plan_id = :selected_plan_id,
+                    selected_plan_name = :selected_plan_name,
+                    selected_plan_price = :selected_plan_price,
+                    subscription_status = 'pending_payment',
+                    payment_status = 'pending',
+                    payment_attempted_at = CURRENT_TIMESTAMP,
+                    cardholder_name = :cardholder_name,
+                    card_last_four = :card_last_four,
+                    card_expiry = :card_expiry,
+                    billing_address = :billing_address,
+                    billing_city = :billing_city,
+                    billing_zip = :billing_zip,
+                    billing_country = :billing_country,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE tenant_id = :tenant_id
+                RETURNING id, tenant_id, current_plan_id, current_plan_name,
+                          subscription_status, plan_start_date, plan_expiry_date,
+                          last_synced_at, status, max_seats, max_jobs,
+                          max_resume_uploads, max_resume_searches, max_assessments,
+                          max_ai_interviews, storage_limit_gb,
+                          trial_start_date, trial_end_date,
+                          selected_plan_id, selected_plan_name, selected_plan_price,
+                          payment_status, payment_attempted_at, payment_reference, payment_method,
+                          cardholder_name, card_last_four, card_expiry,
+                          billing_address, billing_city, billing_zip, billing_country,
+                          created_at, updated_at
+            """)
+
+            result = await tenant_db.execute(sql, {
+                "tenant_id": current_user.tenant_id,
+                "selected_plan_id": plan_data.plan_id,
+                "selected_plan_name": plan_data.plan_name,
+                "selected_plan_price": plan_data.plan_price,
+                "cardholder_name": plan_data.cardholder_name,
+                "card_last_four": plan_data.card_last_four,
+                "card_expiry": plan_data.card_expiry,
+                "billing_address": plan_data.billing_address,
+                "billing_city": plan_data.billing_city,
+                "billing_zip": plan_data.billing_zip,
+                "billing_country": plan_data.billing_country,
+            })
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if row:
+                return CompanySettingsResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    current_plan_id=row[2],
+                    current_plan_name=row[3],
+                    subscription_status=row[4],
+                    plan_start_date=row[5],
+                    plan_expiry_date=row[6],
+                    last_synced_at=row[7],
+                    status=row[8],
+                    max_seats=row[9],
+                    max_jobs=row[10],
+                    max_resume_uploads=row[11],
+                    max_resume_searches=row[12],
+                    max_assessments=row[13],
+                    max_ai_interviews=row[14],
+                    storage_limit_gb=row[15],
+                    trial_start_date=row[16],
+                    trial_end_date=row[17],
+                    selected_plan_id=row[18],
+                    selected_plan_name=row[19],
+                    selected_plan_price=row[20],
+                    payment_status=row[21] or "pending",
+                    payment_attempted_at=row[22],
+                    payment_reference=row[23],
+                    payment_method=row[24],
+                    cardholder_name=row[25],
+                    card_last_four=row[26],
+                    card_expiry=row[27],
+                    billing_address=row[28],
+                    billing_city=row[29],
+                    billing_zip=row[30],
+                    billing_country=row[31],
+                    created_at=row[32],
+                    updated_at=row[33],
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Company settings not found"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error selecting plan: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to select plan: {str(e)}"
+        )
+
+
+@router.post("/payment-status", response_model=CompanySettingsResponse)
+async def update_payment_status(
+    payment_data: PaymentStatusRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Update payment status.
+    - success: Plan becomes active, quotas updated from selected plan
+    - failed: Trial continues (if still valid) or account locked
+    """
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Get current settings first
+            get_sql = text("""
+                SELECT selected_plan_id, selected_plan_name, selected_plan_price,
+                       trial_end_date
+                FROM company_settings
+                WHERE tenant_id = :tenant_id
+            """)
+            result = await tenant_db.execute(get_sql, {"tenant_id": current_user.tenant_id})
+            current = result.fetchone()
+
+            if not current:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Company settings not found"
+                )
+
+            if payment_data.payment_status == "success":
+                # Payment successful - activate the selected plan
+                sql = text("""
+                    UPDATE company_settings
+                    SET current_plan_id = selected_plan_id,
+                        current_plan_name = selected_plan_name,
+                        subscription_status = 'active',
+                        status = 'active',
+                        payment_status = 'success',
+                        payment_reference = :payment_reference,
+                        payment_method = :payment_method,
+                        plan_start_date = CURRENT_TIMESTAMP,
+                        plan_expiry_date = CURRENT_TIMESTAMP + INTERVAL '1 month',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE tenant_id = :tenant_id
+                    RETURNING id, tenant_id, current_plan_id, current_plan_name,
+                              subscription_status, plan_start_date, plan_expiry_date,
+                              last_synced_at, status, max_seats, max_jobs,
+                              max_resume_uploads, max_resume_searches, max_assessments,
+                              max_ai_interviews, storage_limit_gb,
+                              trial_start_date, trial_end_date,
+                              selected_plan_id, selected_plan_name, selected_plan_price,
+                              payment_status, payment_attempted_at, payment_reference, payment_method,
+                              cardholder_name, card_last_four, card_expiry,
+                              billing_address, billing_city, billing_zip, billing_country,
+                              created_at, updated_at
+                """)
+            elif payment_data.payment_status == "failed":
+                # Payment failed - check if trial is still valid
+                trial_end = current[3]
+                now = datetime.utcnow()
+
+                if trial_end and trial_end > now:
+                    # Trial still valid - continue with trial
+                    new_status = "trial"
+                    new_subscription_status = "trial"
+                else:
+                    # Trial expired and payment failed - lock account
+                    new_status = "locked"
+                    new_subscription_status = "locked"
+
+                sql = text("""
+                    UPDATE company_settings
+                    SET subscription_status = :subscription_status,
+                        status = :status,
+                        payment_status = 'failed',
+                        payment_reference = :payment_reference,
+                        payment_method = :payment_method,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE tenant_id = :tenant_id
+                    RETURNING id, tenant_id, current_plan_id, current_plan_name,
+                              subscription_status, plan_start_date, plan_expiry_date,
+                              last_synced_at, status, max_seats, max_jobs,
+                              max_resume_uploads, max_resume_searches, max_assessments,
+                              max_ai_interviews, storage_limit_gb,
+                              trial_start_date, trial_end_date,
+                              selected_plan_id, selected_plan_name, selected_plan_price,
+                              payment_status, payment_attempted_at, payment_reference, payment_method,
+                              cardholder_name, card_last_four, card_expiry,
+                              billing_address, billing_city, billing_zip, billing_country,
+                              created_at, updated_at
+                """)
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid payment status. Must be 'success' or 'failed'"
+                )
+
+            params = {
+                "tenant_id": current_user.tenant_id,
+                "payment_reference": payment_data.payment_reference,
+                "payment_method": payment_data.payment_method,
+            }
+            if payment_data.payment_status == "failed":
+                params["subscription_status"] = new_subscription_status
+                params["status"] = new_status
+
+            result = await tenant_db.execute(sql, params)
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if row:
+                return CompanySettingsResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    current_plan_id=row[2],
+                    current_plan_name=row[3],
+                    subscription_status=row[4],
+                    plan_start_date=row[5],
+                    plan_expiry_date=row[6],
+                    last_synced_at=row[7],
+                    status=row[8],
+                    max_seats=row[9],
+                    max_jobs=row[10],
+                    max_resume_uploads=row[11],
+                    max_resume_searches=row[12],
+                    max_assessments=row[13],
+                    max_ai_interviews=row[14],
+                    storage_limit_gb=row[15],
+                    trial_start_date=row[16],
+                    trial_end_date=row[17],
+                    selected_plan_id=row[18],
+                    selected_plan_name=row[19],
+                    selected_plan_price=row[20],
+                    payment_status=row[21],
+                    payment_attempted_at=row[22],
+                    payment_reference=row[23],
+                    payment_method=row[24],
+                    cardholder_name=row[25],
+                    card_last_four=row[26],
+                    card_expiry=row[27],
+                    billing_address=row[28],
+                    billing_city=row[29],
+                    billing_zip=row[30],
+                    billing_country=row[31],
+                    created_at=row[32],
+                    updated_at=row[33],
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to update payment status"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error updating payment status: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update payment status: {str(e)}"
+        )
+
+
+# =============================================
+# PAYMENT METHODS ENDPOINTS
+# =============================================
+
+class PaymentMethodCreate(BaseModel):
+    """Request model for adding a payment method"""
+    card_type: str  # visa, mastercard, amex, etc.
+    cardholder_name: str
+    card_last_four: str
+    expiry_month: int
+    expiry_year: int
+    is_default: bool = False
+    billing_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_zip: Optional[str] = None
+    billing_country: Optional[str] = None
+
+
+class PaymentMethodResponse(BaseModel):
+    """Response model for payment method"""
+    id: UUID
+    card_type: str
+    cardholder_name: str
+    card_last_four: str
+    expiry_month: int
+    expiry_year: int
+    is_default: bool
+    billing_address: Optional[str] = None
+    billing_city: Optional[str] = None
+    billing_zip: Optional[str] = None
+    billing_country: Optional[str] = None
+    created_at: Optional[datetime] = None
+
+
+async def ensure_payment_methods_table(tenant_db):
+    """Create payment_methods table if it doesn't exist"""
+    check_sql = text("""
+        SELECT EXISTS (
+            SELECT FROM information_schema.tables
+            WHERE table_name = 'payment_methods'
+        )
+    """)
+    result = await tenant_db.execute(check_sql)
+    table_exists = result.scalar()
+
+    if not table_exists:
+        create_sql = text("""
+            CREATE TABLE payment_methods (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                tenant_id UUID NOT NULL,
+                card_type VARCHAR(50) NOT NULL,
+                cardholder_name VARCHAR(255) NOT NULL,
+                card_last_four VARCHAR(4) NOT NULL,
+                expiry_month INTEGER NOT NULL,
+                expiry_year INTEGER NOT NULL,
+                is_default BOOLEAN DEFAULT false,
+                billing_address VARCHAR(500),
+                billing_city VARCHAR(100),
+                billing_zip VARCHAR(20),
+                billing_country VARCHAR(100),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await tenant_db.execute(create_sql)
+        await tenant_db.commit()
+
+
+@router.get("/payment-methods", response_model=list[PaymentMethodResponse])
+async def get_payment_methods(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Get all payment methods for the tenant"""
+    if not current_user.database_name:
+        return []
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            await ensure_payment_methods_table(tenant_db)
+
+            sql = text("""
+                SELECT id, card_type, cardholder_name, card_last_four,
+                       expiry_month, expiry_year, is_default,
+                       billing_address, billing_city, billing_zip, billing_country,
+                       created_at
+                FROM payment_methods
+                WHERE tenant_id = :tenant_id
+                ORDER BY is_default DESC, created_at DESC
+            """)
+            result = await tenant_db.execute(sql, {"tenant_id": current_user.tenant_id})
+            rows = result.fetchall()
+
+            return [
+                PaymentMethodResponse(
+                    id=row[0],
+                    card_type=row[1],
+                    cardholder_name=row[2],
+                    card_last_four=row[3],
+                    expiry_month=row[4],
+                    expiry_year=row[5],
+                    is_default=row[6],
+                    billing_address=row[7],
+                    billing_city=row[8],
+                    billing_zip=row[9],
+                    billing_country=row[10],
+                    created_at=row[11],
+                )
+                for row in rows
+            ]
+
+    except Exception as e:
+        print(f"[DEBUG] Error getting payment methods: {e}")
+        return []
+
+
+@router.post("/payment-methods", response_model=PaymentMethodResponse)
+async def add_payment_method(
+    payment_method: PaymentMethodCreate,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Add a new payment method"""
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            await ensure_payment_methods_table(tenant_db)
+
+            # If this is set as default, unset other defaults
+            if payment_method.is_default:
+                await tenant_db.execute(
+                    text("UPDATE payment_methods SET is_default = false WHERE tenant_id = :tenant_id"),
+                    {"tenant_id": current_user.tenant_id}
+                )
+
+            # Check if this is the first payment method (make it default)
+            count_sql = text("SELECT COUNT(*) FROM payment_methods WHERE tenant_id = :tenant_id")
+            count_result = await tenant_db.execute(count_sql, {"tenant_id": current_user.tenant_id})
+            count = count_result.scalar()
+            is_default = payment_method.is_default or count == 0
+
+            sql = text("""
+                INSERT INTO payment_methods (
+                    tenant_id, card_type, cardholder_name, card_last_four,
+                    expiry_month, expiry_year, is_default,
+                    billing_address, billing_city, billing_zip, billing_country
+                )
+                VALUES (
+                    :tenant_id, :card_type, :cardholder_name, :card_last_four,
+                    :expiry_month, :expiry_year, :is_default,
+                    :billing_address, :billing_city, :billing_zip, :billing_country
+                )
+                RETURNING id, card_type, cardholder_name, card_last_four,
+                          expiry_month, expiry_year, is_default,
+                          billing_address, billing_city, billing_zip, billing_country,
+                          created_at
+            """)
+
+            result = await tenant_db.execute(sql, {
+                "tenant_id": current_user.tenant_id,
+                "card_type": payment_method.card_type,
+                "cardholder_name": payment_method.cardholder_name,
+                "card_last_four": payment_method.card_last_four,
+                "expiry_month": payment_method.expiry_month,
+                "expiry_year": payment_method.expiry_year,
+                "is_default": is_default,
+                "billing_address": payment_method.billing_address,
+                "billing_city": payment_method.billing_city,
+                "billing_zip": payment_method.billing_zip,
+                "billing_country": payment_method.billing_country,
+            })
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if row:
+                return PaymentMethodResponse(
+                    id=row[0],
+                    card_type=row[1],
+                    cardholder_name=row[2],
+                    card_last_four=row[3],
+                    expiry_month=row[4],
+                    expiry_year=row[5],
+                    is_default=row[6],
+                    billing_address=row[7],
+                    billing_city=row[8],
+                    billing_zip=row[9],
+                    billing_country=row[10],
+                    created_at=row[11],
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to add payment method"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error adding payment method: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to add payment method: {str(e)}"
+        )
+
+
+@router.delete("/payment-methods/{method_id}")
+async def delete_payment_method(
+    method_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Delete a payment method"""
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Check if this was the default method
+            check_sql = text("""
+                SELECT is_default FROM payment_methods
+                WHERE id = :id AND tenant_id = :tenant_id
+            """)
+            result = await tenant_db.execute(check_sql, {
+                "id": method_id,
+                "tenant_id": current_user.tenant_id
+            })
+            row = result.fetchone()
+
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment method not found"
+                )
+
+            was_default = row[0]
+
+            # Delete the payment method
+            delete_sql = text("""
+                DELETE FROM payment_methods
+                WHERE id = :id AND tenant_id = :tenant_id
+            """)
+            await tenant_db.execute(delete_sql, {
+                "id": method_id,
+                "tenant_id": current_user.tenant_id
+            })
+
+            # If deleted method was default, set the most recent one as default
+            if was_default:
+                set_default_sql = text("""
+                    UPDATE payment_methods
+                    SET is_default = true
+                    WHERE tenant_id = :tenant_id
+                    AND id = (
+                        SELECT id FROM payment_methods
+                        WHERE tenant_id = :tenant_id
+                        ORDER BY created_at DESC
+                        LIMIT 1
+                    )
+                """)
+                await tenant_db.execute(set_default_sql, {"tenant_id": current_user.tenant_id})
+
+            await tenant_db.commit()
+
+            return {"message": "Payment method deleted successfully"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error deleting payment method: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete payment method: {str(e)}"
+        )
+
+
+@router.put("/payment-methods/{method_id}/default")
+async def set_default_payment_method(
+    method_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Set a payment method as default"""
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Unset all defaults
+            await tenant_db.execute(
+                text("UPDATE payment_methods SET is_default = false WHERE tenant_id = :tenant_id"),
+                {"tenant_id": current_user.tenant_id}
+            )
+
+            # Set the new default
+            sql = text("""
+                UPDATE payment_methods
+                SET is_default = true, updated_at = CURRENT_TIMESTAMP
+                WHERE id = :id AND tenant_id = :tenant_id
+                RETURNING id
+            """)
+            result = await tenant_db.execute(sql, {
+                "id": method_id,
+                "tenant_id": current_user.tenant_id
+            })
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Payment method not found"
+                )
+
+            return {"message": "Default payment method updated successfully"}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error setting default payment method: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to set default payment method: {str(e)}"
+        )
