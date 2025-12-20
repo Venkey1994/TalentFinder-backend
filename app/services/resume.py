@@ -2,7 +2,7 @@
 Resume Service
 """
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from uuid import UUID, uuid4
 import os
 import aiofiles
@@ -25,16 +25,16 @@ class ResumeService:
         return result.scalar_one_or_none()
 
     async def list_resumes(
-        self,
-        tenant_id: UUID,
-        user_id: Optional[UUID] = None,
-        source: str = "my-resumes",
-        folder_id: Optional[UUID] = None,
-        search: Optional[str] = None,
-        skills: Optional[List[str]] = None,
-        page: int = 1,
-        page_size: int = 20,
-    ) -> tuple[List[Resume], int]:
+    self,
+    tenant_id: UUID,
+    user_id: Optional[UUID] = None,
+    source: str = "my-resumes",
+    folder_id: Optional[UUID] = None,
+    search: Optional[str] = None,
+    skills: Optional[List[str]] = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> Tuple[List[Resume], int]:
         query = select(Resume).where(Resume.tenant_id == tenant_id)
 
         if source == "my-resumes" and user_id:

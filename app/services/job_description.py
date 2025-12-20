@@ -2,7 +2,7 @@
 Job Description Service
 """
 from datetime import datetime
-from typing import Optional, List
+from typing import List, Dict, Any, Optional,Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, func
@@ -24,15 +24,19 @@ class JDService:
         )
         return result.scalar_one_or_none()
 
+    # Alias for get_jd_by_id
+    async def get_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
+        return await self.get_jd_by_id(jd_id, tenant_id)
+
     async def list_jds(
-        self,
-        tenant_id: UUID,
-        status: Optional[str] = None,
-        search: Optional[str] = None,
-        created_by: Optional[UUID] = None,
-        page: int = 1,
-        page_size: int = 20,
-    ) -> tuple[List[JobDescription], int]:
+    self,
+    tenant_id: UUID,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    created_by: Optional[UUID] = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> Tuple[List[JobDescription], int]:
         query = select(JobDescription).where(JobDescription.tenant_id == tenant_id)
 
         if status:
@@ -68,6 +72,7 @@ class JDService:
             title=data.title,
             description=data.description,
             department=data.department,
+            location=data.location,
             employment_type=data.employment_type,
             remote_type=data.remote_type,
             must_have_skills=data.must_have_skills,
@@ -75,26 +80,57 @@ class JDService:
             experience_min=data.experience_min,
             experience_max=data.experience_max,
             education_requirements=data.education_requirements,
+            certifications=data.certifications,
+            domain_keywords=data.domain_keywords,
+            job_level=data.job_level,
+            industry_type=data.industry_type,
             salary_min=data.salary_min,
             salary_max=data.salary_max,
             salary_currency=data.salary_currency,
+            compensation_type=data.compensation_type,
+            assessment_guidance=data.assessment_guidance,
+            internal_comments=data.internal_comments,
             coding_required=data.coding_required,
             supported_languages=data.supported_languages,
+            allow_overqualified=data.allow_overqualified,
         )
         self.db.add(jd)
         await self.db.flush()
 
-        # Add locations
-        if data.location:
-            location = JDLocation(
-                jd_id=jd.id,
-                location=data.location,
-                is_primary=True,
-            )
-            self.db.add(location)
+        # Add locations from data.locations list
+        if data.locations:
+            for loc_data in data.locations:
+                # Build location string from city, state, country
+                loc_parts = [loc_data.city]
+                if loc_data.state:
+                    loc_parts.append(loc_data.state)
+                if loc_data.country:
+                    loc_parts.append(loc_data.country)
+                location_str = ", ".join(loc_parts) if loc_parts else loc_data.city
+
+                location = JDLocation(
+                    jd_id=jd.id,
+                    location=location_str,
+                    city=loc_data.city,
+                    state=loc_data.state,
+                    country=loc_data.country,
+                    is_primary=False,
+                )
+                self.db.add(location)
 
         await self.db.commit()
-        await self.db.refresh(jd)
+
+        # Reload with relationships eagerly loaded
+        result = await self.db.execute(
+            select(JobDescription)
+            .options(selectinload(JobDescription.locations))
+            .where(JobDescription.id == jd.id)
+        )
+        jd = result.scalar_one()
+
+        # Force load relationships to avoid lazy loading issues
+        _ = list(jd.locations)
+
         return jd
 
     async def update_jd(
@@ -156,6 +192,21 @@ class JDService:
         """
         from app.services.openai_service import openai_service
         return await openai_service.generate_jd(title, department, level, requirements)
+
+    async def generate_jd_with_ai(self, prompt: str) -> dict:
+        """
+        Generate a complete JD with AI from a prompt.
+        Returns title, description, and extracted parameters.
+        """
+        from app.services.openai_service import openai_service
+        return await openai_service.generate_jd_from_prompt(prompt)
+
+    async def extract_parameters(self, description: str) -> dict:
+        """
+        Extract parameters from JD text using OpenAI
+        """
+        from app.services.openai_service import openai_service
+        return await openai_service.extract_jd_params(description)
 
     async def extract_params(self, jd_id: UUID, tenant_id: UUID) -> Optional[dict]:
         """

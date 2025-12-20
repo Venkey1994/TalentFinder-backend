@@ -17,8 +17,7 @@ from app.schemas.job_description import (
     JDExtractedParams,
 )
 from app.services.job_description import JDService
-from app.dependencies import get_current_user, require_permission
-from app.models.user import User
+from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
 router = APIRouter()
@@ -30,33 +29,46 @@ async def list_job_descriptions(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     List all job descriptions for the tenant.
     Supports filtering by status and search.
     """
-    jd_service = JDService(db)
-    return await jd_service.list_jds(
+    jd_service = JDService(tenant_db)
+    # Pass status as lowercase string value
+    status_str = status.value.lower() if status else None
+    items, total = await jd_service.list_jds(
         tenant_id=current_user.tenant_id,
-        status=status,
+        status=status_str,
         search=search,
         page=page,
         page_size=page_size,
+    )
+
+    # Calculate total pages
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return JDListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
     )
 
 
 @router.get("/{jd_id}", response_model=JDResponse)
 async def get_job_description(
     jd_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get a specific job description by ID.
     """
-    jd_service = JDService(db)
+    jd_service = JDService(tenant_db)
     jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -71,13 +83,15 @@ async def get_job_description(
 @router.post("", response_model=JDResponse, status_code=status.HTTP_201_CREATED)
 async def create_job_description(
     request: JDCreate,
-    current_user: User = Depends(require_permission("can_create_jd")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_create_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Create a new job description manually.
+    Saves to tenant's database.
     """
-    jd_service = JDService(db)
+    print(f"[DEBUG] Creating JD in tenant database: {current_user.database_name}")
+    jd_service = JDService(tenant_db)
     return await jd_service.create_jd(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
@@ -88,27 +102,60 @@ async def create_job_description(
 @router.post("/generate", response_model=JDGenerateResponse)
 async def generate_job_description(
     request: JDGenerateRequest,
-    current_user: User = Depends(require_permission("can_create_jd")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_create_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Generate a job description using AI based on a prompt.
     Returns the generated JD and extracted parameters for review.
     """
+    print(f"[DEBUG] /generate endpoint called by user: {current_user.email}")
+    print(f"[DEBUG] Request prompt: {request.prompt[:50]}...")
+    try:
+        jd_service = JDService(tenant_db)
+        result = await jd_service.generate_jd_with_ai(request.prompt)
+        print(f"[DEBUG] JD Generation result keys: {result.keys() if isinstance(result, dict) else type(result)}")
+        print(f"[DEBUG] Result: {result}")
+        return result
+    except Exception as e:
+        import traceback
+        print(f"[ERROR] JD Generation failed: {type(e).__name__}: {e}")
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+from pydantic import BaseModel, Field
+
+
+class JDExtractTextRequest(BaseModel):
+    """Request for extracting params from JD text"""
+    description: str = Field(..., min_length=10, description="The JD text to extract parameters from")
+
+
+@router.post("/extract-params-text", response_model=JDExtractedParams)
+async def extract_params_from_text(
+    request: JDExtractTextRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Extract parameters from JD text using LLM.
+    Used for manual JD creation to analyze the description.
+    """
     jd_service = JDService(db)
-    return await jd_service.generate_jd_with_ai(request.prompt)
+    return await jd_service.extract_parameters(request.description)
 
 
 @router.post("/{jd_id}/extract-params", response_model=JDExtractedParams)
 async def extract_jd_parameters(
     jd_id: UUID,
-    current_user: User = Depends(require_permission("can_manage_jd")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Extract parameters from an existing JD using LLM.
     """
-    jd_service = JDService(db)
+    jd_service = JDService(tenant_db)
     jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -124,13 +171,13 @@ async def extract_jd_parameters(
 async def update_job_description(
     jd_id: UUID,
     request: JDUpdate,
-    current_user: User = Depends(require_permission("can_manage_jd")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Update a job description.
     """
-    jd_service = JDService(db)
+    jd_service = JDService(tenant_db)
     jd = await jd_service.update_jd(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,
@@ -149,13 +196,13 @@ async def update_job_description(
 @router.post("/{jd_id}/publish", response_model=JDResponse)
 async def publish_job_description(
     jd_id: UUID,
-    current_user: User = Depends(require_permission("can_manage_jd")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Publish a job description, making it available for scoring and assessments.
     """
-    jd_service = JDService(db)
+    jd_service = JDService(tenant_db)
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -170,13 +217,13 @@ async def publish_job_description(
 @router.post("/{jd_id}/archive", response_model=JDResponse)
 async def archive_job_description(
     jd_id: UUID,
-    current_user: User = Depends(require_permission("can_manage_jd")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Archive a job description.
     """
-    jd_service = JDService(db)
+    jd_service = JDService(tenant_db)
     jd = await jd_service.archive_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -191,13 +238,13 @@ async def archive_job_description(
 @router.delete("/{jd_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_job_description(
     jd_id: UUID,
-    current_user: User = Depends(require_permission("can_manage_jd")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Delete a job description (only drafts can be deleted).
     """
-    jd_service = JDService(db)
+    jd_service = JDService(tenant_db)
     success = await jd_service.delete_jd(jd_id, current_user.tenant_id)
 
     if not success:
@@ -214,15 +261,15 @@ async def get_jd_scored_resumes(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get all scored resumes for a specific JD.
     """
     from app.services.resume_scoring import ScoringService
 
-    scoring_service = ScoringService(db)
+    scoring_service = ScoringService(tenant_db)
     return await scoring_service.get_jd_scored_resumes(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,
@@ -236,15 +283,15 @@ async def get_jd_scored_resumes(
 @router.get("/{jd_id}/assessments")
 async def get_jd_assessments(
     jd_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get all assessments linked to a specific JD.
     """
     from app.services.assessment import AssessmentService
 
-    assessment_service = AssessmentService(db)
+    assessment_service = AssessmentService(tenant_db)
     return await assessment_service.get_jd_assessments(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,

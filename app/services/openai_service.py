@@ -70,6 +70,116 @@ Please provide the output in the following JSON format:
             print(f"OpenAI error: {e}")
             return self._mock_generate_jd(title, department, level)
 
+    async def generate_jd_from_prompt(self, prompt: str) -> Dict[str, Any]:
+        """Generate a complete JD from a free-form prompt"""
+        if not self.is_available():
+            return self._mock_generate_jd_from_prompt(prompt)
+
+        system_prompt = """You are a professional HR assistant specialized in creating comprehensive job descriptions.
+When given a brief description or requirements, you create detailed, professional job descriptions that include:
+- Clear job title
+- Comprehensive description with responsibilities
+- Required skills (must-have)
+- Nice-to-have skills
+- Experience requirements
+- Education requirements
+- Industry and domain keywords
+
+Always return structured JSON that can be directly used for recruiting."""
+
+        user_prompt = f"""Based on the following brief, generate a comprehensive job description:
+
+{prompt}
+
+Return the output in this exact JSON format:
+{{
+    "title": "Job Title",
+    "description": "Complete, professional job description with sections for About the Role, Responsibilities, Requirements, and What We Offer. Use proper formatting with line breaks.",
+    "extracted_params": {{
+        "must_have_skills": ["skill1", "skill2", "skill3"],
+        "nice_to_have_skills": ["skill1", "skill2"],
+        "education_requirements": {{
+            "degree": "Bachelor's/Master's",
+            "field": "Relevant field"
+        }},
+        "certifications": ["cert1", "cert2"],
+        "experience_min": 2,
+        "experience_max": 5,
+        "domain_keywords": ["keyword1", "keyword2"],
+        "job_level": "junior/mid/senior/lead/executive",
+        "industry_type": "Technology/Finance/Healthcare/etc",
+        "coding_required": true/false,
+        "suggested_languages": ["Python", "JavaScript"]
+    }}
+}}"""
+
+        try:
+            response = await self.async_client.chat.completions.create(
+                model=settings.LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.7,
+            )
+            result = json.loads(response.choices[0].message.content)
+            return result
+        except Exception as e:
+            print(f"OpenAI error: {e}")
+            return self._mock_generate_jd_from_prompt(prompt)
+
+    def _mock_generate_jd_from_prompt(self, prompt: str) -> Dict:
+        """Mock fallback for JD generation from prompt"""
+        # Extract potential title from prompt
+        title = "Software Engineer"
+        if "senior" in prompt.lower():
+            title = "Senior " + title
+        if "frontend" in prompt.lower():
+            title = title.replace("Software", "Frontend")
+        elif "backend" in prompt.lower():
+            title = title.replace("Software", "Backend")
+        elif "fullstack" in prompt.lower() or "full stack" in prompt.lower():
+            title = title.replace("Software", "Full Stack")
+
+        return {
+            "title": title,
+            "description": f"""About the Role:
+We are looking for a talented {title} to join our growing team.
+
+Responsibilities:
+• Design and develop high-quality software solutions
+• Collaborate with cross-functional teams
+• Write clean, maintainable, and efficient code
+• Participate in code reviews and technical discussions
+• Mentor junior team members
+
+Requirements:
+• Proven experience in software development
+• Strong problem-solving skills
+• Excellent communication abilities
+• Ability to work in an agile environment
+
+What We Offer:
+• Competitive salary and benefits
+• Remote work flexibility
+• Professional development opportunities
+• Collaborative team environment""",
+            "extracted_params": {
+                "must_have_skills": ["JavaScript", "Python", "Problem Solving"],
+                "nice_to_have_skills": ["React", "Node.js", "AWS"],
+                "education_requirements": {"degree": "Bachelor's", "field": "Computer Science or related"},
+                "certifications": [],
+                "experience_min": 3,
+                "experience_max": 5,
+                "domain_keywords": ["software development", "agile", "collaboration"],
+                "job_level": "mid",
+                "industry_type": "Technology",
+                "coding_required": True,
+                "suggested_languages": ["Python", "JavaScript"]
+            }
+        }
+
     async def extract_jd_params(self, jd_text: str) -> Dict[str, Any]:
         """Extract parameters from a job description using GPT"""
         if not self.is_available():
@@ -80,24 +190,31 @@ Please provide the output in the following JSON format:
 Job Description:
 {jd_text}
 
-Extract and return in JSON format:
+Extract and return in this exact JSON format:
 {{
-    "title": "extracted job title",
-    "skills": ["skill1", "skill2", ...],
-    "must_have_skills": ["skill1", ...],
-    "nice_to_have_skills": ["skill1", ...],
-    "experience_years": {{"min": 2, "max": 5}},
-    "education": {{"degree": "Bachelor's", "field": "relevant field"}},
-    "employment_type": "full-time/part-time/contract",
-    "remote_type": "remote/hybrid/onsite",
-    "domain_keywords": ["keyword1", "keyword2", ...]
-}}"""
+    "must_have_skills": ["skill1", "skill2", "skill3"],
+    "nice_to_have_skills": ["skill1", "skill2"],
+    "education_requirements": {{
+        "degree": "Bachelor's/Master's/PhD",
+        "field": "Computer Science or relevant field"
+    }},
+    "certifications": ["cert1", "cert2"],
+    "experience_min": 2,
+    "experience_max": 5,
+    "domain_keywords": ["keyword1", "keyword2", "keyword3"],
+    "job_level": "junior/mid/senior/lead/executive",
+    "industry_type": "Technology/Finance/Healthcare/etc",
+    "coding_required": true,
+    "suggested_languages": ["Python", "JavaScript"]
+}}
+
+Be specific and extract actual skills, certifications, and requirements mentioned in the job description."""
 
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
                 messages=[
-                    {"role": "system", "content": "You are an expert at analyzing job descriptions."},
+                    {"role": "system", "content": "You are an expert at analyzing job descriptions and extracting structured data from them."},
                     {"role": "user", "content": prompt}
                 ],
                 response_format={"type": "json_object"},
@@ -316,13 +433,17 @@ Extract in JSON format:
 
     def _mock_extract_params(self) -> Dict:
         return {
-            "skills": ["Communication", "Technical Skills"],
-            "must_have_skills": ["Core Skill"],
-            "nice_to_have_skills": ["Bonus Skill"],
-            "experience_years": {"min": 2, "max": 5},
-            "education": {"degree": "Bachelor's", "field": "Relevant"},
-            "employment_type": "full-time",
-            "remote_type": "hybrid"
+            "must_have_skills": ["Communication", "Problem Solving", "Technical Skills"],
+            "nice_to_have_skills": ["Leadership", "Project Management"],
+            "education_requirements": {"degree": "Bachelor's", "field": "Relevant Field"},
+            "certifications": [],
+            "experience_min": 2,
+            "experience_max": 5,
+            "domain_keywords": ["professional", "team player"],
+            "job_level": "mid",
+            "industry_type": "Technology",
+            "coding_required": False,
+            "suggested_languages": []
         }
 
     def _mock_score_resume(self) -> Dict:

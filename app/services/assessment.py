@@ -2,7 +2,7 @@
 Assessment Service
 """
 from datetime import datetime, timedelta
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func
@@ -37,9 +37,10 @@ class AssessmentService:
         tenant_id: UUID,
         jd_id: Optional[UUID] = None,
         status: Optional[str] = None,
+        search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[List[Assessment], int]:
+    ) -> Tuple[List[Assessment], int]:
         query = select(Assessment).where(Assessment.tenant_id == tenant_id)
 
         if jd_id:
@@ -47,6 +48,9 @@ class AssessmentService:
 
         if status:
             query = query.where(Assessment.status == status)
+
+        if search:
+            query = query.where(Assessment.title.ilike(f"%{search}%"))
 
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
@@ -308,7 +312,7 @@ class AssessmentService:
         status: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[List[AssessmentInvitation], int]:
+    ) -> [List[AssessmentInvitation], int]:
         # First verify assessment belongs to tenant
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
@@ -340,7 +344,7 @@ class AssessmentService:
         score_min: Optional[float] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[List[AssessmentAttempt], int]:
+    ) -> Tuple[List[AssessmentAttempt], int]:
         # Get all attempts for this assessment
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:

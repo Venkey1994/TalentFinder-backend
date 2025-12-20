@@ -2,7 +2,7 @@
 Resume Scoring Service
 """
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, func
@@ -154,7 +154,7 @@ class ScoringService:
         score_max: Optional[float] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[List[ResumeScore], int]:
+    ) -> Tuple[List[ResumeScore], int]:
         query = select(ResumeScore).where(
             ResumeScore.tenant_id == tenant_id,
             ResumeScore.jd_id == jd_id,

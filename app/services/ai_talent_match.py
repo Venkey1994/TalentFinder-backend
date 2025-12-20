@@ -2,7 +2,7 @@
 AI Talent Match Service
 """
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, func, text
@@ -36,7 +36,7 @@ class AITalentMatchService:
         jd_id: Optional[UUID] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[List[AITalentMatchSession], int]:
+) -> Tuple[List[AITalentMatchSession], int]:
         query = select(AITalentMatchSession).where(
             AITalentMatchSession.tenant_id == tenant_id
         )

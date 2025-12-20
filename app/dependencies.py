@@ -279,3 +279,117 @@ def require_tenant_admin(
             detail="Tenant admin access required",
         )
     return current_user
+
+
+def require_rbac_permission(permission_code: str) -> Callable:
+    """
+    Dependency factory to require a specific RBAC permission.
+    Falls back to legacy permission checking if RBAC tables are not set up.
+    Uses tenant database for RBAC checks.
+
+    Usage:
+        @router.get("/items")
+        async def list_items(
+            current_user: CurrentUser = Depends(require_rbac_permission("items:read"))
+        ):
+            ...
+    """
+    async def permission_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        # Tenant admin has all permissions
+        if current_user.is_tenant_admin:
+            return current_user
+
+        # Try RBAC permission check first using tenant database
+        try:
+            from app.services.rbac import RBACService
+
+            # Use tenant database for RBAC checks
+            if current_user.database_name:
+                async with TenantDatabaseManager.get_tenant_session(
+                    current_user.database_name,
+                    current_user.database_host,
+                    current_user.database_port
+                ) as tenant_db:
+                    # Check if user has this permission via RBAC
+                    has_permission = await RBACService.check_user_permission(
+                        tenant_db, current_user.id, permission_code
+                    )
+
+                    if has_permission:
+                        return current_user
+
+                    # Get user's roles to check if they have any RBAC roles assigned
+                    user_roles = await RBACService.get_user_roles(
+                        tenant_db, current_user.id
+                    )
+
+                    # If user has RBAC roles but doesn't have permission, deny
+                    if user_roles:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"Permission denied: {permission_code}",
+                        )
+
+            # Fall back to legacy permission check if no RBAC roles or no tenant database
+            legacy_permission = _map_rbac_to_legacy_permission(permission_code)
+            if legacy_permission and getattr(current_user, legacy_permission, False):
+                return current_user
+
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: {permission_code}",
+            )
+
+        except ImportError:
+            # RBAC service not available, use legacy permissions
+            legacy_permission = _map_rbac_to_legacy_permission(permission_code)
+            if legacy_permission and getattr(current_user, legacy_permission, False):
+                return current_user
+
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission denied: {permission_code}",
+            )
+
+    return permission_checker
+
+
+def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[str]:
+    """Map RBAC permission code to legacy boolean permission field"""
+    mapping = {
+        # Job Descriptions
+        "jd:create": "can_create_jd",
+        "jd:read": "can_manage_jd",
+        "jd:update": "can_manage_jd",
+        "jd:delete": "can_manage_jd",
+        # Resumes
+        "resumes:create": "can_upload_resumes",
+        "resumes:read": "can_view_resumes",
+        "resumes:update": "can_upload_resumes",
+        "resumes:delete": "can_upload_resumes",
+        # Internal Database
+        "internal_db:read": "can_access_internal_db",
+        # Assessments
+        "assessments:create": "can_create_assessments",
+        "assessments:read": "can_create_assessments",
+        "assessments:update": "can_create_assessments",
+        "assessments:delete": "can_create_assessments",
+        # Analytics
+        "analytics:read": "can_view_analytics",
+        # Settings
+        "settings:read": "can_manage_settings",
+        "settings:update": "can_manage_settings",
+        # Users
+        "users:create": "can_manage_users",
+        "users:read": "can_manage_users",
+        "users:update": "can_manage_users",
+        "users:delete": "can_manage_users",
+        # Roles - requires user management permission
+        "roles:create": "can_manage_users",
+        "roles:read": "can_manage_users",
+        "roles:update": "can_manage_users",
+        "roles:delete": "can_manage_users",
+    }
+    return mapping.get(permission_code)

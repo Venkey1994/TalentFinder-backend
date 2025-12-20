@@ -2,7 +2,7 @@
 Reports Service
 """
 from datetime import datetime, date, timedelta
-from typing import Optional, List
+from typing import Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
@@ -214,7 +214,7 @@ class ReportService:
         entity_type: Optional[str] = None,
         page: int = 1,
         page_size: int = 50,
-    ) -> tuple[List[AuditLog], int]:
+    ) -> Tuple[List[AuditLog], int]:
         """Get audit trail logs"""
         query = select(AuditLog).where(AuditLog.tenant_id == tenant_id)
 

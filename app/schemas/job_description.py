@@ -1,20 +1,42 @@
 """
 Job Description Schemas
 """
-from pydantic import BaseModel, Field
-from typing import Optional, List
+from pydantic import BaseModel, Field, field_validator
+from typing import Optional, List, Any
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
-from app.models.job_description import JDStatus, JobLevel, CreationMethod
+from app.models.job_description import JDStatus  # Keep for router enum parameter
+
+
+def parse_int_or_none(v: Any) -> Optional[int]:
+    """Parse a value to int, returning None for invalid values like 'Not Specified'"""
+    if v is None:
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str):
+        # Handle "Not Specified" or similar strings
+        if v.lower() in ("not specified", "none", "n/a", "na", ""):
+            return None
+        try:
+            return int(v)
+        except ValueError:
+            return None
+    return None
 
 
 class LocationSchema(BaseModel):
-    city: str
+    city: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = None
     radius_km: Optional[int] = None
     is_required: bool = False
+    location: Optional[str] = None
+    is_primary: bool = False
+
+    class Config:
+        from_attributes = True
 
 
 class JDCreate(BaseModel):
@@ -33,7 +55,7 @@ class JDCreate(BaseModel):
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
     domain_keywords: List[str] = []
-    job_level: Optional[JobLevel] = None
+    job_level: Optional[str] = None
     industry_type: Optional[str] = None
 
     # Salary
@@ -68,7 +90,7 @@ class JDUpdate(BaseModel):
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
     domain_keywords: Optional[List[str]] = None
-    job_level: Optional[JobLevel] = None
+    job_level: Optional[str] = None
     industry_type: Optional[str] = None
 
     salary_min: Optional[Decimal] = None
@@ -82,7 +104,7 @@ class JDUpdate(BaseModel):
     supported_languages: Optional[List[str]] = None
     allow_overqualified: Optional[bool] = None
 
-    status: Optional[JDStatus] = None
+    status: Optional[str] = None
     locations: Optional[List[LocationSchema]] = None
 
 
@@ -106,7 +128,7 @@ class JDResponse(BaseModel):
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
     domain_keywords: List[str] = []
-    job_level: Optional[JobLevel] = None
+    job_level: Optional[str] = None
     industry_type: Optional[str] = None
 
     salary_min: Optional[Decimal] = None
@@ -120,8 +142,8 @@ class JDResponse(BaseModel):
     supported_languages: List[str] = []
     allow_overqualified: bool = True
 
-    creation_method: CreationMethod
-    status: JDStatus
+    creation_method: str = "manual"
+    status: str = "draft"
     published_at: Optional[datetime] = None
 
     locations: List[LocationSchema] = []
@@ -133,6 +155,12 @@ class JDResponse(BaseModel):
 
     created_at: datetime
     updated_at: datetime
+
+    @field_validator('experience_min', 'experience_max', mode='before')
+    @classmethod
+    def parse_experience(cls, v):
+        """Convert 'Not Specified' and other invalid values to None"""
+        return parse_int_or_none(v)
 
     class Config:
         from_attributes = True
@@ -164,6 +192,12 @@ class JDExtractedParams(BaseModel):
     industry_type: Optional[str] = None
     coding_required: bool = False
     suggested_languages: List[str] = []
+
+    @field_validator('experience_min', 'experience_max', mode='before')
+    @classmethod
+    def parse_experience(cls, v):
+        """Convert 'Not Specified' and other invalid values to None"""
+        return parse_int_or_none(v)
 
 
 class JDGenerateResponse(BaseModel):
