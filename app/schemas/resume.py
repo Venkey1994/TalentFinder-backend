@@ -1,12 +1,11 @@
 """
 Resume and Folder Schemas
 """
-from pydantic import BaseModel, EmailStr, Field
-from typing import Optional, List
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from typing import Optional, List, Any
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
-from app.models.resume import ResumeSource
 
 
 class FolderCreate(BaseModel):
@@ -46,7 +45,7 @@ class ResumeResponse(BaseModel):
 
     # Candidate Info
     candidate_name: Optional[str] = None
-    email: Optional[str] = None
+    email: Optional[str] = Field(None, alias="candidate_email")
     phone: Optional[str] = None
     current_title: Optional[str] = None
     current_company: Optional[str] = None
@@ -54,27 +53,40 @@ class ResumeResponse(BaseModel):
 
     # Parsed Data
     skills: List[str] = []
-    education: List[dict] = []
+    technical_skills: List[Any] = []
+    soft_skills: List[Any] = []
+    education: List[Any] = []
+    experience: List[Any] = []
     experience_years: Optional[Decimal] = None
-    certifications: List[str] = []
+    certifications: List[Any] = []  # Can be strings or objects with date, certification_name, issuing_organization
+    professional_summary: Optional[str] = None
     location: Optional[str] = None
     notice_period: Optional[str] = None
 
     # File Info
     file_name: str
-    file_size_kb: Optional[int] = None
+    file_size_kb: Optional[int] = Field(None, alias="file_size")
     file_type: Optional[str] = None
 
     # Metadata
-    source: ResumeSource
+    source: str = "manual_upload"
     version: int = 1
     is_duplicate: bool = False
 
     created_at: datetime
     updated_at: datetime
 
+    @field_validator('source', mode='before')
+    @classmethod
+    def convert_source_enum(cls, v):
+        """Convert enum to string if needed"""
+        if hasattr(v, 'value'):
+            return v.value
+        return str(v) if v else "manual_upload"
+
     class Config:
         from_attributes = True
+        populate_by_name = True
 
 
 class ResumeListResponse(BaseModel):

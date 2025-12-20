@@ -230,8 +230,16 @@ async def get_tenant_db(
     """
     Get database session for current tenant.
     Uses tenant-specific database if available.
+    Runs auto-migration on first connection.
     """
     if current_user.database_name:
+        # Run auto-migration on first connection to this tenant DB
+        await TenantDatabaseManager.run_auto_migration(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        )
+
         session_maker = await TenantDatabaseManager.get_session_maker(
             current_user.database_name,
             current_user.database_host,

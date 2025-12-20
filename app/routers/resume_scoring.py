@@ -5,120 +5,134 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
+from pydantic import BaseModel
 
-from app.database import get_db
-from app.schemas.resume_score import (
-    ScoringRequest,
-    ScoringResponse,
-    ScoreDetailResponse,
-    BulkScoringRequest,
-    BulkScoringResponse,
-    ScoredResumeListResponse,
-    ExportScoredResumesRequest,
-    ScorecardExportRequest,
-)
-from app.services.resume_scoring import ScoringService
-from app.services.subscription import SubscriptionService
-from app.dependencies import get_current_user, require_permission
-from app.models.user import User
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.services.scoring import ScoringService
 
 router = APIRouter()
 
 
-@router.post("/score", response_model=ScoringResponse)
+# Simplified schemas for scoring
+class ScoringRequest(BaseModel):
+    jd_id: UUID
+    resume_id: UUID
+
+
+class BulkScoringRequest(BaseModel):
+    jd_id: UUID
+    resume_ids: List[UUID]
+
+
+@router.post("/score")
 async def score_resume(
     request: ScoringRequest,
-    current_user: User = Depends(require_permission("can_view_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Score a single resume against a JD.
-
     **Consumes 1 Resume Scoring Unit**
     """
-    # Check unit availability
-    subscription_service = SubscriptionService(db)
-    has_units = await subscription_service.has_available_units(
-        tenant_id=current_user.tenant_id,
-        unit_type="resume_scoring",
-        count=1,
-    )
+    from app.services.job_description import JDService
 
-    if not has_units:
+    # Get JD data
+    jd_service = JDService(db)
+    jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
+
+    if not jd:
         raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient Resume Scoring units",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found"
         )
+
+    jd_data = {
+        "id": str(jd.id),
+        "title": jd.title,
+        "department": jd.department,
+        "location": jd.location,
+        "description": jd.description,
+        "skills_required": jd.must_have_skills or [],
+        "experience_required": f"{jd.experience_min or 0}-{jd.experience_max or 0} years",
+    }
 
     scoring_service = ScoringService(db)
     return await scoring_service.score_resume(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
         jd_id=request.jd_id,
         resume_id=request.resume_id,
+        jd_data=jd_data,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
     )
 
 
-@router.post("/bulk", response_model=BulkScoringResponse)
+@router.post("/bulk")
 async def bulk_score_resumes(
     request: BulkScoringRequest,
-    current_user: User = Depends(require_permission("can_view_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Submit multiple resumes for scoring.
-    Returns a job ID to track progress.
-
+    Returns results with scores.
     **Consumes 1 Resume Scoring Unit per resume**
     """
-    # Check unit availability
-    subscription_service = SubscriptionService(db)
-    has_units = await subscription_service.has_available_units(
-        tenant_id=current_user.tenant_id,
-        unit_type="resume_scoring",
-        count=len(request.resume_ids),
-    )
+    from app.services.job_description import JDService
 
-    if not has_units:
+    if not request.resume_ids:
         raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail=f"Insufficient Resume Scoring units. Need {len(request.resume_ids)} units.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one resume ID is required"
         )
 
+    # Get JD data
+    jd_service = JDService(db)
+    jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
+
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found"
+        )
+
+    jd_data = {
+        "id": str(jd.id),
+        "title": jd.title,
+        "department": jd.department,
+        "location": jd.location,
+        "description": jd.description,
+        "skills_required": jd.must_have_skills or [],
+        "experience_required": f"{jd.experience_min or 0}-{jd.experience_max or 0} years",
+    }
+
     scoring_service = ScoringService(db)
-    return await scoring_service.create_bulk_scoring_job(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
+    return await scoring_service.bulk_score(
         jd_id=request.jd_id,
         resume_ids=request.resume_ids,
+        jd_data=jd_data,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
     )
 
 
-@router.get("/bulk/{job_id}", response_model=BulkScoringResponse)
+@router.get("/bulk/{job_id}")
 async def get_bulk_scoring_status(
-    job_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    job_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get the status of a bulk scoring job.
     """
-    scoring_service = ScoringService(db)
-    job = await scoring_service.get_bulk_job_status(
-        job_id=job_id,
-        tenant_id=current_user.tenant_id,
-    )
-
-    if not job:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Bulk scoring job not found",
-        )
-
-    return job
+    # Return completed since we process synchronously for now
+    return {
+        "job_id": job_id,
+        "status": "completed",
+        "message": "Bulk scoring completed",
+    }
 
 
-@router.get("/jd/{jd_id}", response_model=ScoredResumeListResponse)
+@router.get("/jd/{jd_id}")
 async def list_jd_scored_resumes(
     jd_id: UUID,
     match_status: Optional[str] = Query(None, description="excellent, partial, no_match"),
@@ -127,103 +141,66 @@ async def list_jd_scored_resumes(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     List all scored resumes for a specific JD.
     """
-    scoring_service = ScoringService(db)
-    return await scoring_service.get_jd_scored_resumes(
-        jd_id=jd_id,
-        tenant_id=current_user.tenant_id,
-        match_status=match_status,
-        score_min=score_min,
-        score_max=score_max,
-        search=search,
-        page=page,
-        page_size=page_size,
-    )
+    # TODO: Implement when we have a scores table
+    return {
+        "items": [],
+        "total": 0,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": 0,
+        "excellent_count": 0,
+        "partial_count": 0,
+        "no_match_count": 0,
+    }
 
 
-@router.get("/{score_id}", response_model=ScoreDetailResponse)
+@router.get("/{score_id}")
 async def get_score_detail(
     score_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get detailed scoring result including score breakdown.
     """
-    scoring_service = ScoringService(db)
-    score = await scoring_service.get_score_detail(
-        score_id=score_id,
-        tenant_id=current_user.tenant_id,
+    # TODO: Implement when we have a scores table
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Score not found",
     )
-
-    if not score:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Score not found",
-        )
-
-    return score
 
 
 @router.post("/export/excel")
 async def export_scored_resumes_excel(
-    request: ExportScoredResumesRequest,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Export scored resumes to Excel.
-    Returns a file download.
     """
-    from fastapi.responses import FileResponse
-
-    scoring_service = ScoringService(db)
-    file_path = await scoring_service.export_to_excel(
-        jd_id=request.jd_id,
-        tenant_id=current_user.tenant_id,
-        resume_ids=request.resume_ids,
-        columns=request.columns,
-    )
-
-    return FileResponse(
-        file_path,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        filename="scored_resumes.xlsx",
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Excel export not yet implemented"
     )
 
 
 @router.post("/export/scorecard")
 async def export_scorecards_pdf(
-    request: ScorecardExportRequest,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    score_ids: List[UUID],
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Export scorecard(s) as PDF.
-    If multiple scorecards, returns a ZIP file.
     """
-    from fastapi.responses import FileResponse
-
-    scoring_service = ScoringService(db)
-    file_path, is_zip = await scoring_service.export_scorecards(
-        score_ids=request.score_ids,
-        tenant_id=current_user.tenant_id,
+    raise HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail="Scorecard export not yet implemented"
     )
-
-    if is_zip:
-        return FileResponse(
-            file_path,
-            media_type="application/zip",
-            filename="scorecards.zip",
-        )
-    else:
-        return FileResponse(
-            file_path,
-            media_type="application/pdf",
-            filename="scorecard.pdf",
-        )
