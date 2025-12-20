@@ -1,7 +1,7 @@
 """
 Authentication Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
@@ -18,6 +18,8 @@ from app.schemas.auth import (
     PermissionsResponse,
 )
 from app.services.auth import AuthService
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.dependencies import get_current_user, CurrentUser
 from app.models.user import User
 
@@ -27,6 +29,7 @@ router = APIRouter()
 @router.post("/login", response_model=LoginResponse)
 async def login(
     request: LoginRequest,
+    req: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -37,10 +40,40 @@ async def login(
     result = await auth_service.login(request.email, request.password)
 
     if not result:
+        # Log failed login attempt
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=None,  # Unknown at this point
+                user_id=None,
+                action=AuditAction.LOGIN_FAILED,
+                entity_type="user",
+                details={"email": request.email, "reason": "Invalid credentials"},
+                ip_address=req.client.host if req.client else None,
+                user_agent=req.headers.get("user-agent"),
+            )
+        except Exception:
+            pass  # Don't fail login on audit error
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
+
+    # Log successful login
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=result.get("tenant", {}).get("id") or result.get("user", {}).get("tenant_id"),
+            user_id=result.get("user", {}).get("id"),
+            action=AuditAction.LOGIN,
+            entity_type="user",
+            entity_id=result.get("user", {}).get("id"),
+            details={"email": request.email},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass  # Don't fail login on audit error
 
     return result
 
@@ -87,12 +120,29 @@ async def refresh_token(
 
 @router.post("/logout")
 async def logout(
+    req: Request,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Logout current user and invalidate tokens.
     """
+    # Log logout
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.LOGOUT,
+            entity_type="user",
+            entity_id=current_user.id,
+            details={"email": current_user.email},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass  # Don't fail logout on audit error
+
     # For tenant users, we just clear the token on client side
     # For main DB users, we can invalidate the session
     if not current_user.is_tenant_admin and not current_user.database_name:
@@ -138,6 +188,7 @@ async def get_current_user_info(
 @router.post("/change-password")
 async def change_password(
     request: ChangePasswordRequest,
+    req: Request,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -163,5 +214,21 @@ async def change_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password is incorrect",
         )
+
+    # Log password change
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.PASSWORD_CHANGE,
+            entity_type="user",
+            entity_id=current_user.id,
+            details={"email": current_user.email},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
 
     return {"message": "Password changed successfully"}
