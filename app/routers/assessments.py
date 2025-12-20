@@ -48,13 +48,23 @@ async def list_assessments(
     List all assessments for the tenant.
     """
     assessment_service = AssessmentService(db)
-    return await assessment_service.list_assessments(
+    assessments, total = await assessment_service.list_assessments(
         tenant_id=current_user.tenant_id,
         jd_id=jd_id,
         status=status,
         search=search,
         page=page,
         page_size=page_size,
+    )
+
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return AssessmentListResponse(
+        items=[AssessmentResponse.model_validate(a) for a in assessments],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
     )
 
 

@@ -62,7 +62,7 @@ class JobDescription(Base):
     experience_min = Column(Integer)
     experience_max = Column(Integer)
     domain_keywords = Column(JSONB, default=[])
-    job_level = Column(Enum(JobLevel))
+    job_level = Column(String(50))
     industry_type = Column(String(100))
 
     # Salary
@@ -79,8 +79,8 @@ class JobDescription(Base):
     allow_overqualified = Column(Boolean, default=True)
 
     # Metadata
-    creation_method = Column(Enum(CreationMethod), default=CreationMethod.MANUAL)
-    status = Column(Enum(JDStatus), default=JDStatus.DRAFT)
+    creation_method = Column(String(50), default="manual")
+    status = Column(String(50), default="draft")
     published_at = Column(DateTime)
 
     # Vector embedding for AI Talent Match (requires pgvector extension)
@@ -92,7 +92,7 @@ class JobDescription(Base):
     # Relationships
     # tenant relationship removed for multi-db
     # created_by_user relationship removed for multi-db
-    locations = relationship("JDLocation", back_populates="job_description", cascade="all, delete-orphan")
+    locations = relationship("JDLocation", back_populates="job_description", cascade="all, delete-orphan", lazy="selectin")
     resume_scores = relationship("ResumeScore", back_populates="job_description", cascade="all, delete-orphan")
     assessments = relationship("Assessment", back_populates="job_description", cascade="all, delete-orphan")
     ai_match_sessions = relationship("AITalentMatchSession", back_populates="job_description", cascade="all, delete-orphan")

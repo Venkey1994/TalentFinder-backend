@@ -24,10 +24,14 @@ from app.schemas.tenant import (
 )
 from app.services.provisioning import ProvisioningService
 from app.services.auth import AuthService
+from app.services.email import send_otp_email, verify_otp, store_otp, generate_otp
 from app.config import settings
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# Temporary storage for pending registrations (use Redis in production)
+pending_registrations: dict[str, dict] = {}
 
 
 class SignupPayload(BaseModel):
@@ -36,11 +40,23 @@ class SignupPayload(BaseModel):
     subdomain: str
     email: EmailStr
     full_name: str
+    phone_number: Optional[str] = None
     password: str
     terms_accepted: bool
     privacy_accepted: bool
     plan_id: Optional[Union[str, int]] = None
     payment_method_id: Optional[str] = None
+
+
+class VerifyEmailRequest(BaseModel):
+    """Email verification request"""
+    email: EmailStr
+    code: str
+
+
+class ResendVerificationRequest(BaseModel):
+    """Resend verification code request"""
+    email: EmailStr
 
     # Temporarily disabled - will strip plan_id in the endpoint if no payment_method_id
     # @model_validator(mode='after')
@@ -98,76 +114,172 @@ async def check_subdomain_availability(
 )
 async def register_tenant(payload: SignupPayload):
     """
-    Forwards the signup payload to the upstream signup service.
-    
-    For FREE TRIAL: omit plan_id and payment_method_id
-    For PAID PLAN: include both plan_id and payment_method_id
+    Step 1: Register tenant and send verification email.
+    The actual tenant creation happens after email verification.
     """
+    email_lower = payload.email.lower()
 
+    # Store registration data temporarily
+    pending_registrations[email_lower] = {
+        "company_name": payload.company_name,
+        "subdomain": payload.subdomain,
+        "email": payload.email,
+        "full_name": payload.full_name,
+        "phone_number": payload.phone_number,
+        "password": payload.password,
+        "terms_accepted": payload.terms_accepted,
+        "privacy_accepted": payload.privacy_accepted,
+        "plan_id": payload.plan_id,
+        "payment_method_id": payload.payment_method_id,
+        "created_at": datetime.utcnow().isoformat(),
+    }
+
+    # Send verification email
+    success, message = await send_otp_email(payload.email, payload.full_name)
+
+    if not success:
+        # Clean up pending registration
+        pending_registrations.pop(email_lower, None)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send verification email: {message}"
+        )
+
+    logger.info(f"Verification email sent to {payload.email}")
+
+    return {
+        "message": "Verification email sent. Please check your inbox.",
+        "email": payload.email,
+        "requires_verification": True
+    }
+
+
+@router.post("/verify-email")
+async def verify_email(request: VerifyEmailRequest):
+    """
+    Step 2: Verify email with OTP code and complete registration.
+    """
+    email_lower = request.email.lower()
+
+    # Verify OTP
+    success, message = verify_otp(request.email, request.code)
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=message
+        )
+
+    # Get pending registration data
+    registration_data = pending_registrations.get(email_lower)
+
+    if not registration_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data not found. Please register again."
+        )
+
+    # Forward to upstream signup service to complete registration
     target_url = f"{settings.ADMIN_API_URL}/signup/public-register"
 
     try:
-        # Convert to dict and exclude None values
-        payload_dict = payload.dict(exclude_none=True)
-        
-        # Remove extra fields that upstream API doesn't expect
-        fields_to_remove = ['admin_email', 'admin_name', 'admin_password', 
-                           'phone_number', 'custom_domain']
-        for field in fields_to_remove:
-            payload_dict.pop(field, None)
-        
+        # Prepare payload for upstream
+        payload_dict = {
+            "company_name": registration_data["company_name"],
+            "subdomain": registration_data["subdomain"],
+            "email": registration_data["email"],
+            "full_name": registration_data["full_name"],
+            "password": registration_data["password"],
+            "terms_accepted": registration_data["terms_accepted"],
+            "privacy_accepted": registration_data["privacy_accepted"],
+        }
+
         # Handle plan_id for free trial vs paid
-        if not payload_dict.get('payment_method_id'):
-            # No payment method = free trial
-            # The upstream API requires plan_id, so we need to set it to a free trial plan
-            # Using plan_id 11 (free trial plan as confirmed by user)
-            if payload_dict.get('plan_id'):
-                logger.warning(
-                    f"Removing plan_id={payload_dict['plan_id']} and using free trial plan_id=11 "
-                    "because payment_method_id is missing."
-                )
-            payload_dict['plan_id'] = None  # Free trial plan ID
-            logger.info("Setting plan_id=None for free trial signup")
-        
-        # Log the payload being sent (remove in production)
-        logger.info(f"Forwarding signup payload: {payload_dict}")
-        
+        if not registration_data.get('payment_method_id'):
+            payload_dict['plan_id'] = None  # Free trial
+        else:
+            payload_dict['plan_id'] = registration_data.get('plan_id')
+            payload_dict['payment_method_id'] = registration_data['payment_method_id']
+
+        logger.info(f"Completing registration for {registration_data['email']}")
+
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.post(
                 target_url,
                 json=payload_dict,
             )
 
-        # If no content (e.g., 204) just pass through the status
-        if not response.content:
-            return Response(status_code=response.status_code)
+        # Clean up pending registration
+        pending_registrations.pop(email_lower, None)
 
-        # Respect content type; only decode JSON when appropriate
-        content_type = (response.headers.get("content-type") or "").lower()
-        if "application/json" in content_type:
+        if response.status_code >= 400:
+            error_detail = "Registration failed"
             try:
-                data = response.json()
-                return JSONResponse(content=data, status_code=response.status_code)
-            except ValueError:
-                # Body isn't valid JSON despite content-type; fall back to raw text
-                return Response(
-                    content=response.text,
-                    status_code=response.status_code,
-                    media_type="text/plain",
-                )
+                error_data = response.json()
+                error_detail = error_data.get("detail", error_detail)
+            except:
+                pass
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=error_detail
+            )
 
-        # Non-JSON response; pass bytes/content through with original content type
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            media_type=response.headers.get("content-type") or "text/plain",
-        )
+        # Return success with tokens if available
+        try:
+            data = response.json()
+            return {
+                "message": "Email verified and account created successfully",
+                "email": registration_data["email"],
+                "full_name": registration_data["full_name"],
+                "tenant_id": data.get("tenant_id"),
+                "access_token": data.get("access_token"),
+                "refresh_token": data.get("refresh_token"),
+            }
+        except:
+            return {
+                "message": "Email verified and account created successfully",
+                "email": registration_data["email"],
+                "full_name": registration_data["full_name"],
+            }
 
     except httpx.RequestError as exc:
         raise HTTPException(
-            status_code=500,
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Signup service unreachable: {str(exc)}"
         )
+
+
+@router.post("/resend-verification")
+async def resend_verification(request: ResendVerificationRequest):
+    """
+    Resend verification code to email.
+    """
+    email_lower = request.email.lower()
+
+    # Check if there's a pending registration
+    if email_lower not in pending_registrations:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No pending registration found for this email. Please register first."
+        )
+
+    registration_data = pending_registrations[email_lower]
+
+    # Send new verification email
+    success, message = await send_otp_email(request.email, registration_data.get("full_name", ""))
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send verification email: {message}"
+        )
+
+    logger.info(f"Verification email resent to {request.email}")
+
+    return {
+        "message": "Verification code sent successfully",
+        "email": request.email
+    }
 
 @router.get("/plans")
 async def get_available_plans(

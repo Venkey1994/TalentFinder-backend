@@ -30,16 +30,16 @@ async def login(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Login with subdomain, email and password.
+    Login with email and password.
     Returns user info, tenant info, and JWT tokens.
     """
     auth_service = AuthService(db)
-    result = await auth_service.login(request.subdomain, request.email, request.password)
+    result = await auth_service.login(request.email, request.password)
 
     if not result:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid subdomain, email or password",
+            detail="Invalid email or password",
         )
 
     return result

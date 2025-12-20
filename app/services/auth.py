@@ -112,18 +112,154 @@ class AuthService:
         )
         return result.scalar_one_or_none()
 
-    async def login(self, subdomain: str, email: str, password: str) -> Optional[LoginResponse]:
+    async def _login_tenant_user(self, email: str, password: str) -> Optional[LoginResponse]:
         """
-        Login with subdomain + email + password.
-        1. Find tenant by subdomain
-        2. Check if email matches tenant admin_email (tenant admin login)
-        3. Otherwise, check tenant's users table
+        Search for user across all tenant databases and authenticate.
+        Used when email is not a tenant admin email.
         """
-        # Step 1: Find tenant by subdomain
-        tenant = await self.get_tenant_by_subdomain(subdomain)
+        import json
+
+        # Get all active tenants with databases
+        result = await self.db.execute(
+            select(Tenant).where(Tenant.database_name.isnot(None))
+        )
+        tenants = result.scalars().all()
+
+        for tenant in tenants:
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    tenant.database_name,
+                    tenant.database_host,
+                    tenant.database_port,
+                ) as tenant_db:
+                    # Try to find user in this tenant's database
+                    user_row = None
+                    password_col = None
+
+                    for pwd_col in ['password_hash', 'hashed_password', 'password']:
+                        try:
+                            sql = text(f"""
+                                SELECT id, email, {pwd_col}, full_name, avatar_url, phone,
+                                       role, permissions, is_active, last_login, created_at
+                                FROM users
+                                WHERE email = :email AND is_active = true
+                                LIMIT 1
+                            """)
+                            result = await tenant_db.execute(sql, {"email": email})
+                            user_row = result.fetchone()
+                            if user_row:
+                                password_col = pwd_col
+                                print(f"[DEBUG] Login - Found user in tenant {tenant.name} with column {pwd_col}")
+                                break
+                        except Exception:
+                            continue
+
+                    if not user_row:
+                        continue  # User not in this tenant, try next
+
+                    # Verify password
+                    stored_password = user_row[2]
+                    if not stored_password:
+                        continue
+
+                    if not self.verify_password(password, stored_password):
+                        print(f"[DEBUG] Login - Password mismatch for user in tenant {tenant.name}")
+                        return None  # Wrong password
+
+                    print(f"[DEBUG] Login - User authenticated in tenant {tenant.name}")
+
+                    # Create tokens
+                    user_id = user_row[0]
+                    access_token = self.create_access_token(
+                        user_id,
+                        tenant.id,
+                        database_name=tenant.database_name,
+                        database_host=tenant.database_host,
+                        database_port=tenant.database_port,
+                    )
+                    refresh_token = self.create_refresh_token(
+                        user_id,
+                        tenant.id,
+                        database_name=tenant.database_name,
+                        database_host=tenant.database_host,
+                        database_port=tenant.database_port,
+                    )
+
+                    # Update last login
+                    try:
+                        await tenant_db.execute(
+                            text("UPDATE users SET last_login = :now WHERE id = :id"),
+                            {"now": datetime.utcnow(), "id": user_id}
+                        )
+                        await tenant_db.commit()
+                    except Exception:
+                        pass
+
+                    # Parse permissions
+                    perms = user_row[7] if user_row[7] else {}
+                    if isinstance(perms, str):
+                        perms = json.loads(perms)
+
+                    # Map role
+                    role_str = (user_row[6] or 'recruiter').lower()
+                    if role_str == "admin":
+                        role_str = "tenant_admin"
+                    elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
+                        role_str = "recruiter"
+
+                    return LoginResponse(
+                        user=UserResponse(
+                            id=user_id,
+                            tenant_id=tenant.id,
+                            email=user_row[1],
+                            name=user_row[3] or user_row[1],
+                            role=role_str,
+                            phone=user_row[5],
+                            avatar_url=user_row[4],
+                            is_active=user_row[8],
+                            permissions=PermissionsResponse(
+                                can_create_jd=perms.get('can_create_jd', False),
+                                can_manage_jd=perms.get('can_manage_jd', False),
+                                can_upload_resumes=perms.get('can_upload_resumes', False),
+                                can_view_resumes=perms.get('can_view_resumes', True),
+                                can_access_internal_db=perms.get('can_access_internal_db', False),
+                                can_create_assessments=perms.get('can_create_assessments', False),
+                                can_view_analytics=perms.get('can_view_analytics', False),
+                                can_manage_settings=perms.get('can_manage_settings', False),
+                                can_manage_users=perms.get('can_manage_users', False),
+                            ),
+                            last_login=user_row[9],
+                            created_at=user_row[10],
+                        ),
+                        tenant_name=tenant.display_name or tenant.name,
+                        tokens=TokenResponse(
+                            access_token=access_token,
+                            refresh_token=refresh_token,
+                            token_type="bearer",
+                            expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+                        ),
+                    )
+            except Exception as e:
+                print(f"[DEBUG] Login - Error checking tenant {tenant.name}: {e}")
+                continue
+
+        print(f"[DEBUG] Login - User not found in any tenant database")
+        return None
+
+    async def login(self, email: str, password: str) -> Optional[LoginResponse]:
+        """
+        Login with email + password.
+        1. Find tenant by admin_email in landlord DB
+        2. Verify password
+        3. If not tenant admin, check tenant's users table
+        """
+        # Step 1: Find tenant by admin email
+        tenant = await self.get_tenant_by_admin_email(email)
+
+        # If not a tenant admin, search for user in all tenant databases
         if not tenant:
-            print(f"[DEBUG] Login - Tenant not found for subdomain: {subdomain}")
-            return None
+            print(f"[DEBUG] Login - Not a tenant admin, searching tenant databases for: {email}")
+            return await self._login_tenant_user(email, password)
 
         print(f"[DEBUG] Login - Found tenant: {tenant.name} (ID: {tenant.id})")
 
@@ -278,10 +414,12 @@ class AuthService:
                     import json
                     perms = json.loads(perms)
 
-                # Map role
-                role_str = user_row[6] or 'recruiter'
+                # Map role (handle uppercase/lowercase variants)
+                role_str = (user_row[6] or 'recruiter').lower()
                 if role_str == "admin":
                     role_str = "tenant_admin"
+                elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
+                    role_str = "tenant_admin"  # Default to tenant_admin for unknown roles
 
                 return LoginResponse(
                     user=UserResponse(

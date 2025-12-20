@@ -37,6 +37,7 @@ class AssessmentService:
         tenant_id: UUID,
         jd_id: Optional[UUID] = None,
         status: Optional[str] = None,
+        search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[List[Assessment], int]:
@@ -47,6 +48,9 @@ class AssessmentService:
 
         if status:
             query = query.where(Assessment.status == status)
+
+        if search:
+            query = query.where(Assessment.title.ilike(f"%{search}%"))
 
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()

@@ -9,7 +9,6 @@ from app.models.user import UserRole
 
 
 class LoginRequest(BaseModel):
-    subdomain: str = Field(..., min_length=3, max_length=50)
     email: EmailStr
     password: str = Field(..., min_length=6)
 
