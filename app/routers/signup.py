@@ -124,6 +124,12 @@ async def register_tenant(
     """
     email_lower = payload.email.lower()
 
+    # Get the user's real IP address
+    client_ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent", "")
+
+    logger.info(f"Registration request from IP: {client_ip} for email: {payload.email}")
+
     # Store registration data temporarily (in-memory for now, consider Redis for production)
     pending_registrations[email_lower] = {
         "company_name": payload.company_name,
@@ -136,12 +142,13 @@ async def register_tenant(
         "privacy_accepted": payload.privacy_accepted,
         "plan_id": payload.plan_id,
         "payment_method_id": payload.payment_method_id,
+        "ip_address": client_ip,
+        "user_agent": user_agent,
         "created_at": datetime.utcnow().isoformat(),
     }
 
     # Get request info for tracking
-    ip_address = request.client.host if request.client else None
-    user_agent = request.headers.get("user-agent")
+    ip_address = client_ip
 
     # Send verification email (stores OTP in database)
     success, message = await send_otp_email_db(
@@ -261,27 +268,59 @@ class CompleteRegistrationRequest(BaseModel):
     email: EmailStr
 
 
+def get_client_ip(request: Request) -> str:
+    """Get the real client IP address, considering proxy headers"""
+    # Check for X-Forwarded-For header (common when behind proxy/load balancer)
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        # X-Forwarded-For can contain multiple IPs, first one is the client
+        return forwarded_for.split(",")[0].strip()
+
+    # Check for X-Real-IP header
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip()
+
+    # Fall back to direct client IP
+    if request.client:
+        return request.client.host
+
+    return "unknown"
+
+
 @router.post("/complete-registration")
 async def complete_registration(
-    request: CompleteRegistrationRequest,
+    request_body: CompleteRegistrationRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
     Step 3: Complete registration after email verification and terms acceptance.
-    Forwards to upstream signup service to create tenant.
+    Forwards to upstream TalentFlow API to create tenant.
     """
-    email_lower = request.email.lower()
+    email_lower = request_body.email.lower()
+
+    # Get the user's real IP address
+    client_ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent", "")
+
+    logger.info(f"Complete registration request from IP: {client_ip}")
 
     # Check if email was verified in database
+    # DEV MODE: Skip verification check if DEBUG=True
     from app.services.email import EmailVerificationService
     verification_service = EmailVerificationService(db)
     is_verified = await verification_service.is_email_verified(email_lower)
 
     if not is_verified:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Email not verified. Please verify your email first."
-        )
+        if settings.DEBUG:
+            logger.warning(f"DEV MODE: Skipping email verification for {email_lower}")
+            print(f"[DEV MODE] Skipping email verification for {email_lower}")
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Email not verified. Please verify your email first."
+            )
 
     # Get pending registration data
     registration_data = pending_registrations.get(email_lower)
@@ -292,36 +331,57 @@ async def complete_registration(
             detail="Registration data not found. Please register again."
         )
 
-    # Forward to upstream signup service to complete registration
-    target_url = f"{settings.ADMIN_API_URL}/signup/public-register"
+    # Forward to upstream TalentFlow API to complete registration
+    target_url = f"http://192.168.1.110:8000/api/v1/signup/public-register"
 
     try:
-        # Prepare payload for upstream
+        # Use stored IP from registration, fallback to current IP
+        registration_ip = registration_data.get("ip_address", client_ip)
+        registration_user_agent = registration_data.get("user_agent", user_agent)
+
+        # Generate subdomain from company name (lowercase, alphanumeric only, min 3 chars)
+        import re
+        company_name = registration_data["company_name"]
+        subdomain = re.sub(r'[^a-z0-9]', '', company_name.lower())[:20]
+        if len(subdomain) < 3:
+            # Fallback: use email domain
+            email_domain = registration_data["email"].split('@')[1].split('.')[0]
+            subdomain = re.sub(r'[^a-z0-9]', '', email_domain.lower())[:20]
+        if len(subdomain) < 3:
+            subdomain = "tenant"  # Final fallback
+
+        # Prepare payload for upstream TalentFlow API with IP address
         payload_dict = {
             "company_name": registration_data["company_name"],
-            "subdomain": registration_data["subdomain"],
+            "subdomain": subdomain,
             "email": registration_data["email"],
             "full_name": registration_data["full_name"],
             "password": registration_data["password"],
             "terms_accepted": registration_data["terms_accepted"],
             "privacy_accepted": registration_data["privacy_accepted"],
+            "ip_address": registration_ip,
+            "user_agent": registration_user_agent,
+            "plan_id": 1,  # Default free trial
         }
 
-        # Handle plan_id for free trial vs paid
-        # plan_id 1 = Free Trial (required by upstream)
-        if not registration_data.get('payment_method_id'):
-            payload_dict['plan_id'] = 1  # Free trial plan
-        else:
-            payload_dict['plan_id'] = registration_data.get('plan_id') or 1
-            payload_dict['payment_method_id'] = registration_data['payment_method_id']
+        # Add phone number if provided
+        if registration_data.get("phone_number"):
+            payload_dict["phone_number"] = registration_data["phone_number"]
 
-        logger.info(f"Completing registration for {registration_data['email']}")
+        logger.info(f"Completing registration for {registration_data['email']} from IP {client_ip}")
+        logger.info(f"Calling external API: {target_url}")
+        logger.info(f"Payload: {payload_dict}")
+        print(f"\n[DEBUG] Calling external API: {target_url}")
+        print(f"[DEBUG] Payload: {payload_dict}\n")
 
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with httpx.AsyncClient(timeout=30, verify=False) as client:
             response = await client.post(
                 target_url,
                 json=payload_dict,
+                headers={"Content-Type": "application/json"},
             )
+            print(f"[DEBUG] Response status: {response.status_code}")
+            print(f"[DEBUG] Response body: {response.text}")
 
         # Clean up pending registration
         pending_registrations.pop(email_lower, None)
@@ -364,6 +424,70 @@ async def complete_registration(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Signup service unreachable: {str(exc)}"
         )
+
+
+class PublicRegisterPayload(BaseModel):
+    """Public registration payload - creates tenant directly"""
+    company_name: str
+    subdomain: str
+    email: EmailStr
+    full_name: str
+    password: str
+    terms_accepted: bool
+    privacy_accepted: bool
+    plan_id: Optional[int] = 1
+
+
+@router.post("/public-register")
+async def public_register_tenant(
+    payload: PublicRegisterPayload,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Public endpoint to register and provision a new tenant.
+    Called after email verification is complete.
+    """
+    from app.schemas.tenant import TenantRegisterRequest, IsolationType
+    from app.services.auth import AuthService
+
+    logger.info(f"Public registration for {payload.email}")
+
+    # Create tenant registration request
+    register_request = TenantRegisterRequest(
+        company_name=payload.company_name,
+        subdomain=payload.subdomain.lower(),
+        admin_email=payload.email,
+        admin_name=payload.full_name,
+        admin_password=payload.password,
+        plan_id=payload.plan_id or 1,
+    )
+
+    # Provision tenant
+    provisioning_service = ProvisioningService(db)
+    tenant, success, message = await provisioning_service.provision_tenant(
+        data=register_request,
+        isolation_type=IsolationType.DATABASE,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=message
+        )
+
+    # Generate tokens for the new user
+    auth_service = AuthService(db)
+    tokens = await auth_service.create_tokens_for_tenant_admin(tenant)
+
+    logger.info(f"Tenant provisioned successfully: {tenant.subdomain}")
+
+    return {
+        "message": "Account created successfully",
+        "tenant_id": str(tenant.id),
+        "subdomain": tenant.subdomain,
+        "access_token": tokens.get("access_token"),
+        "refresh_token": tokens.get("refresh_token"),
+    }
 
 
 @router.get("/plans")
