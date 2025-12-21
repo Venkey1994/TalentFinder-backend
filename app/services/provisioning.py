@@ -528,8 +528,10 @@ class ProvisioningService:
     async def create_admin_user(self, tenant: Tenant, password: str) -> bool:
         """
         Create admin user in tenant's database.
+        Sets search_path to tenant's schema if schema_name is configured.
         """
         database_name = tenant.database_name
+        schema_name = getattr(tenant, 'schema_name', None)
         if not database_name:
             return False
 
@@ -554,23 +556,32 @@ class ProvisioningService:
             engine = create_async_engine(tenant_url)
 
             async with engine.begin() as conn:
+                # Set search_path to tenant's schema if configured
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    print(f"[PROVISIONING] Set search_path to schema: {schema_name}")
+
                 await conn.execute(
                     text("""
                         INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
                         VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE)
-                        ON CONFLICT (email) DO NOTHING
+                        ON CONFLICT (email) DO UPDATE SET
+                            password = EXCLUDED.password,
+                            password_hash = EXCLUDED.password_hash,
+                            full_name = EXCLUDED.full_name,
+                            updated_at = CURRENT_TIMESTAMP
                     """),
                     {
                         "id": uuid4(),
                         "email": tenant.admin_email,
-                        "password": password,  # Plain text for 'password' column
+                        "password": password_hash,  # Store hash in both columns
                         "password_hash": password_hash,  # Bcrypt hash
                         "full_name": tenant.admin_name,
                         "role": "admin",
                         "permissions": json.dumps(permissions),
                     }
                 )
-                print(f"[PROVISIONING] Created admin user: {tenant.admin_email}")
+                print(f"[PROVISIONING] Created admin user: {tenant.admin_email} in {database_name}.{schema_name or 'public'}")
 
             await engine.dispose()
             return True

@@ -25,6 +25,7 @@ class MigrationRequest(BaseModel):
     tenant_id: Optional[str] = None  # UUID as string
     subdomain: Optional[str] = None
     database_name: Optional[str] = None  # Direct database name
+    schema_name: Optional[str] = None  # Schema name for schema-based isolation
     create_database: bool = True  # Create DB if not exists
     create_admin: bool = False  # Create admin user
     admin_email: Optional[str] = None
@@ -85,26 +86,45 @@ MIGRATION_TABLES = {
     "job_descriptions": """
         CREATE TABLE IF NOT EXISTS job_descriptions (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            created_by UUID REFERENCES users(id),
             title VARCHAR(500) NOT NULL,
             description TEXT,
+            department VARCHAR(255),
+            location VARCHAR(255),
+            employment_type VARCHAR(100),
+            remote_type VARCHAR(50),
+            must_have_skills JSONB DEFAULT '[]',
+            nice_to_have_skills JSONB DEFAULT '[]',
+            education_requirements TEXT,
+            certifications JSONB DEFAULT '[]',
+            experience_min INTEGER,
+            experience_max INTEGER,
+            domain_keywords JSONB DEFAULT '[]',
+            job_level VARCHAR(100),
+            industry_type VARCHAR(100),
+            salary_min DECIMAL(12,2),
+            salary_max DECIMAL(12,2),
+            salary_currency VARCHAR(10) DEFAULT 'USD',
+            compensation_type VARCHAR(50),
+            assessment_guidance TEXT,
+            internal_comments TEXT,
+            coding_required BOOLEAN DEFAULT FALSE,
+            supported_languages JSONB DEFAULT '[]',
+            allow_overqualified BOOLEAN DEFAULT TRUE,
+            creation_method VARCHAR(50) DEFAULT 'manual',
+            status VARCHAR(50) DEFAULT 'draft',
+            published_at TIMESTAMP,
             requirements TEXT,
             responsibilities TEXT,
             qualifications TEXT,
             benefits TEXT,
-            location VARCHAR(255),
-            employment_type VARCHAR(100),
             experience_level VARCHAR(100),
-            salary_min DECIMAL(12,2),
-            salary_max DECIMAL(12,2),
-            salary_currency VARCHAR(10) DEFAULT 'USD',
             skills JSONB DEFAULT '[]',
             tags JSONB DEFAULT '[]',
-            status VARCHAR(50) DEFAULT 'draft',
             is_remote BOOLEAN DEFAULT FALSE,
-            department VARCHAR(255),
             positions_count INTEGER DEFAULT 1,
             application_deadline DATE,
-            created_by UUID REFERENCES users(id),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -707,8 +727,10 @@ async def create_database_if_not_exists(database_name: str) -> bool:
         return False
 
 
-async def run_migrations(database_name: str) -> List[TableInfo]:
-    """Run all migrations on a database"""
+async def run_migrations(database_name: str, schema_name: Optional[str] = None) -> List[TableInfo]:
+    """Run all migrations on a database - each table in its own transaction.
+    If schema_name is provided, tables are created in that schema.
+    """
     results = []
 
     # ALTER TABLE statements to add new columns to existing tables
@@ -735,53 +757,104 @@ async def run_migrations(database_name: str) -> List[TableInfo]:
         "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID",
         "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE",
         "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE",
+        # Add new columns to job_descriptions table
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS remote_type VARCHAR(50)",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_skills JSONB DEFAULT '[]'",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_skills JSONB DEFAULT '[]'",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS education_requirements TEXT",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS certifications JSONB DEFAULT '[]'",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_min INTEGER",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_max INTEGER",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT '[]'",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(100)",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100)",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(50)",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]'",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual'",
+        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS published_at TIMESTAMP",
     ]
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
         engine = create_async_engine(tenant_url)
 
-        async with engine.begin() as conn:
-            # Create tables
-            for table_name, create_sql in MIGRATION_TABLES.items():
-                try:
+        # Create schema if specified
+        if schema_name:
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
+                results.append(TableInfo(
+                    name=f"schema_{schema_name}",
+                    status="created",
+                    message=f"Schema '{schema_name}' created or already exists"
+                ))
+                print(f"[MIGRATION] Created schema: {schema_name}")
+            except Exception as e:
+                results.append(TableInfo(
+                    name=f"schema_{schema_name}",
+                    status="error",
+                    message=str(e)
+                ))
+                print(f"[MIGRATION] Error creating schema: {e}")
+
+        # Create each table in its own transaction to avoid rollback issues
+        for table_name, create_sql in MIGRATION_TABLES.items():
+            try:
+                async with engine.begin() as conn:
+                    # Set search_path to schema if specified
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
                     await conn.execute(text(create_sql))
-                    results.append(TableInfo(
-                        name=table_name,
-                        status="created",
-                        message="Table created or already exists"
-                    ))
-                except Exception as e:
-                    results.append(TableInfo(
-                        name=table_name,
-                        status="error",
-                        message=str(e)
-                    ))
+                results.append(TableInfo(
+                    name=table_name,
+                    status="created",
+                    message=f"Table created in schema '{schema_name or 'public'}'"
+                ))
+                print(f"[MIGRATION] Created table: {schema_name + '.' if schema_name else ''}{table_name}")
+            except Exception as e:
+                results.append(TableInfo(
+                    name=table_name,
+                    status="error",
+                    message=str(e)
+                ))
+                print(f"[MIGRATION] Error creating {table_name}: {e}")
 
-            # Run ALTER TABLE statements to add new columns
-            alter_success = 0
-            alter_errors = 0
-            for alter_sql in ALTER_TABLE_STATEMENTS:
-                try:
+        # Run ALTER TABLE statements in separate transactions
+        alter_success = 0
+        alter_errors = 0
+        for alter_sql in ALTER_TABLE_STATEMENTS:
+            try:
+                async with engine.begin() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
                     await conn.execute(text(alter_sql))
-                    alter_success += 1
-                except Exception:
-                    alter_errors += 1  # Column may already exist
+                alter_success += 1
+            except Exception:
+                alter_errors += 1  # Column may already exist
 
-            results.append(TableInfo(
-                name="resume_columns_update",
-                status="created" if alter_errors == 0 else "exists",
-                message=f"Added {alter_success} new columns to resumes table"
-            ))
+        results.append(TableInfo(
+            name="resume_columns_update",
+            status="created" if alter_errors == 0 else "exists",
+            message=f"Added {alter_success} new columns to resumes table"
+        ))
 
-            # Create indexes
-            for index_sql in MIGRATION_INDEXES:
-                try:
+        # Create indexes in separate transactions
+        for index_sql in MIGRATION_INDEXES:
+            try:
+                async with engine.begin() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
                     await conn.execute(text(index_sql))
-                except Exception:
-                    pass  # Indexes may already exist
+            except Exception:
+                pass  # Indexes may already exist
 
         await engine.dispose()
+        print(f"[MIGRATION] Completed migrations for {database_name}.{schema_name or 'public'}")
 
     except Exception as e:
         results.append(TableInfo(
@@ -789,6 +862,7 @@ async def run_migrations(database_name: str) -> List[TableInfo]:
             status="error",
             message=f"Failed to connect to database: {str(e)}"
         ))
+        print(f"[MIGRATION] Connection error: {e}")
 
     return results
 
@@ -798,8 +872,11 @@ async def create_admin_user(
     email: str,
     password: str,
     name: str,
+    schema_name: Optional[str] = None,
 ) -> bool:
-    """Create admin user in tenant database"""
+    """Create admin user in tenant database.
+    If schema_name is provided, creates user in that schema.
+    """
     import bcrypt
     import json
     from uuid import uuid4
@@ -823,6 +900,10 @@ async def create_admin_user(
         engine = create_async_engine(tenant_url)
 
         async with engine.begin() as conn:
+            # Set search_path if schema specified
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
             await conn.execute(
                 text("""
                     INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
@@ -845,6 +926,7 @@ async def create_admin_user(
             )
 
         await engine.dispose()
+        print(f"[MIGRATION] Created admin user {email} in {database_name}.{schema_name or 'public'}")
         return True
 
     except Exception as e:
@@ -866,7 +948,7 @@ async def run_database_migrations(
 
     This endpoint can be called from external applications to:
     1. Create tenant database (if create_database=True)
-    2. Create all required tables
+    2. Create all required tables (in schema if specified)
     3. Create indexes
     4. Optionally create admin user
 
@@ -874,9 +956,11 @@ async def run_database_migrations(
     - tenant_id: UUID of the tenant
     - subdomain: Subdomain of the tenant
     - database_name: Direct database name (e.g., 'tenant_acmecorp')
+    - schema_name: Optional schema for table isolation
     """
-    # Determine database name
+    # Determine database name and schema
     database_name = request.database_name
+    schema_name = request.schema_name
 
     if not database_name:
         database_name = await get_tenant_database_name(
@@ -889,6 +973,8 @@ async def run_database_migrations(
             detail="Could not determine database name. Provide tenant_id, subdomain, or database_name."
         )
 
+    print(f"[MIGRATION] Running migrations on database: {database_name}, schema: {schema_name or 'public'}")
+
     # Create database if requested
     if request.create_database:
         if not await create_database_if_not_exists(database_name):
@@ -897,8 +983,8 @@ async def run_database_migrations(
                 detail=f"Failed to create database: {database_name}"
             )
 
-    # Run migrations
-    table_results = await run_migrations(database_name)
+    # Run migrations with schema support
+    table_results = await run_migrations(database_name, schema_name)
 
     # Check for errors
     errors = [t for t in table_results if t.status == "error"]
@@ -917,13 +1003,14 @@ async def run_database_migrations(
             request.admin_email,
             request.admin_password,
             request.admin_name or "Admin",
+            schema_name,
         )
 
         if admin_created:
             table_results.append(TableInfo(
                 name="admin_user",
                 status="created",
-                message=f"Admin user created: {request.admin_email}"
+                message=f"Admin user created: {request.admin_email} in {schema_name or 'public'}"
             ))
         else:
             table_results.append(TableInfo(
@@ -934,7 +1021,7 @@ async def run_database_migrations(
 
     return MigrationResponse(
         success=success,
-        database_name=database_name,
+        database_name=f"{database_name}.{schema_name}" if schema_name else database_name,
         tables=table_results,
         message="Migration completed successfully" if success else f"Migration completed with {len(errors)} errors",
         timestamp=datetime.utcnow()
@@ -942,10 +1029,17 @@ async def run_database_migrations(
 
 
 @router.get("/status/{database_name}", response_model=MigrationStatusResponse)
-async def get_migration_status(database_name: str):
+async def get_migration_status(database_name: str, schema_name: Optional[str] = None):
     """
     Get list of existing tables in a tenant database.
+    Optionally specify schema_name query param to check tables in a specific schema.
+
+    Example:
+    - GET /api/v1/migrations/status/tenant_acmecorp
+    - GET /api/v1/migrations/status/tenant_acmecorp?schema_name=acmecorp
     """
+    target_schema = schema_name or 'public'
+
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
         engine = create_async_engine(tenant_url)
@@ -955,17 +1049,18 @@ async def get_migration_status(database_name: str):
                 text("""
                     SELECT table_name
                     FROM information_schema.tables
-                    WHERE table_schema = 'public'
+                    WHERE table_schema = :schema
                     AND table_type = 'BASE TABLE'
                     ORDER BY table_name
-                """)
+                """),
+                {"schema": target_schema}
             )
             tables = [row[0] for row in result.fetchall()]
 
         await engine.dispose()
 
         return MigrationStatusResponse(
-            database_name=database_name,
+            database_name=f"{database_name}.{target_schema}",
             tables=tables,
             table_count=len(tables)
         )
@@ -1048,7 +1143,11 @@ async def run_migrations_by_subdomain(
 
 class ApplyMigrationRequest(BaseModel):
     """Request to apply migrations to existing database"""
-    tenant_id: str  # UUID string
+    tenant_id: Optional[str] = None  # UUID string (optional)
+    database_name: Optional[str] = None  # Direct database name (optional)
+    schema_name: Optional[str] = None  # Schema name for schema-based isolation
+    subdomain: Optional[str] = None  # Subdomain to derive database name (optional)
+    create_database: bool = True  # Create DB if not exists
 
 
 @router.post("/apply", response_model=MigrationResponse)
@@ -1057,29 +1156,64 @@ async def apply_migrations_to_database(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Run migrations on an EXISTING database.
-    Database must already exist - this only creates tables.
+    Run all migrations on a database - creates all tables and indexes.
+    Accepts tenant_id, database_name, or subdomain.
+    If schema_name is provided, tables are created in that schema.
 
-    Example: POST /api/v1/migrations/apply
-    Body: {"tenant_id": "550e8400-e29b-41d4-a716-446655440000"}
+    Examples:
+    - POST /api/v1/migrations/apply {"tenant_id": "550e..."}
+    - POST /api/v1/migrations/apply {"database_name": "tenant_acmecorp", "schema_name": "acmecorp"}
+    - POST /api/v1/migrations/apply {"subdomain": "acmecorp"}
     """
-    # Lookup database_name from tenant_id
-    result = await db.execute(
-        text("SELECT database_name FROM tenants WHERE id = :id"),
-        {"id": UUID(request.tenant_id)}
-    )
-    row = result.fetchone()
+    database_name = None
+    schema_name = request.schema_name
 
-    if not row or not row[0]:
+    # Priority: database_name > subdomain > tenant_id
+    if request.database_name:
+        database_name = request.database_name
+    elif request.subdomain:
+        # Derive database name from subdomain
+        database_name = f"tenant_{request.subdomain.replace('-', '_').lower()}"
+    elif request.tenant_id:
+        # Lookup database_name and schema_name from tenant_id
+        try:
+            result = await db.execute(
+                text("SELECT database_name, schema_name FROM tenants WHERE id = :id"),
+                {"id": UUID(request.tenant_id)}
+            )
+            row = result.fetchone()
+            if row:
+                database_name = row[0]
+                if not schema_name and row[1]:
+                    schema_name = row[1]
+        except Exception as e:
+            print(f"[MIGRATION] Error looking up tenant: {e}")
+
+    if not database_name:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Tenant not found or database not configured"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide database_name, subdomain, or valid tenant_id"
         )
 
-    database_name = row[0]
+    print(f"[MIGRATION] Running migrations on database: {database_name}, schema: {schema_name or 'public'}")
 
-    # Run migrations (tables only)
-    table_results = await run_migrations(database_name)
+    # Create database if requested and doesn't exist
+    if request.create_database:
+        if not await create_database_if_not_exists(database_name):
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to create database: {database_name}"
+            )
+
+    # Run migrations (all tables and indexes) - with schema support
+    table_results = await run_migrations(database_name, schema_name)
+
+    # Also seed RBAC and master data
+    rbac_results = await seed_rbac_data(database_name, schema_name)
+    master_results = await seed_master_data(database_name, schema_name)
+
+    table_results.extend(rbac_results)
+    table_results.extend(master_results)
 
     errors = [t for t in table_results if t.status == "error"]
     success = len(errors) == 0
@@ -1093,7 +1227,7 @@ async def apply_migrations_to_database(
     )
 
 
-async def seed_rbac_data(database_name: str) -> List[TableInfo]:
+async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) -> List[TableInfo]:
     """Seed RBAC permissions and roles in a tenant database"""
     results = []
 
@@ -1102,6 +1236,10 @@ async def seed_rbac_data(database_name: str) -> List[TableInfo]:
         engine = create_async_engine(tenant_url)
 
         async with engine.begin() as conn:
+            # Set search_path to schema if specified
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
             # Seed permissions
             try:
                 await conn.execute(text(RBAC_SEED_PERMISSIONS))
@@ -1435,7 +1573,147 @@ async def update_tenant_admin(
     return {"success": True, "message": f"Tenant admin updated to {request.new_email}"}
 
 
-async def seed_master_data(database_name: str) -> List[TableInfo]:
+@router.get("/debug/tenant-user/{email}")
+async def debug_tenant_user_by_email(
+    email: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Debug endpoint to check user password status in tenant database.
+    Looks up tenant by admin_email, then checks users table in tenant DB.
+    """
+    # Find tenant by admin_email
+    result = await db.execute(
+        text("SELECT id, database_name, schema_name, admin_email, name FROM tenants WHERE admin_email = :email"),
+        {"email": email}
+    )
+    row = result.fetchone()
+    if not row:
+        return {"error": f"No tenant found with admin_email: {email}"}
+
+    tenant_id, database_name, schema_name, admin_email, tenant_name = row
+
+    if not database_name:
+        return {"error": "Tenant has no database configured", "tenant_name": tenant_name}
+
+    # Query users table in tenant database
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.connect() as conn:
+            # Set search_path if schema specified
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+            # Check for user
+            user_result = await conn.execute(
+                text("SELECT id, email, password, password_hash, full_name, role FROM users WHERE email = :email LIMIT 1"),
+                {"email": email}
+            )
+            user_row = user_result.fetchone()
+
+        await engine.dispose()
+
+        if not user_row:
+            return {
+                "error": f"User not found in tenant database",
+                "tenant_name": tenant_name,
+                "database_name": database_name,
+                "schema_name": schema_name,
+            }
+
+        user_id, user_email, password, password_hash, full_name, role = user_row
+        stored_pwd = password_hash or password
+
+        return {
+            "tenant_name": tenant_name,
+            "database_name": database_name,
+            "schema_name": schema_name,
+            "user": {
+                "id": str(user_id),
+                "email": user_email,
+                "full_name": full_name,
+                "role": role,
+                "has_password": password is not None,
+                "has_password_hash": password_hash is not None,
+                "password_is_bcrypt": stored_pwd.startswith('$2') if stored_pwd else False,
+                "password_length": len(stored_pwd) if stored_pwd else 0,
+                "password_preview": stored_pwd[:20] + "..." if stored_pwd and len(stored_pwd) > 20 else stored_pwd,
+            }
+        }
+
+    except Exception as e:
+        return {"error": f"Failed to query tenant database: {str(e)}"}
+
+
+class ResetTenantUserPasswordRequest(BaseModel):
+    """Request to reset user password in tenant database"""
+    email: str  # User email (also used to find tenant)
+    new_password: str
+
+
+@router.post("/debug/reset-tenant-user-password")
+async def reset_tenant_user_password(
+    request: ResetTenantUserPasswordRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Reset user password in tenant database.
+    Finds tenant by admin_email, then updates password in users table.
+    """
+    import bcrypt
+
+    # Find tenant by admin_email
+    result = await db.execute(
+        text("SELECT id, database_name, schema_name, name FROM tenants WHERE admin_email = :email"),
+        {"email": request.email}
+    )
+    row = result.fetchone()
+    if not row:
+        return {"error": f"No tenant found with admin_email: {request.email}"}
+
+    tenant_id, database_name, schema_name, tenant_name = row
+
+    if not database_name:
+        return {"error": "Tenant has no database configured"}
+
+    # Hash the new password
+    password_hash = bcrypt.hashpw(request.new_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
+
+    # Update password in tenant database
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Set search_path if schema specified
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+            # Update both password columns
+            await conn.execute(
+                text("""
+                    UPDATE users
+                    SET password = :password, password_hash = :password_hash, updated_at = CURRENT_TIMESTAMP
+                    WHERE email = :email
+                """),
+                {"email": request.email, "password": password_hash, "password_hash": password_hash}
+            )
+
+        await engine.dispose()
+
+        return {
+            "success": True,
+            "message": f"Password updated for {request.email} in {database_name}.{schema_name or 'public'}",
+            "tenant_name": tenant_name,
+        }
+
+    except Exception as e:
+        return {"error": f"Failed to update password: {str(e)}"}
+
+
+async def seed_master_data(database_name: str, schema_name: Optional[str] = None) -> List[TableInfo]:
     """Seed master data (experience, education, industry) in a tenant database"""
     results = []
 
@@ -1444,6 +1722,10 @@ async def seed_master_data(database_name: str) -> List[TableInfo]:
         engine = create_async_engine(tenant_url)
 
         async with engine.begin() as conn:
+            # Set search_path to schema if specified
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
             # Seed experience levels
             try:
                 await conn.execute(text(MASTER_EXPERIENCE_LEVELS_SEED))

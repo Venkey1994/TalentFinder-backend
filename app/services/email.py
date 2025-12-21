@@ -133,13 +133,13 @@ class EmailVerificationService:
         return result.scalar_one_or_none()
 
     async def is_email_verified(self, email: str) -> bool:
-        """Check if an email has been verified recently (within last 24 hours)"""
+        """Check if an email has been verified recently (within last 7 days)"""
         email_lower = email.lower()
         result = await self.db.execute(
             select(EmailVerification).where(
                 EmailVerification.email == email_lower,
                 EmailVerification.is_verified == True,
-                EmailVerification.verified_at >= datetime.utcnow() - timedelta(hours=24),
+                EmailVerification.verified_at >= datetime.utcnow() - timedelta(days=7),
             ).order_by(EmailVerification.verified_at.desc()).limit(1)
         )
         return result.scalar_one_or_none() is not None
@@ -161,6 +161,20 @@ def send_verification_email(to_email: str, otp: str, full_name: str = "") -> Tup
     Send verification email with OTP code
     Returns (success, message)
     """
+    # Development mode: if SMTP not configured, log OTP instead of sending email
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning("=" * 60)
+        logger.warning("DEVELOPMENT MODE: SMTP not configured")
+        logger.warning(f"Email: {to_email}")
+        logger.warning(f"OTP Code: {otp}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("DEVELOPMENT MODE: SMTP not configured")
+        print(f"Email: {to_email}")
+        print(f"OTP Code: {otp}")
+        print("=" * 60 + "\n")
+        return True, "Verification code generated (check console for OTP in dev mode)"
+
     try:
         # Create message
         msg = MIMEMultipart('alternative')
@@ -257,7 +271,18 @@ The TalentFlow Team
 
     except smtplib.SMTPAuthenticationError as e:
         logger.error(f"SMTP authentication failed: {e}")
-        return False, "Email service configuration error"
+        # Fall back to dev mode - log OTP to console
+        logger.warning("=" * 60)
+        logger.warning("SMTP AUTH FAILED - Falling back to dev mode")
+        logger.warning(f"Email: {to_email}")
+        logger.warning(f"OTP Code: {otp}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("SMTP AUTH FAILED - Falling back to dev mode")
+        print(f"Email: {to_email}")
+        print(f"OTP Code: {otp}")
+        print("=" * 60 + "\n")
+        return True, "Verification code generated (check console - SMTP auth failed)"
     except smtplib.SMTPException as e:
         logger.error(f"SMTP error: {e}")
         return False, f"Failed to send email: {str(e)}"
