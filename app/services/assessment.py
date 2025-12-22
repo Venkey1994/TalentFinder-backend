@@ -18,19 +18,23 @@ from app.models.job_description import JobDescription
 
 
 class AssessmentService:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
+        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
+        self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
     async def get_assessment_by_id(
         self, assessment_id: UUID, tenant_id: UUID
     ) -> Optional[Assessment]:
-        result = await self.db.execute(
-            select(Assessment).where(
-                Assessment.id == assessment_id,
-                Assessment.tenant_id == tenant_id,
-            )
-        )
+        query = select(Assessment).where(Assessment.id == assessment_id)
+        if not self.skip_tenant_filter:
+            query = query.where(Assessment.tenant_id == tenant_id)
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
+
+    # Alias for get_assessment_by_id
+    async def get_assessment(self, assessment_id: UUID, tenant_id: UUID) -> Optional[Assessment]:
+        return await self.get_assessment_by_id(assessment_id, tenant_id)
 
     async def list_assessments(
         self,
@@ -41,7 +45,9 @@ class AssessmentService:
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[Assessment], int]:
-        query = select(Assessment).where(Assessment.tenant_id == tenant_id)
+        query = select(Assessment)
+        if not self.skip_tenant_filter:
+            query = query.where(Assessment.tenant_id == tenant_id)
 
         if jd_id:
             query = query.where(Assessment.jd_id == jd_id)
@@ -375,3 +381,27 @@ class AssessmentService:
         attempts = result.scalars().all()
 
         return list(attempts), total
+
+    async def get_jd_assessments(
+        self, jd_id: UUID, tenant_id: UUID
+    ) -> List[dict]:
+        """Get all assessments linked to a specific JD."""
+        query = select(Assessment).where(Assessment.jd_id == jd_id)
+        if not self.skip_tenant_filter:
+            query = query.where(Assessment.tenant_id == tenant_id)
+
+        query = query.order_by(Assessment.created_at.desc())
+        result = await self.db.execute(query)
+        assessments = result.scalars().all()
+
+        return [
+            {
+                "id": str(a.id),
+                "title": a.title,
+                "description": a.description,
+                "status": a.status,
+                "duration_minutes": a.duration_minutes,
+                "created_at": a.created_at.isoformat() if a.created_at else None,
+            }
+            for a in assessments
+        ]

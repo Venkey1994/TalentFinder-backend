@@ -461,6 +461,46 @@ MIGRATION_TABLES = {
         )
     """,
 
+    # Company Settings Table (subscription/plan info)
+    "company_settings": """
+        CREATE TABLE IF NOT EXISTS company_settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL UNIQUE,
+            current_plan_id INTEGER,
+            current_plan_name VARCHAR(255),
+            subscription_status VARCHAR(50) NOT NULL DEFAULT 'trial',
+            plan_start_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            plan_expiry_date TIMESTAMP,
+            last_synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            status VARCHAR(50) NOT NULL DEFAULT 'trial',
+            max_seats INTEGER DEFAULT 5,
+            max_jobs INTEGER DEFAULT 5,
+            max_resume_uploads INTEGER DEFAULT 100,
+            max_resume_searches INTEGER DEFAULT 100,
+            max_assessments INTEGER DEFAULT 10,
+            max_ai_interviews INTEGER DEFAULT 10,
+            storage_limit_gb INTEGER DEFAULT 5,
+            trial_start_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            trial_end_date TIMESTAMP,
+            selected_plan_id INTEGER,
+            selected_plan_name VARCHAR(255),
+            selected_plan_price INTEGER,
+            payment_status VARCHAR(50) DEFAULT 'none',
+            payment_attempted_at TIMESTAMP,
+            payment_reference VARCHAR(255),
+            payment_method VARCHAR(100),
+            cardholder_name VARCHAR(255),
+            card_last_four VARCHAR(4),
+            card_expiry VARCHAR(7),
+            billing_address VARCHAR(500),
+            billing_city VARCHAR(100),
+            billing_zip VARCHAR(20),
+            billing_country VARCHAR(100),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
     # Master Data Tables
     "master_experience_levels": """
         CREATE TABLE IF NOT EXISTS master_experience_levels (
@@ -539,6 +579,8 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_master_experience_active ON master_experience_levels(is_active)",
     "CREATE INDEX IF NOT EXISTS idx_master_education_active ON master_education_levels(is_active)",
     "CREATE INDEX IF NOT EXISTS idx_master_industry_active ON master_industry_types(is_active)",
+    # Company settings index
+    "CREATE INDEX IF NOT EXISTS idx_company_settings_tenant ON company_settings(tenant_id)",
     # Resume features indexes
     "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_id ON resumes(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active)",
@@ -1150,6 +1192,84 @@ class ApplyMigrationRequest(BaseModel):
     create_database: bool = True  # Create DB if not exists
 
 
+async def copy_tenant_admin_to_users(
+    database_name: str,
+    schema_name: Optional[str],
+    admin_email: str,
+    admin_name: str,
+    password_hash: str,
+) -> TableInfo:
+    """
+    Copy tenant admin info from landlord database to tenant's users table.
+    This allows login to authenticate against tenant's users table.
+    """
+    import json
+    from uuid import uuid4
+
+    try:
+        # Default admin permissions
+        permissions = {
+            'can_create_jd': True,
+            'can_manage_jd': True,
+            'can_upload_resumes': True,
+            'can_view_resumes': True,
+            'can_access_internal_db': True,
+            'can_create_assessments': True,
+            'can_view_analytics': True,
+            'can_manage_settings': True,
+            'can_manage_users': True,
+        }
+
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Set search_path to schema if specified
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
+            # Insert or update admin user in tenant's users table
+            await conn.execute(
+                text("""
+                    INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
+                    VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE)
+                    ON CONFLICT (email) DO UPDATE SET
+                        password = EXCLUDED.password,
+                        password_hash = EXCLUDED.password_hash,
+                        full_name = EXCLUDED.full_name,
+                        role = EXCLUDED.role,
+                        permissions = EXCLUDED.permissions,
+                        updated_at = CURRENT_TIMESTAMP
+                """),
+                {
+                    "id": uuid4(),
+                    "email": admin_email,
+                    "password": password_hash,
+                    "password_hash": password_hash,
+                    "full_name": admin_name,
+                    "role": "admin",
+                    "permissions": json.dumps(permissions),
+                }
+            )
+
+        await engine.dispose()
+        print(f"[MIGRATION] Copied admin user {admin_email} to {database_name}.{schema_name or 'public'}")
+
+        return TableInfo(
+            name="admin_user_copy",
+            status="created",
+            message=f"Admin user {admin_email} copied to users table"
+        )
+
+    except Exception as e:
+        print(f"[MIGRATION] Error copying admin user: {e}")
+        return TableInfo(
+            name="admin_user_copy",
+            status="error",
+            message=f"Failed to copy admin user: {str(e)}"
+        )
+
+
 @router.post("/apply", response_model=MigrationResponse)
 async def apply_migrations_to_database(
     request: ApplyMigrationRequest,
@@ -1160,6 +1280,8 @@ async def apply_migrations_to_database(
     Accepts tenant_id, database_name, or subdomain.
     If schema_name is provided, tables are created in that schema.
 
+    After migration, copies tenant admin info from landlord DB to tenant's users table.
+
     Examples:
     - POST /api/v1/migrations/apply {"tenant_id": "550e..."}
     - POST /api/v1/migrations/apply {"database_name": "tenant_acmecorp", "schema_name": "acmecorp"}
@@ -1167,18 +1289,58 @@ async def apply_migrations_to_database(
     """
     database_name = None
     schema_name = request.schema_name
+    tenant_info = None
 
     # Priority: database_name > subdomain > tenant_id
     if request.database_name:
         database_name = request.database_name
+        # If subdomain is also provided, lookup tenant info for admin copy
+        if request.subdomain:
+            try:
+                result = await db.execute(
+                    text("SELECT id, admin_email, admin_name, password, schema_name FROM tenants WHERE subdomain = :subdomain"),
+                    {"subdomain": request.subdomain.lower()}
+                )
+                row = result.fetchone()
+                if row:
+                    tenant_info = {
+                        "id": row[0],
+                        "admin_email": row[1],
+                        "admin_name": row[2],
+                        "password": row[3],
+                        "schema_name": row[4]
+                    }
+                    if not schema_name and row[4]:
+                        schema_name = row[4]
+            except Exception as e:
+                print(f"[MIGRATION] Error looking up tenant by subdomain: {e}")
     elif request.subdomain:
         # Derive database name from subdomain
         database_name = f"tenant_{request.subdomain.replace('-', '_').lower()}"
-    elif request.tenant_id:
-        # Lookup database_name and schema_name from tenant_id
+        # Also try to get tenant info by subdomain
         try:
             result = await db.execute(
-                text("SELECT database_name, schema_name FROM tenants WHERE id = :id"),
+                text("SELECT id, admin_email, admin_name, password, schema_name FROM tenants WHERE subdomain = :subdomain"),
+                {"subdomain": request.subdomain.lower()}
+            )
+            row = result.fetchone()
+            if row:
+                tenant_info = {
+                    "id": row[0],
+                    "admin_email": row[1],
+                    "admin_name": row[2],
+                    "password": row[3],
+                    "schema_name": row[4]
+                }
+                if not schema_name and row[4]:
+                    schema_name = row[4]
+        except Exception as e:
+            print(f"[MIGRATION] Error looking up tenant by subdomain: {e}")
+    elif request.tenant_id:
+        # Lookup database_name, schema_name, and admin info from tenant_id
+        try:
+            result = await db.execute(
+                text("SELECT database_name, schema_name, admin_email, admin_name, password, id FROM tenants WHERE id = :id"),
                 {"id": UUID(request.tenant_id)}
             )
             row = result.fetchone()
@@ -1186,6 +1348,13 @@ async def apply_migrations_to_database(
                 database_name = row[0]
                 if not schema_name and row[1]:
                     schema_name = row[1]
+                tenant_info = {
+                    "id": row[5],
+                    "admin_email": row[2],
+                    "admin_name": row[3],
+                    "password": row[4],
+                    "schema_name": row[1]
+                }
         except Exception as e:
             print(f"[MIGRATION] Error looking up tenant: {e}")
 
@@ -1214,6 +1383,18 @@ async def apply_migrations_to_database(
 
     table_results.extend(rbac_results)
     table_results.extend(master_results)
+
+    # Copy tenant admin to users table if tenant_info available
+    if tenant_info and tenant_info.get("admin_email") and tenant_info.get("password"):
+        admin_result = await copy_tenant_admin_to_users(
+            database_name=database_name,
+            schema_name=schema_name,
+            admin_email=tenant_info["admin_email"],
+            admin_name=tenant_info.get("admin_name") or "Admin",
+            password_hash=tenant_info["password"],
+        )
+        table_results.append(admin_result)
+        print(f"[MIGRATION] Copied tenant admin {tenant_info['admin_email']} to users table")
 
     errors = [t for t in table_results if t.status == "error"]
     success = len(errors) == 0

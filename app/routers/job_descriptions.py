@@ -36,7 +36,7 @@ async def list_job_descriptions(
     List all job descriptions for the tenant.
     Supports filtering by status and search.
     """
-    jd_service = JDService(tenant_db)
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
     items, total = await jd_service.list_jds(
@@ -68,7 +68,7 @@ async def get_job_description(
     """
     Get a specific job description by ID.
     """
-    jd_service = JDService(tenant_db)
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -91,12 +91,38 @@ async def create_job_description(
     Saves to tenant's database.
     """
     print(f"[DEBUG] Creating JD in tenant database: {current_user.database_name}")
-    jd_service = JDService(tenant_db)
-    return await jd_service.create_jd(
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+    jd = await jd_service.create_jd(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         data=request,
     )
+
+    # Track usage via external admin API (fire and forget - don't block response)
+    if current_user.api_key and jd:
+        try:
+            from app.services.usage_tracking import track_usage_external
+            import asyncio
+
+            # Fire and forget - don't await to avoid blocking response
+            asyncio.create_task(
+                track_usage_external(
+                    api_key=current_user.api_key,
+                    quota_type="RS",  # Using RS for JD creation
+                    amount=1,
+                    operation_type="jd_creation",
+                    resource_id=str(jd.id),
+                    metadata={
+                        "jd_title": jd.title,
+                        "user_id": str(current_user.id),
+                        "tenant_id": str(current_user.tenant_id),
+                    }
+                )
+            )
+        except Exception as e:
+            print(f"[DEBUG] Usage tracking error (non-blocking): {e}")
+
+    return jd
 
 
 @router.post("/generate", response_model=JDGenerateResponse)
@@ -112,7 +138,7 @@ async def generate_job_description(
     print(f"[DEBUG] /generate endpoint called by user: {current_user.email}")
     print(f"[DEBUG] Request prompt: {request.prompt[:50]}...")
     try:
-        jd_service = JDService(tenant_db)
+        jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
         result = await jd_service.generate_jd_with_ai(request.prompt)
         print(f"[DEBUG] JD Generation result keys: {result.keys() if isinstance(result, dict) else type(result)}")
         print(f"[DEBUG] Result: {result}")
@@ -142,7 +168,7 @@ async def extract_params_from_text(
     Extract parameters from JD text using LLM.
     Used for manual JD creation to analyze the description.
     """
-    jd_service = JDService(db)
+    jd_service = JDService(db, isolation_type=current_user.isolation_type)
     return await jd_service.extract_parameters(request.description)
 
 
@@ -155,7 +181,7 @@ async def extract_jd_parameters(
     """
     Extract parameters from an existing JD using LLM.
     """
-    jd_service = JDService(tenant_db)
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -177,7 +203,7 @@ async def update_job_description(
     """
     Update a job description.
     """
-    jd_service = JDService(tenant_db)
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.update_jd(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,
@@ -202,7 +228,7 @@ async def publish_job_description(
     """
     Publish a job description, making it available for scoring and assessments.
     """
-    jd_service = JDService(tenant_db)
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -223,7 +249,7 @@ async def archive_job_description(
     """
     Archive a job description.
     """
-    jd_service = JDService(tenant_db)
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.archive_jd(jd_id, current_user.tenant_id)
 
     if not jd:
@@ -244,7 +270,7 @@ async def delete_job_description(
     """
     Delete a job description (only drafts can be deleted).
     """
-    jd_service = JDService(tenant_db)
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     success = await jd_service.delete_jd(jd_id, current_user.tenant_id)
 
     if not success:
@@ -269,7 +295,7 @@ async def get_jd_scored_resumes(
     """
     from app.services.resume_scoring import ScoringService
 
-    scoring_service = ScoringService(tenant_db)
+    scoring_service = ScoringService(tenant_db, isolation_type=current_user.isolation_type)
     return await scoring_service.get_jd_scored_resumes(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,
@@ -291,7 +317,7 @@ async def get_jd_assessments(
     """
     from app.services.assessment import AssessmentService
 
-    assessment_service = AssessmentService(tenant_db)
+    assessment_service = AssessmentService(tenant_db, isolation_type=current_user.isolation_type)
     return await assessment_service.get_jd_assessments(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,

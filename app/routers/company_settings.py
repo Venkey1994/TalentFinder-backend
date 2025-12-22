@@ -9,11 +9,42 @@ from datetime import datetime, timedelta
 from typing import Optional
 from pydantic import BaseModel
 from uuid import UUID
+import httpx
+import os
 
 from app.dependencies import get_current_user, CurrentUser
 from app.tenant_db import TenantDatabaseManager
 
 router = APIRouter()
+
+# Admin API URL for fetching free trial settings
+ADMIN_API_URL = os.getenv("ADMIN_API_URL", "https://talentflowapi.mo.vc/api/v1")
+
+
+async def get_free_trial_settings() -> dict:
+    """Fetch free trial settings from admin API"""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial", timeout=5.0)
+            if response.status_code == 200:
+                data = response.json()
+                return data.get("data", {})
+    except Exception as e:
+        print(f"[DEBUG] Failed to fetch free trial settings: {e}")
+
+    # Return defaults if API fails
+    return {
+        "trial_days": 15,
+        "features": {
+            "MAX_JOBS": 10,
+            "MAX_SEATS": 5,
+            "ASSESSMENTS": 50,
+            "AI_INTERVIEW": 25,
+            "RESUME_UPLOAD": 100,
+            "RESUME_SCORING": 100,
+            "TOTAL_RESUME_STORAGE": 500
+        }
+    }
 
 
 class CompanySettingsResponse(BaseModel):
@@ -297,8 +328,13 @@ async def get_company_settings(
                     updated_at=row[33],
                 )
             else:
-                # Create default settings with 14-day trial
-                trial_end = datetime.utcnow() + timedelta(days=14)
+                # Fetch free trial settings from admin API
+                trial_settings = await get_free_trial_settings()
+                features = trial_settings.get("features", {})
+                trial_days = trial_settings.get("trial_days", 15)
+
+                # Create default settings with free trial values
+                trial_end = datetime.utcnow() + timedelta(days=trial_days)
                 insert_sql = text("""
                     INSERT INTO company_settings (
                         tenant_id, current_plan_name, subscription_status, status,
@@ -308,7 +344,8 @@ async def get_company_settings(
                     )
                     VALUES (
                         :tenant_id, 'Free Trial', 'trial', 'trial',
-                        CURRENT_TIMESTAMP, 5, 5, 100, 100, 10, 10, 5,
+                        CURRENT_TIMESTAMP, :max_seats, :max_jobs, :max_resume_uploads,
+                        :max_resume_searches, :max_assessments, :max_ai_interviews, :storage_limit_gb,
                         CURRENT_TIMESTAMP, :trial_end_date, 'none'
                     )
                     RETURNING id, tenant_id, current_plan_id, current_plan_name,
@@ -325,7 +362,14 @@ async def get_company_settings(
                 """)
                 result = await tenant_db.execute(insert_sql, {
                     "tenant_id": current_user.tenant_id,
-                    "trial_end_date": trial_end
+                    "trial_end_date": trial_end,
+                    "max_seats": features.get("MAX_SEATS", 5),
+                    "max_jobs": features.get("MAX_JOBS", 10),
+                    "max_resume_uploads": features.get("RESUME_UPLOAD", 100),
+                    "max_resume_searches": features.get("RESUME_SCORING", 100),
+                    "max_assessments": features.get("ASSESSMENTS", 50),
+                    "max_ai_interviews": features.get("AI_INTERVIEW", 25),
+                    "storage_limit_gb": max(1, features.get("TOTAL_RESUME_STORAGE", 500) // 100),
                 })
                 row = result.fetchone()
                 await tenant_db.commit()
@@ -526,12 +570,19 @@ async def select_plan(
             current_user.database_host,
             current_user.database_port,
         ) as tenant_db:
-            # Update settings with selected plan, pending payment status, and billing info
+            # Update settings with selected plan, quotas, pending payment status, and billing info
             sql = text("""
                 UPDATE company_settings
                 SET selected_plan_id = :selected_plan_id,
                     selected_plan_name = :selected_plan_name,
                     selected_plan_price = :selected_plan_price,
+                    max_seats = :max_seats,
+                    max_jobs = :max_jobs,
+                    max_resume_uploads = :max_resume_uploads,
+                    max_resume_searches = :max_resume_searches,
+                    max_assessments = :max_assessments,
+                    max_ai_interviews = :max_ai_interviews,
+                    storage_limit_gb = :storage_limit_gb,
                     subscription_status = 'pending_payment',
                     payment_status = 'pending',
                     payment_attempted_at = CURRENT_TIMESTAMP,
@@ -562,6 +613,13 @@ async def select_plan(
                 "selected_plan_id": plan_data.plan_id,
                 "selected_plan_name": plan_data.plan_name,
                 "selected_plan_price": plan_data.plan_price,
+                "max_seats": plan_data.max_seats or 5,
+                "max_jobs": plan_data.max_jobs or 5,
+                "max_resume_uploads": plan_data.max_resume_uploads or 100,
+                "max_resume_searches": plan_data.max_resume_searches or 100,
+                "max_assessments": plan_data.max_assessments or 10,
+                "max_ai_interviews": plan_data.max_ai_interviews or 10,
+                "storage_limit_gb": plan_data.storage_limit_gb or 5,
                 "cardholder_name": plan_data.cardholder_name,
                 "card_last_four": plan_data.card_last_four,
                 "card_expiry": plan_data.card_expiry,

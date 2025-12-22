@@ -14,30 +14,30 @@ from app.models.resume import Resume
 
 
 class ScoringService:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
+        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
+        self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
     async def get_score_by_id(
         self, score_id: UUID, tenant_id: UUID
     ) -> Optional[ResumeScore]:
-        result = await self.db.execute(
-            select(ResumeScore).where(
-                ResumeScore.id == score_id,
-                ResumeScore.tenant_id == tenant_id,
-            )
-        )
+        query = select(ResumeScore).where(ResumeScore.id == score_id)
+        if not self.skip_tenant_filter:
+            query = query.where(ResumeScore.tenant_id == tenant_id)
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
     async def get_existing_score(
         self, jd_id: UUID, resume_id: UUID, tenant_id: UUID
     ) -> Optional[ResumeScore]:
-        result = await self.db.execute(
-            select(ResumeScore).where(
-                ResumeScore.jd_id == jd_id,
-                ResumeScore.resume_id == resume_id,
-                ResumeScore.tenant_id == tenant_id,
-            )
+        query = select(ResumeScore).where(
+            ResumeScore.jd_id == jd_id,
+            ResumeScore.resume_id == resume_id,
         )
+        if not self.skip_tenant_filter:
+            query = query.where(ResumeScore.tenant_id == tenant_id)
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
     async def score_resume(
@@ -48,20 +48,16 @@ class ScoringService:
         Consumes 1 Resume Scoring unit.
         """
         # Get JD and Resume
-        jd_result = await self.db.execute(
-            select(JobDescription).where(
-                JobDescription.id == jd_id,
-                JobDescription.tenant_id == tenant_id,
-            )
-        )
+        jd_query = select(JobDescription).where(JobDescription.id == jd_id)
+        if not self.skip_tenant_filter:
+            jd_query = jd_query.where(JobDescription.tenant_id == tenant_id)
+        jd_result = await self.db.execute(jd_query)
         jd = jd_result.scalar_one_or_none()
 
-        resume_result = await self.db.execute(
-            select(Resume).where(
-                Resume.id == resume_id,
-                Resume.tenant_id == tenant_id,
-            )
-        )
+        resume_query = select(Resume).where(Resume.id == resume_id)
+        if not self.skip_tenant_filter:
+            resume_query = resume_query.where(Resume.tenant_id == tenant_id)
+        resume_result = await self.db.execute(resume_query)
         resume = resume_result.scalar_one_or_none()
 
         if not jd or not resume:
@@ -135,14 +131,10 @@ class ScoringService:
     async def get_bulk_job_status(
         self, job_id: UUID, tenant_id: UUID
     ) -> Optional[BulkScoringJob]:
-        result = await self.db.execute(
-            select(BulkScoringJob)
-            .options(selectinload(BulkScoringJob.items))
-            .where(
-                BulkScoringJob.id == job_id,
-                BulkScoringJob.tenant_id == tenant_id,
-            )
-        )
+        query = select(BulkScoringJob).options(selectinload(BulkScoringJob.items)).where(BulkScoringJob.id == job_id)
+        if not self.skip_tenant_filter:
+            query = query.where(BulkScoringJob.tenant_id == tenant_id)
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
     async def list_jd_scores(
@@ -155,10 +147,9 @@ class ScoringService:
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[ResumeScore], int]:
-        query = select(ResumeScore).where(
-            ResumeScore.tenant_id == tenant_id,
-            ResumeScore.jd_id == jd_id,
-        )
+        query = select(ResumeScore).where(ResumeScore.jd_id == jd_id)
+        if not self.skip_tenant_filter:
+            query = query.where(ResumeScore.tenant_id == tenant_id)
 
         if match_status:
             query = query.where(ResumeScore.match_status == match_status)
@@ -195,3 +186,68 @@ class ScoringService:
         """Export scorecards as PDF"""
         # TODO: Implement PDF export
         return b""
+
+    async def get_jd_scored_resumes(
+        self,
+        jd_id: UUID,
+        tenant_id: UUID,
+        match_status: Optional[str] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        """Get all scored resumes for a specific JD with resume details."""
+        # Build base query joining ResumeScore with Resume
+        query = (
+            select(ResumeScore, Resume)
+            .join(Resume, ResumeScore.resume_id == Resume.id)
+            .where(ResumeScore.jd_id == jd_id)
+        )
+        if not self.skip_tenant_filter:
+            query = query.where(ResumeScore.tenant_id == tenant_id)
+
+        if match_status:
+            query = query.where(ResumeScore.match_status == match_status)
+
+        if search:
+            search_filter = f"%{search}%"
+            query = query.where(
+                (Resume.candidate_name.ilike(search_filter))
+                | (Resume.candidate_email.ilike(search_filter))
+            )
+
+        # Count total
+        count_query = select(func.count()).select_from(query.subquery())
+        total = (await self.db.execute(count_query)).scalar() or 0
+
+        # Paginate
+        query = query.order_by(ResumeScore.overall_score.desc())
+        query = query.offset((page - 1) * page_size).limit(page_size)
+
+        result = await self.db.execute(query)
+        rows = result.all()
+
+        items = []
+        for score, resume in rows:
+            items.append({
+                "id": str(score.id),
+                "resume_id": str(resume.id),
+                "candidate_name": resume.candidate_name,
+                "candidate_email": resume.candidate_email,
+                "overall_score": float(score.overall_score) if score.overall_score else 0,
+                "match_status": score.match_status,
+                "ai_summary": score.ai_summary,
+                "strengths": score.strengths or [],
+                "gaps": score.gaps or [],
+                "created_at": score.created_at.isoformat() if score.created_at else None,
+            })
+
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }

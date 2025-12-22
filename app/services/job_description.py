@@ -13,15 +13,16 @@ from app.schemas.job_description import JDCreate, JDUpdate, JDGenerateRequest
 
 
 class JDService:
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
+        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
+        self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
     async def get_jd_by_id(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
-        result = await self.db.execute(
-            select(JobDescription)
-            .options(selectinload(JobDescription.locations))
-            .where(JobDescription.id == jd_id, JobDescription.tenant_id == tenant_id)
-        )
+        query = select(JobDescription).options(selectinload(JobDescription.locations)).where(JobDescription.id == jd_id)
+        if not self.skip_tenant_filter:
+            query = query.where(JobDescription.tenant_id == tenant_id)
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
     # Alias for get_jd_by_id
@@ -37,7 +38,9 @@ class JDService:
     page: int = 1,
     page_size: int = 20,
 ) -> Tuple[List[JobDescription], int]:
-        query = select(JobDescription).where(JobDescription.tenant_id == tenant_id)
+        query = select(JobDescription)
+        if not self.skip_tenant_filter:
+            query = query.where(JobDescription.tenant_id == tenant_id)
 
         if status:
             query = query.where(JobDescription.status == status)
@@ -56,7 +59,8 @@ class JDService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
-        # Paginate
+        # Paginate and eagerly load locations
+        query = query.options(selectinload(JobDescription.locations))
         query = query.order_by(JobDescription.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
 
@@ -120,18 +124,19 @@ class JDService:
 
         await self.db.commit()
 
-        # Reload with relationships eagerly loaded
+        # Store the ID before any session operations
+        jd_id = jd.id
+
+        # Re-fetch the JD with locations eagerly loaded using a fresh query
+        from sqlalchemy.orm import selectinload
         result = await self.db.execute(
             select(JobDescription)
             .options(selectinload(JobDescription.locations))
-            .where(JobDescription.id == jd.id)
+            .where(JobDescription.id == jd_id)
         )
-        jd = result.scalar_one()
+        fresh_jd = result.scalar_one_or_none()
 
-        # Force load relationships to avoid lazy loading issues
-        _ = list(jd.locations)
-
-        return jd
+        return fresh_jd
 
     async def update_jd(
         self, jd_id: UUID, tenant_id: UUID, data: JDUpdate

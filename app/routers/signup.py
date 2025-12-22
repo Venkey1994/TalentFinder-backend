@@ -266,6 +266,10 @@ async def resend_verification(
 class CompleteRegistrationRequest(BaseModel):
     """Complete registration request after email verification"""
     email: EmailStr
+    password: Optional[str] = None
+    full_name: Optional[str] = None
+    company_name: Optional[str] = None
+    phone_number: Optional[str] = None
 
 
 def get_client_ip(request: Request) -> str:
@@ -351,12 +355,19 @@ async def complete_registration(
             subdomain = "tenant"  # Final fallback
 
         # Prepare payload for upstream TalentFlow API with IP address
+        # Use password from request_body if provided (frontend sends actual password)
+        # Otherwise fallback to registration_data (for backwards compatibility)
+        actual_password = request_body.password if request_body.password else registration_data["password"]
+        actual_full_name = request_body.full_name if request_body.full_name else registration_data["full_name"]
+        actual_company_name = request_body.company_name if request_body.company_name else registration_data["company_name"]
+        actual_phone = request_body.phone_number if request_body.phone_number else registration_data.get("phone_number")
+
         payload_dict = {
-            "company_name": registration_data["company_name"],
+            "company_name": actual_company_name,
             "subdomain": subdomain,
             "email": registration_data["email"],
-            "full_name": registration_data["full_name"],
-            "password": registration_data["password"],
+            "full_name": actual_full_name,
+            "password": actual_password,
             "terms_accepted": registration_data["terms_accepted"],
             "privacy_accepted": registration_data["privacy_accepted"],
             "ip_address": registration_ip,
@@ -365,8 +376,8 @@ async def complete_registration(
         }
 
         # Add phone number if provided
-        if registration_data.get("phone_number"):
-            payload_dict["phone_number"] = registration_data["phone_number"]
+        if actual_phone:
+            payload_dict["phone_number"] = actual_phone
 
         logger.info(f"Completing registration for {registration_data['email']} from IP {client_ip}")
         logger.info(f"Calling external API: {target_url}")
@@ -399,6 +410,57 @@ async def complete_registration(
                 detail=error_detail
             )
 
+        # After successful registration, copy admin user to tenant's users table
+        try:
+            data = response.json()
+            tenant_id_str = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
+
+            print(f"[SIGNUP] Attempting to copy admin user for tenant_id: {tenant_id_str}")
+            logger.info(f"Attempting to copy admin user for tenant_id: {tenant_id_str}")
+
+            if tenant_id_str:
+                # Convert string to UUID
+                from uuid import UUID as PyUUID
+                try:
+                    tenant_uuid = PyUUID(tenant_id_str)
+                except ValueError:
+                    tenant_uuid = tenant_id_str
+
+                # Lookup tenant info from landlord database to get database_name, schema_name, password
+                from sqlalchemy import text
+                result = await db.execute(
+                    text("SELECT database_name, schema_name, admin_email, admin_name, password FROM tenants WHERE id = :id"),
+                    {"id": tenant_uuid}
+                )
+                tenant_row = result.fetchone()
+
+                print(f"[SIGNUP] Tenant lookup result: {tenant_row}")
+
+                if tenant_row and tenant_row[0] and tenant_row[4]:
+                    # Import the copy function from migrations
+                    from app.routers.migrations import copy_tenant_admin_to_users
+
+                    admin_result = await copy_tenant_admin_to_users(
+                        database_name=tenant_row[0],
+                        schema_name=tenant_row[1],
+                        admin_email=tenant_row[2] or registration_data["email"],
+                        admin_name=tenant_row[3] or registration_data["full_name"],
+                        password_hash=tenant_row[4],
+                    )
+                    logger.info(f"Admin copy result: {admin_result.status} - {admin_result.message}")
+                    print(f"[SIGNUP] Admin copy result: {admin_result.status} - {admin_result.message}")
+                else:
+                    logger.warning(f"Could not find tenant info for admin copy: tenant_id={tenant_id_str}, row={tenant_row}")
+                    print(f"[SIGNUP] Could not find tenant info: tenant_id={tenant_id_str}, row={tenant_row}")
+            else:
+                print(f"[SIGNUP] No tenant_id in response: {data}")
+        except Exception as e:
+            import traceback
+            logger.error(f"Error copying admin user after registration: {e}")
+            print(f"[SIGNUP] Error copying admin user: {e}")
+            print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
+            # Don't fail the registration if admin copy fails
+
         # Return success with tokens if available
         try:
             data = response.json()
@@ -406,7 +468,7 @@ async def complete_registration(
                 "message": "Account created successfully",
                 "email": registration_data["email"],
                 "full_name": registration_data["full_name"],
-                "tenant_id": data.get("tenant_id"),
+                "tenant_id": data.get("data", {}).get("tenant_id") or data.get("tenant_id"),
                 "subdomain": registration_data["subdomain"],
                 "access_token": data.get("access_token"),
                 "refresh_token": data.get("refresh_token"),

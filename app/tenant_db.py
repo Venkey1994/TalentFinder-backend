@@ -204,9 +204,9 @@ class TenantDatabaseManager:
         For DATABASE isolation, connects to dedicated database.
         """
         if isolation_type == "SCHEMA" and schema_name:
-            # Connect to shared database, set search_path
+            # Connect to tenant's database and set search_path to tenant's schema
             session_maker = await cls.get_session_maker(
-                settings.DATABASE_NAME,  # Shared database
+                database_name,  # Use tenant's database (e.g., talentflow_trail)
                 database_host,
                 database_port
             )

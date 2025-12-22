@@ -109,8 +109,14 @@ async def get_current_user(
     user_id = payload.get("sub")
     tenant_id = payload.get("tenant_id")
     db_name = payload.get("db_name")
-    db_host = payload.get("db_host")
-    db_port = payload.get("db_port")
+    # Always use configured DATABASE_HOST from settings to avoid localhost issues
+    db_host = payload.get("db_host") or settings.DATABASE_HOST
+    # Override localhost with configured host
+    if db_host == "localhost" or db_host == "127.0.0.1":
+        db_host = settings.DATABASE_HOST
+    db_port = payload.get("db_port") or settings.DATABASE_PORT
+    schema_name = payload.get("schema_name")
+    isolation_type = payload.get("isolation_type")
 
     # If user_id == tenant_id, this is a tenant admin login
     if user_id == tenant_id:
@@ -146,13 +152,21 @@ async def get_current_user(
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
+            schema_name=schema_name,
+            isolation_type=isolation_type,
             api_key=tenant.api_key,
         )
 
     # Regular user login - get user from tenant's database
     if db_name:
-        # Tenant databases use TenantUser model (different schema)
-        async with TenantDatabaseManager.get_tenant_session(db_name, db_host, db_port) as tenant_db:
+        # Use proper isolation method based on isolation_type
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=db_name,
+            schema_name=schema_name,
+            database_host=db_host,
+            database_port=db_port,
+            isolation_type=isolation_type or "DATABASE"
+        ) as tenant_db:
             result = await tenant_db.execute(
                 select(TenantUser).where(TenantUser.id == UUID(user_id), TenantUser.is_active == True)
             )
@@ -175,10 +189,13 @@ async def get_current_user(
         # Get permissions from JSON or defaults
         perms = tenant_user.permissions or tenant_user.get_default_permissions()
 
-        # Map tenant role to main role format
+        # Map tenant role to main role format (normalize to lowercase)
         role_str = tenant_user.role if isinstance(tenant_user.role, str) else tenant_user.role.value
+        role_str = role_str.lower() if role_str else "recruiter"
         if role_str == "admin":
             role_str = "tenant_admin"
+        elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
+            role_str = "recruiter"
 
         return CurrentUser(
             id=tenant_user.id,
@@ -199,6 +216,8 @@ async def get_current_user(
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
+            schema_name=schema_name,
+            isolation_type=isolation_type,
             api_key=tenant_api_key,
         )
     else:
@@ -251,22 +270,17 @@ async def get_tenant_db(
     """
     Get database session for current tenant.
     Uses tenant-specific database if available.
-    Runs auto-migration on first connection.
+    For SCHEMA isolation, sets search_path to tenant's schema.
     """
     if current_user.database_name:
-        # Run auto-migration on first connection to this tenant DB
-        await TenantDatabaseManager.run_auto_migration(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
-        )
-
-        session_maker = await TenantDatabaseManager.get_session_maker(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
-        )
-        async with session_maker() as session:
+        # Use get_tenant_session_with_schema which handles both DATABASE and SCHEMA isolation
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
+        ) as session:
             yield session
     else:
         # Fallback to main database

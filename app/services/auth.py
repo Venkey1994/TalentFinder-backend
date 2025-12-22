@@ -24,6 +24,9 @@ class AuthService:
 
     def verify_password(self, plain_password: str, hashed_password: str) -> bool:
         """Verify password using bcrypt directly"""
+        print(f"[DEBUG] Login - plain_password: {plain_password}")
+        print(f"[DEBUG] Login - hashed_password: {hashed_password}")
+
         try:
             return bcrypt.checkpw(
                 plain_password.encode('utf-8'),
@@ -44,6 +47,8 @@ class AuthService:
         database_name: str = None,
         database_host: str = None,
         database_port: int = None,
+        schema_name: str = None,
+        isolation_type: str = None,
     ) -> str:
         expire = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
         payload = {
@@ -54,6 +59,8 @@ class AuthService:
             "db_name": database_name,
             "db_host": database_host,
             "db_port": database_port,
+            "schema_name": schema_name,
+            "isolation_type": isolation_type,
         }
         return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
@@ -64,6 +71,8 @@ class AuthService:
         database_name: str = None,
         database_host: str = None,
         database_port: int = None,
+        schema_name: str = None,
+        isolation_type: str = None,
     ) -> str:
         expire = datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
         payload = {
@@ -74,6 +83,8 @@ class AuthService:
             "db_name": database_name,
             "db_host": database_host,
             "db_port": database_port,
+            "schema_name": schema_name,
+            "isolation_type": isolation_type,
         }
         return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
@@ -142,65 +153,7 @@ class AuthService:
         print(f"[DEBUG] Login - Found tenant: {tenant.name}")
         print(f"[DEBUG] Login - database_name: {tenant.database_name}, schema_name: {tenant.schema_name}")
 
-        # Step 2: Check if this is tenant admin login (email matches admin_email)
-        if email.lower() == tenant.admin_email.lower() and tenant.password:
-            print(f"[DEBUG] Login - Checking tenant admin password")
-            if self.verify_password(password, tenant.password):
-                print(f"[DEBUG] Login - Tenant admin authenticated successfully")
-
-                # Create tokens for tenant admin (use tenant.id as user_id for admin detection)
-                access_token = self.create_access_token(
-                    tenant.id,  # Use tenant.id as user_id so get_current_user can detect admin
-                    tenant.id,
-                    database_name=tenant.database_name,
-                    database_host=tenant.database_host,
-                    database_port=tenant.database_port,
-                )
-                refresh_token = self.create_refresh_token(
-                    tenant.id,  # Use tenant.id as user_id
-                    tenant.id,
-                    database_name=tenant.database_name,
-                    database_host=tenant.database_host,
-                    database_port=tenant.database_port,
-                )
-
-                return LoginResponse(
-                    user=UserResponse(
-                        id=tenant.id,  # Use tenant.id for admin user
-                        tenant_id=tenant.id,
-                        email=tenant.admin_email,
-                        name=tenant.admin_name or tenant.name,
-                        role="tenant_admin",
-                        phone=tenant.phone_number,
-                        avatar_url=None,
-                        is_active=True,
-                        permissions=PermissionsResponse(
-                            can_create_jd=True,
-                            can_manage_jd=True,
-                            can_upload_resumes=True,
-                            can_view_resumes=True,
-                            can_access_internal_db=True,
-                            can_create_assessments=True,
-                            can_view_analytics=True,
-                            can_manage_settings=True,
-                            can_manage_users=True,
-                        ),
-                        last_login=datetime.utcnow(),
-                        created_at=tenant.created_at,
-                    ),
-                    tenant_name=tenant.display_name or tenant.name,
-                    tokens=TokenResponse(
-                        access_token=access_token,
-                        refresh_token=refresh_token,
-                        token_type="bearer",
-                        expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-                    ),
-                )
-            else:
-                print(f"[DEBUG] Login - Tenant admin password mismatch")
-                return None
-
-        # Step 2: Connect to tenant DB (get_tenant_db) and query users table
+        # Step 2: Connect to tenant DB and query users table for authentication
         try:
             async with TenantDatabaseManager.get_tenant_session(
                 tenant.database_name,
@@ -249,7 +202,7 @@ class AuthService:
 
                 print(f"[DEBUG] Login - User authenticated successfully")
 
-                # Create tokens
+                # Create tokens with schema info for proper isolation
                 user_id = user_row[0]
                 access_token = self.create_access_token(
                     user_id,
@@ -257,6 +210,8 @@ class AuthService:
                     database_name=tenant.database_name,
                     database_host=tenant.database_host,
                     database_port=tenant.database_port,
+                    schema_name=tenant.schema_name,
+                    isolation_type=tenant.isolation_type,
                 )
                 refresh_token = self.create_refresh_token(
                     user_id,
@@ -264,6 +219,8 @@ class AuthService:
                     database_name=tenant.database_name,
                     database_host=tenant.database_host,
                     database_port=tenant.database_port,
+                    schema_name=tenant.schema_name,
+                    isolation_type=tenant.isolation_type,
                 )
 
                 # Update last login
@@ -330,8 +287,46 @@ class AuthService:
             return None
 
         user_id = UUID(payload.get("sub"))
+        tenant_id = UUID(payload.get("tenant_id"))
+        db_name = payload.get("db_name")
+        db_host = payload.get("db_host") or settings.DATABASE_HOST
+        db_port = payload.get("db_port") or settings.DATABASE_PORT
+        schema_name = payload.get("schema_name")
+        isolation_type = payload.get("isolation_type")
 
-        # Verify session exists
+        # Override localhost with configured host
+        if db_host == "localhost" or db_host == "127.0.0.1":
+            db_host = settings.DATABASE_HOST
+
+        # For tenant users (with db_name), skip session validation
+        # Tenant users authenticate against tenant database, not main user_sessions table
+        if db_name:
+            # Just create new tokens - the JWT itself is the validation
+            new_access_token = self.create_access_token(
+                user_id, tenant_id,
+                database_name=db_name,
+                database_host=db_host,
+                database_port=db_port,
+                schema_name=schema_name,
+                isolation_type=isolation_type,
+            )
+            new_refresh_token = self.create_refresh_token(
+                user_id, tenant_id,
+                database_name=db_name,
+                database_host=db_host,
+                database_port=db_port,
+                schema_name=schema_name,
+                isolation_type=isolation_type,
+            )
+
+            return TokenResponse(
+                access_token=new_access_token,
+                refresh_token=new_refresh_token,
+                token_type="bearer",
+                expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            )
+
+        # For main database users, verify session exists
         result = await self.db.execute(
             select(UserSession).where(
                 UserSession.refresh_token == refresh_token,

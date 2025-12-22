@@ -162,6 +162,22 @@ class JDResponse(BaseModel):
         """Convert 'Not Specified' and other invalid values to None"""
         return parse_int_or_none(v)
 
+    @field_validator('education_requirements', mode='before')
+    @classmethod
+    def parse_education_requirements(cls, v):
+        """Parse JSON string to dict if needed"""
+        if v is None:
+            return None
+        if isinstance(v, dict):
+            return v
+        if isinstance(v, str):
+            try:
+                import json
+                return json.loads(v)
+            except (json.JSONDecodeError, ValueError):
+                return None
+        return None
+
     class Config:
         from_attributes = True
 

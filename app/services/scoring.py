@@ -19,9 +19,11 @@ from app.config import settings
 class ScoringService:
     """Service for scoring resumes against job descriptions"""
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
         self.gemini_model = "gemini-1.5-flash"
+        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
+        self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
     async def score_resume(
         self,
@@ -36,15 +38,15 @@ class ScoringService:
         Returns detailed scoring with breakdown.
         """
         # Get resume
-        result = await self.db.execute(
-            select(Resume).where(
-                and_(
-                    Resume.id == resume_id,
-                    Resume.tenant_id == tenant_id,
-                    Resume.is_active == True,
-                )
+        query = select(Resume).where(
+            and_(
+                Resume.id == resume_id,
+                Resume.is_active == True,
             )
         )
+        if not self.skip_tenant_filter:
+            query = query.where(Resume.tenant_id == tenant_id)
+        result = await self.db.execute(query)
         resume = result.scalar_one_or_none()
 
         if not resume:
@@ -89,15 +91,15 @@ class ScoringService:
         job_id = f"score_{jd_id}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
 
         # Get all resumes
-        result = await self.db.execute(
-            select(Resume).where(
-                and_(
-                    Resume.id.in_(resume_ids),
-                    Resume.tenant_id == tenant_id,
-                    Resume.is_active == True,
-                )
+        query = select(Resume).where(
+            and_(
+                Resume.id.in_(resume_ids),
+                Resume.is_active == True,
             )
         )
+        if not self.skip_tenant_filter:
+            query = query.where(Resume.tenant_id == tenant_id)
+        result = await self.db.execute(query)
         resumes = result.scalars().all()
 
         items = []

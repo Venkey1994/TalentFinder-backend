@@ -17,6 +17,11 @@ from uuid import UUID
 from datetime import datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
+import httpx
+import os
+
+# Admin API URL for external usage tracking
+ADMIN_API_URL = os.getenv("ADMIN_API_URL", "https://talentflowapi.mo.vc/api/v1")
 
 
 class QuotaType(str, Enum):
@@ -450,5 +455,99 @@ async def track_ai_interview(
         operation_type="ai_interview_session",
         resource_id=interview_id,
         user_id=user_id,
+        metadata=metadata if metadata else None,
+    )
+
+
+async def track_usage_external(
+    api_key: str,
+    quota_type: str,
+    amount: int = 1,
+    operation_type: Optional[str] = None,
+    resource_id: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Track usage via external admin API.
+    Calls POST /api/v1/external/usage/record
+
+    Args:
+        api_key: Tenant's API key for authentication
+        quota_type: Quota type (RU, RS, AS, AIU, storage_gb)
+        amount: Units to consume (default: 1)
+        operation_type: Description of the operation
+        resource_id: ID of the resource created/processed
+        metadata: Additional context data
+    """
+    try:
+        url = f"{ADMIN_API_URL}/external/usage/record"
+
+        payload = {
+            "quota_type": quota_type,
+            "amount": amount,
+        }
+
+        if operation_type:
+            payload["operation_type"] = operation_type
+        if resource_id:
+            payload["resource_id"] = resource_id
+        if metadata:
+            payload["metadata"] = metadata
+
+        headers = {
+            "X-API-Key": api_key,
+            "Content-Type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.post(url, json=payload, headers=headers)
+
+            if response.status_code == 200:
+                data = response.json()
+                print(f"[USAGE-EXTERNAL] Recorded: {quota_type} x{amount}")
+                return {
+                    "status": "success",
+                    "recorded": True,
+                    "data": data,
+                }
+            else:
+                print(f"[USAGE-EXTERNAL] Error: {response.status_code} - {response.text}")
+                return {
+                    "status": "error",
+                    "recorded": False,
+                    "error": f"HTTP {response.status_code}: {response.text}",
+                }
+
+    except Exception as e:
+        print(f"[USAGE-EXTERNAL] Exception: {e}")
+        return {
+            "status": "error",
+            "recorded": False,
+            "error": str(e),
+        }
+
+
+async def track_jd_creation(
+    api_key: str,
+    jd_id: str,
+    jd_title: Optional[str] = None,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Track JD creation via external API"""
+    metadata = {}
+    if jd_title:
+        metadata["jd_title"] = jd_title
+    if user_id:
+        metadata["user_id"] = user_id
+
+    # Using RS (Resume Scoring) or a generic type - adjust as needed
+    # If there's no specific JD quota type, we might skip external tracking
+    # or use a general tracking approach
+    return await track_usage_external(
+        api_key=api_key,
+        quota_type="RS",  # Adjust quota type as needed
+        amount=1,
+        operation_type="jd_creation",
+        resource_id=jd_id,
         metadata=metadata if metadata else None,
     )

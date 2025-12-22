@@ -28,7 +28,7 @@ class TenantUser(TenantBase):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email = Column(String(255), nullable=False, unique=True)
-    password_hash = Column(String(255), nullable=False)  # Column name in tenant DB
+    password = Column(String(255), nullable=False)  # Password column in tenant DB
     full_name = Column(String(255), nullable=False)
     avatar_url = Column(Text)
     phone = Column(String(50))

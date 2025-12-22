@@ -40,7 +40,7 @@ async def score_resume(
     from app.services.job_description import JDService
 
     # Get JD data
-    jd_service = JDService(db)
+    jd_service = JDService(db, isolation_type=current_user.isolation_type)
     jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
 
     if not jd:
@@ -59,7 +59,7 @@ async def score_resume(
         "experience_required": f"{jd.experience_min or 0}-{jd.experience_max or 0} years",
     }
 
-    scoring_service = ScoringService(db)
+    scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
     result = await scoring_service.score_resume(
         jd_id=request.jd_id,
         resume_id=request.resume_id,
@@ -101,7 +101,7 @@ async def bulk_score_resumes(
         )
 
     # Get JD data
-    jd_service = JDService(db)
+    jd_service = JDService(db, isolation_type=current_user.isolation_type)
     jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
 
     if not jd:
@@ -120,7 +120,7 @@ async def bulk_score_resumes(
         "experience_required": f"{jd.experience_min or 0}-{jd.experience_max or 0} years",
     }
 
-    scoring_service = ScoringService(db)
+    scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
     result = await scoring_service.bulk_score(
         jd_id=request.jd_id,
         resume_ids=request.resume_ids,

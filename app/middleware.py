@@ -35,6 +35,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
         r"^/api/v1/auth",
         r"^/api/v1/signup",
         r"^/api/v1/tenants/check-subdomain",
+        r"^/api/v1/migrations",
         r"^/api/v1/master-data",
         r"^/api/v1/jd",
         r"^/api/v1/resumes",
