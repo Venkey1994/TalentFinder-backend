@@ -77,6 +77,9 @@ class Tenant(Base):
     seats_additional = Column(Integer, default=0)
     additional_seat_price_usd = Column(DECIMAL(10, 2))
 
+    # Usage tracking API key (for calling Admin API)
+    api_key = Column(String(255))
+
     plan_id = Column(Integer)
     display_name = Column(String(255))
     mrr_amount = Column(DECIMAL(10, 2), default=0)

@@ -61,6 +61,8 @@ class CurrentUser:
     schema_name: Optional[str] = None
     isolation_type: Optional[str] = None
     tenant_subdomain: Optional[str] = None
+    # Usage tracking API key
+    api_key: Optional[str] = None
 
     def to_tenant_context(self) -> TenantContext:
         """Convert to TenantContext for database routing"""
@@ -144,6 +146,7 @@ async def get_current_user(
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
+            api_key=tenant.api_key,
         )
 
     # Regular user login - get user from tenant's database
@@ -160,6 +163,14 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User not found",
             )
+
+        # Get tenant's API key for usage tracking
+        from app.models.tenant import Tenant
+        tenant_result = await db.execute(
+            select(Tenant).where(Tenant.id == UUID(tenant_id))
+        )
+        tenant = tenant_result.scalar_one_or_none()
+        tenant_api_key = tenant.api_key if tenant else None
 
         # Get permissions from JSON or defaults
         perms = tenant_user.permissions or tenant_user.get_default_permissions()
@@ -188,6 +199,7 @@ async def get_current_user(
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
+            api_key=tenant_api_key,
         )
     else:
         # Fallback to main database
@@ -201,6 +213,14 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User not found",
             )
+
+        # Get tenant's API key for usage tracking
+        from app.models.tenant import Tenant
+        tenant_result = await db.execute(
+            select(Tenant).where(Tenant.id == user.tenant_id)
+        )
+        tenant = tenant_result.scalar_one_or_none()
+        tenant_api_key = tenant.api_key if tenant else None
 
         return CurrentUser(
             id=user.id,
@@ -221,6 +241,7 @@ async def get_current_user(
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
+            api_key=tenant_api_key,
         )
 
 

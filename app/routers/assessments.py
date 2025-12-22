@@ -3,6 +3,7 @@ Assessment Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 from typing import Optional, List
 from uuid import UUID
 
@@ -25,9 +26,10 @@ from app.schemas.assessment import (
 )
 from app.services.assessment import AssessmentService
 from app.services.subscription import SubscriptionService
+from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission
 from app.models.user import User
-from app.models.assessment import AssessmentStatus
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt
 
 router = APIRouter()
 
@@ -399,6 +401,7 @@ async def complete_candidate_assessment(
 ):
     """
     Complete the assessment (manual submit or auto-submit at 30 min).
+    **Consumes 1 Assessment Unit**
     """
     assessment_service = AssessmentService(db)
     result = await assessment_service.complete_assessment(attempt_id)
@@ -408,5 +411,29 @@ async def complete_candidate_assessment(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Could not complete assessment",
         )
+
+    # Track assessment usage
+    # Get attempt with assessment to find tenant_id
+    attempt_result = await db.execute(
+        select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
+    )
+    attempt = attempt_result.scalar_one_or_none()
+
+    if attempt:
+        # Get the assessment to find tenant_id
+        assessment_result = await db.execute(
+            select(Assessment).where(Assessment.id == attempt.assessment_id)
+        )
+        assessment = assessment_result.scalar_one_or_none()
+
+        if assessment:
+            # Track assessment usage (based on plan)
+            await track_assessment(
+                db=db,
+                tenant_id=assessment.tenant_id,
+                assessment_id=str(attempt_id),
+                assessment_type="online_assessment",
+                candidate_id=str(attempt.candidate_email) if hasattr(attempt, 'candidate_email') else None,
+            )
 
     return result

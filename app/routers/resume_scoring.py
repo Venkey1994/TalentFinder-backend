@@ -9,6 +9,8 @@ from pydantic import BaseModel
 
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.services.scoring import ScoringService
+from app.services.usage_tracking import track_resume_scoring
+from app.database import get_db as get_main_db
 
 router = APIRouter()
 
@@ -29,6 +31,7 @@ async def score_resume(
     request: ScoringRequest,
     current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     Score a single resume against a JD.
@@ -57,7 +60,7 @@ async def score_resume(
     }
 
     scoring_service = ScoringService(db)
-    return await scoring_service.score_resume(
+    result = await scoring_service.score_resume(
         jd_id=request.jd_id,
         resume_id=request.resume_id,
         jd_data=jd_data,
@@ -65,12 +68,24 @@ async def score_resume(
         user_id=current_user.id,
     )
 
+    # Track usage in main database (based on plan)
+    await track_resume_scoring(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        resume_id=str(request.resume_id),
+        jd_id=str(request.jd_id),
+        user_id=current_user.id,
+    )
+
+    return result
+
 
 @router.post("/bulk")
 async def bulk_score_resumes(
     request: BulkScoringRequest,
     current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     Submit multiple resumes for scoring.
@@ -106,13 +121,25 @@ async def bulk_score_resumes(
     }
 
     scoring_service = ScoringService(db)
-    return await scoring_service.bulk_score(
+    result = await scoring_service.bulk_score(
         jd_id=request.jd_id,
         resume_ids=request.resume_ids,
         jd_data=jd_data,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
     )
+
+    # Track usage for each scored resume (based on plan)
+    for resume_id in request.resume_ids:
+        await track_resume_scoring(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            resume_id=str(resume_id),
+            jd_id=str(request.jd_id),
+            user_id=current_user.id,
+        )
+
+    return result
 
 
 @router.get("/bulk/{job_id}")

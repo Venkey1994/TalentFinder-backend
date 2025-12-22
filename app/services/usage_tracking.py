@@ -1,0 +1,454 @@
+"""
+Usage Tracking Service
+Tracks tenant usage locally in database based on their plan quotas.
+
+Quota Types:
+- RU: Resume Upload
+- RS: Resume Scoring
+- AS: Assessment
+- AIU: AI Interview Unit
+
+Each plan has defined quota limits. Usage is tracked in usage_records table.
+Remaining quota = plan_limit - sum(usage)
+"""
+from typing import Optional, Dict, Any, List
+from enum import Enum
+from uuid import UUID
+from datetime import datetime, timedelta
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
+
+
+class QuotaType(str, Enum):
+    """Supported quota type codes"""
+    RESUME_UPLOAD = "RU"        # Resume Upload
+    RESUME_SCORING = "RS"       # Resume Scoring
+    ASSESSMENT = "AS"           # Assessment
+    AI_INTERVIEW = "AIU"        # AI Interview Unit
+
+
+class UsageTrackingService:
+    """Service to track usage locally in database based on plan quotas"""
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    async def get_plan_quotas(self, plan_id: int) -> List[Dict[str, Any]]:
+        """
+        Get quota limits for a plan from plan_quotas table.
+        """
+        result = await self.db.execute(
+            text("""
+                SELECT quota_type, quota_name, quota_limit
+                FROM plan_quotas
+                WHERE plan_id = :plan_id
+            """),
+            {"plan_id": plan_id}
+        )
+        rows = result.fetchall()
+
+        return [
+            {
+                "quota_type": row[0],
+                "name": row[1],
+                "limit": row[2]
+            }
+            for row in rows
+        ]
+
+    async def get_usage_count(
+        self,
+        tenant_id: UUID,
+        quota_type: QuotaType,
+        period_start: Optional[datetime] = None,
+    ) -> int:
+        """
+        Get total usage count for a tenant and quota type.
+        If period_start is provided, only counts usage after that date.
+        """
+        quota_code = quota_type.value if isinstance(quota_type, QuotaType) else quota_type
+
+        if period_start:
+            result = await self.db.execute(
+                text("""
+                    SELECT COALESCE(SUM(amount), 0)
+                    FROM usage_records
+                    WHERE tenant_id = :tenant_id
+                    AND quota_type = :quota_type
+                    AND created_at >= :period_start
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "quota_type": quota_code,
+                    "period_start": period_start
+                }
+            )
+        else:
+            result = await self.db.execute(
+                text("""
+                    SELECT COALESCE(SUM(amount), 0)
+                    FROM usage_records
+                    WHERE tenant_id = :tenant_id
+                    AND quota_type = :quota_type
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "quota_type": quota_code
+                }
+            )
+
+        row = result.fetchone()
+        return int(row[0]) if row else 0
+
+    async def get_quota_status(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        quota_type: QuotaType,
+    ) -> Dict[str, Any]:
+        """
+        Get quota status for a specific quota type.
+        Returns limit, used, remaining, and percentage.
+        """
+        quota_code = quota_type.value if isinstance(quota_type, QuotaType) else quota_type
+
+        # Get plan limit
+        result = await self.db.execute(
+            text("""
+                SELECT quota_name, quota_limit
+                FROM plan_quotas
+                WHERE plan_id = :plan_id AND quota_type = :quota_type
+            """),
+            {"plan_id": plan_id, "quota_type": quota_code}
+        )
+        row = result.fetchone()
+
+        if not row:
+            return {
+                "quota_type": quota_code,
+                "name": quota_code,
+                "limit": 0,
+                "used": 0,
+                "remaining": 0,
+                "percentage_used": 0,
+                "is_low": False,
+                "is_exhausted": True,
+                "error": "Quota not defined for this plan"
+            }
+
+        quota_name = row[0]
+        quota_limit = row[1]
+
+        # Get usage count (for current billing period - last 30 days)
+        period_start = datetime.utcnow() - timedelta(days=30)
+        used = await self.get_usage_count(tenant_id, quota_type, period_start)
+
+        # Calculate remaining (-1 means unlimited)
+        if quota_limit == -1:
+            remaining = -1  # Unlimited
+            percentage_used = 0
+            is_low = False
+            is_exhausted = False
+        else:
+            remaining = max(0, quota_limit - used)
+            percentage_used = (used / quota_limit * 100) if quota_limit > 0 else 0
+            is_low = remaining < (quota_limit * 0.2) if quota_limit > 0 else False
+            is_exhausted = remaining <= 0
+
+        return {
+            "quota_type": quota_code,
+            "name": quota_name,
+            "limit": quota_limit,
+            "used": used,
+            "remaining": remaining,
+            "percentage_used": round(percentage_used, 1),
+            "is_low": is_low,
+            "is_exhausted": is_exhausted,
+        }
+
+    async def check_quota(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        quota_type: QuotaType,
+        amount: int = 1,
+    ) -> Dict[str, Any]:
+        """
+        Check if tenant has sufficient quota for an operation.
+        """
+        status = await self.get_quota_status(tenant_id, plan_id, quota_type)
+
+        # Unlimited quota
+        if status["limit"] == -1:
+            return {
+                "has_quota": True,
+                "remaining": -1,
+                "limit": -1,
+                "used": status["used"],
+                "message": "Unlimited quota"
+            }
+
+        has_quota = status["remaining"] >= amount
+
+        return {
+            "has_quota": has_quota,
+            "remaining": status["remaining"],
+            "limit": status["limit"],
+            "used": status["used"],
+            "message": f"Sufficient quota: {status['remaining']} remaining" if has_quota
+                       else f"Insufficient quota: {status['remaining']} remaining, need {amount}"
+        }
+
+    async def record_usage(
+        self,
+        tenant_id: UUID,
+        quota_type: QuotaType,
+        amount: int = 1,
+        operation_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        user_id: Optional[UUID] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Record usage for a tenant. Deducts from their quota.
+        """
+        quota_code = quota_type.value if isinstance(quota_type, QuotaType) else quota_type
+
+        try:
+            # Insert usage record
+            await self.db.execute(
+                text("""
+                    INSERT INTO usage_records
+                    (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, created_at)
+                    VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :created_at)
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "quota_type": quota_code,
+                    "amount": amount,
+                    "operation_type": operation_type,
+                    "resource_id": resource_id,
+                    "user_id": user_id,
+                    "metadata": metadata,
+                    "created_at": datetime.utcnow()
+                }
+            )
+            await self.db.commit()
+
+            print(f"[USAGE] Recorded: {quota_code} x{amount} for tenant {tenant_id}")
+
+            return {
+                "status": "success",
+                "quota_type": quota_code,
+                "amount": amount,
+                "message": f"Usage recorded: {amount} {quota_code}"
+            }
+
+        except Exception as e:
+            print(f"[USAGE] Error recording usage: {e}")
+            return {
+                "status": "error",
+                "message": str(e)
+            }
+
+    async def get_all_quotas_status(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+    ) -> Dict[str, Any]:
+        """
+        Get status of all quotas for a tenant.
+        """
+        quotas = []
+        low_quota_types = []
+
+        for qt in QuotaType:
+            status = await self.get_quota_status(tenant_id, plan_id, qt)
+            quotas.append(status)
+
+            if status.get("is_low") or status.get("is_exhausted"):
+                low_quota_types.append(status["quota_type"])
+
+        has_low_quotas = len(low_quota_types) > 0
+
+        return {
+            "quotas": quotas,
+            "has_low_quotas": has_low_quotas,
+            "low_quota_types": low_quota_types,
+            "needs_upgrade": has_low_quotas,
+            "upgrade_message": f"You are running low on {', '.join(low_quota_types)}. Consider upgrading your plan." if low_quota_types else None,
+        }
+
+    async def get_usage_history(
+        self,
+        tenant_id: UUID,
+        limit: int = 50,
+        offset: int = 0,
+        quota_type: Optional[QuotaType] = None,
+    ) -> Dict[str, Any]:
+        """
+        Get usage history for a tenant.
+        """
+        if quota_type:
+            quota_code = quota_type.value if isinstance(quota_type, QuotaType) else quota_type
+            result = await self.db.execute(
+                text("""
+                    SELECT id, quota_type, amount, operation_type, resource_id, user_id, created_at
+                    FROM usage_records
+                    WHERE tenant_id = :tenant_id AND quota_type = :quota_type
+                    ORDER BY created_at DESC
+                    LIMIT :limit OFFSET :offset
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "quota_type": quota_code,
+                    "limit": limit,
+                    "offset": offset
+                }
+            )
+        else:
+            result = await self.db.execute(
+                text("""
+                    SELECT id, quota_type, amount, operation_type, resource_id, user_id, created_at
+                    FROM usage_records
+                    WHERE tenant_id = :tenant_id
+                    ORDER BY created_at DESC
+                    LIMIT :limit OFFSET :offset
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "limit": limit,
+                    "offset": offset
+                }
+            )
+
+        rows = result.fetchall()
+
+        # Get total count
+        count_result = await self.db.execute(
+            text("""
+                SELECT COUNT(*) FROM usage_records WHERE tenant_id = :tenant_id
+            """),
+            {"tenant_id": tenant_id}
+        )
+        total = count_result.fetchone()[0]
+
+        records = [
+            {
+                "id": row[0],
+                "quota_type": row[1],
+                "amount": row[2],
+                "operation_type": row[3],
+                "resource_id": row[4],
+                "user_id": str(row[5]) if row[5] else None,
+                "created_at": row[6].isoformat() if row[6] else None,
+            }
+            for row in rows
+        ]
+
+        return {
+            "records": records,
+            "total": total,
+            "limit": limit,
+            "offset": offset
+        }
+
+
+# Helper functions for easy usage tracking
+async def track_resume_upload(
+    db: AsyncSession,
+    tenant_id: UUID,
+    resume_id: str,
+    user_id: Optional[UUID] = None,
+    file_size_kb: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Track resume upload usage (RU quota)"""
+    service = UsageTrackingService(db)
+    metadata = {}
+    if file_size_kb:
+        metadata["file_size_kb"] = file_size_kb
+
+    return await service.record_usage(
+        tenant_id=tenant_id,
+        quota_type=QuotaType.RESUME_UPLOAD,
+        amount=1,
+        operation_type="resume_upload",
+        resource_id=resume_id,
+        user_id=user_id,
+        metadata=metadata if metadata else None,
+    )
+
+
+async def track_resume_scoring(
+    db: AsyncSession,
+    tenant_id: UUID,
+    resume_id: str,
+    jd_id: Optional[str] = None,
+    user_id: Optional[UUID] = None,
+) -> Dict[str, Any]:
+    """Track resume scoring usage (RS quota)"""
+    service = UsageTrackingService(db)
+    metadata = {}
+    if jd_id:
+        metadata["jd_id"] = jd_id
+
+    return await service.record_usage(
+        tenant_id=tenant_id,
+        quota_type=QuotaType.RESUME_SCORING,
+        amount=1,
+        operation_type="resume_scoring",
+        resource_id=resume_id,
+        user_id=user_id,
+        metadata=metadata if metadata else None,
+    )
+
+
+async def track_assessment(
+    db: AsyncSession,
+    tenant_id: UUID,
+    assessment_id: str,
+    assessment_type: Optional[str] = None,
+    candidate_id: Optional[str] = None,
+    user_id: Optional[UUID] = None,
+) -> Dict[str, Any]:
+    """Track assessment usage (AS quota)"""
+    service = UsageTrackingService(db)
+    metadata = {}
+    if assessment_type:
+        metadata["assessment_type"] = assessment_type
+    if candidate_id:
+        metadata["candidate_id"] = candidate_id
+
+    return await service.record_usage(
+        tenant_id=tenant_id,
+        quota_type=QuotaType.ASSESSMENT,
+        amount=1,
+        operation_type="assessment_evaluation",
+        resource_id=assessment_id,
+        user_id=user_id,
+        metadata=metadata if metadata else None,
+    )
+
+
+async def track_ai_interview(
+    db: AsyncSession,
+    tenant_id: UUID,
+    interview_id: str,
+    candidate_id: Optional[str] = None,
+    user_id: Optional[UUID] = None,
+) -> Dict[str, Any]:
+    """Track AI interview usage (AIU quota)"""
+    service = UsageTrackingService(db)
+    metadata = {}
+    if candidate_id:
+        metadata["candidate_id"] = candidate_id
+
+    return await service.record_usage(
+        tenant_id=tenant_id,
+        quota_type=QuotaType.AI_INTERVIEW,
+        amount=1,
+        operation_type="ai_interview_session",
+        resource_id=interview_id,
+        user_id=user_id,
+        metadata=metadata if metadata else None,
+    )

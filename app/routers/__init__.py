@@ -18,6 +18,7 @@ from app.routers import (
     rbac,
     master_data,
     audits,
+    subscription,
 )
 
 __all__ = [
@@ -37,4 +38,5 @@ __all__ = [
     "rbac",
     "master_data",
     "audits",
+    "subscription",
 ]

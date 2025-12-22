@@ -120,15 +120,15 @@ class AuthService:
     async def login(self, email: str, password: str) -> Optional[LoginResponse]:
         """
         Login with email + password.
-        1. Find tenant by admin_email → get database_name, schema_name
-        2. Connect to tenant DB (get_tenant_db)
-        3. Query users table → check email and password
+        1. Find tenant by admin_email → check tenant password first
+        2. If tenant admin, authenticate directly
+        3. Otherwise, try users table in tenant DB
         """
         import json
 
         print(f"[DEBUG] Login - Looking up tenant for email: {email}")
 
-        # Step 1: Find tenant by admin_email → get database_name, schema_name
+        # Step 1: Find tenant by admin_email
         tenant = await self.get_tenant_by_admin_email(email)
 
         if not tenant:
@@ -141,6 +141,64 @@ class AuthService:
 
         print(f"[DEBUG] Login - Found tenant: {tenant.name}")
         print(f"[DEBUG] Login - database_name: {tenant.database_name}, schema_name: {tenant.schema_name}")
+
+        # Step 2: Check if this is tenant admin login (email matches admin_email)
+        if email.lower() == tenant.admin_email.lower() and tenant.password:
+            print(f"[DEBUG] Login - Checking tenant admin password")
+            if self.verify_password(password, tenant.password):
+                print(f"[DEBUG] Login - Tenant admin authenticated successfully")
+
+                # Create tokens for tenant admin (use tenant.id as user_id for admin detection)
+                access_token = self.create_access_token(
+                    tenant.id,  # Use tenant.id as user_id so get_current_user can detect admin
+                    tenant.id,
+                    database_name=tenant.database_name,
+                    database_host=tenant.database_host,
+                    database_port=tenant.database_port,
+                )
+                refresh_token = self.create_refresh_token(
+                    tenant.id,  # Use tenant.id as user_id
+                    tenant.id,
+                    database_name=tenant.database_name,
+                    database_host=tenant.database_host,
+                    database_port=tenant.database_port,
+                )
+
+                return LoginResponse(
+                    user=UserResponse(
+                        id=tenant.id,  # Use tenant.id for admin user
+                        tenant_id=tenant.id,
+                        email=tenant.admin_email,
+                        name=tenant.admin_name or tenant.name,
+                        role="tenant_admin",
+                        phone=tenant.phone_number,
+                        avatar_url=None,
+                        is_active=True,
+                        permissions=PermissionsResponse(
+                            can_create_jd=True,
+                            can_manage_jd=True,
+                            can_upload_resumes=True,
+                            can_view_resumes=True,
+                            can_access_internal_db=True,
+                            can_create_assessments=True,
+                            can_view_analytics=True,
+                            can_manage_settings=True,
+                            can_manage_users=True,
+                        ),
+                        last_login=datetime.utcnow(),
+                        created_at=tenant.created_at,
+                    ),
+                    tenant_name=tenant.display_name or tenant.name,
+                    tokens=TokenResponse(
+                        access_token=access_token,
+                        refresh_token=refresh_token,
+                        token_type="bearer",
+                        expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+                    ),
+                )
+            else:
+                print(f"[DEBUG] Login - Tenant admin password mismatch")
+                return None
 
         # Step 2: Connect to tenant DB (get_tenant_db) and query users table
         try:

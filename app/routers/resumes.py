@@ -16,7 +16,9 @@ from app.schemas.resume import (
 )
 from app.services.resume import ResumeService
 from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
+from app.services.usage_tracking import track_resume_upload
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.database import get_db as get_main_db
 
 # Import RAG assistant only if available
 try:
@@ -112,10 +114,12 @@ async def upload_single_resume(
     folder_id: Optional[UUID] = Form(None),
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     Upload a single resume file.
     Supports PDF, DOC, DOCX formats.
+    **Consumes 1 Resume Upload Unit (RU)**
     """
     # Validate file type
     allowed_types = ['application/pdf', 'application/msword',
@@ -128,15 +132,27 @@ async def upload_single_resume(
 
     # Read file content
     file_content = await file.read()
+    file_size_kb = len(file_content) // 1024
 
     resume_service = ResumeService(db)
-    return await resume_service.upload_resume(
+    resume = await resume_service.upload_resume(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         file_name=file.filename,
         file_content=file_content,
         folder_id=folder_id,
     )
+
+    # Track usage in main database (based on plan)
+    await track_resume_upload(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        resume_id=str(resume.id),
+        user_id=current_user.id,
+        file_size_kb=file_size_kb,
+    )
+
+    return resume
 
 
 @router.post("/upload/bulk", response_model=UploadBatchResponse)
@@ -145,10 +161,12 @@ async def upload_bulk_resumes(
     folder_id: Optional[UUID] = Form(None),
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     Upload multiple resume files at once.
     Returns a batch ID to track progress.
+    **Consumes 1 Resume Upload Unit (RU) per file**
     """
     allowed_types = ['application/pdf', 'application/msword',
                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
@@ -168,13 +186,25 @@ async def upload_bulk_resumes(
             continue  # Skip invalid files
 
         file_content = await file.read()
-        await resume_service.upload_resume(
+        file_size_kb = len(file_content) // 1024
+
+        resume = await resume_service.upload_resume(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             file_name=file.filename,
             file_content=file_content,
             folder_id=folder_id,
         )
+
+        # Track usage for each successful upload (based on plan)
+        if resume:
+            await track_resume_upload(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                resume_id=str(resume.id),
+                user_id=current_user.id,
+                file_size_kb=file_size_kb,
+            )
 
     # Return batch status
     return await resume_service.get_batch_status(

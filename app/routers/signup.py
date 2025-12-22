@@ -332,7 +332,7 @@ async def complete_registration(
         )
 
     # Forward to upstream TalentFlow API to complete registration
-    target_url = f"http://192.168.1.110:8000/api/v1/signup/public-register"
+    target_url = f"https://talentflowapi.mo.vc/api/v1/signup/public-register"
 
     try:
         # Use stored IP from registration, fallback to current IP

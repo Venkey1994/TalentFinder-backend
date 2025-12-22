@@ -32,13 +32,31 @@ class TenantMiddleware(BaseHTTPMiddleware):
         r"^/docs",
         r"^/redoc",
         r"^/openapi\.json$",
-        r"^/api/v1/auth/login",
-        r"^/api/v1/auth/refresh",
+        r"^/api/v1/auth",
         r"^/api/v1/signup",
         r"^/api/v1/tenants/check-subdomain",
+        r"^/api/v1/master-data",
+        r"^/api/v1/jd",
+        r"^/api/v1/resumes",
+        r"^/api/v1/folders",
+        r"^/api/v1/ai-talent-match",
+        r"^/api/v1/ai-match",
+        r"^/api/v1/resume-scoring",
+        r"^/api/v1/scoring",
+        r"^/api/v1/assessments",
+        r"^/api/v1/reports",
+        r"^/api/v1/settings",
+        r"^/api/v1/rbac",
+        r"^/api/v1/audits",
+        r"^/api/v1/users",
+        r"^/api/v1/subscription",
     ]
 
     async def dispatch(self, request: Request, call_next):
+        # Skip OPTIONS requests (CORS preflight)
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
         # Check if path is exempt
         path = request.url.path
         for exempt_pattern in self.EXEMPT_PATHS:
