@@ -1202,3 +1202,295 @@ async def set_default_payment_method(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to set default payment method: {str(e)}"
         )
+
+
+# =============================================
+# ORGANIZATION PROFILE ENDPOINTS
+# =============================================
+
+class OrganizationProfileResponse(BaseModel):
+    """Response model for organization profile"""
+    id: Optional[UUID] = None
+    tenant_id: Optional[UUID] = None
+    company_name: Optional[str] = None
+    website: Optional[str] = None
+    contact_email: Optional[str] = None
+    contact_phone: Optional[str] = None
+    industry: Optional[str] = None
+    company_size: Optional[str] = None
+    founded_year: Optional[str] = None
+    description: Optional[str] = None
+    logo_url: Optional[str] = None
+    street_address: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    country: Optional[str] = None
+    zip_code: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class OrganizationProfileUpdate(BaseModel):
+    """Request model for updating organization profile"""
+    company_name: Optional[str] = None
+    website: Optional[str] = None
+    contact_email: Optional[str] = None
+    contact_phone: Optional[str] = None
+    industry: Optional[str] = None
+    company_size: Optional[str] = None
+    founded_year: Optional[str] = None
+    description: Optional[str] = None
+    logo_url: Optional[str] = None
+    street_address: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    country: Optional[str] = None
+    zip_code: Optional[str] = None
+
+
+async def ensure_organization_columns(tenant_db):
+    """Add organization profile columns if they don't exist"""
+    alter_sql = text("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='company_name') THEN
+                ALTER TABLE company_settings ADD COLUMN company_name VARCHAR(255);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='website') THEN
+                ALTER TABLE company_settings ADD COLUMN website VARCHAR(500);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='contact_email') THEN
+                ALTER TABLE company_settings ADD COLUMN contact_email VARCHAR(255);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='contact_phone') THEN
+                ALTER TABLE company_settings ADD COLUMN contact_phone VARCHAR(50);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='industry') THEN
+                ALTER TABLE company_settings ADD COLUMN industry VARCHAR(100);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='company_size') THEN
+                ALTER TABLE company_settings ADD COLUMN company_size VARCHAR(50);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='founded_year') THEN
+                ALTER TABLE company_settings ADD COLUMN founded_year VARCHAR(10);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='description') THEN
+                ALTER TABLE company_settings ADD COLUMN description VARCHAR(2000);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='logo_url') THEN
+                ALTER TABLE company_settings ADD COLUMN logo_url VARCHAR(500);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='street_address') THEN
+                ALTER TABLE company_settings ADD COLUMN street_address VARCHAR(500);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='city') THEN
+                ALTER TABLE company_settings ADD COLUMN city VARCHAR(100);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='state') THEN
+                ALTER TABLE company_settings ADD COLUMN state VARCHAR(100);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='country') THEN
+                ALTER TABLE company_settings ADD COLUMN country VARCHAR(100);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='zip_code') THEN
+                ALTER TABLE company_settings ADD COLUMN zip_code VARCHAR(20);
+            END IF;
+        END $$;
+    """)
+    await tenant_db.execute(alter_sql)
+    await tenant_db.commit()
+
+
+@router.get("/organization-profile", response_model=OrganizationProfileResponse)
+async def get_organization_profile(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get organization profile from tenant database.
+    Returns company information, address, and description.
+    """
+    if not current_user.database_name:
+        return OrganizationProfileResponse(
+            tenant_id=current_user.tenant_id,
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Ensure organization columns exist
+            await ensure_organization_columns(tenant_db)
+
+            # Get organization profile
+            sql = text("""
+                SELECT id, tenant_id, company_name, website, contact_email, contact_phone,
+                       industry, company_size, founded_year, description, logo_url,
+                       street_address, city, state, country, zip_code,
+                       created_at, updated_at
+                FROM company_settings
+                WHERE tenant_id = :tenant_id
+                LIMIT 1
+            """)
+            result = await tenant_db.execute(sql, {"tenant_id": current_user.tenant_id})
+            row = result.fetchone()
+
+            if row:
+                return OrganizationProfileResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    company_name=row[2],
+                    website=row[3],
+                    contact_email=row[4],
+                    contact_phone=row[5],
+                    industry=row[6],
+                    company_size=row[7],
+                    founded_year=row[8],
+                    description=row[9],
+                    logo_url=row[10],
+                    street_address=row[11],
+                    city=row[12],
+                    state=row[13],
+                    country=row[14],
+                    zip_code=row[15],
+                    created_at=row[16],
+                    updated_at=row[17],
+                )
+            else:
+                # Create default entry if not exists
+                insert_sql = text("""
+                    INSERT INTO company_settings (tenant_id, subscription_status, status)
+                    VALUES (:tenant_id, 'trial', 'trial')
+                    ON CONFLICT (tenant_id) DO NOTHING
+                    RETURNING id, tenant_id
+                """)
+                await tenant_db.execute(insert_sql, {"tenant_id": current_user.tenant_id})
+                await tenant_db.commit()
+
+                return OrganizationProfileResponse(
+                    tenant_id=current_user.tenant_id,
+                )
+
+    except Exception as e:
+        print(f"[DEBUG] Error getting organization profile: {e}")
+        return OrganizationProfileResponse(
+            tenant_id=current_user.tenant_id,
+        )
+
+
+@router.put("/organization-profile", response_model=OrganizationProfileResponse)
+async def update_organization_profile(
+    profile_data: OrganizationProfileUpdate,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Update organization profile in tenant database.
+    Updates company information, address, and description.
+    """
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            # Ensure organization columns exist
+            await ensure_organization_columns(tenant_db)
+
+            # Update or insert organization profile
+            sql = text("""
+                INSERT INTO company_settings (
+                    tenant_id, company_name, website, contact_email, contact_phone,
+                    industry, company_size, founded_year, description, logo_url,
+                    street_address, city, state, country, zip_code,
+                    subscription_status, status, updated_at
+                )
+                VALUES (
+                    :tenant_id, :company_name, :website, :contact_email, :contact_phone,
+                    :industry, :company_size, :founded_year, :description, :logo_url,
+                    :street_address, :city, :state, :country, :zip_code,
+                    'trial', 'trial', CURRENT_TIMESTAMP
+                )
+                ON CONFLICT (tenant_id) DO UPDATE SET
+                    company_name = COALESCE(EXCLUDED.company_name, company_settings.company_name),
+                    website = COALESCE(EXCLUDED.website, company_settings.website),
+                    contact_email = COALESCE(EXCLUDED.contact_email, company_settings.contact_email),
+                    contact_phone = COALESCE(EXCLUDED.contact_phone, company_settings.contact_phone),
+                    industry = COALESCE(EXCLUDED.industry, company_settings.industry),
+                    company_size = COALESCE(EXCLUDED.company_size, company_settings.company_size),
+                    founded_year = COALESCE(EXCLUDED.founded_year, company_settings.founded_year),
+                    description = COALESCE(EXCLUDED.description, company_settings.description),
+                    logo_url = COALESCE(EXCLUDED.logo_url, company_settings.logo_url),
+                    street_address = COALESCE(EXCLUDED.street_address, company_settings.street_address),
+                    city = COALESCE(EXCLUDED.city, company_settings.city),
+                    state = COALESCE(EXCLUDED.state, company_settings.state),
+                    country = COALESCE(EXCLUDED.country, company_settings.country),
+                    zip_code = COALESCE(EXCLUDED.zip_code, company_settings.zip_code),
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING id, tenant_id, company_name, website, contact_email, contact_phone,
+                          industry, company_size, founded_year, description, logo_url,
+                          street_address, city, state, country, zip_code,
+                          created_at, updated_at
+            """)
+
+            result = await tenant_db.execute(sql, {
+                "tenant_id": current_user.tenant_id,
+                "company_name": profile_data.company_name,
+                "website": profile_data.website,
+                "contact_email": profile_data.contact_email,
+                "contact_phone": profile_data.contact_phone,
+                "industry": profile_data.industry,
+                "company_size": profile_data.company_size,
+                "founded_year": profile_data.founded_year,
+                "description": profile_data.description,
+                "logo_url": profile_data.logo_url,
+                "street_address": profile_data.street_address,
+                "city": profile_data.city,
+                "state": profile_data.state,
+                "country": profile_data.country,
+                "zip_code": profile_data.zip_code,
+            })
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if row:
+                return OrganizationProfileResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    company_name=row[2],
+                    website=row[3],
+                    contact_email=row[4],
+                    contact_phone=row[5],
+                    industry=row[6],
+                    company_size=row[7],
+                    founded_year=row[8],
+                    description=row[9],
+                    logo_url=row[10],
+                    street_address=row[11],
+                    city=row[12],
+                    state=row[13],
+                    country=row[14],
+                    zip_code=row[15],
+                    created_at=row[16],
+                    updated_at=row[17],
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to update organization profile"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error updating organization profile: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update organization profile: {str(e)}"
+        )

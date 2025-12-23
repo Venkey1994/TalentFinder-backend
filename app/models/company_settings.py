@@ -97,6 +97,24 @@ class CompanySettings(TenantBase):
     billing_zip = Column(String(20), nullable=True)
     billing_country = Column(String(100), nullable=True)
 
+    # Organization Profile Information
+    company_name = Column(String(255), nullable=True)
+    website = Column(String(500), nullable=True)
+    contact_email = Column(String(255), nullable=True)
+    contact_phone = Column(String(50), nullable=True)
+    industry = Column(String(100), nullable=True)
+    company_size = Column(String(50), nullable=True)
+    founded_year = Column(String(10), nullable=True)
+    description = Column(String(2000), nullable=True)
+    logo_url = Column(String(500), nullable=True)
+
+    # Address Information
+    street_address = Column(String(500), nullable=True)
+    city = Column(String(100), nullable=True)
+    state = Column(String(100), nullable=True)
+    country = Column(String(100), nullable=True)
+    zip_code = Column(String(20), nullable=True)
+
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

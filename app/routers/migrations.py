@@ -461,7 +461,7 @@ MIGRATION_TABLES = {
         )
     """,
 
-    # Company Settings Table (subscription/plan info)
+    # Company Settings Table (subscription/plan info + organization profile)
     "company_settings": """
         CREATE TABLE IF NOT EXISTS company_settings (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -496,6 +496,21 @@ MIGRATION_TABLES = {
             billing_city VARCHAR(100),
             billing_zip VARCHAR(20),
             billing_country VARCHAR(100),
+            -- Organization Profile Fields
+            company_name VARCHAR(255),
+            website VARCHAR(500),
+            contact_email VARCHAR(255),
+            contact_phone VARCHAR(50),
+            industry VARCHAR(100),
+            company_size VARCHAR(50),
+            founded_year VARCHAR(10),
+            description VARCHAR(2000),
+            logo_url VARCHAR(500),
+            street_address VARCHAR(500),
+            city VARCHAR(100),
+            state VARCHAR(100),
+            country VARCHAR(100),
+            zip_code VARCHAR(20),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
