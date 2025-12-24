@@ -17,13 +17,13 @@ from app.models.resume import Resume
 from app.services.embedding_service import embedding_service
 from app.config import settings
 
-# Try to import Google Generative AI for AI filtering
+# Try to import Google GenAI (new package)
 try:
-    import google.generativeai as genai
+    from google import genai
     GEMINI_AVAILABLE = True
 except ImportError:
     GEMINI_AVAILABLE = False
-    print("Warning: google-generativeai not installed. AI filtering disabled.")
+    print("Warning: google-genai not installed. AI filtering disabled.")
 
 
 class AITalentMatchService:
@@ -44,7 +44,8 @@ class AITalentMatchService:
             genai.configure(api_key=self.gemini_api_key)
             self.gemini_model = genai.GenerativeModel('gemini-2.5-flash-preview-05-20')
         else:
-            self.gemini_model = None
+            self.gemini_client = None
+            self.gemini_model_name = None
 
     async def get_session_by_id(
         self, session_id: UUID, tenant_id: UUID
@@ -197,7 +198,7 @@ class AITalentMatchService:
         Stage 2: AI re-ranking using Gemini.
         Based on rag.py extract_candidates_from_response function.
         """
-        if not self.gemini_model or not candidates:
+        if not self.gemini_client or not candidates:
             # Return candidates with default AI scores if Gemini not available
             for i, c in enumerate(candidates):
                 c["ai_score"] = 70.0
@@ -251,7 +252,10 @@ Example format:
 """
 
         try:
-            response = self.gemini_model.generate_content(prompt)
+            response = self.gemini_client.models.generate_content(
+                model=self.gemini_model_name,
+                contents=prompt
+            )
             response_text = response.text
 
             # Extract JSON from response
