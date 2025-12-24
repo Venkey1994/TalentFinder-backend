@@ -65,32 +65,132 @@ async def get_public_plans():
 
 
 @router.get("/public/free-trial")
-async def get_free_trial_settings():
+async def get_free_trial_settings(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
     """
-    Get free trial settings (public endpoint - no auth required).
-    Fetches from external TalentFlow API.
+    Get free trial quota status for current tenant.
+    Returns quota data in same format as /usage/quota-status for consistency.
     """
-    try:
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial")
+    from sqlalchemy import text
 
-            if response.status_code == 200:
-                data = response.json()
-                return {
-                    "status": "success",
-                    "data": data.get("data", data)
+    try:
+        # Get tenant's trial quota info from local database
+        result = await db.execute(
+            text("""
+                SELECT
+                    trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu,
+                    trial_start_date, trial_end_date, plan_id, user_limit, storage_limit_gb,
+                    name, status
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": current_user.tenant_id}
+        )
+        row = result.fetchone()
+
+        if row:
+            trial_ru = row[0] or 100
+            trial_rs = row[1] or 100
+            trial_as = row[2] or 10
+            trial_aiu = row[3] or 10
+            trial_start = row[4]
+            trial_end = row[5]
+            plan_id = row[6] or 1
+            user_limit = row[7] or 5
+            storage_limit = row[8] or 5
+            tenant_name = row[9] or "Tenant"
+            tenant_status = row[10] or "trial"
+
+            # Calculate days remaining
+            from datetime import datetime
+            days_remaining = None
+            if trial_end:
+                try:
+                    if hasattr(trial_end, 'date'):
+                        trial_end_date = trial_end.date() if hasattr(trial_end, 'date') else trial_end
+                    else:
+                        trial_end_date = trial_end
+                    days_remaining = max(0, (trial_end_date - datetime.utcnow().date()).days)
+                except:
+                    days_remaining = 14
+
+            return {
+                "status": "success",
+                "data": {
+                    "tenant_id": str(current_user.tenant_id),
+                    "tenant_name": tenant_name,
+                    "plan_name": "Free Trial",
+                    "is_trial": True,
+                    "trial_days_remaining": days_remaining,
+                    "quotas": {
+                        "RU": {
+                            "subscription": {"limit": trial_ru, "used": 0, "remaining": trial_ru, "percentage": 0},
+                            "total_remaining": trial_ru,
+                            "status": "OK"
+                        },
+                        "RS": {
+                            "subscription": {"limit": trial_rs, "used": 0, "remaining": trial_rs, "percentage": 0},
+                            "total_remaining": trial_rs,
+                            "status": "OK"
+                        },
+                        "AS": {
+                            "subscription": {"limit": trial_as, "used": 0, "remaining": trial_as, "percentage": 0},
+                            "total_remaining": trial_as,
+                            "status": "OK"
+                        },
+                        "AIU": {
+                            "subscription": {"limit": trial_aiu, "used": 0, "remaining": trial_aiu, "percentage": 0},
+                            "total_remaining": trial_aiu,
+                            "status": "OK"
+                        },
+                        "max_seats": {
+                            "subscription": {"limit": user_limit, "used": 1, "remaining": user_limit - 1, "percentage": (1/user_limit)*100 if user_limit > 0 else 0},
+                            "total_remaining": user_limit - 1,
+                            "status": "OK"
+                        },
+                        "storage_gb": {
+                            "subscription": {"limit": storage_limit, "used": 0, "remaining": storage_limit, "percentage": 0},
+                            "total_remaining": storage_limit,
+                            "status": "OK"
+                        },
+                        "max_jobs": {
+                            "subscription": {"limit": 10, "used": 0, "remaining": 10, "percentage": 0},
+                            "total_remaining": 10,
+                            "status": "OK"
+                        },
+                    },
+                    "alerts": [f"You are on a Free Trial. {days_remaining} days remaining." if days_remaining else "You are on a Free Trial."],
+                    "billing_period": {
+                        "start": trial_start.isoformat() if trial_start else None,
+                        "end": trial_end.isoformat() if trial_end else None,
+                    }
                 }
-            else:
-                print(f"[FREE-TRIAL] External API returned status {response.status_code}")
-                raise HTTPException(
-                    status_code=response.status_code,
-                    detail="Failed to fetch free trial settings from external API"
-                )
-    except httpx.RequestError as e:
-        print(f"[FREE-TRIAL] Error fetching free trial settings: {e}")
+            }
+        else:
+            # Fallback to external API if tenant not found locally
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial")
+
+                if response.status_code == 200:
+                    data = response.json()
+                    return {
+                        "status": "success",
+                        "data": data.get("data", data)
+                    }
+                else:
+                    raise HTTPException(
+                        status_code=response.status_code,
+                        detail="Failed to fetch free trial settings"
+                    )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[FREE-TRIAL] Error: {e}")
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Free trial settings service temporarily unavailable"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error fetching free trial quotas: {str(e)}"
         )
 
 

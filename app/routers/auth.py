@@ -154,11 +154,28 @@ async def logout(
 @router.get("/me", response_model=UserResponse)
 async def get_current_user_info(
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
     """
     Get current authenticated user info.
     """
     from datetime import datetime
+    from sqlalchemy import text
+
+    # Get plan_id from tenant record
+    plan_id = None
+    is_trial = None
+    try:
+        result = await db.execute(
+            text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+            {"tenant_id": current_user.tenant_id}
+        )
+        row = result.fetchone()
+        if row:
+            plan_id = row[0]
+            is_trial = plan_id == 1 if plan_id else True
+    except Exception as e:
+        print(f"[AUTH] Error fetching plan_id: {e}")
 
     return UserResponse(
         id=current_user.id,
@@ -182,6 +199,8 @@ async def get_current_user_info(
         ),
         last_login=None,  # CurrentUser doesn't track this
         created_at=datetime.utcnow(),  # Placeholder
+        plan_id=plan_id,
+        is_trial=is_trial,
     )
 
 

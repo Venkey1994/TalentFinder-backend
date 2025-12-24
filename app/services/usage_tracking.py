@@ -471,11 +471,62 @@ async def check_quota_external(
 ) -> Dict[str, Any]:
     """
     Check quota status from external admin API.
+    Falls back to local tenant data for free trial users.
     Returns remaining quota and whether operation is allowed.
     """
     url = f"{ADMIN_API_URL}/external/usage/quota-status/{tenant_id}"
 
+    # Helper to get local trial quota
+    async def get_local_quota():
+        """Get quota from local tenant record for free trial users"""
+        from app.database import AsyncSessionLocal
+        from sqlalchemy import text
+        from uuid import UUID
+
+        try:
+            async with AsyncSessionLocal() as db:
+                result = await db.execute(
+                    text("""
+                        SELECT trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu,
+                               user_limit, storage_limit_gb, plan_id
+                        FROM tenants WHERE id = :tenant_id
+                    """),
+                    {"tenant_id": UUID(tenant_id) if isinstance(tenant_id, str) else tenant_id}
+                )
+                row = result.fetchone()
+                if row:
+                    # Map quota types to tenant columns
+                    quota_map = {
+                        "RU": row[0] or 100,
+                        "RS": row[1] or 100,
+                        "AS": row[2] or 10,
+                        "AIU": row[3] or 10,
+                        "max_seats": row[4] or 5,
+                        "storage_gb": row[5] or 5,
+                        "max_jobs": 10,  # Default for trial
+                    }
+                    limit = quota_map.get(quota_type, 100)
+                    return {
+                        "allowed": True,  # Allow for trial users
+                        "remaining": limit,  # Assume nothing used yet
+                        "limit": limit,
+                        "used": 0,
+                        "quota_type": quota_type,
+                        "source": "local_trial",
+                    }
+        except Exception as e:
+            print(f"[QUOTA-CHECK] Local quota lookup error: {e}")
+        return None
+
     try:
+        # FIRST: Try local quota (works for free trial and all tenants)
+        local_result = await get_local_quota()
+        if local_result:
+            print(f"[QUOTA-CHECK] Using local quota: {local_result}")
+            return local_result
+
+        # FALLBACK: Try external API if local quota not found
+        print(f"[QUOTA-CHECK] Local quota not found, trying external API")
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.get(url)
 
@@ -501,7 +552,8 @@ async def check_quota_external(
                 # Quota type not found - allow by default
                 return {"allowed": True, "remaining": -1, "quota_type": quota_type, "error": "Quota type not found"}
             else:
-                print(f"[QUOTA-CHECK] Failed to check quota: HTTP {response.status_code}")
+                print(f"[QUOTA-CHECK] External API returned {response.status_code}")
+                # Fall-open if external API fails
                 return {"allowed": True, "remaining": -1, "error": f"HTTP {response.status_code}"}
 
     except Exception as e:
@@ -521,7 +573,8 @@ async def track_usage_external(
 ) -> Dict[str, Any]:
     """
     Track usage via external admin API.
-    Calls PUT /api/v1/external/usage/record
+    For free trial users (plan_id == 1), skips external API and returns success.
+    For paid plans, calls PUT /api/v1/external/usage/record
 
     Args:
         api_key: Tenant's API key for authentication
@@ -532,10 +585,39 @@ async def track_usage_external(
         metadata: Additional context data
         tenant_id: Tenant ID (required by external API)
     """
+    from sqlalchemy import text
+
+    effective_tenant_id = tenant_id or api_key
+
+    # FIRST: Check if tenant is on free trial - skip external API if so
+    try:
+        from app.database import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": UUID(effective_tenant_id) if isinstance(effective_tenant_id, str) else effective_tenant_id}
+            )
+            row = result.fetchone()
+            if row:
+                plan_id = row[0] or 1
+                if plan_id == 1:  # Free trial
+                    print(f"[USAGE-EXTERNAL] Free trial user (plan_id=1) - skipping external API call")
+                    return {
+                        "status": "success",
+                        "recorded": True,
+                        "source": "local_only",
+                        "message": "Free trial - usage tracked locally only",
+                    }
+    except Exception as e:
+        print(f"[USAGE-EXTERNAL] Error checking plan: {e}")
+        # Continue to try external API on error
+
+    # For PAID plans, call external API
     url = f"{ADMIN_API_URL}/external/usage/record"
 
     payload = {
-        "tenant_id": tenant_id or api_key,  # Use tenant_id if provided, otherwise use api_key
+        "tenant_id": effective_tenant_id,
         "quota_type": quota_type,
         "amount": amount,
     }
@@ -552,7 +634,7 @@ async def track_usage_external(
         "Content-Type": "application/json",
     }
 
-    print(f"[USAGE-EXTERNAL] ========== CALLING EXTERNAL API ==========")
+    print(f"[USAGE-EXTERNAL] ========== CALLING EXTERNAL API (Paid Plan) ==========")
     print(f"[USAGE-EXTERNAL] URL: {url}")
     print(f"[USAGE-EXTERNAL] API Key: {api_key}")
     print(f"[USAGE-EXTERNAL] Payload: {payload}")

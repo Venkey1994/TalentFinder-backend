@@ -1190,6 +1190,10 @@ class ApplyMigrationRequest(BaseModel):
     schema_name: Optional[str] = None  # Schema name for schema-based isolation
     subdomain: Optional[str] = None  # Subdomain to derive database name (optional)
     create_database: bool = True  # Create DB if not exists
+    # Admin user info for copying to users table (optional - if provided, will create admin user)
+    admin_email: Optional[str] = None
+    admin_password: Optional[str] = None  # Already hashed password (bcrypt)
+    admin_name: Optional[str] = None
 
 
 async def copy_tenant_admin_to_users(
@@ -1314,6 +1318,46 @@ async def apply_migrations_to_database(
                         schema_name = row[4]
             except Exception as e:
                 print(f"[MIGRATION] Error looking up tenant by subdomain: {e}")
+        # Also try to lookup by schema_name if provided
+        if not tenant_info and schema_name:
+            try:
+                result = await db.execute(
+                    text("SELECT id, admin_email, admin_name, password, schema_name FROM tenants WHERE schema_name = :schema_name"),
+                    {"schema_name": schema_name}
+                )
+                row = result.fetchone()
+                if row:
+                    tenant_info = {
+                        "id": row[0],
+                        "admin_email": row[1],
+                        "admin_name": row[2],
+                        "password": row[3],
+                        "schema_name": row[4]
+                    }
+                    print(f"[MIGRATION] Found tenant by schema_name: {schema_name}")
+            except Exception as e:
+                print(f"[MIGRATION] Error looking up tenant by schema_name: {e}")
+        # Also try to lookup by database_name
+        if not tenant_info:
+            try:
+                result = await db.execute(
+                    text("SELECT id, admin_email, admin_name, password, schema_name FROM tenants WHERE database_name = :database_name"),
+                    {"database_name": database_name}
+                )
+                row = result.fetchone()
+                if row:
+                    tenant_info = {
+                        "id": row[0],
+                        "admin_email": row[1],
+                        "admin_name": row[2],
+                        "password": row[3],
+                        "schema_name": row[4]
+                    }
+                    if not schema_name and row[4]:
+                        schema_name = row[4]
+                    print(f"[MIGRATION] Found tenant by database_name: {database_name}")
+            except Exception as e:
+                print(f"[MIGRATION] Error looking up tenant by database_name: {e}")
     elif request.subdomain:
         # Derive database name from subdomain
         database_name = f"tenant_{request.subdomain.replace('-', '_').lower()}"
@@ -1384,20 +1428,80 @@ async def apply_migrations_to_database(
     table_results.extend(rbac_results)
     table_results.extend(master_results)
 
-    # Copy tenant admin to users table if tenant_info available
-    if tenant_info and tenant_info.get("admin_email") and tenant_info.get("password"):
+    # Copy tenant admin to users table
+    # Priority: use request params if provided, otherwise use tenant_info from database lookup
+    admin_email = request.admin_email or (tenant_info.get("admin_email") if tenant_info else None)
+    admin_password = request.admin_password or (tenant_info.get("password") if tenant_info else None)
+    admin_name = request.admin_name or (tenant_info.get("admin_name") if tenant_info else None) or "Admin"
+
+    if admin_email and admin_password:
         admin_result = await copy_tenant_admin_to_users(
             database_name=database_name,
             schema_name=schema_name,
-            admin_email=tenant_info["admin_email"],
-            admin_name=tenant_info.get("admin_name") or "Admin",
-            password_hash=tenant_info["password"],
+            admin_email=admin_email,
+            admin_name=admin_name,
+            password_hash=admin_password,
         )
         table_results.append(admin_result)
-        print(f"[MIGRATION] Copied tenant admin {tenant_info['admin_email']} to users table")
+        print(f"[MIGRATION] Copied tenant admin {admin_email} to users table")
+    else:
+        print(f"[MIGRATION] Skipping admin copy - no admin credentials provided (admin_email={admin_email is not None}, admin_password={admin_password is not None})")
 
     errors = [t for t in table_results if t.status == "error"]
     success = len(errors) == 0
+
+    # Update tenant record with database_name and schema_name if we found a tenant
+    if success and tenant_info and tenant_info.get("id"):
+        try:
+            await db.execute(
+                text("""
+                    UPDATE tenants
+                    SET database_name = :database_name,
+                        schema_name = :schema_name,
+                        updated_at = NOW()
+                    WHERE id = :tenant_id
+                """),
+                {
+                    "database_name": database_name,
+                    "schema_name": schema_name,
+                    "tenant_id": tenant_info["id"]
+                }
+            )
+            await db.commit()
+            print(f"[MIGRATION] Updated tenant {tenant_info['id']} with database_name={database_name}, schema_name={schema_name}")
+        except Exception as e:
+            print(f"[MIGRATION] Warning: Failed to update tenant record: {e}")
+            # Don't fail the migration if tenant update fails
+
+    # Also try to update tenant by schema_name or database_name match if no tenant_info found
+    if success and not tenant_info:
+        try:
+            # Try to find and update tenant by schema_name
+            if schema_name:
+                result = await db.execute(
+                    text("SELECT id FROM tenants WHERE schema_name = :schema_name OR database_name = :database_name LIMIT 1"),
+                    {"schema_name": schema_name, "database_name": database_name}
+                )
+                row = result.fetchone()
+                if row:
+                    await db.execute(
+                        text("""
+                            UPDATE tenants
+                            SET database_name = :database_name,
+                                schema_name = :schema_name,
+                                updated_at = NOW()
+                            WHERE id = :tenant_id
+                        """),
+                        {
+                            "database_name": database_name,
+                            "schema_name": schema_name,
+                            "tenant_id": row[0]
+                        }
+                    )
+                    await db.commit()
+                    print(f"[MIGRATION] Updated tenant {row[0]} with database_name={database_name}, schema_name={schema_name}")
+        except Exception as e:
+            print(f"[MIGRATION] Warning: Failed to find/update tenant by schema: {e}")
 
     return MigrationResponse(
         success=success,

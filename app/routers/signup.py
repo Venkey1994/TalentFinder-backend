@@ -362,6 +362,16 @@ async def complete_registration(
         actual_company_name = request_body.company_name if request_body.company_name else registration_data["company_name"]
         actual_phone = request_body.phone_number if request_body.phone_number else registration_data.get("phone_number")
 
+        # Use selected plan_id from registration, default to 1 (free trial)
+        selected_plan_id = registration_data.get("plan_id")
+        if selected_plan_id:
+            try:
+                selected_plan_id = int(selected_plan_id)
+            except (ValueError, TypeError):
+                selected_plan_id = 1
+        else:
+            selected_plan_id = 1
+
         payload_dict = {
             "company_name": actual_company_name,
             "subdomain": subdomain,
@@ -372,7 +382,7 @@ async def complete_registration(
             "privacy_accepted": registration_data["privacy_accepted"],
             "ip_address": registration_ip,
             "user_agent": registration_user_agent,
-            "plan_id": 1,  # Default free trial
+            "plan_id": selected_plan_id,
         }
 
         # Add phone number if provided
@@ -393,6 +403,7 @@ async def complete_registration(
             )
             print(f"[DEBUG] Response status: {response.status_code}")
             print(f"[DEBUG] Response body: {response.text}")
+            logger.info(f"External API response: status={response.status_code}, body={response.text[:500]}")
 
         # Clean up pending registration
         pending_registrations.pop(email_lower, None)
@@ -401,10 +412,13 @@ async def complete_registration(
             error_detail = "Registration failed"
             try:
                 error_data = response.json()
-                error_detail = error_data.get("detail", error_detail)
+                error_detail = error_data.get("detail", str(error_data))
                 logger.error(f"Upstream registration failed: status={response.status_code}, response={error_data}")
+                print(f"[DEBUG] ❌ UPSTREAM ERROR: status={response.status_code}, detail={error_detail}")
             except Exception as e:
                 logger.error(f"Upstream registration failed: status={response.status_code}, body={response.text}, parse_error={e}")
+                print(f"[DEBUG] ❌ UPSTREAM ERROR: status={response.status_code}, body={response.text}")
+                error_detail = response.text or "Registration failed"
             raise HTTPException(
                 status_code=response.status_code,
                 detail=error_detail
@@ -482,9 +496,13 @@ async def complete_registration(
             }
 
     except httpx.RequestError as exc:
+        import traceback
+        print(f"[DEBUG] ❌ HTTPX RequestError: {type(exc).__name__}: {exc}")
+        print(f"[DEBUG] ❌ Traceback: {traceback.format_exc()}")
+        logger.error(f"HTTPX RequestError during registration: {type(exc).__name__}: {exc}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Signup service unreachable: {str(exc)}"
+            detail=f"Signup service unreachable: {type(exc).__name__} - {str(exc) or 'Connection failed'}"
         )
 
 
