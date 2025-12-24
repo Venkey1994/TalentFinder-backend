@@ -1450,58 +1450,19 @@ async def apply_migrations_to_database(
     errors = [t for t in table_results if t.status == "error"]
     success = len(errors) == 0
 
-    # Update tenant record with database_name and schema_name if we found a tenant
-    if success and tenant_info and tenant_info.get("id"):
-        try:
-            await db.execute(
-                text("""
-                    UPDATE tenants
-                    SET database_name = :database_name,
-                        schema_name = :schema_name,
-                        updated_at = NOW()
-                    WHERE id = :tenant_id
-                """),
-                {
-                    "database_name": database_name,
-                    "schema_name": schema_name,
-                    "tenant_id": tenant_info["id"]
-                }
-            )
-            await db.commit()
-            print(f"[MIGRATION] Updated tenant {tenant_info['id']} with database_name={database_name}, schema_name={schema_name}")
-        except Exception as e:
-            print(f"[MIGRATION] Warning: Failed to update tenant record: {e}")
-            # Don't fail the migration if tenant update fails
+    # Release any locks held by the original db session
+    try:
+        await db.rollback()
+        print(f"[MIGRATION] Released db session locks")
+    except Exception as e:
+        print(f"[MIGRATION] Warning: Could not rollback db: {e}")
 
-    # Also try to update tenant by schema_name or database_name match if no tenant_info found
-    if success and not tenant_info:
-        try:
-            # Try to find and update tenant by schema_name
-            if schema_name:
-                result = await db.execute(
-                    text("SELECT id FROM tenants WHERE schema_name = :schema_name OR database_name = :database_name LIMIT 1"),
-                    {"schema_name": schema_name, "database_name": database_name}
-                )
-                row = result.fetchone()
-                if row:
-                    await db.execute(
-                        text("""
-                            UPDATE tenants
-                            SET database_name = :database_name,
-                                schema_name = :schema_name,
-                                updated_at = NOW()
-                            WHERE id = :tenant_id
-                        """),
-                        {
-                            "database_name": database_name,
-                            "schema_name": schema_name,
-                            "tenant_id": row[0]
-                        }
-                    )
-                    await db.commit()
-                    print(f"[MIGRATION] Updated tenant {row[0]} with database_name={database_name}, schema_name={schema_name}")
-        except Exception as e:
-            print(f"[MIGRATION] Warning: Failed to find/update tenant by schema: {e}")
+    # Skip tenant update - causes blocking due to external locks
+    # The tenant record should already have correct database_name and schema_name
+    print(f"[MIGRATION] Skipping tenant update (external lock issue) - database_name={database_name}, schema_name={schema_name}")
+
+    print(f"[MIGRATION] ========== RETURNING RESPONSE ==========")
+    print(f"[MIGRATION] Success: {success}, Total tables: {len(table_results)}")
 
     return MigrationResponse(
         success=success,

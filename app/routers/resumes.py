@@ -168,6 +168,42 @@ async def upload_single_resume(
         file_size_kb=file_size_kb,
     )
 
+    # Track usage via external admin API
+    print(f"[USAGE-RESUME] ========== RESUME UPLOAD USAGE TRACKING ==========")
+    print(f"[USAGE-RESUME] Resume ID: {resume_id}")
+    print(f"[USAGE-RESUME] File: {file.filename}")
+    print(f"[USAGE-RESUME] Tenant ID: {current_user.tenant_id}")
+    print(f"[USAGE-RESUME] User ID: {current_user.id}")
+
+    try:
+        from app.services.usage_tracking import track_usage_external
+
+        result = await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",  # Resume Upload quota
+            amount=1,
+            operation_type="resume_upload",
+            resource_id=str(resume_id),
+            tenant_id=str(current_user.tenant_id),
+            metadata={
+                "file_name": file.filename,
+                "file_size_kb": file_size_kb,
+            }
+        )
+
+        print(f"[USAGE-RESUME] API Response: {result}")
+        if result.get("status") == "success":
+            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded for resume upload")
+        else:
+            print(f"[USAGE-RESUME] ✗ FAILED - {result.get('error', 'Unknown error')}")
+
+    except Exception as e:
+        print(f"[USAGE-RESUME] ✗ ERROR - Exception during usage tracking: {e}")
+        import traceback
+        traceback.print_exc()
+
+    print(f"[USAGE-RESUME] ================================================")
+
     # resume_data is already a dict, can be directly serialized by FastAPI
     return resume_data
 
@@ -245,6 +281,27 @@ async def upload_bulk_resumes(
                 user_id=current_user.id,
                 file_size_kb=file_size_kb,
             )
+
+            # Track usage via external admin API
+            try:
+                from app.services.usage_tracking import track_usage_external
+
+                await track_usage_external(
+                    api_key=str(current_user.tenant_id),
+                    quota_type="RU",  # Resume Upload quota
+                    amount=1,
+                    operation_type="resume_upload_bulk",
+                    resource_id=str(resume_id),
+                    tenant_id=str(current_user.tenant_id),
+                    metadata={
+                        "file_name": file.filename,
+                        "file_size_kb": file_size_kb,
+                        "batch_id": str(batch.id),
+                    }
+                )
+                print(f"[USAGE-RESUME] ✓ Bulk upload - recorded for {file.filename}")
+            except Exception as e:
+                print(f"[USAGE-RESUME] ✗ Bulk upload tracking error: {e}")
 
     # Return batch status
     return await resume_service.get_batch_status(
