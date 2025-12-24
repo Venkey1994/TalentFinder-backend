@@ -19,6 +19,7 @@ from app.routers import (
     master_data,
     audits,
     subscription,
+    support_tickets,
 )
 
 __all__ = [
@@ -39,4 +40,5 @@ __all__ = [
     "master_data",
     "audits",
     "subscription",
+    "support_tickets",
 ]

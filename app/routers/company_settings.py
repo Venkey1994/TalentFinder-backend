@@ -1248,51 +1248,54 @@ class OrganizationProfileUpdate(BaseModel):
     zip_code: Optional[str] = None
 
 
-async def ensure_organization_columns(tenant_db):
+async def ensure_organization_columns(tenant_db, schema_name: str = None):
     """Add organization profile columns if they don't exist"""
-    alter_sql = text("""
+    # Use schema-qualified table check if schema is provided
+    schema_condition = f"table_schema='{schema_name}' AND " if schema_name else ""
+
+    alter_sql = text(f"""
         DO $$
         BEGIN
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='company_name') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='company_name') THEN
                 ALTER TABLE company_settings ADD COLUMN company_name VARCHAR(255);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='website') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='website') THEN
                 ALTER TABLE company_settings ADD COLUMN website VARCHAR(500);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='contact_email') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='contact_email') THEN
                 ALTER TABLE company_settings ADD COLUMN contact_email VARCHAR(255);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='contact_phone') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='contact_phone') THEN
                 ALTER TABLE company_settings ADD COLUMN contact_phone VARCHAR(50);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='industry') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='industry') THEN
                 ALTER TABLE company_settings ADD COLUMN industry VARCHAR(100);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='company_size') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='company_size') THEN
                 ALTER TABLE company_settings ADD COLUMN company_size VARCHAR(50);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='founded_year') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='founded_year') THEN
                 ALTER TABLE company_settings ADD COLUMN founded_year VARCHAR(10);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='description') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='description') THEN
                 ALTER TABLE company_settings ADD COLUMN description VARCHAR(2000);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='logo_url') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='logo_url') THEN
                 ALTER TABLE company_settings ADD COLUMN logo_url VARCHAR(500);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='street_address') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='street_address') THEN
                 ALTER TABLE company_settings ADD COLUMN street_address VARCHAR(500);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='city') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='city') THEN
                 ALTER TABLE company_settings ADD COLUMN city VARCHAR(100);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='state') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='state') THEN
                 ALTER TABLE company_settings ADD COLUMN state VARCHAR(100);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='country') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='country') THEN
                 ALTER TABLE company_settings ADD COLUMN country VARCHAR(100);
             END IF;
-            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='company_settings' AND column_name='zip_code') THEN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='zip_code') THEN
                 ALTER TABLE company_settings ADD COLUMN zip_code VARCHAR(20);
             END IF;
         END $$;
@@ -1306,8 +1309,9 @@ async def get_organization_profile(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
-    Get organization profile from tenant database.
+    Get organization profile from tenant database/schema.
     Returns company information, address, and description.
+    Stores data in tenant's schema (not public schema) for SCHEMA isolation.
     """
     if not current_user.database_name:
         return OrganizationProfileResponse(
@@ -1315,13 +1319,16 @@ async def get_organization_profile(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        # Use get_tenant_session_with_schema to support both DATABASE and SCHEMA isolation
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
-            # Ensure organization columns exist
-            await ensure_organization_columns(tenant_db)
+            # Ensure organization columns exist (pass schema_name for proper table check)
+            await ensure_organization_columns(tenant_db, current_user.schema_name)
 
             # Get organization profile
             sql = text("""
@@ -1385,8 +1392,9 @@ async def update_organization_profile(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
-    Update organization profile in tenant database.
+    Update organization profile in tenant database/schema.
     Updates company information, address, and description.
+    Stores data in tenant's schema (not public schema) for SCHEMA isolation.
     """
     if not current_user.database_name:
         raise HTTPException(
@@ -1395,13 +1403,16 @@ async def update_organization_profile(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        # Use get_tenant_session_with_schema to support both DATABASE and SCHEMA isolation
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
-            # Ensure organization columns exist
-            await ensure_organization_columns(tenant_db)
+            # Ensure organization columns exist (pass schema_name for proper table check)
+            await ensure_organization_columns(tenant_db, current_user.schema_name)
 
             # Update or insert organization profile
             sql = text("""

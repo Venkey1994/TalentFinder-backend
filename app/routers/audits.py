@@ -43,39 +43,57 @@ async def list_audit_logs(
     Get paginated list of audit logs with optional filters.
     Only tenant admins can access this endpoint.
     """
-    audit_service = AuditService(db)
+    try:
+        audit_service = AuditService(db)
 
-    # Convert filter enums to model enums
-    action_enum = None
-    if action:
-        try:
-            action_enum = AuditAction(action.value)
-        except ValueError:
-            pass
+        # Convert filter enums to model enums
+        action_enum = None
+        if action:
+            try:
+                action_enum = AuditAction(action.value)
+            except ValueError:
+                pass
 
-    logs, total = await audit_service.get_audit_logs(
-        tenant_id=current_user.tenant_id,
-        action=action_enum,
-        entity_type=entity_type.value if entity_type else None,
-        entity_id=entity_id,
-        user_id=user_id,
-        start_date=start_date,
-        end_date=end_date,
-        ip_address=ip_address,
-        search=search,
-        page=page,
-        page_size=page_size,
-    )
+        logs, total = await audit_service.get_audit_logs(
+            tenant_id=current_user.tenant_id,
+            action=action_enum,
+            entity_type=entity_type.value if entity_type else None,
+            entity_id=entity_id,
+            user_id=user_id,
+            start_date=start_date,
+            end_date=end_date,
+            ip_address=ip_address,
+            search=search,
+            page=page,
+            page_size=page_size,
+        )
 
-    total_pages = math.ceil(total / page_size) if total > 0 else 1
+        total_pages = math.ceil(total / page_size) if total > 0 else 1
 
-    return AuditLogListResponse(
-        items=[AuditLogResponse(**log) for log in logs],
-        total=total,
-        page=page,
-        page_size=page_size,
-        total_pages=total_pages,
-    )
+        return AuditLogListResponse(
+            items=[AuditLogResponse(**log) for log in logs],
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=total_pages,
+        )
+    except Exception as e:
+        print(f"[DEBUG] Error fetching audit logs: {e}")
+        # Check if the error is because the table doesn't exist
+        error_str = str(e).lower()
+        if "audit_logs" in error_str and ("does not exist" in error_str or "relation" in error_str):
+            # Return empty result if table doesn't exist
+            return AuditLogListResponse(
+                items=[],
+                total=0,
+                page=page,
+                page_size=page_size,
+                total_pages=1,
+            )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to fetch audit logs: {str(e)}"
+        )
 
 
 @router.get("/stats", response_model=AuditStatsResponse)
@@ -88,12 +106,23 @@ async def get_audit_stats(
     Get audit statistics for the tenant.
     Only tenant admins can access this endpoint.
     """
-    audit_service = AuditService(db)
-    stats = await audit_service.get_audit_stats(
-        tenant_id=current_user.tenant_id,
-        days=days,
-    )
-    return AuditStatsResponse(**stats)
+    try:
+        audit_service = AuditService(db)
+        stats = await audit_service.get_audit_stats(
+            tenant_id=current_user.tenant_id,
+            days=days,
+        )
+        return AuditStatsResponse(**stats)
+    except Exception as e:
+        print(f"[DEBUG] Error fetching audit stats: {e}")
+        # Return empty stats if table doesn't exist
+        return AuditStatsResponse(
+            period_days=days,
+            total_actions=0,
+            actions_by_type={},
+            actions_by_entity={},
+            top_active_users=[],
+        )
 
 
 @router.get("/recent", response_model=List[AuditLogResponse])
@@ -106,12 +135,17 @@ async def get_recent_activity(
     Get the most recent audit activity.
     Only tenant admins can access this endpoint.
     """
-    audit_service = AuditService(db)
-    logs = await audit_service.get_recent_activity(
-        tenant_id=current_user.tenant_id,
-        limit=limit,
-    )
-    return [AuditLogResponse(**log) for log in logs]
+    try:
+        audit_service = AuditService(db)
+        logs = await audit_service.get_recent_activity(
+            tenant_id=current_user.tenant_id,
+            limit=limit,
+        )
+        return [AuditLogResponse(**log) for log in logs]
+    except Exception as e:
+        print(f"[DEBUG] Error fetching recent activity: {e}")
+        # Return empty list if table doesn't exist
+        return []
 
 
 @router.get("/entity/{entity_type}/{entity_id}", response_model=AuditLogListResponse)

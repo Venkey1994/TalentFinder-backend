@@ -141,8 +141,8 @@ async def create_user(
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[DEBUG] Failed to log audit for user_create: {e}")
 
     return dict_to_response(user, current_user.tenant_id)
 

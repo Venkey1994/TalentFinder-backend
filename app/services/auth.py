@@ -128,19 +128,61 @@ class AuthService:
         )
         return result.scalar_one_or_none()
 
+    async def _find_tenant_by_user_email(self, email: str) -> Optional[Tenant]:
+        """
+        Search all tenants to find one that has a user with the given email.
+        Used for non-admin user login.
+        """
+        # Get all active tenants with databases
+        result = await self.db.execute(
+            select(Tenant).where(
+                Tenant.database_name.isnot(None),
+                Tenant.status.in_(["active", "trial"])
+            )
+        )
+        tenants = result.scalars().all()
+
+        for tenant in tenants:
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    tenant.database_name,
+                    tenant.database_host,
+                    tenant.database_port,
+                ) as tenant_db:
+                    # Set search_path if schema_name is configured
+                    if tenant.schema_name:
+                        await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+
+                    # Check if user exists in this tenant's users table
+                    sql = text("SELECT 1 FROM users WHERE email = :email AND is_active = true LIMIT 1")
+                    check_result = await tenant_db.execute(sql, {"email": email})
+                    if check_result.fetchone():
+                        print(f"[DEBUG] Found user {email} in tenant: {tenant.name}")
+                        return tenant
+            except Exception as e:
+                print(f"[DEBUG] Error checking tenant {tenant.name}: {e}")
+                continue
+
+        return None
+
     async def login(self, email: str, password: str) -> Optional[LoginResponse]:
         """
         Login with email + password.
         1. Find tenant by admin_email → check tenant password first
-        2. If tenant admin, authenticate directly
-        3. Otherwise, try users table in tenant DB
+        2. If not found, search all tenants for user with this email
+        3. Authenticate against tenant DB users table
         """
         import json
 
         print(f"[DEBUG] Login - Looking up tenant for email: {email}")
 
-        # Step 1: Find tenant by admin_email
+        # Step 1: Find tenant by admin_email (for tenant admins)
         tenant = await self.get_tenant_by_admin_email(email)
+
+        if not tenant:
+            print(f"[DEBUG] Login - No tenant admin found for email: {email}, searching all tenants...")
+            # Step 2: Search all tenants for a user with this email
+            tenant = await self._find_tenant_by_user_email(email)
 
         if not tenant:
             print(f"[DEBUG] Login - No tenant found for email: {email}")
