@@ -105,34 +105,39 @@ async def get_current_user(
     """
     Get current authenticated user.
     Supports both tenant admin login and regular user login.
+    ALWAYS reads database config from tenants table (not JWT token).
     """
     user_id = payload.get("sub")
     tenant_id = payload.get("tenant_id")
-    db_name = payload.get("db_name")
-    # Always use configured DATABASE_HOST from settings to avoid localhost issues
-    db_host = payload.get("db_host") or settings.DATABASE_HOST
+
+    # ALWAYS fetch current database config from tenants table
+    from app.models.tenant import Tenant
+    tenant_result = await db.execute(
+        select(Tenant).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant = tenant_result.scalar_one_or_none()
+
+    if not tenant:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Tenant not found",
+        )
+
+    # Use database config from tenants table (not JWT token)
+    db_name = tenant.database_name
+    db_host = tenant.database_host or settings.DATABASE_HOST
     # Override localhost with configured host
     if db_host == "localhost" or db_host == "127.0.0.1":
         db_host = settings.DATABASE_HOST
-    db_port = payload.get("db_port") or settings.DATABASE_PORT
-    schema_name = payload.get("schema_name")
-    isolation_type = payload.get("isolation_type")
+    db_port = tenant.database_port or settings.DATABASE_PORT
+    schema_name = tenant.schema_name
+    # Use SCHEMA isolation when schema_name exists (tables are in schema)
+    isolation_type = "SCHEMA" if schema_name else (tenant.isolation_type or "DATABASE")
+
+    print(f"[AUTH] Tenant {tenant_id}: db_name={db_name}, schema_name={schema_name}, isolation_type={isolation_type}")
 
     # If user_id == tenant_id, this is a tenant admin login
     if user_id == tenant_id:
-        # Get tenant info from main database
-        from app.models.tenant import Tenant
-        result = await db.execute(
-            select(Tenant).where(Tenant.id == UUID(tenant_id))
-        )
-        tenant = result.scalar_one_or_none()
-
-        if not tenant:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Tenant not found",
-            )
-
         return CurrentUser(
             id=tenant.id,
             tenant_id=tenant.id,
@@ -165,7 +170,7 @@ async def get_current_user(
             schema_name=schema_name,
             database_host=db_host,
             database_port=db_port,
-            isolation_type=isolation_type or "DATABASE"
+            isolation_type=isolation_type or "SCHEMA"
         ) as tenant_db:
             result = await tenant_db.execute(
                 select(TenantUser).where(TenantUser.id == UUID(user_id), TenantUser.is_active == True)
@@ -177,14 +182,6 @@ async def get_current_user(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User not found",
             )
-
-        # Get tenant's API key for usage tracking
-        from app.models.tenant import Tenant
-        tenant_result = await db.execute(
-            select(Tenant).where(Tenant.id == UUID(tenant_id))
-        )
-        tenant = tenant_result.scalar_one_or_none()
-        tenant_api_key = tenant.api_key if tenant else None
 
         # Get permissions from JSON or defaults
         perms = tenant_user.permissions or tenant_user.get_default_permissions()
@@ -218,7 +215,7 @@ async def get_current_user(
             database_port=db_port,
             schema_name=schema_name,
             isolation_type=isolation_type,
-            api_key=tenant_api_key,
+            api_key=tenant.api_key,  # Use tenant from earlier query
         )
     else:
         # Fallback to main database
