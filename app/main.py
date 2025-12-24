@@ -26,6 +26,7 @@ from app.routers import (
     audits,
     subscription,
     support_tickets,
+    usage,
 )
 from app.middleware import TenantMiddleware
 
@@ -102,6 +103,7 @@ app.include_router(master_data.router, prefix="/api/v1/master-data", tags=["Mast
 app.include_router(audits.router, prefix="/api/v1/audits", tags=["Audits & Trail"])
 app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Subscription & Usage"])
 app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tags=["Support Tickets"])
+app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
 
 
 # ---------------------------

@@ -121,6 +121,20 @@ async def upload_single_resume(
     Supports PDF, DOC, DOCX formats.
     **Consumes 1 Resume Upload Unit (RU)**
     """
+    # Check quota before upload
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RU",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
     # Validate file type
     allowed_types = ['application/pdf', 'application/msword',
                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
@@ -135,24 +149,27 @@ async def upload_single_resume(
     file_size_kb = len(file_content) // 1024
 
     resume_service = ResumeService(db)
-    resume = await resume_service.upload_resume(
+    resume_data, resume_id = await resume_service.upload_resume(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         file_name=file.filename,
         file_content=file_content,
         folder_id=folder_id,
+        database_name=current_user.database_name,
     )
 
     # Track usage in main database (based on plan)
+    # Use resume_id from service to avoid session expiry issues
     await track_resume_upload(
         db=main_db,
         tenant_id=current_user.tenant_id,
-        resume_id=str(resume.id),
+        resume_id=str(resume_id),
         user_id=current_user.id,
         file_size_kb=file_size_kb,
     )
 
-    return resume
+    # resume_data is already a dict, can be directly serialized by FastAPI
+    return resume_data
 
 
 @router.post("/upload/bulk", response_model=UploadBatchResponse)
@@ -168,6 +185,28 @@ async def upload_bulk_resumes(
     Returns a batch ID to track progress.
     **Consumes 1 Resume Upload Unit (RU) per file**
     """
+    # Check quota before bulk upload
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RU",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
+    # Check if remaining quota is enough for bulk upload
+    remaining = quota_check.get("remaining", 0)
+    if remaining < len(files):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Insufficient Resume Upload quota. Need {len(files)} units, only {remaining} remaining."
+        )
+
     allowed_types = ['application/pdf', 'application/msword',
                      'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
 
@@ -188,20 +227,21 @@ async def upload_bulk_resumes(
         file_content = await file.read()
         file_size_kb = len(file_content) // 1024
 
-        resume = await resume_service.upload_resume(
+        resume_data, resume_id = await resume_service.upload_resume(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             file_name=file.filename,
             file_content=file_content,
             folder_id=folder_id,
+            database_name=current_user.database_name,
         )
 
         # Track usage for each successful upload (based on plan)
-        if resume:
+        if resume_data:
             await track_resume_upload(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
-                resume_id=str(resume.id),
+                resume_id=str(resume_id),
                 user_id=current_user.id,
                 file_size_kb=file_size_kb,
             )

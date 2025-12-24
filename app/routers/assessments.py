@@ -25,7 +25,6 @@ from app.schemas.assessment import (
     CandidateAnswerSubmit,
 )
 from app.services.assessment import AssessmentService
-from app.services.subscription import SubscriptionService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User
@@ -216,18 +215,18 @@ async def invite_candidate(
 
     **Consumes 1 Assessment Unit upon completion**
     """
-    # Check unit availability
-    subscription_service = SubscriptionService(db)
-    has_units = await subscription_service.has_available_units(
-        tenant_id=current_user.tenant_id,
-        unit_type="assessments",
-        count=1,
+    # Check quota before inviting
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="AS",
     )
 
-    if not has_units:
+    if not quota_check.get("allowed"):
         raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient Assessment units",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Assessment quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
         )
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
@@ -248,19 +247,28 @@ async def bulk_invite_candidates(
 ):
     """
     Invite multiple candidates for an assessment.
+    **Consumes 1 Assessment Unit per candidate**
     """
-    # Check unit availability
-    subscription_service = SubscriptionService(db)
-    has_units = await subscription_service.has_available_units(
-        tenant_id=current_user.tenant_id,
-        unit_type="assessments",
-        count=len(request.candidates),
+    # Check quota before inviting
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="AS",
     )
 
-    if not has_units:
+    if not quota_check.get("allowed"):
         raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail=f"Insufficient Assessment units. Need {len(request.candidates)} units.",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Assessment quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
+    # Also check if remaining quota is enough for bulk invite
+    remaining = quota_check.get("remaining", 0)
+    if remaining < len(request.candidates):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Insufficient Assessment quota. Need {len(request.candidates)} units, only {remaining} remaining."
         )
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)

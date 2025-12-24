@@ -89,40 +89,76 @@ async def create_job_description(
     """
     Create a new job description manually.
     Saves to tenant's database.
+    **Consumes 1 Max Jobs quota (max_jobs)**
     """
+    # Check quota before creating JD
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="max_jobs",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Job creation quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
     print(f"[DEBUG] Creating JD in tenant database: {current_user.database_name}")
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
-    jd = await jd_service.create_jd(
+    jd_data = await jd_service.create_jd(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         data=request,
     )
 
-    # Track usage via external admin API (fire and forget - don't block response)
-    if current_user.api_key and jd:
-        try:
-            from app.services.usage_tracking import track_usage_external
-            import asyncio
+    if not jd_data:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create job description"
+        )
 
-            # Fire and forget - don't await to avoid blocking response
-            asyncio.create_task(
-                track_usage_external(
-                    api_key=current_user.api_key,
-                    quota_type="RS",  # Using RS for JD creation
-                    amount=1,
-                    operation_type="jd_creation",
-                    resource_id=str(jd.id),
-                    metadata={
-                        "jd_title": jd.title,
-                        "user_id": str(current_user.id),
-                        "tenant_id": str(current_user.tenant_id),
-                    }
-                )
-            )
-        except Exception as e:
-            print(f"[DEBUG] Usage tracking error (non-blocking): {e}")
+    # Track usage via external admin API
+    # jd_data is now a dictionary, not an ORM object
+    print(f"[USAGE-JD] ========== JD CREATION USAGE TRACKING ==========")
+    print(f"[USAGE-JD] JD ID: {jd_data['id']}")
+    print(f"[USAGE-JD] JD Title: {jd_data['title']}")
+    print(f"[USAGE-JD] Tenant ID: {current_user.tenant_id}")
+    print(f"[USAGE-JD] User ID: {current_user.id}")
+    print(f"[USAGE-JD] API Key: {current_user.api_key or 'NOT SET'}")
 
-    return jd
+    try:
+        from app.services.usage_tracking import track_usage_external
+
+        # Call the external usage API
+        result = await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="max_jobs",  # Max Jobs quota for JD creation
+            amount=1,
+            operation_type="job_creation",
+            resource_id=str(jd_data['id']),
+            tenant_id=str(current_user.tenant_id),
+            metadata={
+                "job_title": jd_data['title'],
+                "department": jd_data.get('department', ''),
+            }
+        )
+
+        print(f"[USAGE-JD] API Response: {result}")
+        if result.get("status") == "success":
+            print(f"[USAGE-JD] ✓ SUCCESS - Usage recorded for JD creation")
+        else:
+            print(f"[USAGE-JD] ✗ FAILED - {result.get('error', 'Unknown error')}")
+
+    except Exception as e:
+        print(f"[USAGE-JD] ✗ ERROR - Exception during usage tracking: {e}")
+        import traceback
+        traceback.print_exc()
+
+    print(f"[USAGE-JD] ================================================")
+
+    return jd_data
 
 
 @router.post("/generate", response_model=JDGenerateResponse)
@@ -134,7 +170,22 @@ async def generate_job_description(
     """
     Generate a job description using AI based on a prompt.
     Returns the generated JD and extracted parameters for review.
+    **Requires available max_jobs quota**
     """
+    # Check quota before generating AI JD
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="max_jobs",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Job creation quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
     print(f"[DEBUG] /generate endpoint called by user: {current_user.email}")
     print(f"[DEBUG] Request prompt: {request.prompt[:50]}...")
     try:

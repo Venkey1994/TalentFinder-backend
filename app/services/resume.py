@@ -23,6 +23,44 @@ class ResumeService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
+    def _resume_to_dict(self, resume: Resume) -> Dict[str, Any]:
+        """
+        Convert Resume ORM object to dictionary while session is active.
+        This avoids SQLAlchemy lazy loading issues when FastAPI serializes the response.
+        """
+        return {
+            "id": resume.id,
+            "tenant_id": resume.tenant_id,
+            "uploaded_by": resume.uploaded_by,
+            "uploaded_by_name": getattr(resume, 'uploaded_by_name', None),
+            "folder_id": resume.folder_id,
+            "folder_name": getattr(resume, 'folder_name', None),
+            "candidate_name": resume.candidate_name,
+            "candidate_email": resume.candidate_email,
+            "phone": resume.phone,
+            "current_title": resume.current_title,
+            "current_company": resume.current_company,
+            "previous_company": resume.previous_company,
+            "skills": resume.skills or [],
+            "technical_skills": resume.technical_skills or [],
+            "soft_skills": resume.soft_skills or [],
+            "education": resume.education or [],
+            "experience": resume.experience or [],
+            "experience_years": resume.experience_years,
+            "certifications": resume.certifications or [],
+            "professional_summary": resume.professional_summary,
+            "location": resume.location,
+            "notice_period": resume.notice_period,
+            "file_name": resume.file_name,
+            "file_size": resume.file_size,
+            "file_type": resume.file_type,
+            "source": resume.source.value if hasattr(resume.source, 'value') else str(resume.source) if resume.source else "manual_upload",
+            "version": resume.version or 1,
+            "is_duplicate": resume.is_duplicate or False,
+            "created_at": resume.created_at,
+            "updated_at": resume.updated_at,
+        }
+
     async def get_resume_by_id(self, resume_id: UUID, tenant_id: UUID) -> Optional[Resume]:
         result = await self.db.execute(
             select(Resume).where(Resume.id == resume_id, Resume.tenant_id == tenant_id)
@@ -124,7 +162,8 @@ class ResumeService:
         folder_id: Optional[UUID] = None,
         parse_resume: bool = True,
         generate_embedding: bool = True,
-    ) -> Resume:
+        database_name: Optional[str] = None,
+    ) -> tuple[Dict[str, Any], UUID]:
         """
         Upload and process a resume file.
         - Saves the file to disk
@@ -165,6 +204,9 @@ class ResumeService:
         )
         self.db.add(resume)
         await self.db.flush()
+
+        # Store the resume ID immediately after flush (before any commit expires the object)
+        stored_resume_id = resume.id
 
         # Parse resume if enabled
         if parse_resume:
@@ -229,19 +271,34 @@ class ResumeService:
         if folder_id:
             await self._update_folder_count(folder_id)
 
+        # IMPORTANT: Convert to dict BEFORE commit while all attributes are still loaded
+        # After commit, the ORM object expires and accessing attributes triggers lazy loading
+        resume_dict = self._resume_to_dict(resume)
+
+        # Also prepare KB metadata before commit
+        kb_metadata = {
+            "resume_id": str(stored_resume_id),
+            "candidate_name": resume.candidate_name,
+            "candidate_email": resume.candidate_email,
+            "current_title": resume.current_title,
+            "location": resume.location,
+            "skills": resume.skills,
+            "experience_years": float(resume.experience_years) if resume.experience_years else None,
+        }
+
         await self.db.commit()
-        await self.db.refresh(resume)
 
         # Load resume into Agno knowledge base for semantic search (if available)
         try:
-            kb_service = get_knowledge_base_service(str(tenant_id))
+            kb_service = get_knowledge_base_service(str(tenant_id), database_name=database_name)
             if kb_service:
-                kb_service.load_single_file(file_path)
+                kb_service.add_resume_file(file_path, metadata=kb_metadata)
+                print(f"[RESUME] Added to Agno knowledge base: {file_path} (db: {database_name})")
         except Exception as e:
-            print(f"Error loading resume into knowledge base: {e}")
+            print(f"[ERROR] Failed to add resume to knowledge base: {e}")
             # Don't fail the upload if KB loading fails
 
-        return resume
+        return resume_dict, stored_resume_id
 
     async def _update_folder_count(self, folder_id: UUID):
         """Update resume count in folder"""
@@ -365,9 +422,9 @@ class ResumeService:
                 Resume.tenant_id == tenant_id,
                 Resume.file_hash == file_hash,
                 Resume.is_active == True,
-            )
+            ).limit(1)  # Get first match only (may have duplicates)
         )
-        return result.scalar_one_or_none()
+        return result.scalars().first()
 
     async def resolve_duplicate(
         self, batch_item_id: UUID, action: str, tenant_id: UUID

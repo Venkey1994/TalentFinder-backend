@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import httpx
 import os
+import json
 
 # Admin API URL for external usage tracking
 ADMIN_API_URL = os.getenv("ADMIN_API_URL", "https://talentflowapi.mo.vc/api/v1")
@@ -30,6 +31,8 @@ class QuotaType(str, Enum):
     RESUME_SCORING = "RS"       # Resume Scoring
     ASSESSMENT = "AS"           # Assessment
     AI_INTERVIEW = "AIU"        # AI Interview Unit
+    MAX_JOBS = "max_jobs"       # Max Jobs (JD Creation)
+    MAX_SEATS = "max_seats"     # Max Seats (User Creation)
 
 
 class UsageTrackingService:
@@ -220,6 +223,9 @@ class UsageTrackingService:
         quota_code = quota_type.value if isinstance(quota_type, QuotaType) else quota_type
 
         try:
+            # Serialize metadata to JSON string for JSONB column
+            metadata_json = json.dumps(metadata) if metadata else None
+
             # Insert usage record
             await self.db.execute(
                 text("""
@@ -234,7 +240,7 @@ class UsageTrackingService:
                     "operation_type": operation_type,
                     "resource_id": resource_id,
                     "user_id": user_id,
-                    "metadata": metadata,
+                    "metadata": metadata_json,
                     "created_at": datetime.utcnow()
                 }
             )
@@ -459,6 +465,51 @@ async def track_ai_interview(
     )
 
 
+async def check_quota_external(
+    tenant_id: str,
+    quota_type: str,
+) -> Dict[str, Any]:
+    """
+    Check quota status from external admin API.
+    Returns remaining quota and whether operation is allowed.
+    """
+    url = f"{ADMIN_API_URL}/external/usage/quota-status/{tenant_id}"
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(url)
+
+            if response.status_code == 200:
+                data = response.json()
+
+                # Find the specific quota type
+                quotas = data.get("quotas", [])
+                for q in quotas:
+                    if q.get("quota_type") == quota_type:
+                        limit = q.get("subscription", {}).get("limit", 0)
+                        used = q.get("subscription", {}).get("used", 0)
+                        remaining = limit - used if limit != -1 else -1  # -1 means unlimited
+
+                        return {
+                            "allowed": remaining != 0,  # -1 (unlimited) or > 0
+                            "remaining": remaining,
+                            "limit": limit,
+                            "used": used,
+                            "quota_type": quota_type,
+                        }
+
+                # Quota type not found - allow by default
+                return {"allowed": True, "remaining": -1, "quota_type": quota_type, "error": "Quota type not found"}
+            else:
+                print(f"[QUOTA-CHECK] Failed to check quota: HTTP {response.status_code}")
+                return {"allowed": True, "remaining": -1, "error": f"HTTP {response.status_code}"}
+
+    except Exception as e:
+        print(f"[QUOTA-CHECK] Exception: {e}")
+        # Allow operation if quota check fails (fail-open)
+        return {"allowed": True, "remaining": -1, "error": str(e)}
+
+
 async def track_usage_external(
     api_key: str,
     quota_type: str,
@@ -466,10 +517,11 @@ async def track_usage_external(
     operation_type: Optional[str] = None,
     resource_id: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Track usage via external admin API.
-    Calls POST /api/v1/external/usage/record
+    Calls PUT /api/v1/external/usage/record
 
     Args:
         api_key: Tenant's API key for authentication
@@ -478,40 +530,53 @@ async def track_usage_external(
         operation_type: Description of the operation
         resource_id: ID of the resource created/processed
         metadata: Additional context data
+        tenant_id: Tenant ID (required by external API)
     """
+    url = f"{ADMIN_API_URL}/external/usage/record"
+
+    payload = {
+        "tenant_id": tenant_id or api_key,  # Use tenant_id if provided, otherwise use api_key
+        "quota_type": quota_type,
+        "amount": amount,
+    }
+
+    if operation_type:
+        payload["operation_type"] = operation_type
+    if resource_id:
+        payload["resource_id"] = resource_id
+    if metadata:
+        payload["metadata"] = metadata
+
+    headers = {
+        "X-API-Key": api_key,
+        "Content-Type": "application/json",
+    }
+
+    print(f"[USAGE-EXTERNAL] ========== CALLING EXTERNAL API ==========")
+    print(f"[USAGE-EXTERNAL] URL: {url}")
+    print(f"[USAGE-EXTERNAL] API Key: {api_key}")
+    print(f"[USAGE-EXTERNAL] Payload: {payload}")
+    print(f"[USAGE-EXTERNAL] Headers: {headers}")
+
     try:
-        url = f"{ADMIN_API_URL}/external/usage/record"
-
-        payload = {
-            "quota_type": quota_type,
-            "amount": amount,
-        }
-
-        if operation_type:
-            payload["operation_type"] = operation_type
-        if resource_id:
-            payload["resource_id"] = resource_id
-        if metadata:
-            payload["metadata"] = metadata
-
-        headers = {
-            "X-API-Key": api_key,
-            "Content-Type": "application/json",
-        }
-
         async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(url, json=payload, headers=headers)
+            response = await client.put(url, json=payload, headers=headers)
+
+            print(f"[USAGE-EXTERNAL] Response Status: {response.status_code}")
+            print(f"[USAGE-EXTERNAL] Response Body: {response.text}")
 
             if response.status_code == 200:
                 data = response.json()
-                print(f"[USAGE-EXTERNAL] Recorded: {quota_type} x{amount}")
+                print(f"[USAGE-EXTERNAL] ✓ SUCCESS - Recorded: {quota_type} x{amount}")
+                print(f"[USAGE-EXTERNAL] ================================================")
                 return {
                     "status": "success",
                     "recorded": True,
                     "data": data,
                 }
             else:
-                print(f"[USAGE-EXTERNAL] Error: {response.status_code} - {response.text}")
+                print(f"[USAGE-EXTERNAL] ✗ FAILED - HTTP {response.status_code}")
+                print(f"[USAGE-EXTERNAL] ================================================")
                 return {
                     "status": "error",
                     "recorded": False,
@@ -519,7 +584,10 @@ async def track_usage_external(
                 }
 
     except Exception as e:
-        print(f"[USAGE-EXTERNAL] Exception: {e}")
+        print(f"[USAGE-EXTERNAL] ✗ EXCEPTION: {e}")
+        import traceback
+        traceback.print_exc()
+        print(f"[USAGE-EXTERNAL] ================================================")
         return {
             "status": "error",
             "recorded": False,
