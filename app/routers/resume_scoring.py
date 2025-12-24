@@ -66,11 +66,16 @@ async def score_resume(
     jd_data = {
         "id": str(jd.id),
         "title": jd.title,
-        "department": jd.department,
-        "location": jd.location,
-        "description": jd.description,
+        "department": jd.department or "",
+        "location": jd.location or "",
+        "description": jd.description or "",
         "skills_required": jd.must_have_skills or [],
+        "nice_to_have_skills": jd.nice_to_have_skills or [],
         "experience_required": f"{jd.experience_min or 0}-{jd.experience_max or 0} years",
+        "experience_min": jd.experience_min or 0,
+        "experience_max": jd.experience_max or 0,
+        "education_requirements": jd.education_requirements or {},
+        "industry_type": jd.industry_type or "",
     }
 
     scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
@@ -148,11 +153,16 @@ async def bulk_score_resumes(
     jd_data = {
         "id": str(jd.id),
         "title": jd.title,
-        "department": jd.department,
-        "location": jd.location,
-        "description": jd.description,
+        "department": jd.department or "",
+        "location": jd.location or "",
+        "description": jd.description or "",
         "skills_required": jd.must_have_skills or [],
+        "nice_to_have_skills": jd.nice_to_have_skills or [],
         "experience_required": f"{jd.experience_min or 0}-{jd.experience_max or 0} years",
+        "experience_min": jd.experience_min or 0,
+        "experience_max": jd.experience_max or 0,
+        "education_requirements": jd.education_requirements or {},
+        "industry_type": jd.industry_type or "",
     }
 
     scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)

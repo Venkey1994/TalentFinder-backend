@@ -21,7 +21,7 @@ class ScoringService:
 
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
-        self.gemini_model = "gemini-1.5-flash"
+        self.gemini_model = "gemini-2.5-flash-preview-05-20"
         # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
         self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
@@ -275,6 +275,7 @@ class ScoringService:
     ) -> Dict[str, Any]:
         """
         Score resume using Gemini AI with multi-criteria evaluation.
+        Falls back to OpenAI if Gemini fails, then to heuristic scoring.
         Based on devrms-staging scoring algorithm.
 
         Essential Criteria (60% weight): Job Title, Experience, Must-Have Skills, Education
@@ -283,18 +284,83 @@ class ScoringService:
         Each criterion scored 0-10, passing threshold is 7.
         """
 
-        # Check if Gemini API key is configured
-        if not settings.GEMINI_API_KEY:
-            # Fallback to heuristic scoring
-            return self._heuristic_score(jd_data, resume)
+        # Try Gemini first, then OpenAI, then heuristic
+        if settings.GEMINI_API_KEY:
+            try:
+                result = await self._score_with_gemini_api(jd_data, resume_text, resume)
+                if result:
+                    return result
+            except Exception as e:
+                print(f"[ScoringService] Gemini scoring failed: {e}")
 
-        try:
-            import google.generativeai as genai
+        # Fallback to OpenAI
+        if settings.OPENAI_API_KEY:
+            try:
+                result = await self._score_with_openai(jd_data, resume_text, resume)
+                if result:
+                    return result
+            except Exception as e:
+                print(f"[ScoringService] OpenAI scoring failed: {e}")
 
-            genai.configure(api_key=settings.GEMINI_API_KEY)
-            model = genai.GenerativeModel(self.gemini_model)
+        # Final fallback to heuristic scoring
+        return self._heuristic_score(jd_data, resume)
 
-            system_prompt = """You are an expert recruiter and resume evaluator. Your task is to score resumes against job descriptions using a multi-criteria evaluation system.
+    async def _score_with_gemini_api(
+        self,
+        jd_data: Dict[str, Any],
+        resume_text: str,
+        resume: Resume,
+    ) -> Dict[str, Any]:
+        """Score using Gemini API"""
+        import google.generativeai as genai
+
+        genai.configure(api_key=settings.GEMINI_API_KEY)
+        model = genai.GenerativeModel(self.gemini_model)
+
+        system_prompt = self._get_scoring_system_prompt()
+        user_prompt = self._get_scoring_user_prompt(jd_data, resume_text)
+
+        response = await asyncio.get_event_loop().run_in_executor(
+            None,
+            lambda: model.generate_content(
+                [{"role": "user", "parts": [system_prompt + "\n\n" + user_prompt]}],
+                generation_config=genai.types.GenerationConfig(
+                    temperature=0.15,
+                )
+            )
+        )
+
+        return self._parse_scoring_response(response.text)
+
+    async def _score_with_openai(
+        self,
+        jd_data: Dict[str, Any],
+        resume_text: str,
+        resume: Resume,
+    ) -> Dict[str, Any]:
+        """Score using OpenAI API (fallback)"""
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+
+        system_prompt = self._get_scoring_system_prompt()
+        user_prompt = self._get_scoring_user_prompt(jd_data, resume_text)
+
+        response = await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.15,
+        )
+
+        return self._parse_scoring_response(response.choices[0].message.content)
+
+    def _get_scoring_system_prompt(self) -> str:
+        """Get the system prompt for resume scoring"""
+        return """You are an expert recruiter and resume evaluator. Your task is to score resumes against job descriptions using a multi-criteria evaluation system.
 
 SCORING PRINCIPLES:
 1. No resume matches 100% of a JD - focus on potential and transferable skills
@@ -321,13 +387,20 @@ MATCH CLASSIFICATION:
 - "partial_match": Has important qualifications but missing some skills/experience
 - "no_match": Does not meet fundamental essential criteria"""
 
-            user_prompt = f"""Evaluate this resume against the job description using multi-criteria scoring.
+    def _get_scoring_user_prompt(self, jd_data: Dict[str, Any], resume_text: str) -> str:
+        """Get the user prompt for resume scoring"""
+        skills_required = jd_data.get('skills_required', [])
+        nice_to_have = jd_data.get('nice_to_have_skills', [])
+
+        return f"""Evaluate this resume against the job description using multi-criteria scoring.
 
 === JOB DESCRIPTION ===
 Title: {jd_data.get('title', 'Unknown')}
 Department: {jd_data.get('department', 'N/A')}
 Location: {jd_data.get('location', 'N/A')}
-Required Skills: {', '.join(jd_data.get('skills_required', []))}
+Industry: {jd_data.get('industry_type', 'N/A')}
+Required Skills: {', '.join(skills_required) if skills_required else 'Not specified'}
+Nice-to-Have Skills: {', '.join(nice_to_have) if nice_to_have else 'Not specified'}
 Experience Required: {jd_data.get('experience_required', 'N/A')}
 Description: {jd_data.get('description', 'N/A')[:1500]}
 
@@ -405,43 +478,34 @@ SCORING CALCULATION:
 
 Respond ONLY with valid JSON, no markdown or explanation."""
 
-            response = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: model.generate_content(
-                    [{"role": "user", "parts": [system_prompt + "\n\n" + user_prompt]}],
-                    generation_config=genai.types.GenerationConfig(
-                        temperature=0.15,  # Low temperature for consistency
-                    )
-                )
-            )
+    def _parse_scoring_response(self, response_text: str) -> Dict[str, Any]:
+        """Parse the AI response and normalize the result"""
+        # Clean up response text
+        response_text = response_text.strip()
 
-            # Parse response
-            response_text = response.text.strip()
-            # Remove markdown code blocks if present
-            if response_text.startswith("```"):
-                response_text = response_text.split("```")[1]
+        # Remove markdown code blocks if present
+        if response_text.startswith("```"):
+            parts = response_text.split("```")
+            if len(parts) > 1:
+                response_text = parts[1]
                 if response_text.startswith("json"):
                     response_text = response_text[4:]
+            response_text = response_text.strip()
 
-            result = json.loads(response_text)
+        result = json.loads(response_text)
 
-            # Ensure match_status is normalized
-            match_status = result.get("match_status", "")
-            if match_status not in ["exact_match", "partial_match", "no_match"]:
-                overall = result.get("overall_score", 0)
-                if overall >= 70:
-                    result["match_status"] = "exact_match"
-                elif overall >= 50:
-                    result["match_status"] = "partial_match"
-                else:
-                    result["match_status"] = "no_match"
+        # Ensure match_status is normalized
+        match_status = result.get("match_status", "")
+        if match_status not in ["exact_match", "partial_match", "no_match"]:
+            overall = result.get("overall_score", 0)
+            if overall >= 70:
+                result["match_status"] = "exact_match"
+            elif overall >= 50:
+                result["match_status"] = "partial_match"
+            else:
+                result["match_status"] = "no_match"
 
-            return result
-
-        except Exception as e:
-            print(f"[ScoringService] Gemini scoring failed: {e}")
-            # Fallback to heuristic scoring
-            return self._heuristic_score(jd_data, resume)
+        return result
 
     def _heuristic_score(
         self,
@@ -519,10 +583,34 @@ Respond ONLY with valid JSON, no markdown or explanation."""
             education_score = 4
             gaps.append("Education details not found")
 
-        # Certifications (add to nice-to-have)
+        # Nice-to-Have Skills matching
+        nice_to_have_skills = set(s.lower() for s in jd_data.get("nice_to_have_skills", []))
+        if nice_to_have_skills:
+            nice_match = len(nice_to_have_skills & resume_skills) / len(nice_to_have_skills)
+            nice_to_have_skills_score = min(int(nice_match * 10), 10)
+            if nice_match >= 0.5:
+                strengths.append(f"Has preferred skills ({int(nice_match * 100)}%)")
+
+        # Certifications boost nice-to-have score
         if resume.certifications:
-            nice_to_have_skills_score = 7
+            nice_to_have_skills_score = min(nice_to_have_skills_score + 2, 10)
             strengths.append("Relevant certifications")
+
+        # Industry matching
+        jd_industry = jd_data.get("industry_type", "").lower()
+        if jd_industry and resume.current_company:
+            # Simple industry inference - can be enhanced
+            industry_score = 6  # Default moderate
+
+        # Location matching
+        jd_location = jd_data.get("location", "").lower()
+        resume_location = (resume.location or "").lower()
+        if jd_location and resume_location:
+            if jd_location in resume_location or resume_location in jd_location:
+                location_score = 9
+                strengths.append("Location compatible")
+            elif "remote" in jd_location.lower():
+                location_score = 8
 
         # Calculate composite scores
         # Essential: job_title, experience, must_have_skills, education

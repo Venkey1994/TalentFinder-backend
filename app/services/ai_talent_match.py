@@ -42,7 +42,7 @@ class AITalentMatchService:
 
         if GEMINI_AVAILABLE and self.gemini_api_key:
             genai.configure(api_key=self.gemini_api_key)
-            self.gemini_model = genai.GenerativeModel('gemini-1.5-flash')
+            self.gemini_model = genai.GenerativeModel('gemini-2.5-flash-preview-05-20')
         else:
             self.gemini_model = None
 

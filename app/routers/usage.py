@@ -435,14 +435,17 @@ async def get_quota_status(
                 user_limit = row[8] or 5
                 storage_limit = row[9] or 10
 
-                # Determine plan name based on plan_id
-                plan_names = {
-                    1: "Free Trial (STANDARD)",
-                    2: "Professional",
-                    21: "Intermediate",
-                    3: "Enterprise",
+                # Determine plan name and base price based on plan_id
+                plan_config = {
+                    1: {"name": "Free Trial (STANDARD)", "tier": "TRIAL", "base_price": 0.0},
+                    2: {"name": "Professional", "tier": "PROFESSIONAL", "base_price": 15000.0},
+                    21: {"name": "Intermediate", "tier": "INTERMEDIATE", "base_price": 8000.0},
+                    3: {"name": "Enterprise", "tier": "ENTERPRISE", "base_price": 50000.0},
                 }
-                plan_name = plan_names.get(plan_id, "Free Trial (STANDARD)")
+                config = plan_config.get(plan_id, plan_config[1])
+                plan_name = config["name"]
+                plan_tier = config["tier"]
+                base_price = config["base_price"]
 
                 print(f"[USAGE] Using local fallback for tenant {tenant_id}, plan: {plan_name}")
 
@@ -450,7 +453,18 @@ async def get_quota_status(
                     "status": "success",
                     "data": {
                         "tenant_id": tenant_id,
+                        "is_trial": plan_id == 1,
+                        "quota_source": "FREE_TRIAL" if plan_id == 1 else "SUBSCRIPTION_PLAN",
                         "plan_name": plan_name,
+                        "plan_info": {
+                            "plan_id": plan_id,
+                            "plan_name": plan_name,
+                            "plan_tier": plan_tier,
+                            "base_price": base_price,
+                            "monthly_price": None,
+                            "annual_price": None,
+                            "billing_period": "MONTHLY",
+                        },
                         "billing_period": {
                             "start": trial_start.isoformat() + "Z" if trial_start else None,
                             "end": trial_end.isoformat() + "Z" if trial_end else None,
