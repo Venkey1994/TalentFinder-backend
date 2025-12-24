@@ -468,46 +468,152 @@ async def track_ai_interview(
 async def check_quota_external(
     tenant_id: str,
     quota_type: str,
+    amount: int = 1,
 ) -> Dict[str, Any]:
     """
-    Check quota status from external admin API.
+    Check quota availability from external admin API.
+    FIRST tries external API (talentflowapi.mo.vc), then falls back to local tenant data.
     Returns remaining quota and whether operation is allowed.
     """
-    url = f"{ADMIN_API_URL}/external/usage/quota-status/{tenant_id}"
+    from sqlalchemy import text
+
+    # Helper to get local trial quota (fallback)
+    async def get_local_quota():
+        """Get quota from local tenant record as fallback"""
+        from app.database import AsyncSessionLocal
+
+        try:
+            async with AsyncSessionLocal() as db:
+                result = await db.execute(
+                    text("""
+                        SELECT trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu,
+                               user_limit, storage_limit_gb, plan_id
+                        FROM tenants WHERE id = :tenant_id
+                    """),
+                    {"tenant_id": UUID(tenant_id) if isinstance(tenant_id, str) else tenant_id}
+                )
+                row = result.fetchone()
+                if row:
+                    quota_map = {
+                        "RU": row[0] or 100,
+                        "RS": row[1] or 100,
+                        "AS": row[2] or 50,
+                        "AIU": row[3] or 25,
+                        "max_seats": row[4] or 5,
+                        "storage_gb": row[5] or 10,
+                        "max_jobs": 10,
+                    }
+                    limit = quota_map.get(quota_type, 100)
+                    return {
+                        "allowed": True,
+                        "available": True,
+                        "remaining": limit,
+                        "total_remaining": limit,
+                        "limit": limit,
+                        "used": 0,
+                        "quota_type": quota_type,
+                        "can_fulfill": True,
+                        "source": "local",
+                    }
+        except Exception as e:
+            print(f"[QUOTA-CHECK] Local quota lookup error: {e}")
+        return None
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(url)
+        # FIRST: Try external admin API (talentflowapi.mo.vc)
+        print(f"[QUOTA-CHECK] Checking quota from external API for tenant {tenant_id}, type={quota_type}, amount={amount}")
+
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            # Get full quota status
+            response = await client.get(
+                f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status"
+            )
 
             if response.status_code == 200:
                 data = response.json()
+                quota_data = data.get("data", data)
+                quotas = quota_data.get("quotas", {})
 
                 # Find the specific quota type
-                quotas = data.get("quotas", [])
-                for q in quotas:
-                    if q.get("quota_type") == quota_type:
-                        limit = q.get("subscription", {}).get("limit", 0)
-                        used = q.get("subscription", {}).get("used", 0)
-                        remaining = limit - used if limit != -1 else -1  # -1 means unlimited
+                if quota_type in quotas:
+                    q = quotas[quota_type]
+                    subscription = q.get("subscription", {})
+                    addon = q.get("addon", {})
 
-                        return {
-                            "allowed": remaining != 0,  # -1 (unlimited) or > 0
-                            "remaining": remaining,
-                            "limit": limit,
-                            "used": used,
-                            "quota_type": quota_type,
-                        }
+                    # Handle "unlimited" values
+                    raw_limit = subscription.get("limit", 0)
+                    is_unlimited = raw_limit == "unlimited" or raw_limit == -1
+                    limit = -1 if is_unlimited else (int(raw_limit) if isinstance(raw_limit, (int, float, str)) and str(raw_limit).isdigit() else 0)
+                    used = int(subscription.get("used", 0)) if str(subscription.get("used", 0)).isdigit() else 0
 
-                # Quota type not found - allow by default
-                return {"allowed": True, "remaining": -1, "quota_type": quota_type, "error": "Quota type not found"}
+                    # Calculate remaining
+                    if is_unlimited:
+                        sub_remaining = -1  # Unlimited
+                        total_remaining = -1
+                        can_fulfill = True  # Unlimited always allows
+                    else:
+                        sub_remaining = subscription.get("remaining")
+                        if sub_remaining is None:
+                            sub_remaining = max(0, limit - used)
+                        else:
+                            sub_remaining = int(sub_remaining) if str(sub_remaining).isdigit() else 0
+
+                        addon_remaining = addon.get("remaining", 0)
+                        if isinstance(addon_remaining, str) and addon_remaining.isdigit():
+                            addon_remaining = int(addon_remaining)
+                        elif not isinstance(addon_remaining, (int, float)):
+                            addon_remaining = 0
+
+                        total_remaining = q.get("total_remaining")
+                        if total_remaining is None:
+                            total_remaining = sub_remaining + addon_remaining
+                        else:
+                            total_remaining = int(total_remaining) if str(total_remaining).isdigit() else sub_remaining + addon_remaining
+
+                        can_fulfill = total_remaining >= amount
+
+                    print(f"[QUOTA-CHECK] External API success: {quota_type} - remaining={total_remaining}, can_fulfill={can_fulfill}, unlimited={is_unlimited}")
+
+                    return {
+                        "allowed": can_fulfill,
+                        "available": can_fulfill,
+                        "remaining": total_remaining,
+                        "total_remaining": total_remaining,
+                        "limit": limit,
+                        "used": used,
+                        "quota_type": quota_type,
+                        "can_fulfill": can_fulfill,
+                        "is_unlimited": is_unlimited,
+                        "subscription": subscription,
+                        "addon": addon,
+                        "source": "admin_api",
+                    }
+
+                # Quota type not found in response - allow by default
+                print(f"[QUOTA-CHECK] Quota type {quota_type} not found in external API response")
+                return {"allowed": True, "available": True, "remaining": -1, "quota_type": quota_type, "source": "admin_api"}
             else:
-                print(f"[QUOTA-CHECK] Failed to check quota: HTTP {response.status_code}")
-                return {"allowed": True, "remaining": -1, "error": f"HTTP {response.status_code}"}
+                print(f"[QUOTA-CHECK] External API returned {response.status_code}, trying local fallback")
+
+        # FALLBACK: Try local quota
+        local_result = await get_local_quota()
+        if local_result:
+            print(f"[QUOTA-CHECK] Using local quota: {local_result}")
+            return local_result
+
+        # Final fallback - allow operation (fail-open)
+        return {"allowed": True, "available": True, "remaining": -1, "error": "Could not check quota", "source": "fallback"}
 
     except Exception as e:
-        print(f"[QUOTA-CHECK] Exception: {e}")
-        # Allow operation if quota check fails (fail-open)
-        return {"allowed": True, "remaining": -1, "error": str(e)}
+        print(f"[QUOTA-CHECK] Exception: {e}, trying local fallback")
+
+        # Try local quota on error
+        local_result = await get_local_quota()
+        if local_result:
+            return local_result
+
+        # Allow operation if all quota checks fail (fail-open)
+        return {"allowed": True, "available": True, "remaining": -1, "error": str(e), "source": "fallback"}
 
 
 async def track_usage_external(
@@ -520,8 +626,8 @@ async def track_usage_external(
     tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Track usage via external admin API.
-    Calls PUT /api/v1/external/usage/record
+    Track usage via external admin API (talentflowapi.mo.vc).
+    Always calls PUT /api/v1/external/usage/record to record usage.
 
     Args:
         api_key: Tenant's API key for authentication
@@ -532,10 +638,13 @@ async def track_usage_external(
         metadata: Additional context data
         tenant_id: Tenant ID (required by external API)
     """
+    effective_tenant_id = tenant_id or api_key
+
+    # Call external API to record usage
     url = f"{ADMIN_API_URL}/external/usage/record"
 
     payload = {
-        "tenant_id": tenant_id or api_key,  # Use tenant_id if provided, otherwise use api_key
+        "tenant_id": effective_tenant_id,
         "quota_type": quota_type,
         "amount": amount,
     }
@@ -547,36 +656,32 @@ async def track_usage_external(
     if metadata:
         payload["metadata"] = metadata
 
-    headers = {
-        "X-API-Key": api_key,
-        "Content-Type": "application/json",
-    }
-
-    print(f"[USAGE-EXTERNAL] ========== CALLING EXTERNAL API ==========")
-    print(f"[USAGE-EXTERNAL] URL: {url}")
-    print(f"[USAGE-EXTERNAL] API Key: {api_key}")
-    print(f"[USAGE-EXTERNAL] Payload: {payload}")
-    print(f"[USAGE-EXTERNAL] Headers: {headers}")
+    print(f"[USAGE-EXTERNAL] Recording usage to external API: {quota_type} x{amount} for tenant {effective_tenant_id}")
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.put(url, json=payload, headers=headers)
-
-            print(f"[USAGE-EXTERNAL] Response Status: {response.status_code}")
-            print(f"[USAGE-EXTERNAL] Response Body: {response.text}")
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.put(url, json=payload)
 
             if response.status_code == 200:
                 data = response.json()
                 print(f"[USAGE-EXTERNAL] ✓ SUCCESS - Recorded: {quota_type} x{amount}")
-                print(f"[USAGE-EXTERNAL] ================================================")
                 return {
                     "status": "success",
                     "recorded": True,
                     "data": data,
                 }
+            elif response.status_code == 402:
+                # Quota exhausted
+                data = response.json()
+                print(f"[USAGE-EXTERNAL] ✗ QUOTA EXHAUSTED - {quota_type}")
+                return {
+                    "status": "error",
+                    "recorded": False,
+                    "error": "QUOTA_EXHAUSTED",
+                    "detail": data.get("detail", {}),
+                }
             else:
-                print(f"[USAGE-EXTERNAL] ✗ FAILED - HTTP {response.status_code}")
-                print(f"[USAGE-EXTERNAL] ================================================")
+                print(f"[USAGE-EXTERNAL] ✗ FAILED - HTTP {response.status_code}: {response.text}")
                 return {
                     "status": "error",
                     "recorded": False,
@@ -585,9 +690,6 @@ async def track_usage_external(
 
     except Exception as e:
         print(f"[USAGE-EXTERNAL] ✗ EXCEPTION: {e}")
-        import traceback
-        traceback.print_exc()
-        print(f"[USAGE-EXTERNAL] ================================================")
         return {
             "status": "error",
             "recorded": False,

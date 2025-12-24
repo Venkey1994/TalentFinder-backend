@@ -739,6 +739,49 @@ ON CONFLICT (code) DO NOTHING
 # HELPER FUNCTIONS
 # ============================================================
 
+# Minimum required tables to consider migration complete
+REQUIRED_TABLES = {"users", "job_descriptions", "resumes", "assessments", "folders", "resume_scores", "company_settings"}
+
+
+async def check_migration_complete(database_name: str, schema_name: Optional[str] = None) -> bool:
+    """
+    Quick check if migration is already complete.
+    Returns True if all required tables exist.
+    """
+    target_schema = schema_name or 'public'
+
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+
+        async with engine.connect() as conn:
+            result = await conn.execute(
+                text("""
+                    SELECT table_name
+                    FROM information_schema.tables
+                    WHERE table_schema = :schema
+                    AND table_type = 'BASE TABLE'
+                """),
+                {"schema": target_schema}
+            )
+            existing_tables = {row[0] for row in result.fetchall()}
+
+        await engine.dispose()
+
+        # Check if all required tables exist
+        missing = REQUIRED_TABLES - existing_tables
+        if not missing:
+            print(f"[MIGRATION] Database {database_name}.{target_schema} already migrated ({len(existing_tables)} tables)")
+            return True
+        else:
+            print(f"[MIGRATION] Missing tables in {database_name}.{target_schema}: {missing}")
+            return False
+
+    except Exception as e:
+        print(f"[MIGRATION] Error checking migration status: {e}")
+        return False  # Assume not migrated if we can't check
+
+
 async def get_tenant_database_name(
     db: AsyncSession,
     tenant_id: Optional[str] = None,
@@ -785,62 +828,32 @@ async def create_database_if_not_exists(database_name: str) -> bool:
 
 
 async def run_migrations(database_name: str, schema_name: Optional[str] = None) -> List[TableInfo]:
-    """Run all migrations on a database - each table in its own transaction.
+    """Run all migrations on a database - OPTIMIZED with batch transactions.
     If schema_name is provided, tables are created in that schema.
     """
+    import asyncio
+    import time
+    start_time = time.time()
     results = []
 
-    # ALTER TABLE statements to add new columns to existing tables
-    ALTER_TABLE_STATEMENTS = [
-        # Add new columns to resumes table
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS phone VARCHAR(50)",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_title VARCHAR(255)",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_company VARCHAR(255)",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS previous_company VARCHAR(255)",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS location VARCHAR(255)",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS notice_period VARCHAR(50)",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]'",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]'",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]'",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64)",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS embedding JSONB",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS parent_resume_id UUID",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE",
-        "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE",
-        # Add new columns to job_descriptions table
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS remote_type VARCHAR(50)",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_skills JSONB DEFAULT '[]'",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_skills JSONB DEFAULT '[]'",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS education_requirements TEXT",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS certifications JSONB DEFAULT '[]'",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_min INTEGER",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_max INTEGER",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT '[]'",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(100)",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100)",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(50)",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]'",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual'",
-        "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS published_at TIMESTAMP",
-    ]
+    # Define table creation order (respecting foreign key dependencies)
+    # Wave 1: No dependencies
+    WAVE_1_TABLES = ["users", "permissions", "roles", "folders", "settings", "email_templates",
+                     "master_experience_levels", "master_education_levels", "master_industry_types", "company_settings"]
+    # Wave 2: Depends on wave 1
+    WAVE_2_TABLES = ["job_descriptions", "role_permissions", "user_roles", "rbac_audit_log"]
+    # Wave 3: Depends on wave 2
+    WAVE_3_TABLES = ["resumes", "assessments", "ai_talent_match_sessions", "interviews", "activity_logs"]
+    # Wave 4: Depends on wave 3
+    WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results"]
+
+    ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES]
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=5, max_overflow=5, pool_pre_ping=True)
 
-        # Create schema if specified
+        # Create schema if specified - single transaction
         if schema_name:
             try:
                 async with engine.begin() as conn:
@@ -859,59 +872,136 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 ))
                 print(f"[MIGRATION] Error creating schema: {e}")
 
-        # Create each table in its own transaction to avoid rollback issues
-        for table_name, create_sql in MIGRATION_TABLES.items():
+        # Create tables in waves - each wave in a SINGLE transaction for speed
+        for wave_num, wave_tables in enumerate(ALL_WAVES, 1):
             try:
                 async with engine.begin() as conn:
-                    # Set search_path to schema if specified
                     if schema_name:
                         await conn.execute(text(f'SET search_path TO "{schema_name}"'))
-                    await conn.execute(text(create_sql))
+
+                    for table_name in wave_tables:
+                        if table_name in MIGRATION_TABLES:
+                            try:
+                                await conn.execute(text(MIGRATION_TABLES[table_name]))
+                            except Exception as e:
+                                print(f"[MIGRATION] Wave {wave_num} - Error creating {table_name}: {e}")
+
+                print(f"[MIGRATION] Wave {wave_num} complete: {len(wave_tables)} tables")
                 results.append(TableInfo(
-                    name=table_name,
+                    name=f"wave_{wave_num}_tables",
                     status="created",
-                    message=f"Table created in schema '{schema_name or 'public'}'"
+                    message=f"Created {len(wave_tables)} tables: {', '.join(wave_tables)}"
                 ))
-                print(f"[MIGRATION] Created table: {schema_name + '.' if schema_name else ''}{table_name}")
             except Exception as e:
                 results.append(TableInfo(
-                    name=table_name,
+                    name=f"wave_{wave_num}_tables",
                     status="error",
                     message=str(e)
                 ))
-                print(f"[MIGRATION] Error creating {table_name}: {e}")
+                print(f"[MIGRATION] Wave {wave_num} error: {e}")
 
-        # Run ALTER TABLE statements in separate transactions
-        alter_success = 0
-        alter_errors = 0
-        for alter_sql in ALTER_TABLE_STATEMENTS:
-            try:
-                async with engine.begin() as conn:
-                    if schema_name:
-                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
-                    await conn.execute(text(alter_sql))
-                alter_success += 1
-            except Exception:
-                alter_errors += 1  # Column may already exist
+        # Run ALL ALTER TABLE statements in a SINGLE transaction
+        try:
+            async with engine.begin() as conn:
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
 
-        results.append(TableInfo(
-            name="resume_columns_update",
-            status="created" if alter_errors == 0 else "exists",
-            message=f"Added {alter_success} new columns to resumes table"
-        ))
+                # Combined ALTER statements for resumes table
+                alter_resumes_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS phone VARCHAR(50);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_title VARCHAR(255);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS current_company VARCHAR(255);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS previous_company VARCHAR(255);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS location VARCHAR(255);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS notice_period VARCHAR(50);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS embedding JSONB;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS parent_resume_id UUID;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_resumes_sql))
 
-        # Create indexes in separate transactions
-        for index_sql in MIGRATION_INDEXES:
-            try:
-                async with engine.begin() as conn:
-                    if schema_name:
-                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
-                    await conn.execute(text(index_sql))
-            except Exception:
-                pass  # Indexes may already exist
+                # Combined ALTER statements for job_descriptions table
+                alter_jd_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS remote_type VARCHAR(50);
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_skills JSONB DEFAULT '[]';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_skills JSONB DEFAULT '[]';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS education_requirements TEXT;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS certifications JSONB DEFAULT '[]';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_min INTEGER;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS experience_max INTEGER;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT '[]';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(100);
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100);
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(50);
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_jd_sql))
+
+            results.append(TableInfo(
+                name="column_updates",
+                status="created",
+                message="Added new columns to resumes and job_descriptions tables"
+            ))
+            print(f"[MIGRATION] Column updates complete")
+        except Exception as e:
+            results.append(TableInfo(
+                name="column_updates",
+                status="error",
+                message=str(e)
+            ))
+            print(f"[MIGRATION] Column update error: {e}")
+
+        # Create ALL indexes in a SINGLE transaction
+        try:
+            async with engine.begin() as conn:
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
+                for index_sql in MIGRATION_INDEXES:
+                    try:
+                        await conn.execute(text(index_sql))
+                    except Exception:
+                        pass  # Index may already exist
+
+            results.append(TableInfo(
+                name="indexes",
+                status="created",
+                message=f"Created {len(MIGRATION_INDEXES)} indexes"
+            ))
+            print(f"[MIGRATION] Created {len(MIGRATION_INDEXES)} indexes")
+        except Exception as e:
+            print(f"[MIGRATION] Index creation error: {e}")
 
         await engine.dispose()
-        print(f"[MIGRATION] Completed migrations for {database_name}.{schema_name or 'public'}")
+        elapsed = time.time() - start_time
+        print(f"[MIGRATION] Completed migrations for {database_name}.{schema_name or 'public'} in {elapsed:.2f}s")
 
     except Exception as e:
         results.append(TableInfo(
@@ -954,7 +1044,7 @@ async def create_admin_user(
         }
 
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Set search_path if schema specified
@@ -1099,7 +1189,7 @@ async def get_migration_status(database_name: str, schema_name: Optional[str] = 
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.connect() as conn:
             result = await conn.execute(
@@ -1205,6 +1295,10 @@ class ApplyMigrationRequest(BaseModel):
     schema_name: Optional[str] = None  # Schema name for schema-based isolation
     subdomain: Optional[str] = None  # Subdomain to derive database name (optional)
     create_database: bool = True  # Create DB if not exists
+    # Admin user info for copying to users table (optional - if provided, will create admin user)
+    admin_email: Optional[str] = None
+    admin_password: Optional[str] = None  # Already hashed password (bcrypt)
+    admin_name: Optional[str] = None
 
 
 async def copy_tenant_admin_to_users(
@@ -1236,7 +1330,7 @@ async def copy_tenant_admin_to_users(
         }
 
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Set search_path to schema if specified
@@ -1329,6 +1423,46 @@ async def apply_migrations_to_database(
                         schema_name = row[4]
             except Exception as e:
                 print(f"[MIGRATION] Error looking up tenant by subdomain: {e}")
+        # Also try to lookup by schema_name if provided
+        if not tenant_info and schema_name:
+            try:
+                result = await db.execute(
+                    text("SELECT id, admin_email, admin_name, password, schema_name FROM tenants WHERE schema_name = :schema_name"),
+                    {"schema_name": schema_name}
+                )
+                row = result.fetchone()
+                if row:
+                    tenant_info = {
+                        "id": row[0],
+                        "admin_email": row[1],
+                        "admin_name": row[2],
+                        "password": row[3],
+                        "schema_name": row[4]
+                    }
+                    print(f"[MIGRATION] Found tenant by schema_name: {schema_name}")
+            except Exception as e:
+                print(f"[MIGRATION] Error looking up tenant by schema_name: {e}")
+        # Also try to lookup by database_name
+        if not tenant_info:
+            try:
+                result = await db.execute(
+                    text("SELECT id, admin_email, admin_name, password, schema_name FROM tenants WHERE database_name = :database_name"),
+                    {"database_name": database_name}
+                )
+                row = result.fetchone()
+                if row:
+                    tenant_info = {
+                        "id": row[0],
+                        "admin_email": row[1],
+                        "admin_name": row[2],
+                        "password": row[3],
+                        "schema_name": row[4]
+                    }
+                    if not schema_name and row[4]:
+                        schema_name = row[4]
+                    print(f"[MIGRATION] Found tenant by database_name: {database_name}")
+            except Exception as e:
+                print(f"[MIGRATION] Error looking up tenant by database_name: {e}")
     elif request.subdomain:
         # Derive database name from subdomain
         database_name = f"tenant_{request.subdomain.replace('-', '_').lower()}"
@@ -1379,6 +1513,19 @@ async def apply_migrations_to_database(
             detail="Provide database_name, subdomain, or valid tenant_id"
         )
 
+    print(f"[MIGRATION] Checking database: {database_name}, schema: {schema_name or 'public'}")
+
+    # QUICK CHECK: Skip if migration is already complete
+    if await check_migration_complete(database_name, schema_name):
+        print(f"[MIGRATION] SKIPPING - Database already migrated: {database_name}.{schema_name or 'public'}")
+        return MigrationResponse(
+            success=True,
+            database_name=f"{database_name}.{schema_name}" if schema_name else database_name,
+            tables=[TableInfo(name="all_tables", status="exists", message="Migration already complete - skipped")],
+            message="Migration already complete - no changes needed",
+            timestamp=datetime.utcnow()
+        )
+
     print(f"[MIGRATION] Running migrations on database: {database_name}, schema: {schema_name or 'public'}")
 
     # Create database if requested and doesn't exist
@@ -1399,20 +1546,61 @@ async def apply_migrations_to_database(
     table_results.extend(rbac_results)
     table_results.extend(master_results)
 
-    # Copy tenant admin to users table if tenant_info available
-    if tenant_info and tenant_info.get("admin_email") and tenant_info.get("password"):
+    # Copy tenant admin to users table
+    # Priority: use request params if provided, otherwise use tenant_info from database lookup
+    admin_email = request.admin_email or (tenant_info.get("admin_email") if tenant_info else None)
+    admin_password = request.admin_password or (tenant_info.get("password") if tenant_info else None)
+    admin_name = request.admin_name or (tenant_info.get("admin_name") if tenant_info else None) or "Admin"
+
+    if admin_email and admin_password:
         admin_result = await copy_tenant_admin_to_users(
             database_name=database_name,
             schema_name=schema_name,
-            admin_email=tenant_info["admin_email"],
-            admin_name=tenant_info.get("admin_name") or "Admin",
-            password_hash=tenant_info["password"],
+            admin_email=admin_email,
+            admin_name=admin_name,
+            password_hash=admin_password,
         )
         table_results.append(admin_result)
-        print(f"[MIGRATION] Copied tenant admin {tenant_info['admin_email']} to users table")
+        print(f"[MIGRATION] Copied tenant admin {admin_email} to users table")
+    else:
+        print(f"[MIGRATION] Skipping admin copy - no admin credentials provided (admin_email={admin_email is not None}, admin_password={admin_password is not None})")
 
     errors = [t for t in table_results if t.status == "error"]
     success = len(errors) == 0
+
+    # Release any locks held by the original db session
+    try:
+        await db.rollback()
+        print(f"[MIGRATION] Released db session locks")
+    except Exception as e:
+        print(f"[MIGRATION] Warning: Could not rollback db: {e}")
+
+    # Update tenant record using raw asyncpg (bypasses SQLAlchemy session issues)
+    if success and tenant_info and tenant_info.get("id"):
+        try:
+            import asyncpg
+            conn = await asyncpg.connect(
+                host=settings.DATABASE_HOST,
+                port=int(settings.DATABASE_PORT),
+                user=settings.DATABASE_USER,
+                password=settings.DATABASE_PASSWORD,
+                database=settings.DATABASE_NAME,
+            )
+            await conn.execute(
+                """
+                UPDATE tenants
+                SET database_name = $1, schema_name = $2, updated_at = NOW()
+                WHERE id = $3
+                """,
+                database_name, schema_name, tenant_info["id"]
+            )
+            await conn.close()
+            print(f"[MIGRATION] Updated tenant {tenant_info['id']} with database_name={database_name}, schema_name={schema_name}")
+        except Exception as e:
+            print(f"[MIGRATION] Warning: Failed to update tenant: {e}")
+
+    print(f"[MIGRATION] ========== RETURNING RESPONSE ==========")
+    print(f"[MIGRATION] Success: {success}, Total tables: {len(table_results)}")
 
     return MigrationResponse(
         success=success,
@@ -1429,7 +1617,7 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Set search_path to schema if specified
@@ -1620,7 +1808,7 @@ async def run_resume_features_migration(
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Run resume features migration
@@ -1795,7 +1983,7 @@ async def debug_tenant_user_by_email(
     # Query users table in tenant database
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.connect() as conn:
             # Set search_path if schema specified
@@ -1880,7 +2068,7 @@ async def reset_tenant_user_password(
     # Update password in tenant database
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Set search_path if schema specified
@@ -1915,7 +2103,7 @@ async def seed_master_data(database_name: str, schema_name: Optional[str] = None
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Set search_path to schema if specified
@@ -2017,7 +2205,7 @@ async def run_master_data_migration(
     # First, create master data tables if they don't exist
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Create master data tables
@@ -2103,7 +2291,7 @@ async def run_rbac_migration(
     # First, create RBAC tables if they don't exist
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url)
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
             # Create RBAC tables

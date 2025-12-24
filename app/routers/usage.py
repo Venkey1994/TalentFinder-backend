@@ -15,6 +15,7 @@ from app.services.usage_tracking import (
     UsageTrackingService,
     QuotaType,
     track_usage_external,
+    check_quota_external,
 )
 from app.config import settings
 
@@ -47,23 +48,32 @@ async def record_usage(
 ):
     """
     Record usage for the current tenant.
-    This proxies to the admin API and also records locally.
+    For free trial users (plan_id == 1), records only locally.
+    For paid plans, records both locally and to external API.
     """
+    from app.database import AsyncSessionLocal
+    from sqlalchemy import text
+
     try:
-        # Get tenant's API key from the tenant record or use tenant_id
-        api_key = str(current_user.tenant_id)
+        # Check if tenant is on free trial
+        is_free_trial = False
+        try:
+            async with AsyncSessionLocal() as db:
+                result = await db.execute(
+                    text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+                    {"tenant_id": current_user.tenant_id}
+                )
+                row = result.fetchone()
+                if row:
+                    plan_id = row[0] or 1
+                    is_free_trial = plan_id == 1
+                    print(f"[USAGE] Tenant plan_id: {plan_id}, is_free_trial: {is_free_trial}")
+        except Exception as e:
+            print(f"[USAGE] Error checking plan: {e}, defaulting to free trial")
+            is_free_trial = True
 
-        # Call external admin API to record usage
-        external_result = await track_usage_external(
-            api_key=api_key,
-            quota_type=request.quota_type,
-            amount=request.amount or 1,
-            operation_type=request.operation_type,
-            resource_id=request.resource_id,
-            metadata=request.metadata,
-        )
-
-        # Also record locally in tenant database
+        # Record locally FIRST (works for all users)
+        local_success = False
         try:
             async with TenantDatabaseManager.get_tenant_session(
                 current_user.database_name,
@@ -91,9 +101,30 @@ async def record_usage(
                         user_id=current_user.user_id if hasattr(current_user, 'user_id') else None,
                         metadata=request.metadata,
                     )
+                    local_success = local_result.get("status") == "success"
                     print(f"[USAGE] Local record: {local_result}")
         except Exception as local_err:
             print(f"[USAGE] Local recording failed (non-blocking): {local_err}")
+
+        # For FREE TRIAL users, skip external API - just use local recording
+        if is_free_trial:
+            print(f"[USAGE] Free trial user - skipping external API call")
+            return UsageResponse(
+                status="success",
+                message=f"Usage recorded locally: {request.amount or 1} {request.quota_type}",
+                data={"local": local_success, "source": "local"},
+            )
+
+        # For PAID plans, also call external admin API
+        api_key = str(current_user.tenant_id)
+        external_result = await track_usage_external(
+            api_key=api_key,
+            quota_type=request.quota_type,
+            amount=request.amount or 1,
+            operation_type=request.operation_type,
+            resource_id=request.resource_id,
+            metadata=request.metadata,
+        )
 
         if external_result.get("status") == "success":
             return UsageResponse(
@@ -106,7 +137,7 @@ async def record_usage(
             return UsageResponse(
                 status="partial",
                 message=f"Usage recorded locally. External API: {external_result.get('error', 'Unknown error')}",
-                data={"local": True, "external": False},
+                data={"local": local_success, "external": False},
             )
 
     except Exception as e:
@@ -115,6 +146,121 @@ async def record_usage(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to record usage: {str(e)}"
         )
+
+
+class CheckQuotaRequest(BaseModel):
+    """Request to check quota availability"""
+    quota_type: str  # RU, RS, AS, AIU, max_jobs, max_seats, storage_gb
+    amount: int = 1
+
+
+@router.post("/check-quota")
+async def check_quota_availability(
+    request: CheckQuotaRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Check if tenant has sufficient quota for an operation.
+    Uses external admin API (talentflowapi.mo.vc) with local fallback.
+
+    Returns:
+    - available: boolean - whether the requested amount is available
+    - remaining: int - total remaining quota
+    - can_fulfill: boolean - same as available
+    - subscription: dict - subscription quota details
+    - addon: dict - addon quota details (if any)
+
+    Use this endpoint before operations like:
+    - JD creation (quota_type: max_jobs)
+    - Resume upload (quota_type: RU)
+    - Resume scoring (quota_type: RS)
+    - Assessment (quota_type: AS)
+    - AI Interview (quota_type: AIU)
+    """
+    tenant_id = str(current_user.tenant_id)
+
+    try:
+        result = await check_quota_external(
+            tenant_id=tenant_id,
+            quota_type=request.quota_type,
+            amount=request.amount,
+        )
+
+        return {
+            "status": "success",
+            "data": {
+                "available": result.get("available", result.get("allowed", True)),
+                "quota_type": request.quota_type,
+                "amount_requested": request.amount,
+                "subscription": result.get("subscription", {"limit": result.get("limit", 0), "used": result.get("used", 0), "remaining": result.get("remaining", 0)}),
+                "addon": result.get("addon", {"remaining": 0}),
+                "total_remaining": result.get("total_remaining", result.get("remaining", 0)),
+                "can_fulfill": result.get("can_fulfill", result.get("allowed", True)),
+                "source": result.get("source", "unknown"),
+            }
+        }
+
+    except Exception as e:
+        print(f"[USAGE] Error checking quota: {e}")
+        # Fail-open: allow operation if check fails
+        return {
+            "status": "error",
+            "message": str(e),
+            "data": {
+                "available": True,
+                "quota_type": request.quota_type,
+                "amount_requested": request.amount,
+                "can_fulfill": True,
+                "error": "Quota check failed, allowing operation",
+            }
+        }
+
+
+@router.get("/check-quota")
+async def check_quota_get(
+    quota_type: str,
+    amount: int = 1,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    GET version of check-quota for simpler frontend usage.
+    """
+    tenant_id = str(current_user.tenant_id)
+
+    try:
+        result = await check_quota_external(
+            tenant_id=tenant_id,
+            quota_type=quota_type,
+            amount=amount,
+        )
+
+        return {
+            "status": "success",
+            "data": {
+                "available": result.get("available", result.get("allowed", True)),
+                "quota_type": quota_type,
+                "amount_requested": amount,
+                "subscription": result.get("subscription", {"limit": result.get("limit", 0), "used": result.get("used", 0), "remaining": result.get("remaining", 0)}),
+                "addon": result.get("addon", {"remaining": 0}),
+                "total_remaining": result.get("total_remaining", result.get("remaining", 0)),
+                "can_fulfill": result.get("can_fulfill", result.get("allowed", True)),
+                "source": result.get("source", "unknown"),
+            }
+        }
+
+    except Exception as e:
+        print(f"[USAGE] Error checking quota: {e}")
+        return {
+            "status": "error",
+            "message": str(e),
+            "data": {
+                "available": True,
+                "quota_type": quota_type,
+                "amount_requested": amount,
+                "can_fulfill": True,
+                "error": "Quota check failed, allowing operation",
+            }
+        }
 
 
 @router.get("/summary", response_model=UsageResponse)
@@ -207,94 +353,174 @@ async def get_quota_status(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
-    Get quota status for the current tenant from external admin API.
+    Get quota status for the current tenant.
 
-    Returns comprehensive quota information including:
-    - RU: Resume Upload
-    - RS: Resume Scoring
-    - AS: Assessments
-    - AIU: AI Interview
-    - ST: Resume Storage (MB)
+    Calls external admin API (talentflowapi.mo.vc/api/v1/external/usage/{tenant_id}/quota-status)
+    which automatically detects whether tenant is on Free Trial or Subscription Plan.
 
-    Each quota includes: used, limit, remaining, usage_percentage, status
-    Status thresholds: normal (<80%), warning (80-95%), critical (95-100%), exceeded (>100%)
+    Returns (from external API):
+    - is_trial: true/false
+    - quota_source: "FREE_TRIAL" or "SUBSCRIPTION_PLAN"
+    - plan_name: "Free Trial (STANDARD)" or "Professional" etc.
+    - trial_info: Trial details + credits (if trial)
+    - plan_info: Plan ID, name, tier (if subscription)
+    - quotas: RU, RS, AS, AIU with used/remaining/percentage
     """
+    tenant_id = str(current_user.tenant_id)
+
+    # Import here to avoid circular imports
+    from sqlalchemy import text
+    from app.database import AsyncSessionLocal
+
+    # FIRST: Always try external admin API (handles both trial and subscription)
     try:
-        tenant_id = str(current_user.tenant_id)
-
-        # Get admin JWT token from settings (or use a service account token)
-        admin_token = getattr(settings, 'ADMIN_API_TOKEN', None)
-
-        headers = {}
-        if admin_token:
-            headers["Authorization"] = f"Bearer {admin_token}"
-
+        print(f"[USAGE] Calling external API for tenant {tenant_id}")
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             response = await client.get(
                 f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status",
-                headers=headers,
             )
 
             if response.status_code == 200:
                 data = response.json()
+                api_data = data.get("data", data)
+
+                # Check if external API returned valid data
+                quota_source = api_data.get("quota_source", "")
+                plan_name = api_data.get("plan_name", "")
+
+                if quota_source and plan_name:
+                    print(f"[USAGE] External API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
+                    return {
+                        "status": "success",
+                        "data": api_data,
+                        "meta": {
+                            "timestamp": datetime.utcnow().isoformat() + "Z",
+                            "source": "admin_api",
+                        }
+                    }
+                else:
+                    print(f"[USAGE] External API returned incomplete data, trying local fallback")
+            else:
+                print(f"[USAGE] External API returned {response.status_code}, trying local fallback")
+
+    except httpx.RequestError as e:
+        print(f"[USAGE] External API error: {e}, trying local fallback")
+    except Exception as e:
+        print(f"[USAGE] Unexpected error: {e}, trying local fallback")
+
+    # FALLBACK: Get local trial quota data (for trial tenants or when external API fails)
+    try:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                text("""
+                    SELECT
+                        trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu,
+                        trial_start_date, trial_end_date, status, plan_id,
+                        user_limit, storage_limit_gb, name
+                    FROM tenants WHERE id = :tenant_id
+                """),
+                {"tenant_id": current_user.tenant_id}
+            )
+            row = result.fetchone()
+
+            if row:
+                trial_ru = row[0] or 100
+                trial_rs = row[1] or 100
+                trial_as = row[2] or 50
+                trial_aiu = row[3] or 25
+                trial_start = row[4]
+                trial_end = row[5]
+                tenant_status = row[6] or 'trial'
+                plan_id = row[7] or 1
+                user_limit = row[8] or 5
+                storage_limit = row[9] or 10
+
+                # Determine plan name and base price based on plan_id
+                plan_config = {
+                    1: {"name": "Free Trial (STANDARD)", "tier": "TRIAL", "base_price": 0.0},
+                    2: {"name": "Professional", "tier": "PROFESSIONAL", "base_price": 15000.0},
+                    21: {"name": "Intermediate", "tier": "INTERMEDIATE", "base_price": 8000.0},
+                    3: {"name": "Enterprise", "tier": "ENTERPRISE", "base_price": 50000.0},
+                }
+                config = plan_config.get(plan_id, plan_config[1])
+                plan_name = config["name"]
+                plan_tier = config["tier"]
+                base_price = config["base_price"]
+
+                print(f"[USAGE] Using local fallback for tenant {tenant_id}, plan: {plan_name}")
+
                 return {
                     "status": "success",
-                    "data": data.get("data", data),
-                    "meta": {
-                        "timestamp": datetime.utcnow().isoformat() + "Z",
-                        "source": "admin_api",
-                    }
-                }
-            else:
-                print(f"[USAGE] External API returned status {response.status_code}: {response.text}")
-                # Return a fallback response with empty/default data
-                return {
-                    "status": "error",
-                    "message": f"External API error: {response.status_code}",
                     "data": {
                         "tenant_id": tenant_id,
-                        "quotas": {
-                            "RU": {"name": "Resume Upload", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                            "RS": {"name": "Resume Scoring", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                            "AS": {"name": "Assessments", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                            "AIU": {"name": "AI Interview", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                            "ST": {"name": "Resume Storage (MB)", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
+                        "is_trial": plan_id == 1,
+                        "quota_source": "FREE_TRIAL" if plan_id == 1 else "SUBSCRIPTION_PLAN",
+                        "plan_name": plan_name,
+                        "plan_info": {
+                            "plan_id": plan_id,
+                            "plan_name": plan_name,
+                            "plan_tier": plan_tier,
+                            "base_price": base_price,
+                            "monthly_price": None,
+                            "annual_price": None,
+                            "billing_period": "MONTHLY",
                         },
-                        "overall_status": "unknown",
-                        "alerts": [],
+                        "billing_period": {
+                            "start": trial_start.isoformat() + "Z" if trial_start else None,
+                            "end": trial_end.isoformat() + "Z" if trial_end else None,
+                        },
+                        "quotas": {
+                            "RU": {
+                                "subscription": {"limit": trial_ru, "used": 0, "remaining": trial_ru, "percentage": 0},
+                                "addon": {"total_purchased": 0, "total_consumed": 0, "remaining": 0},
+                                "total_remaining": trial_ru,
+                                "status": "OK"
+                            },
+                            "RS": {
+                                "subscription": {"limit": trial_rs, "used": 0, "remaining": trial_rs, "percentage": 0},
+                                "addon": {"remaining": 0},
+                                "total_remaining": trial_rs,
+                                "status": "OK"
+                            },
+                            "AS": {
+                                "subscription": {"limit": trial_as, "used": 0, "remaining": trial_as, "percentage": 0},
+                                "total_remaining": trial_as,
+                                "status": "OK"
+                            },
+                            "AIU": {
+                                "subscription": {"limit": trial_aiu, "used": 0, "remaining": trial_aiu, "percentage": 0},
+                                "total_remaining": trial_aiu,
+                                "status": "OK"
+                            },
+                            "storage_gb": {
+                                "subscription": {"limit": storage_limit, "used": 0, "remaining": storage_limit, "percentage": 0},
+                                "total_remaining": storage_limit,
+                                "status": "OK"
+                            },
+                            "max_jobs": {
+                                "subscription": {"limit": 10, "used": 0, "remaining": 10, "percentage": 0},
+                                "total_remaining": 10,
+                                "status": "OK"
+                            },
+                            "max_seats": {
+                                "subscription": {"limit": user_limit, "used": 0, "remaining": user_limit, "percentage": 0},
+                                "total_remaining": user_limit,
+                                "status": "OK"
+                            },
+                        },
+                        "alerts": []
                     },
                     "meta": {
                         "timestamp": datetime.utcnow().isoformat() + "Z",
-                        "source": "fallback",
+                        "source": "local_fallback",
                     }
                 }
 
-    except httpx.RequestError as e:
-        print(f"[USAGE] Error calling external API: {e}")
-        # Return fallback data on network errors
-        return {
-            "status": "error",
-            "message": "External API unavailable",
-            "data": {
-                "tenant_id": str(current_user.tenant_id),
-                "quotas": {
-                    "RU": {"name": "Resume Upload", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                    "RS": {"name": "Resume Scoring", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                    "AS": {"name": "Assessments", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                    "AIU": {"name": "AI Interview", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                    "ST": {"name": "Resume Storage (MB)", "used": 0, "limit": 0, "remaining": 0, "usage_percentage": 0, "status": "normal"},
-                },
-                "overall_status": "unknown",
-                "alerts": [],
-            },
-            "meta": {
-                "timestamp": datetime.utcnow().isoformat() + "Z",
-                "source": "fallback",
-            }
-        }
     except Exception as e:
-        print(f"[USAGE] Unexpected error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to get quota status: {str(e)}"
-        )
+        print(f"[USAGE] Local fallback error: {e}")
+
+    # Final fallback with defaults
+    raise HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Unable to fetch quota status"
+    )

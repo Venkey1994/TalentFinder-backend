@@ -44,6 +44,9 @@ class UserResponse(BaseModel):
     permissions: PermissionsResponse
     last_login: Optional[datetime] = None
     created_at: datetime
+    # Subscription info
+    plan_id: Optional[int] = None
+    is_trial: Optional[bool] = None
 
     class Config:
         from_attributes = True

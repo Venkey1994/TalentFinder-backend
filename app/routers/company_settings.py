@@ -32,17 +32,17 @@ async def get_free_trial_settings() -> dict:
     except Exception as e:
         print(f"[DEBUG] Failed to fetch free trial settings: {e}")
 
-    # Return defaults if API fails
+    # Return defaults if API fails (matching admin API defaults)
     return {
-        "trial_days": 15,
+        "trial_days": 14,
         "features": {
-            "MAX_JOBS": 10,
+            "MAX_JOBS": 1,
             "MAX_SEATS": 5,
-            "ASSESSMENTS": 50,
-            "AI_INTERVIEW": 25,
-            "RESUME_UPLOAD": 100,
-            "RESUME_SCORING": 100,
-            "TOTAL_RESUME_STORAGE": 500
+            "ASSESSMENTS": 5,
+            "AI_INTERVIEW": 2,
+            "RESUME_UPLOAD": 10,
+            "RESUME_SCORING": 10,
+            "TOTAL_RESUME_STORAGE": 5
         }
     }
 
@@ -155,10 +155,12 @@ async def get_company_settings(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             # First check if table exists
             check_sql = text("""
@@ -291,12 +293,93 @@ async def get_company_settings(
             row = result.fetchone()
 
             if row:
+                subscription_status = row[4] or "trial"
+                db_status = row[8] or "trial"
+                db_payment_status = row[21] or "none"
+
+                # For trial users, sync quotas from admin API
+                # BUT don't sync if user has ever paid (payment_status == 'success')
+                # or if status/subscription_status indicates they're on a paid plan
+                is_truly_trial = (
+                    subscription_status == "trial" and
+                    db_status == "trial" and
+                    db_payment_status not in ("success", "pending")
+                )
+
+                if is_truly_trial:
+                    trial_settings = await get_free_trial_settings()
+                    features = trial_settings.get("features", {})
+
+                    # Update stored values with fresh API data
+                    sync_sql = text("""
+                        UPDATE company_settings
+                        SET max_seats = :max_seats,
+                            max_jobs = :max_jobs,
+                            max_resume_uploads = :max_resume_uploads,
+                            max_resume_searches = :max_resume_searches,
+                            max_assessments = :max_assessments,
+                            max_ai_interviews = :max_ai_interviews,
+                            storage_limit_gb = :storage_limit_gb,
+                            last_synced_at = CURRENT_TIMESTAMP
+                        WHERE tenant_id = :tenant_id
+                    """)
+                    await tenant_db.execute(sync_sql, {
+                        "tenant_id": current_user.tenant_id,
+                        "max_seats": features.get("MAX_SEATS", 5),
+                        "max_jobs": features.get("MAX_JOBS", 1),
+                        "max_resume_uploads": features.get("RESUME_UPLOAD", 10),
+                        "max_resume_searches": features.get("RESUME_SCORING", 10),
+                        "max_assessments": features.get("ASSESSMENTS", 5),
+                        "max_ai_interviews": features.get("AI_INTERVIEW", 2),
+                        "storage_limit_gb": features.get("TOTAL_RESUME_STORAGE", 5),
+                    })
+                    await tenant_db.commit()
+
+                    # Return with fresh API values
+                    return CompanySettingsResponse(
+                        id=row[0],
+                        tenant_id=row[1],
+                        current_plan_id=row[2],
+                        current_plan_name=row[3] or "Free Trial",
+                        subscription_status=subscription_status,
+                        plan_start_date=row[5],
+                        plan_expiry_date=row[6],
+                        last_synced_at=datetime.utcnow(),
+                        status=row[8] or "trial",
+                        max_seats=features.get("MAX_SEATS", 5),
+                        max_jobs=features.get("MAX_JOBS", 1),
+                        max_resume_uploads=features.get("RESUME_UPLOAD", 10),
+                        max_resume_searches=features.get("RESUME_SCORING", 10),
+                        max_assessments=features.get("ASSESSMENTS", 5),
+                        max_ai_interviews=features.get("AI_INTERVIEW", 2),
+                        storage_limit_gb=features.get("TOTAL_RESUME_STORAGE", 5),
+                        trial_start_date=row[16],
+                        trial_end_date=row[17],
+                        selected_plan_id=row[18],
+                        selected_plan_name=row[19],
+                        selected_plan_price=row[20],
+                        payment_status=row[21] or "none",
+                        payment_attempted_at=row[22],
+                        payment_reference=row[23],
+                        payment_method=row[24],
+                        cardholder_name=row[25],
+                        card_last_four=row[26],
+                        card_expiry=row[27],
+                        billing_address=row[28],
+                        billing_city=row[29],
+                        billing_zip=row[30],
+                        billing_country=row[31],
+                        created_at=row[32],
+                        updated_at=row[33],
+                    )
+
+                # For non-trial users, return stored values
                 return CompanySettingsResponse(
                     id=row[0],
                     tenant_id=row[1],
                     current_plan_id=row[2],
                     current_plan_name=row[3],
-                    subscription_status=row[4] or "trial",
+                    subscription_status=subscription_status,
                     plan_start_date=row[5],
                     plan_expiry_date=row[6],
                     last_synced_at=row[7],
@@ -364,12 +447,12 @@ async def get_company_settings(
                     "tenant_id": current_user.tenant_id,
                     "trial_end_date": trial_end,
                     "max_seats": features.get("MAX_SEATS", 5),
-                    "max_jobs": features.get("MAX_JOBS", 10),
-                    "max_resume_uploads": features.get("RESUME_UPLOAD", 100),
-                    "max_resume_searches": features.get("RESUME_SCORING", 100),
-                    "max_assessments": features.get("ASSESSMENTS", 50),
-                    "max_ai_interviews": features.get("AI_INTERVIEW", 25),
-                    "storage_limit_gb": max(1, features.get("TOTAL_RESUME_STORAGE", 500) // 100),
+                    "max_jobs": features.get("MAX_JOBS", 1),
+                    "max_resume_uploads": features.get("RESUME_UPLOAD", 10),
+                    "max_resume_searches": features.get("RESUME_SCORING", 10),
+                    "max_assessments": features.get("ASSESSMENTS", 5),
+                    "max_ai_interviews": features.get("AI_INTERVIEW", 2),
+                    "storage_limit_gb": features.get("TOTAL_RESUME_STORAGE", 5),
                 })
                 row = result.fetchone()
                 await tenant_db.commit()
@@ -453,10 +536,12 @@ async def update_company_settings(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             # Update or insert settings
             sql = text("""
@@ -565,12 +650,15 @@ async def select_plan(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             # Update settings with selected plan, quotas, pending payment status, and billing info
+            # IMPORTANT: Also update 'status' field to prevent isOnTrial checks from triggering
             sql = text("""
                 UPDATE company_settings
                 SET selected_plan_id = :selected_plan_id,
@@ -584,6 +672,7 @@ async def select_plan(
                     max_ai_interviews = :max_ai_interviews,
                     storage_limit_gb = :storage_limit_gb,
                     subscription_status = 'pending_payment',
+                    status = 'pending_payment',
                     payment_status = 'pending',
                     payment_attempted_at = CURRENT_TIMESTAMP,
                     cardholder_name = :cardholder_name,
@@ -701,10 +790,12 @@ async def update_payment_status(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             # Get current settings first
             get_sql = text("""
@@ -933,10 +1024,12 @@ async def get_payment_methods(
         return []
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             await ensure_payment_methods_table(tenant_db)
 
@@ -988,10 +1081,12 @@ async def add_payment_method(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             await ensure_payment_methods_table(tenant_db)
 
@@ -1085,10 +1180,12 @@ async def delete_payment_method(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             # Check if this was the default method
             check_sql = text("""
@@ -1161,10 +1258,12 @@ async def set_default_payment_method(
         )
 
     try:
-        async with TenantDatabaseManager.get_tenant_session(
-            current_user.database_name,
-            current_user.database_host,
-            current_user.database_port,
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
             # Unset all defaults
             await tenant_db.execute(
