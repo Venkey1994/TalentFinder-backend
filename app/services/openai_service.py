@@ -85,6 +85,12 @@ When given a brief description or requirements, you create detailed, professiona
 - Education requirements
 - Industry and domain keywords
 
+IMPORTANT: The description field must use proper Markdown formatting for professional display:
+- Use ## for section headers (e.g., ## About the Role, ## Responsibilities)
+- Use bullet points with - or * for lists
+- Use **bold** for emphasis on key terms
+- Use proper line breaks between sections
+
 Always return structured JSON that can be directly used for recruiting."""
 
         user_prompt = f"""Based on the following brief, generate a comprehensive job description:
@@ -94,7 +100,7 @@ Always return structured JSON that can be directly used for recruiting."""
 Return the output in this exact JSON format:
 {{
     "title": "Job Title",
-    "description": "Complete, professional job description with sections for About the Role, Responsibilities, Requirements, and What We Offer. Use proper formatting with line breaks.",
+    "description": "Full job description in MARKDOWN format. Must include these sections with ## headers:\\n\\n## About the Role\\nBrief overview paragraph...\\n\\n## Key Responsibilities\\n- Responsibility 1\\n- Responsibility 2\\n- Responsibility 3\\n\\n## Requirements\\n### Must Have\\n- Required skill/qualification 1\\n- Required skill/qualification 2\\n\\n### Nice to Have\\n- Preferred skill 1\\n- Preferred skill 2\\n\\n## What We Offer\\n- Benefit 1\\n- Benefit 2",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -144,27 +150,43 @@ Return the output in this exact JSON format:
 
         return {
             "title": title,
-            "description": f"""About the Role:
-We are looking for a talented {title} to join our growing team.
+            "description": f"""## About the Role
 
-Responsibilities:
-• Design and develop high-quality software solutions
-• Collaborate with cross-functional teams
-• Write clean, maintainable, and efficient code
-• Participate in code reviews and technical discussions
-• Mentor junior team members
+We are looking for a talented **{title}** to join our growing team. In this role, you will be responsible for designing, developing, and maintaining high-quality software solutions that drive our business forward.
 
-Requirements:
-• Proven experience in software development
-• Strong problem-solving skills
-• Excellent communication abilities
-• Ability to work in an agile environment
+## Key Responsibilities
 
-What We Offer:
-• Competitive salary and benefits
-• Remote work flexibility
-• Professional development opportunities
-• Collaborative team environment""",
+- Design and develop high-quality software solutions aligned with business requirements
+- Collaborate with cross-functional teams including product, design, and QA
+- Write clean, maintainable, and efficient code following best practices
+- Participate in code reviews and provide constructive feedback
+- Mentor junior team members and contribute to technical documentation
+- Troubleshoot and debug applications to optimize performance
+
+## Requirements
+
+### Must Have
+- **3+ years** of proven experience in software development
+- Strong proficiency in **JavaScript** and **Python**
+- Experience with modern development frameworks and tools
+- Solid problem-solving and analytical skills
+- Excellent communication and teamwork abilities
+- Ability to work in an agile environment
+
+### Nice to Have
+- Experience with **React**, **Node.js**, or similar frameworks
+- Cloud platform experience (**AWS**, **GCP**, or **Azure**)
+- Familiarity with CI/CD pipelines and DevOps practices
+- Knowledge of containerization (Docker, Kubernetes)
+
+## What We Offer
+
+- **Competitive salary** and comprehensive benefits package
+- **Remote work flexibility** with occasional team meetups
+- Professional development opportunities and learning budget
+- Collaborative and inclusive team environment
+- Modern tech stack and exciting projects
+- Health insurance and wellness programs""",
             "extracted_params": {
                 "must_have_skills": ["JavaScript", "Python", "Problem Solving"],
                 "nice_to_have_skills": ["React", "Node.js", "AWS"],
@@ -231,52 +253,172 @@ Be specific and extract actual skills, certifications, and requirements mentione
         jd_text: str,
         must_have_skills: List[str],
         nice_to_have_skills: List[str],
+        jd_title: str = "",
+        experience_min: int = 0,
+        experience_max: int = 0,
+        education_requirements: Dict = None,
+        industry_type: str = "",
+        location: str = "",
     ) -> Dict[str, Any]:
-        """Score a resume against a job description using GPT"""
+        """
+        Score a resume against a job description using GPT with multi-criteria evaluation.
+        Based on devrms-staging scoring algorithm with weighted criteria.
+
+        Essential Criteria (60% weight): Job Title, Experience, Must-Have Skills, Education
+        Non-Essential Criteria (40% weight): Nice-to-Have Skills, Industry, Location
+
+        Each criterion scored 0-10, passing threshold is 7.
+        """
         if not self.is_available():
             return self._mock_score_resume()
 
-        prompt = f"""You are an expert recruiter. Score this resume against the job description.
+        system_prompt = """You are an expert recruiter and resume evaluator. Your task is to score resumes against job descriptions using a multi-criteria evaluation system.
 
-JOB DESCRIPTION:
+SCORING PRINCIPLES:
+1. No resume matches 100% of a JD - focus on potential and transferable skills
+2. Overqualification is NEVER penalized - more experience is a plus
+3. Recognize transferable skills (e.g., Java experience is relevant for C# roles)
+4. Be fair and objective - if uncertain, give the candidate a chance
+5. Resume screening is preliminary - interviews matter more
+6. Score each criterion 0-10, with 7+ being "Eligible" (passing)
+
+EVALUATION CRITERIA:
+- Essential Criteria (must score well to be considered):
+  * Job Title Match: Does their experience align with the role?
+  * Experience Level: Do they meet minimum experience requirements?
+  * Must-Have Skills: Do they possess required skills?
+  * Education: Do they meet educational requirements?
+
+- Non-Essential Criteria (bonus points, don't disqualify):
+  * Nice-to-Have Skills: Do they have preferred skills?
+  * Industry Match: Have they worked in the same industry?
+  * Location: Can they work from the required location?
+
+MATCH CLASSIFICATION:
+- "exact_match": Meets most essential criteria (scores >= 7 on essentials)
+- "partial_match": Has important qualifications but missing some skills/experience
+- "no_match": Does not meet fundamental essential criteria"""
+
+        user_prompt = f"""Evaluate this resume against the job description using multi-criteria scoring.
+
+=== JOB DESCRIPTION ===
+Title: {jd_title}
+Experience Required: {experience_min}-{experience_max} years
+Education: {json.dumps(education_requirements or {})}
+Industry: {industry_type}
+Location: {location}
+
+Description:
 {jd_text}
 
-MUST HAVE SKILLS:
-{', '.join(must_have_skills)}
+=== MUST HAVE SKILLS (Essential) ===
+{', '.join(must_have_skills) if must_have_skills else 'Not specified'}
 
-NICE TO HAVE SKILLS:
-{', '.join(nice_to_have_skills)}
+=== NICE TO HAVE SKILLS (Non-Essential) ===
+{', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
 
-RESUME:
+=== RESUME ===
 {resume_text}
 
-Provide a detailed evaluation in JSON format:
+=== EVALUATION INSTRUCTIONS ===
+Score each criterion 0-10 (7+ is passing/eligible):
+
+Return in this exact JSON format:
 {{
-    "overall_score": 85,
-    "match_status": "excellent/good/fair/poor",
-    "skill_scores": {{
-        "skill_name": {{"score": 90, "evidence": "mentioned X years experience"}}
+    "criteria_scores": {{
+        "job_title": {{
+            "score": 8,
+            "eligible": true,
+            "reasoning": "Candidate's current role as X closely matches the Y position",
+            "is_essential": true
+        }},
+        "experience": {{
+            "score": 7,
+            "eligible": true,
+            "reasoning": "Has 5 years experience, meeting the 3-5 year requirement",
+            "is_essential": true
+        }},
+        "must_have_skills": {{
+            "score": 9,
+            "eligible": true,
+            "reasoning": "Demonstrates proficiency in Python, SQL, and AWS",
+            "is_essential": true,
+            "skill_breakdown": {{
+                "Python": {{"score": 9, "evidence": "5 years experience"}},
+                "SQL": {{"score": 8, "evidence": "Used in multiple projects"}}
+            }}
+        }},
+        "education": {{
+            "score": 8,
+            "eligible": true,
+            "reasoning": "Bachelor's in Computer Science meets requirement",
+            "is_essential": true
+        }},
+        "nice_to_have_skills": {{
+            "score": 6,
+            "eligible": false,
+            "reasoning": "Has some but not all preferred skills",
+            "is_essential": false,
+            "skill_breakdown": {{
+                "React": {{"score": 7, "evidence": "1 year experience"}},
+                "Docker": {{"score": 5, "evidence": "Basic knowledge"}}
+            }}
+        }},
+        "industry": {{
+            "score": 7,
+            "eligible": true,
+            "reasoning": "Previous work in fintech is relevant",
+            "is_essential": false
+        }},
+        "location": {{
+            "score": 10,
+            "eligible": true,
+            "reasoning": "Located in required city",
+            "is_essential": false
+        }}
     }},
-    "education_score": 80,
-    "experience_score": 85,
-    "strengths": ["strength1", "strength2", ...],
-    "gaps": ["gap1", "gap2", ...],
-    "ai_summary": "Brief summary of the candidate's fit for this role"
-}}"""
+    "essential_score": 82.5,
+    "non_essential_score": 76.7,
+    "overall_score": 80.2,
+    "match_status": "exact_match",
+    "evaluation_reasoning": "Candidate meets all essential criteria with strong technical skills...",
+    "strengths": ["5+ years Python experience", "Strong AWS knowledge", "Relevant fintech background"],
+    "gaps": ["Limited Docker experience", "No Kubernetes exposure"],
+    "ai_summary": "Strong candidate with solid technical foundation. Meets all must-have requirements and most nice-to-haves. Recommended for interview."
+}}
+
+SCORING CALCULATION:
+1. Essential Score = (sum of essential scores / (num_essential_criteria * 10)) * 100
+2. Non-Essential Score = (sum of non_essential scores / (num_non_essential_criteria * 10)) * 100
+3. Overall Score = (Essential Score * 0.6) + (Non-Essential Score * 0.4)
+4. Match Status:
+   - "exact_match" if essential_score >= 70 AND all essential criteria eligible (score >= 7)
+   - "partial_match" if essential_score >= 50 OR at least 2 essential criteria eligible
+   - "no_match" if essential_score < 50 AND fewer than 2 essential criteria eligible"""
 
         try:
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
                 messages=[
-                    {"role": "system", "content": "You are an expert recruiter providing objective resume evaluations."},
-                    {"role": "user", "content": prompt}
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
                 ],
                 response_format={"type": "json_object"},
-                temperature=0.3,
+                temperature=0.15,  # Low temperature for consistency
             )
-            return json.loads(response.choices[0].message.content)
+            result = json.loads(response.choices[0].message.content)
+
+            # Ensure all required fields exist
+            if "criteria_scores" not in result:
+                result["criteria_scores"] = {}
+            if "overall_score" not in result:
+                result["overall_score"] = 0
+            if "match_status" not in result:
+                result["match_status"] = "no_match"
+
+            return result
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            print(f"OpenAI error in score_resume: {e}")
             return self._mock_score_resume()
 
     async def generate_assessment_questions(
@@ -447,15 +589,25 @@ Extract in JSON format:
         }
 
     def _mock_score_resume(self) -> Dict:
+        """Mock fallback for resume scoring with multi-criteria format"""
         return {
-            "overall_score": 75.0,
-            "match_status": "good",
-            "skill_scores": {},
-            "education_score": 80.0,
-            "experience_score": 70.0,
+            "criteria_scores": {
+                "job_title": {"score": 7, "eligible": True, "reasoning": "Role alignment detected", "is_essential": True},
+                "experience": {"score": 7, "eligible": True, "reasoning": "Meets experience requirements", "is_essential": True},
+                "must_have_skills": {"score": 7, "eligible": True, "reasoning": "Has required skills", "is_essential": True, "skill_breakdown": {}},
+                "education": {"score": 8, "eligible": True, "reasoning": "Education meets requirements", "is_essential": True},
+                "nice_to_have_skills": {"score": 6, "eligible": False, "reasoning": "Some preferred skills present", "is_essential": False, "skill_breakdown": {}},
+                "industry": {"score": 7, "eligible": True, "reasoning": "Industry experience relevant", "is_essential": False},
+                "location": {"score": 8, "eligible": True, "reasoning": "Location compatible", "is_essential": False}
+            },
+            "essential_score": 72.5,
+            "non_essential_score": 70.0,
+            "overall_score": 71.5,
+            "match_status": "partial_match",
+            "evaluation_reasoning": "Candidate meets basic requirements but detailed evaluation unavailable.",
             "strengths": ["Good technical background"],
             "gaps": ["Could improve on specific skills"],
-            "ai_summary": "Candidate shows good potential for this role."
+            "ai_summary": "Candidate shows good potential for this role. Mock evaluation - OpenAI unavailable."
         }
 
     def _mock_assessment_questions(self) -> Dict:

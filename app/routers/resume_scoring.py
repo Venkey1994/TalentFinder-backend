@@ -35,8 +35,22 @@ async def score_resume(
 ):
     """
     Score a single resume against a JD.
-    **Consumes 1 Resume Scoring Unit**
+    **Consumes 1 Resume Scoring Unit (RS)**
     """
+    # Check quota before scoring
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RS",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume scoring quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
     from app.services.job_description import JDService
 
     # Get JD data
@@ -93,11 +107,32 @@ async def bulk_score_resumes(
     **Consumes 1 Resume Scoring Unit per resume**
     """
     from app.services.job_description import JDService
+    from app.services.usage_tracking import check_quota_external
 
     if not request.resume_ids:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="At least one resume ID is required"
+        )
+
+    # Check quota before bulk scoring
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RS",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume scoring quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
+    # Check if remaining quota is enough for bulk scoring
+    remaining = quota_check.get("remaining", 0)
+    if remaining < len(request.resume_ids):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Insufficient Resume Scoring quota. Need {len(request.resume_ids)} units, only {remaining} remaining."
         )
 
     # Get JD data

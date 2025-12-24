@@ -55,8 +55,13 @@ class ScoringService:
         # Build resume text for scoring
         resume_text = self._build_resume_text(resume)
 
-        # Call Gemini for scoring
+        # Call Gemini for multi-criteria scoring
         score_result = await self._score_with_gemini(jd_data, resume_text, resume)
+
+        # Get match status from result or calculate
+        match_status = score_result.get("match_status", "")
+        if not match_status or match_status not in ["exact_match", "partial_match", "no_match"]:
+            match_status = self._get_match_status(score_result.get("overall_score", 0))
 
         return {
             "id": str(resume_id),
@@ -66,12 +71,19 @@ class ScoringService:
             "candidate_name": resume.candidate_name,
             "candidate_email": resume.candidate_email,
             "scored_by": str(user_id),
+            # Overall scores
             "overall_score": score_result.get("overall_score", 0),
-            "match_status": self._get_match_status(score_result.get("overall_score", 0)),
+            "essential_score": score_result.get("essential_score", 0),
+            "non_essential_score": score_result.get("non_essential_score", 0),
+            "match_status": match_status,
+            # Multi-criteria breakdown
+            "criteria_scores": score_result.get("criteria_scores", {}),
+            "score_breakdown": score_result.get("breakdown", []),
+            # Analysis
             "ai_summary": score_result.get("summary", ""),
             "strengths": score_result.get("strengths", []),
             "gaps": score_result.get("gaps", []),
-            "score_breakdown": score_result.get("breakdown", []),
+            # Metadata
             "unit_consumed": True,
             "created_at": datetime.utcnow().isoformat(),
         }
@@ -139,7 +151,7 @@ class ScoringService:
         tenant_id: UUID,
         user_id: UUID,
     ) -> List[Dict[str, Any]]:
-        """Process scoring for multiple resumes"""
+        """Process scoring for multiple resumes with multi-criteria evaluation"""
         items = []
 
         for resume in resumes:
@@ -147,12 +159,24 @@ class ScoringService:
                 resume_text = self._build_resume_text(resume)
                 score_result = await self._score_with_gemini(jd_data, resume_text, resume)
 
+                # Get match status from result or calculate
+                match_status = score_result.get("match_status", "")
+                if not match_status or match_status not in ["exact_match", "partial_match", "no_match"]:
+                    match_status = self._get_match_status(score_result.get("overall_score", 0))
+
                 items.append({
                     "resume_id": str(resume.id),
                     "candidate_name": resume.candidate_name or "Unknown",
+                    "candidate_email": resume.candidate_email or "",
                     "status": "completed",
-                    "match_status": self._get_match_status(score_result.get("overall_score", 0)),
+                    "match_status": match_status,
                     "score": score_result.get("overall_score", 0),
+                    "essential_score": score_result.get("essential_score", 0),
+                    "non_essential_score": score_result.get("non_essential_score", 0),
+                    "criteria_scores": score_result.get("criteria_scores", {}),
+                    "strengths": score_result.get("strengths", []),
+                    "gaps": score_result.get("gaps", []),
+                    "ai_summary": score_result.get("summary", ""),
                     "error_message": None,
                     "processed_at": datetime.utcnow().isoformat(),
                 })
@@ -160,9 +184,16 @@ class ScoringService:
                 items.append({
                     "resume_id": str(resume.id),
                     "candidate_name": resume.candidate_name or "Unknown",
+                    "candidate_email": resume.candidate_email or "",
                     "status": "failed",
                     "match_status": None,
                     "score": None,
+                    "essential_score": None,
+                    "non_essential_score": None,
+                    "criteria_scores": {},
+                    "strengths": [],
+                    "gaps": [],
+                    "ai_summary": None,
                     "error_message": str(e),
                     "processed_at": datetime.utcnow().isoformat(),
                 })
@@ -242,7 +273,15 @@ class ScoringService:
         resume_text: str,
         resume: Resume,
     ) -> Dict[str, Any]:
-        """Score resume using Gemini AI"""
+        """
+        Score resume using Gemini AI with multi-criteria evaluation.
+        Based on devrms-staging scoring algorithm.
+
+        Essential Criteria (60% weight): Job Title, Experience, Must-Have Skills, Education
+        Non-Essential Criteria (40% weight): Nice-to-Have Skills, Industry, Location
+
+        Each criterion scored 0-10, passing threshold is 7.
+        """
 
         # Check if Gemini API key is configured
         if not settings.GEMINI_API_KEY:
@@ -255,34 +294,125 @@ class ScoringService:
             genai.configure(api_key=settings.GEMINI_API_KEY)
             model = genai.GenerativeModel(self.gemini_model)
 
-            prompt = f"""You are an expert recruiter evaluating a candidate's resume against a job description.
+            system_prompt = """You are an expert recruiter and resume evaluator. Your task is to score resumes against job descriptions using a multi-criteria evaluation system.
 
-JOB DESCRIPTION:
+SCORING PRINCIPLES:
+1. No resume matches 100% of a JD - focus on potential and transferable skills
+2. Overqualification is NEVER penalized - more experience is a plus
+3. Recognize transferable skills (e.g., Java experience is relevant for C# roles)
+4. Be fair and objective - if uncertain, give the candidate a chance
+5. Resume screening is preliminary - interviews matter more
+6. Score each criterion 0-10, with 7+ being "Eligible" (passing)
+
+EVALUATION CRITERIA:
+- Essential Criteria (must score well to be considered):
+  * Job Title Match: Does their experience align with the role?
+  * Experience Level: Do they meet minimum experience requirements?
+  * Must-Have Skills: Do they possess required skills?
+  * Education: Do they meet educational requirements?
+
+- Non-Essential Criteria (bonus points, don't disqualify):
+  * Nice-to-Have Skills: Do they have preferred skills?
+  * Industry Match: Have they worked in the same industry?
+  * Location: Can they work from the required location?
+
+MATCH CLASSIFICATION:
+- "exact_match": Meets most essential criteria (scores >= 7 on essentials)
+- "partial_match": Has important qualifications but missing some skills/experience
+- "no_match": Does not meet fundamental essential criteria"""
+
+            user_prompt = f"""Evaluate this resume against the job description using multi-criteria scoring.
+
+=== JOB DESCRIPTION ===
 Title: {jd_data.get('title', 'Unknown')}
 Department: {jd_data.get('department', 'N/A')}
 Location: {jd_data.get('location', 'N/A')}
 Required Skills: {', '.join(jd_data.get('skills_required', []))}
 Experience Required: {jd_data.get('experience_required', 'N/A')}
-Description: {jd_data.get('description', 'N/A')[:1000]}
+Description: {jd_data.get('description', 'N/A')[:1500]}
 
-CANDIDATE RESUME:
+=== CANDIDATE RESUME ===
 {resume_text}
 
-Evaluate this candidate and provide a JSON response with:
-1. overall_score: Number 0-100 representing overall match
-2. summary: 2-3 sentence summary of the match
-3. strengths: Array of 3-5 key strengths
-4. gaps: Array of 2-4 gaps or concerns
-5. breakdown: Array of category scores with format:
-   - category: string (e.g., "Skills Match", "Experience", "Education")
-   - score: number 0-100
-   - reasoning: brief explanation
+=== EVALUATION INSTRUCTIONS ===
+Score each criterion 0-10 (7+ is passing/eligible):
+
+Return in this exact JSON format:
+{{
+    "criteria_scores": {{
+        "job_title": {{
+            "score": 8,
+            "eligible": true,
+            "reasoning": "Candidate's current role closely matches the position"
+        }},
+        "experience": {{
+            "score": 7,
+            "eligible": true,
+            "reasoning": "Has sufficient years of experience"
+        }},
+        "must_have_skills": {{
+            "score": 9,
+            "eligible": true,
+            "reasoning": "Demonstrates proficiency in key skills"
+        }},
+        "education": {{
+            "score": 8,
+            "eligible": true,
+            "reasoning": "Education meets requirements"
+        }},
+        "nice_to_have_skills": {{
+            "score": 6,
+            "eligible": false,
+            "reasoning": "Has some but not all preferred skills"
+        }},
+        "industry": {{
+            "score": 7,
+            "eligible": true,
+            "reasoning": "Previous work is relevant"
+        }},
+        "location": {{
+            "score": 10,
+            "eligible": true,
+            "reasoning": "Location compatible"
+        }}
+    }},
+    "essential_score": 82.5,
+    "non_essential_score": 76.7,
+    "overall_score": 80.2,
+    "match_status": "exact_match",
+    "summary": "Strong candidate with solid technical foundation...",
+    "strengths": ["5+ years experience", "Strong skills", "Relevant background"],
+    "gaps": ["Limited Docker experience", "No Kubernetes exposure"],
+    "breakdown": [
+        {{"category": "Job Title Match", "score": 80, "reasoning": "Role alignment detected"}},
+        {{"category": "Experience", "score": 70, "reasoning": "Meets requirements"}},
+        {{"category": "Must-Have Skills", "score": 90, "reasoning": "Strong technical skills"}},
+        {{"category": "Education", "score": 80, "reasoning": "Appropriate education"}},
+        {{"category": "Nice-to-Have Skills", "score": 60, "reasoning": "Some preferred skills present"}},
+        {{"category": "Industry", "score": 70, "reasoning": "Relevant industry experience"}},
+        {{"category": "Location", "score": 100, "reasoning": "Location compatible"}}
+    ]
+}}
+
+SCORING CALCULATION:
+1. Essential Score = (job_title + experience + must_have_skills + education) / 40 * 100
+2. Non-Essential Score = (nice_to_have_skills + industry + location) / 30 * 100
+3. Overall Score = (Essential Score * 0.6) + (Non-Essential Score * 0.4)
+4. Match Status:
+   - "exact_match" if essential_score >= 70 AND all essential criteria >= 7
+   - "partial_match" if essential_score >= 50 OR at least 2 essential criteria >= 7
+   - "no_match" if essential_score < 50 AND fewer than 2 essential criteria >= 7
 
 Respond ONLY with valid JSON, no markdown or explanation."""
 
             response = await asyncio.get_event_loop().run_in_executor(
                 None,
-                lambda: model.generate_content(prompt)
+                lambda: model.generate_content(
+                    [{"role": "user", "parts": [system_prompt + "\n\n" + user_prompt]}],
+                    generation_config=genai.types.GenerationConfig(
+                        temperature=0.15,  # Low temperature for consistency
+                    )
+                )
             )
 
             # Parse response
@@ -294,6 +424,18 @@ Respond ONLY with valid JSON, no markdown or explanation."""
                     response_text = response_text[4:]
 
             result = json.loads(response_text)
+
+            # Ensure match_status is normalized
+            match_status = result.get("match_status", "")
+            if match_status not in ["exact_match", "partial_match", "no_match"]:
+                overall = result.get("overall_score", 0)
+                if overall >= 70:
+                    result["match_status"] = "exact_match"
+                elif overall >= 50:
+                    result["match_status"] = "partial_match"
+                else:
+                    result["match_status"] = "no_match"
+
             return result
 
         except Exception as e:
@@ -306,68 +448,136 @@ Respond ONLY with valid JSON, no markdown or explanation."""
         jd_data: Dict[str, Any],
         resume: Resume,
     ) -> Dict[str, Any]:
-        """Fallback heuristic scoring when AI is unavailable"""
-        score = 50  # Base score
+        """
+        Fallback heuristic scoring when AI is unavailable.
+        Uses multi-criteria evaluation based on devrms-staging.
+        """
         strengths = []
         gaps = []
 
-        # Skills matching
+        # Initialize criterion scores (0-10 scale)
+        job_title_score = 5  # Default moderate match
+        experience_score = 5
+        must_have_skills_score = 5
+        education_score = 5
+        nice_to_have_skills_score = 5
+        industry_score = 5
+        location_score = 7  # Default to eligible unless we know otherwise
+
+        # Job Title Match
+        if resume.current_title:
+            jd_title = jd_data.get("title", "").lower()
+            resume_title = resume.current_title.lower()
+            # Simple title matching
+            if any(word in resume_title for word in jd_title.split()):
+                job_title_score = 8
+                strengths.append(f"Current title '{resume.current_title}' aligns with role")
+            else:
+                job_title_score = 6
+                gaps.append("Job title may not directly match")
+
+        # Skills matching (Must-Have)
         required_skills = set(s.lower() for s in jd_data.get("skills_required", []))
         resume_skills = set(s.lower() for s in (resume.skills or []))
         resume_skills.update(s.lower() for s in (resume.technical_skills or []))
 
-        skill_match = len(required_skills & resume_skills) / max(len(required_skills), 1)
-        skills_score = int(skill_match * 100)
-        score += int(skill_match * 25)
-
-        if skill_match > 0.7:
-            strengths.append("Strong skills match with job requirements")
-        elif skill_match < 0.3:
-            gaps.append("Skills gap - missing key required skills")
+        if required_skills:
+            skill_match = len(required_skills & resume_skills) / len(required_skills)
+            must_have_skills_score = min(int(skill_match * 10), 10)
+            if skill_match >= 0.7:
+                strengths.append(f"Strong skills match ({int(skill_match * 100)}%)")
+            elif skill_match < 0.4:
+                gaps.append("Missing several required skills")
 
         # Experience matching
-        exp_required = jd_data.get("experience_required", "")
         if resume.experience_years:
             exp_years = float(resume.experience_years)
-            if exp_years >= 5:
-                score += 15
+            # Parse expected experience from string like "3-5 years"
+            exp_req = jd_data.get("experience_required", "0-0")
+            try:
+                min_exp = int(exp_req.split("-")[0])
+            except:
+                min_exp = 0
+
+            if exp_years >= min_exp + 2:
+                experience_score = 9
+                strengths.append(f"{exp_years} years of experience (exceeds requirement)")
+            elif exp_years >= min_exp:
+                experience_score = 7
                 strengths.append(f"{exp_years} years of experience")
-            elif exp_years >= 3:
-                score += 10
-            elif exp_years < 2:
-                gaps.append("May need more experience")
+            elif exp_years >= min_exp - 1:
+                experience_score = 5
+            else:
+                experience_score = 3
+                gaps.append(f"Experience ({exp_years} years) below requirement")
 
         # Education
         if resume.education:
-            score += 5
+            education_score = 7
             strengths.append("Educational background present")
+        else:
+            education_score = 4
+            gaps.append("Education details not found")
 
-        # Certifications
+        # Certifications (add to nice-to-have)
         if resume.certifications:
-            score += 5
+            nice_to_have_skills_score = 7
             strengths.append("Relevant certifications")
 
-        # Cap score
-        score = min(score, 100)
+        # Calculate composite scores
+        # Essential: job_title, experience, must_have_skills, education
+        essential_sum = job_title_score + experience_score + must_have_skills_score + education_score
+        essential_score = round((essential_sum / 40) * 100, 2)
+
+        # Non-Essential: nice_to_have_skills, industry, location
+        non_essential_sum = nice_to_have_skills_score + industry_score + location_score
+        non_essential_score = round((non_essential_sum / 30) * 100, 2)
+
+        # Overall: 60% essential + 40% non-essential
+        overall_score = round((essential_score * 0.6) + (non_essential_score * 0.4), 2)
+
+        # Determine match status
+        essential_eligible = sum(1 for s in [job_title_score, experience_score, must_have_skills_score, education_score] if s >= 7)
+        if essential_score >= 70 and essential_eligible >= 3:
+            match_status = "exact_match"
+        elif essential_score >= 50 or essential_eligible >= 2:
+            match_status = "partial_match"
+        else:
+            match_status = "no_match"
 
         return {
-            "overall_score": score,
-            "summary": f"Candidate has a {self._get_match_status(score)} match with {int(skill_match * 100)}% skills alignment.",
+            "criteria_scores": {
+                "job_title": {"score": job_title_score, "eligible": job_title_score >= 7, "reasoning": "Based on title analysis"},
+                "experience": {"score": experience_score, "eligible": experience_score >= 7, "reasoning": f"{resume.experience_years or 0} years"},
+                "must_have_skills": {"score": must_have_skills_score, "eligible": must_have_skills_score >= 7, "reasoning": "Skills analysis"},
+                "education": {"score": education_score, "eligible": education_score >= 7, "reasoning": "Education review"},
+                "nice_to_have_skills": {"score": nice_to_have_skills_score, "eligible": nice_to_have_skills_score >= 7, "reasoning": "Preferred skills"},
+                "industry": {"score": industry_score, "eligible": industry_score >= 7, "reasoning": "Industry match"},
+                "location": {"score": location_score, "eligible": location_score >= 7, "reasoning": "Location compatibility"},
+            },
+            "essential_score": essential_score,
+            "non_essential_score": non_essential_score,
+            "overall_score": overall_score,
+            "match_status": match_status,
+            "summary": f"Candidate evaluation: {match_status.replace('_', ' ').title()}. Essential score: {essential_score}%, Non-essential: {non_essential_score}%.",
             "strengths": strengths[:5] or ["Resume submitted for review"],
-            "gaps": gaps[:4] or ["Further evaluation recommended"],
+            "gaps": gaps[:4] or ["Detailed AI evaluation unavailable"],
             "breakdown": [
-                {"category": "Skills Match", "score": skills_score, "reasoning": f"{int(skill_match * 100)}% of required skills present"},
-                {"category": "Experience", "score": min(int((resume.experience_years or 0) * 15), 100), "reasoning": f"{resume.experience_years or 0} years of experience"},
-                {"category": "Education", "score": 70 if resume.education else 40, "reasoning": "Educational background reviewed"},
-                {"category": "Overall Fit", "score": score, "reasoning": "Based on holistic evaluation"},
+                {"category": "Job Title Match", "score": job_title_score * 10, "reasoning": "Based on title analysis"},
+                {"category": "Experience", "score": experience_score * 10, "reasoning": f"{resume.experience_years or 0} years of experience"},
+                {"category": "Must-Have Skills", "score": must_have_skills_score * 10, "reasoning": "Skills matching analysis"},
+                {"category": "Education", "score": education_score * 10, "reasoning": "Educational background reviewed"},
+                {"category": "Nice-to-Have Skills", "score": nice_to_have_skills_score * 10, "reasoning": "Preferred skills analysis"},
+                {"category": "Industry", "score": industry_score * 10, "reasoning": "Industry alignment"},
+                {"category": "Location", "score": location_score * 10, "reasoning": "Location compatibility"},
             ],
         }
 
     def _get_match_status(self, score: int) -> str:
         """Get match status based on score"""
-        if score >= 85:
-            return "excellent"
-        elif score >= 70:
-            return "partial"
+        if score >= 70:
+            return "exact_match"
+        elif score >= 50:
+            return "partial_match"
         else:
             return "no_match"

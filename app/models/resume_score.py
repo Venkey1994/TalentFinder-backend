@@ -12,9 +12,14 @@ from app.database import Base
 
 
 class MatchStatus(str, enum.Enum):
-    EXCELLENT = "excellent"
-    PARTIAL = "partial"
+    EXACT_MATCH = "exact_match"
+    PARTIAL_MATCH = "partial_match"
     NO_MATCH = "no_match"
+    # Legacy values for backward compatibility
+    EXCELLENT = "excellent"
+    GOOD = "good"
+    FAIR = "fair"
+    POOR = "poor"
 
 
 class ResumeScore(Base):
@@ -28,13 +33,27 @@ class ResumeScore(Base):
 
     # Scoring Results
     overall_score = Column(DECIMAL(5, 2))  # 0-100
-    match_status = Column(Enum(MatchStatus), nullable=False)
+    essential_score = Column(DECIMAL(5, 2), default=0)  # Score for must-have criteria (60% weight)
+    non_essential_score = Column(DECIMAL(5, 2), default=0)  # Score for nice-to-have criteria (40% weight)
+    match_status = Column(String(50), nullable=False)  # exact_match, partial_match, no_match
+    candidate_rank = Column(Integer, nullable=True)  # Rank among candidates for same JD
 
-    # Detailed Scores
-    score_breakdown = Column(JSONB, default={})
+    # Detailed Scores - Individual criteria scores (0-10 each)
+    job_title_score = Column(DECIMAL(3, 1), default=0)
+    experience_score = Column(DECIMAL(3, 1), default=0)
+    education_score = Column(DECIMAL(3, 1), default=0)
+    must_have_skills_score = Column(DECIMAL(3, 1), default=0)
+    nice_to_have_skills_score = Column(DECIMAL(3, 1), default=0)
+    industry_score = Column(DECIMAL(3, 1), default=0)
+    location_score = Column(DECIMAL(3, 1), default=0)
+
+    # Detailed breakdown and analysis
+    score_breakdown = Column(JSONB, default={})  # Full breakdown with reasoning
+    skill_scores = Column(JSONB, default={})  # Individual skill evaluations
     ai_summary = Column(Text)
     strengths = Column(JSONB, default=[])
     gaps = Column(JSONB, default=[])
+    evaluation_reasoning = Column(Text)  # Why the match status was assigned
 
     # Unit tracking
     unit_consumed = Column(Boolean, default=True)

@@ -25,6 +25,7 @@ from app.routers import (
     master_data,
     audits,
     subscription,
+    usage,
 )
 from app.middleware import TenantMiddleware
 
@@ -100,6 +101,7 @@ app.include_router(rbac.router, prefix="/api/v1/rbac", tags=["RBAC - Role Based 
 app.include_router(master_data.router, prefix="/api/v1/master-data", tags=["Master Data"])
 app.include_router(audits.router, prefix="/api/v1/audits", tags=["Audits & Trail"])
 app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Subscription & Usage"])
+app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
 
 
 # ---------------------------

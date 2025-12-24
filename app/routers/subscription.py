@@ -3,7 +3,7 @@ Subscription & Usage Router
 Provides endpoints for subscription management and usage tracking.
 
 Usage is tracked locally in the database based on plan quotas.
-No external API calls - everything is plan-based.
+Plans data is fetched from external TalentFlow API.
 
 Quota Types:
 - RU: Resume Upload
@@ -17,14 +17,86 @@ from sqlalchemy import text
 from typing import Optional, List
 from uuid import UUID
 from pydantic import BaseModel
+import httpx
 
 from app.dependencies import get_current_user, CurrentUser
 from app.database import get_db
 from app.services.usage_tracking import UsageTrackingService, QuotaType
 
+# External API URL
+ADMIN_API_URL = "https://talentflowapi.mo.vc/api/v1"
+
 
 router = APIRouter()
 
+
+# ============================================================
+# PUBLIC ENDPOINTS (No authentication required)
+# ============================================================
+
+@router.get("/public/plans")
+async def get_public_plans():
+    """
+    Get list of available plans (public endpoint - no auth required).
+    Fetches from external TalentFlow API.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(f"{ADMIN_API_URL}/public/plans")
+
+            if response.status_code == 200:
+                data = response.json()
+                return {
+                    "status": "success",
+                    "data": data.get("data", data)
+                }
+            else:
+                print(f"[PLANS] External API returned status {response.status_code}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail="Failed to fetch plans from external API"
+                )
+    except httpx.RequestError as e:
+        print(f"[PLANS] Error fetching plans from external API: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Plans service temporarily unavailable"
+        )
+
+
+@router.get("/public/free-trial")
+async def get_free_trial_settings():
+    """
+    Get free trial settings (public endpoint - no auth required).
+    Fetches from external TalentFlow API.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial")
+
+            if response.status_code == 200:
+                data = response.json()
+                return {
+                    "status": "success",
+                    "data": data.get("data", data)
+                }
+            else:
+                print(f"[FREE-TRIAL] External API returned status {response.status_code}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail="Failed to fetch free trial settings from external API"
+                )
+    except httpx.RequestError as e:
+        print(f"[FREE-TRIAL] Error fetching free trial settings: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Free trial settings service temporarily unavailable"
+        )
+
+
+# ============================================================
+# AUTHENTICATED ENDPOINTS
+# ============================================================
 
 class CheckQuotaRequest(BaseModel):
     """Request to check if quota is available"""
@@ -242,58 +314,33 @@ async def check_quota_availability(
 @router.get("/plans")
 async def get_available_plans(
     current_user: CurrentUser = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
 ):
     """
     Get list of available plans for upgrade.
+    Fetches from external TalentFlow API.
     """
-    # Get all plan quotas
-    result = await db.execute(
-        text("""
-            SELECT plan_id, quota_type, quota_name, quota_limit
-            FROM plan_quotas
-            ORDER BY plan_id, quota_type
-        """)
-    )
-    rows = result.fetchall()
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(f"{ADMIN_API_URL}/public/plans")
 
-    # Group by plan
-    plans_data = {}
-    for row in rows:
-        plan_id = row[0]
-        if plan_id not in plans_data:
-            plans_data[plan_id] = {"features": {}}
-        plans_data[plan_id]["features"][row[1]] = {
-            "name": row[2],
-            "limit": row[3]
-        }
-
-    # Build plans list
-    plan_info = {
-        1: {"name": "Free Trial", "tier": "FREE", "price": 0},
-        2: {"name": "Professional", "tier": "PROFESSIONAL", "price": 599},
-        21: {"name": "Intermediate", "tier": "PROFESSIONAL", "price": 6700},
-        3: {"name": "Enterprise", "tier": "ENTERPRISE", "price": 2999},
-    }
-
-    plans = []
-    for plan_id, info in plan_info.items():
-        plan = {
-            "id": plan_id,
-            "name": info["name"],
-            "tier": info["tier"],
-            "price": info["price"],
-            "billing_interval": "MONTHLY",
-            "features": plans_data.get(plan_id, {}).get("features", {})
-        }
-        plans.append(plan)
-
-    return {
-        "status": "success",
-        "data": {
-            "plans": plans
-        }
-    }
+            if response.status_code == 200:
+                data = response.json()
+                return {
+                    "status": "success",
+                    "data": data.get("data", data)
+                }
+            else:
+                print(f"[PLANS] External API returned status {response.status_code}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail="Failed to fetch plans from external API"
+                )
+    except httpx.RequestError as e:
+        print(f"[PLANS] Error fetching plans from external API: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Plans service temporarily unavailable"
+        )
 
 
 @router.get("/history")

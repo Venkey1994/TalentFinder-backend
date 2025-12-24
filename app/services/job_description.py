@@ -18,6 +18,56 @@ class JDService:
         # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
         self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
+    def _jd_to_dict(self, jd: JobDescription) -> Dict[str, Any]:
+        """
+        Convert JD ORM object to dictionary while session is active.
+        This avoids SQLAlchemy lazy loading issues when FastAPI serializes the response.
+        """
+        return {
+            "id": jd.id,
+            "tenant_id": jd.tenant_id,
+            "created_by": jd.created_by,
+            "title": jd.title,
+            "description": jd.description,
+            "department": jd.department,
+            "location": jd.location,
+            "employment_type": jd.employment_type,
+            "remote_type": jd.remote_type,
+            "must_have_skills": jd.must_have_skills or [],
+            "nice_to_have_skills": jd.nice_to_have_skills or [],
+            "experience_min": jd.experience_min,
+            "experience_max": jd.experience_max,
+            "education_requirements": jd.education_requirements or {},
+            "certifications": jd.certifications or [],
+            "domain_keywords": jd.domain_keywords or [],
+            "job_level": jd.job_level,
+            "industry_type": jd.industry_type,
+            "salary_min": jd.salary_min,
+            "salary_max": jd.salary_max,
+            "salary_currency": jd.salary_currency,
+            "compensation_type": jd.compensation_type,
+            "assessment_guidance": jd.assessment_guidance,
+            "internal_comments": jd.internal_comments,
+            "coding_required": jd.coding_required,
+            "supported_languages": jd.supported_languages or [],
+            "allow_overqualified": jd.allow_overqualified,
+            "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
+            "published_at": jd.published_at,
+            "created_at": jd.created_at,
+            "updated_at": jd.updated_at,
+            "locations": [
+                {
+                    "id": loc.id,
+                    "location": loc.location,
+                    "city": loc.city,
+                    "state": loc.state,
+                    "country": loc.country,
+                    "is_primary": loc.is_primary,
+                }
+                for loc in (jd.locations or [])
+            ] if hasattr(jd, 'locations') and jd.locations else [],
+        }
+
     async def get_jd_by_id(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
         query = select(JobDescription).options(selectinload(JobDescription.locations)).where(JobDescription.id == jd_id)
         if not self.skip_tenant_filter:
@@ -69,7 +119,8 @@ class JDService:
 
         return list(jds), total
 
-    async def create_jd(self, tenant_id: UUID, user_id: UUID, data: JDCreate) -> JobDescription:
+    async def create_jd(self, tenant_id: UUID, user_id: UUID, data: JDCreate) -> Dict[str, Any]:
+        """Create a JD and return a dictionary to avoid lazy loading issues."""
         jd = JobDescription(
             tenant_id=tenant_id,
             created_by=user_id,
@@ -101,6 +152,9 @@ class JDService:
         self.db.add(jd)
         await self.db.flush()
 
+        # Store locations list for dict conversion
+        locations_list = []
+
         # Add locations from data.locations list
         if data.locations:
             for loc_data in data.locations:
@@ -121,26 +175,59 @@ class JDService:
                     is_primary=False,
                 )
                 self.db.add(location)
+                await self.db.flush()
+                locations_list.append({
+                    "id": location.id,
+                    "location": location.location,
+                    "city": location.city,
+                    "state": location.state,
+                    "country": location.country,
+                    "is_primary": location.is_primary,
+                })
+
+        # Convert to dict BEFORE commit while all attributes are loaded
+        jd_dict = {
+            "id": jd.id,
+            "tenant_id": jd.tenant_id,
+            "created_by": jd.created_by,
+            "title": jd.title,
+            "description": jd.description,
+            "department": jd.department,
+            "location": jd.location,
+            "employment_type": jd.employment_type,
+            "remote_type": jd.remote_type,
+            "must_have_skills": jd.must_have_skills or [],
+            "nice_to_have_skills": jd.nice_to_have_skills or [],
+            "experience_min": jd.experience_min,
+            "experience_max": jd.experience_max,
+            "education_requirements": jd.education_requirements or {},
+            "certifications": jd.certifications or [],
+            "domain_keywords": jd.domain_keywords or [],
+            "job_level": jd.job_level,
+            "industry_type": jd.industry_type,
+            "salary_min": jd.salary_min,
+            "salary_max": jd.salary_max,
+            "salary_currency": jd.salary_currency,
+            "compensation_type": jd.compensation_type,
+            "assessment_guidance": jd.assessment_guidance,
+            "internal_comments": jd.internal_comments,
+            "coding_required": jd.coding_required,
+            "supported_languages": jd.supported_languages or [],
+            "allow_overqualified": jd.allow_overqualified,
+            "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
+            "published_at": jd.published_at,
+            "created_at": jd.created_at,
+            "updated_at": jd.updated_at,
+            "locations": locations_list,
+        }
 
         await self.db.commit()
 
-        # Store the ID before any session operations
-        jd_id = jd.id
-
-        # Re-fetch the JD with locations eagerly loaded using a fresh query
-        from sqlalchemy.orm import selectinload
-        result = await self.db.execute(
-            select(JobDescription)
-            .options(selectinload(JobDescription.locations))
-            .where(JobDescription.id == jd_id)
-        )
-        fresh_jd = result.scalar_one_or_none()
-
-        return fresh_jd
+        return jd_dict
 
     async def update_jd(
         self, jd_id: UUID, tenant_id: UUID, data: JDUpdate
-    ) -> Optional[JobDescription]:
+    ) -> Optional[Dict[str, Any]]:
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
             return None
@@ -151,30 +238,35 @@ class JDService:
             if hasattr(jd, key):
                 setattr(jd, key, value)
 
+        # Convert to dict BEFORE commit
+        jd_dict = self._jd_to_dict(jd)
         await self.db.commit()
-        await self.db.refresh(jd)
-        return jd
+        return jd_dict
 
-    async def publish_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
+    async def publish_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
             return None
 
         jd.status = "published"
         jd.published_at = datetime.utcnow()
-        await self.db.commit()
-        await self.db.refresh(jd)
-        return jd
 
-    async def archive_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
+        # Convert to dict BEFORE commit
+        jd_dict = self._jd_to_dict(jd)
+        await self.db.commit()
+        return jd_dict
+
+    async def archive_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
             return None
 
         jd.status = "archived"
+
+        # Convert to dict BEFORE commit
+        jd_dict = self._jd_to_dict(jd)
         await self.db.commit()
-        await self.db.refresh(jd)
-        return jd
+        return jd_dict
 
     async def delete_jd(self, jd_id: UUID, tenant_id: UUID) -> bool:
         jd = await self.get_jd_by_id(jd_id, tenant_id)

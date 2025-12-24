@@ -51,6 +51,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
         r"^/api/v1/audits",
         r"^/api/v1/users",
         r"^/api/v1/subscription",
+        r"^/api/v1/usage",
     ]
 
     async def dispatch(self, request: Request, call_next):
