@@ -6,7 +6,6 @@ from typing import List, Dict, Any, Optional,Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, func
-from sqlalchemy.orm import selectinload
 
 from app.models.job_description import JobDescription, JDLocation
 from app.schemas.job_description import JDCreate, JDUpdate, JDGenerateRequest
@@ -18,7 +17,13 @@ class JDService:
         # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
         self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
-    def _jd_to_dict(self, jd: JobDescription) -> Dict[str, Any]:
+    async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
+        """Get locations for a JD separately to avoid FK issues with schema isolation."""
+        query = select(JDLocation).where(JDLocation.jd_id == jd_id)
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
+
+    def _jd_to_dict(self, jd: JobDescription, locations: List[JDLocation] = None) -> Dict[str, Any]:
         """
         Convert JD ORM object to dictionary while session is active.
         This avoids SQLAlchemy lazy loading issues when FastAPI serializes the response.
@@ -64,12 +69,12 @@ class JDService:
                     "country": loc.country,
                     "is_primary": loc.is_primary,
                 }
-                for loc in (jd.locations or [])
-            ] if hasattr(jd, 'locations') and jd.locations else [],
+                for loc in (locations or [])
+            ],
         }
 
     async def get_jd_by_id(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
-        query = select(JobDescription).options(selectinload(JobDescription.locations)).where(JobDescription.id == jd_id)
+        query = select(JobDescription).where(JobDescription.id == jd_id)
         if not self.skip_tenant_filter:
             query = query.where(JobDescription.tenant_id == tenant_id)
         result = await self.db.execute(query)
@@ -109,8 +114,7 @@ class JDService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
-        # Paginate and eagerly load locations
-        query = query.options(selectinload(JobDescription.locations))
+        # Paginate
         query = query.order_by(JobDescription.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
 
@@ -149,13 +153,12 @@ class JDService:
             supported_languages=data.supported_languages,
             allow_overqualified=data.allow_overqualified,
         )
+        # First, add and flush the JD to ensure it exists in database
         self.db.add(jd)
         await self.db.flush()
 
-        # Store locations list for dict conversion
+        # Now add locations AFTER JD is persisted (FK constraint satisfied)
         locations_list = []
-
-        # Add locations from data.locations list
         if data.locations:
             for loc_data in data.locations:
                 # Build location string from city, state, country
@@ -167,7 +170,7 @@ class JDService:
                 location_str = ", ".join(loc_parts) if loc_parts else loc_data.city
 
                 location = JDLocation(
-                    jd_id=jd.id,
+                    jd_id=jd.id,  # Use the now-persisted JD id
                     location=location_str,
                     city=loc_data.city,
                     state=loc_data.state,
@@ -175,15 +178,21 @@ class JDService:
                     is_primary=False,
                 )
                 self.db.add(location)
-                await self.db.flush()
-                locations_list.append({
-                    "id": location.id,
-                    "location": location.location,
-                    "city": location.city,
-                    "state": location.state,
-                    "country": location.country,
-                    "is_primary": location.is_primary,
-                })
+                locations_list.append(location)
+            await self.db.flush()
+
+        # Build locations dict list after flush (IDs now populated)
+        locations_list = [
+            {
+                "id": loc.id,
+                "location": loc.location,
+                "city": loc.city,
+                "state": loc.state,
+                "country": loc.country,
+                "is_primary": loc.is_primary,
+            }
+            for loc in locations_list
+        ]
 
         # Convert to dict BEFORE commit while all attributes are loaded
         jd_dict = {
@@ -238,8 +247,9 @@ class JDService:
             if hasattr(jd, key):
                 setattr(jd, key, value)
 
-        # Convert to dict BEFORE commit
-        jd_dict = self._jd_to_dict(jd)
+        # Get locations and convert to dict BEFORE commit
+        locations = await self._get_jd_locations(jd.id)
+        jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()
         return jd_dict
 
@@ -251,8 +261,9 @@ class JDService:
         jd.status = "published"
         jd.published_at = datetime.utcnow()
 
-        # Convert to dict BEFORE commit
-        jd_dict = self._jd_to_dict(jd)
+        # Get locations and convert to dict BEFORE commit
+        locations = await self._get_jd_locations(jd.id)
+        jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()
         return jd_dict
 
@@ -263,8 +274,9 @@ class JDService:
 
         jd.status = "archived"
 
-        # Convert to dict BEFORE commit
-        jd_dict = self._jd_to_dict(jd)
+        # Get locations and convert to dict BEFORE commit
+        locations = await self._get_jd_locations(jd.id)
+        jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()
         return jd_dict
 

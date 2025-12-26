@@ -74,7 +74,7 @@ class ParsedResume(BaseModel):
     soft_skills: Optional[List[str]] = None
     experience: Optional[List[Dict[str, Any]]] = None
     education: Optional[List[Dict[str, Any]]] = None
-    certifications: Optional[List[Dict[str, Any]]] = None
+    certifications: Optional[List[Any]] = None  # Can be list of strings or dicts
     total_experience_years: Optional[float] = None
     notice_period: Optional[str] = None
     is_valid_resume: bool = False
@@ -243,35 +243,44 @@ Core Directive:
 Analyze the raw text and populate EVERY field using ONLY explicit data found in the content.
 Never infer missing data. If a field has no direct evidence, set it to null or [].
 
+Return a JSON object with EXACTLY these fields:
+{
+  "candidate_name": "Full name",
+  "email": "email@example.com",
+  "phone": "+1234567890",
+  "location": "City, Country",
+  "current_title": "Current job title from most recent experience",
+  "current_company": "Current company name from most recent experience",
+  "previous_company": "Previous company name from second most recent experience",
+  "professional_summary": "Summary text if present",
+  "skills": ["skill1", "skill2"],
+  "technical_skills": ["Python", "JavaScript"],
+  "soft_skills": ["Leadership", "Communication"],
+  "total_experience_years": 5.0,
+  "experience": [
+    {"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}
+  ],
+  "education": [
+    {"degree": "Bachelor of Science in Computer Science", "institution": "University Name", "year": "2020", "gpa": "3.5"}
+  ],
+  "certifications": ["AWS Certified", "PMP"],
+  "notice_period": "30 days or Immediate",
+  "is_valid_resume": true
+}
+
 Extraction Rules:
-1. Contact Information:
-   - candidate_name: First full name mention (usually at top)
-   - email: Any email pattern (*@*.*)
-   - phone: Digit sequences with +/()/-
-   - location: Any City, State or Country mentioned
+1. Contact Information: Extract name, email, phone, location from the header/contact section
+2. Current Title/Company: Get from the FIRST (most recent) experience entry
+3. Previous Company: Get from the SECOND experience entry if exists
+4. Professional Summary: Extract if section header matches "Summary", "Profile", "About Me"
+5. Skills: Extract ALL skills mentioned, separate into technical and soft
+6. Experience: List all work experiences with title, company, dates, description
+7. Education: Extract degree, institution, graduation year, GPA if mentioned
+8. Certifications: Extract all certifications mentioned
+9. total_experience_years: Calculate from work experience dates (as decimal, e.g., 5.5)
+10. is_valid_resume: true if this appears to be a valid resume
 
-2. Professional Summary:
-   - Extract verbatim if section header matches: "Summary", "Professional Summary", "About Me", "Profile"
-
-3. Skills:
-   - skills: All skills mentioned (combined list)
-   - technical_skills: Technical/hard skills only (programming, tools, technologies)
-   - soft_skills: Soft skills only (communication, leadership, etc.)
-
-4. Experience:
-   - Identify company name, job title, dates, description
-   - Calculate total_experience_years based on all work experience
-
-5. Education:
-   - Extract degree, institution, graduation date, GPA/CGPA if mentioned
-
-6. Certifications:
-   - Extract certification names, issuing organizations, dates
-
-7. Validation:
-   - is_valid_resume: true if this appears to be a valid resume (has name + some work/education info)
-
-Return JSON format only. Use null for missing fields."""
+Return JSON format only. Use null for missing string fields, [] for missing arrays."""
 
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",
@@ -286,23 +295,44 @@ Return JSON format only. Use null for missing fields."""
             content = response.choices[0].message.content
             data = json.loads(content)
 
-            # Extract current and previous company from experience
-            current_company = None
-            previous_company = None
+            # Debug: Log parsed data
+            print(f"[RESUME-PARSER] AI Response Keys: {list(data.keys())}")
+            print(f"[RESUME-PARSER] candidate_name: {data.get('candidate_name')}")
+            print(f"[RESUME-PARSER] email: {data.get('email')}")
+            print(f"[RESUME-PARSER] phone: {data.get('phone')}")
+            print(f"[RESUME-PARSER] current_title: {data.get('current_title')}")
+            print(f"[RESUME-PARSER] current_company: {data.get('current_company')}")
+            print(f"[RESUME-PARSER] location: {data.get('location')}")
+            print(f"[RESUME-PARSER] education: {data.get('education')}")
+            print(f"[RESUME-PARSER] experience: {data.get('experience')}")
+
+            # Extract current title and company from experience if not directly provided
+            current_title = data.get('current_title')
+            current_company = data.get('current_company')
+            previous_company = data.get('previous_company')
+
             experience_list = data.get('experience') or []
             if experience_list and len(experience_list) > 0:
-                current_company = experience_list[0].get('company') if isinstance(experience_list[0], dict) else None
-                if len(experience_list) > 1:
-                    previous_company = experience_list[1].get('company') if isinstance(experience_list[1], dict) else None
+                first_exp = experience_list[0] if isinstance(experience_list[0], dict) else {}
+                if not current_title:
+                    current_title = first_exp.get('title') or first_exp.get('job_title') or first_exp.get('position')
+                if not current_company:
+                    current_company = first_exp.get('company') or first_exp.get('company_name') or first_exp.get('employer')
+                if len(experience_list) > 1 and not previous_company:
+                    second_exp = experience_list[1] if isinstance(experience_list[1], dict) else {}
+                    previous_company = second_exp.get('company') or second_exp.get('company_name') or second_exp.get('employer')
+
+            print(f"[RESUME-PARSER] Final current_title: {current_title}")
+            print(f"[RESUME-PARSER] Final current_company: {current_company}")
 
             return ParsedResume(
                 candidate_name=data.get('candidate_name'),
                 email=data.get('email'),
                 phone=data.get('phone'),
                 location=data.get('location'),
-                current_title=data.get('current_title'),
-                current_company=current_company or data.get('current_company'),
-                previous_company=previous_company or data.get('previous_company'),
+                current_title=current_title,
+                current_company=current_company,
+                previous_company=previous_company,
                 professional_summary=data.get('professional_summary'),
                 skills=data.get('skills', []),
                 technical_skills=data.get('technical_skills', []),
