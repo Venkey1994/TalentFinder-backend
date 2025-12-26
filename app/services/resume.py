@@ -36,7 +36,7 @@ class ResumeService:
             "folder_id": resume.folder_id,
             "folder_name": getattr(resume, 'folder_name', None),
             "candidate_name": resume.candidate_name,
-            "candidate_email": resume.candidate_email,
+            "email": resume.candidate_email,  # Use 'email' to match Pydantic field name
             "phone": resume.phone,
             "current_title": resume.current_title,
             "current_company": resume.current_company,
@@ -213,6 +213,20 @@ class ResumeService:
             try:
                 parser = get_resume_parser()
                 parsed = await parser.parse_resume(file_content, file_name)
+
+                # Debug: Log parsed data before saving
+                print(f"[RESUME-SAVE] ========== SAVING PARSED DATA ==========")
+                print(f"[RESUME-SAVE] candidate_name: {parsed.candidate_name}")
+                print(f"[RESUME-SAVE] email: {parsed.email}")
+                print(f"[RESUME-SAVE] phone: {parsed.phone}")
+                print(f"[RESUME-SAVE] location: {parsed.location}")
+                print(f"[RESUME-SAVE] current_title: {parsed.current_title}")
+                print(f"[RESUME-SAVE] current_company: {parsed.current_company}")
+                print(f"[RESUME-SAVE] previous_company: {parsed.previous_company}")
+                print(f"[RESUME-SAVE] experience_years: {parsed.total_experience_years}")
+                print(f"[RESUME-SAVE] education: {parsed.education}")
+                print(f"[RESUME-SAVE] skills: {parsed.skills}")
+                print(f"[RESUME-SAVE] ==========================================")
 
                 # Update resume with parsed data
                 resume.candidate_name = parsed.candidate_name
