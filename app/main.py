@@ -73,7 +73,7 @@ app.add_middleware(
 # ---------------------------
 # TENANT MIDDLEWARE
 # ---------------------------
-app.add_middleware(TenantMiddleware)
+# app.add_middleware(TenantMiddleware)
 
 # ---------------------------
 # Health Check

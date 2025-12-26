@@ -821,6 +821,18 @@ async def create_database_if_not_exists(database_name: str) -> bool:
                 print(f"[MIGRATION] Created database: {database_name}")
 
         await engine.dispose()
+
+        # Create extensions in the new database for gen_random_uuid() support
+        try:
+            db_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            db_engine = create_async_engine(db_url, isolation_level="AUTOCOMMIT")
+            async with db_engine.connect() as conn:
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS pgcrypto'))
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
+                print(f"[MIGRATION] Created PostgreSQL extensions in {database_name}")
+            await db_engine.dispose()
+        except Exception as ext_err:
+            print(f"[MIGRATION] Extension creation warning: {ext_err}")
         return True
     except Exception as e:
         print(f"[MIGRATION] Error creating database: {e}")
@@ -871,6 +883,28 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     message=str(e)
                 ))
                 print(f"[MIGRATION] Error creating schema: {e}")
+
+        # Create required PostgreSQL extensions for UUID generation (database-level, not schema-level)
+        try:
+            async with engine.begin() as conn:
+                # Extensions are database-wide - don't set schema search_path
+                # gen_random_uuid() requires pgcrypto extension
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS pgcrypto'))
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
+            results.append(TableInfo(
+                name="extensions",
+                status="created",
+                message="PostgreSQL extensions (pgcrypto, uuid-ossp) created or already exist"
+            ))
+            print(f"[MIGRATION] PostgreSQL extensions created")
+        except Exception as e:
+            # Extensions might already exist or require superuser - continue anyway
+            print(f"[MIGRATION] Extension creation warning: {e}")
+            results.append(TableInfo(
+                name="extensions",
+                status="warning",
+                message=f"Extension creation: {str(e)}"
+            ))
 
         # Create tables in waves - each wave in a SINGLE transaction for speed
         for wave_num, wave_tables in enumerate(ALL_WAVES, 1):
@@ -1569,33 +1603,50 @@ async def apply_migrations_to_database(
     success = len(errors) == 0
 
     # Release any locks held by the original db session
+    print(f"[MIGRATION] Releasing db session locks...")
     try:
-        await db.rollback()
+        import asyncio
+        await asyncio.wait_for(db.rollback(), timeout=5)
         print(f"[MIGRATION] Released db session locks")
+    except asyncio.TimeoutError:
+        print(f"[MIGRATION] Warning: db.rollback() timed out - continuing anyway")
     except Exception as e:
         print(f"[MIGRATION] Warning: Could not rollback db: {e}")
 
     # Update tenant record using raw asyncpg (bypasses SQLAlchemy session issues)
     if success and tenant_info and tenant_info.get("id"):
+        print(f"[MIGRATION] Attempting to update tenant record in database: {settings.DATABASE_NAME}")
         try:
             import asyncpg
-            conn = await asyncpg.connect(
-                host=settings.DATABASE_HOST,
-                port=int(settings.DATABASE_PORT),
-                user=settings.DATABASE_USER,
-                password=settings.DATABASE_PASSWORD,
-                database=settings.DATABASE_NAME,
+            import asyncio
+            # Add timeout to prevent hanging
+            conn = await asyncio.wait_for(
+                asyncpg.connect(
+                    host=settings.DATABASE_HOST,
+                    port=int(settings.DATABASE_PORT),
+                    user=settings.DATABASE_USER,
+                    password=settings.DATABASE_PASSWORD,
+                    database=settings.DATABASE_NAME,
+                    timeout=10,  # Connection timeout
+                ),
+                timeout=15  # Overall timeout
             )
-            await conn.execute(
-                """
-                UPDATE tenants
-                SET database_name = $1, schema_name = $2, updated_at = NOW()
-                WHERE id = $3
-                """,
-                database_name, schema_name, tenant_info["id"]
+            print(f"[MIGRATION] Connected to {settings.DATABASE_NAME}, executing UPDATE...")
+            await asyncio.wait_for(
+                conn.execute(
+                    """
+                    UPDATE tenants
+                    SET database_name = $1, schema_name = $2, updated_at = NOW()
+                    WHERE id = $3
+                    """,
+                    database_name, schema_name, tenant_info["id"]
+                ),
+                timeout=10
             )
             await conn.close()
             print(f"[MIGRATION] Updated tenant {tenant_info['id']} with database_name={database_name}, schema_name={schema_name}")
+        except asyncio.TimeoutError:
+            print(f"[MIGRATION] Warning: Timeout updating tenant - continuing anyway")
         except Exception as e:
             print(f"[MIGRATION] Warning: Failed to update tenant: {e}")
 
