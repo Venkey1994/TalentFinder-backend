@@ -1,9 +1,14 @@
 # Python
 venv/
-.env/
 __pycache__/
 *.pyc
 *.pyo
+
+# Environment variables
+.env
+.env.example
+.env.local
+.env.*.local
 
 # OS
 .DS_Store

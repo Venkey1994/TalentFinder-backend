@@ -5,14 +5,14 @@ Proxies requests to the external TalentFlow API for addons data.
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from typing import Optional, List, Any
 import httpx
-import os
 
 from app.dependencies import get_current_user, CurrentUser
+from app.config import settings
 
 router = APIRouter()
 
-# External API configuration
-EXTERNAL_API_URL = os.getenv("EXTERNAL_API_URL", "https://talentflowapi.mo.vc/api/v1")
+# External API configuration (from settings)
+EXTERNAL_API_URL = settings.ADMIN_API_URL
 
 
 async def proxy_to_external_api(

@@ -19,8 +19,8 @@ from app.services.usage_tracking import (
 )
 from app.config import settings
 
-# External Admin API URL
-ADMIN_API_URL = "https://talentflowapi.mo.vc/api/v1"
+# External Admin API URL (from settings)
+ADMIN_API_URL = settings.ADMIN_API_URL
 
 router = APIRouter()
 

@@ -10,15 +10,15 @@ from typing import Optional
 from pydantic import BaseModel
 from uuid import UUID
 import httpx
-import os
 
 from app.dependencies import get_current_user, CurrentUser
 from app.tenant_db import TenantDatabaseManager
+from app.config import settings
 
 router = APIRouter()
 
-# Admin API URL for fetching free trial settings
-ADMIN_API_URL = os.getenv("ADMIN_API_URL", "https://talentflowapi.mo.vc/api/v1")
+# Admin API URL for fetching free trial settings (from settings)
+ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 async def get_free_trial_settings() -> dict:

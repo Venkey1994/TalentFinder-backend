@@ -18,11 +18,12 @@ from datetime import datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 import httpx
-import os
 import json
 
-# Admin API URL for external usage tracking
-ADMIN_API_URL = os.getenv("ADMIN_API_URL", "https://talentflowapi.mo.vc/api/v1")
+from app.config import settings
+
+# Admin API URL for external usage tracking (from settings)
+ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 class QuotaType(str, Enum):
