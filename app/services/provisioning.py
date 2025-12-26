@@ -93,7 +93,7 @@ class ProvisioningService:
                 INSERT INTO tenants (
                     id, name, subdomain, status, isolation_type,
                     database_name, schema_name, database_host, database_port,
-                    admin_email, admin_name, password,
+                    s3_bucket_name, admin_email, admin_name, password,
                     phone_number, company_size, plan_id,
                     trial_start_date, trial_end_date,
                     user_limit, storage_limit_gb,
@@ -101,7 +101,7 @@ class ProvisioningService:
                 ) VALUES (
                     :id, :name, :subdomain, :status, :isolation_type,
                     :database_name, :schema_name, :database_host, :database_port,
-                    :admin_email, :admin_name, :password,
+                    :s3_bucket_name, :admin_email, :admin_name, :password,
                     :phone_number, :company_size, :plan_id,
                     :trial_start_date, :trial_end_date,
                     :user_limit, :storage_limit_gb,
@@ -119,6 +119,7 @@ class ProvisioningService:
                 "schema_name": schema_name,
                 "database_host": settings.DATABASE_HOST,
                 "database_port": settings.DATABASE_PORT,
+                "s3_bucket_name": f"talentflow-{data.subdomain.lower()}",
                 "admin_email": data.admin_email,
                 "admin_name": data.admin_name,
                 "password": password_hash,
@@ -211,6 +212,10 @@ class ProvisioningService:
             engine = create_async_engine(tenant_url)
 
             async with engine.begin() as conn:
+                # Enable required extensions
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
+
                 # Create users table
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS users (

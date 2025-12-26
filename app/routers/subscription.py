@@ -22,9 +22,10 @@ import httpx
 from app.dependencies import get_current_user, CurrentUser
 from app.database import get_db
 from app.services.usage_tracking import UsageTrackingService, QuotaType
+from app.config import settings
 
-# External API URL
-ADMIN_API_URL = "https://talentflowapi.mo.vc/api/v1"
+# External API URL (from settings)
+ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 router = APIRouter()

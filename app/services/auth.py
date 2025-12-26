@@ -12,7 +12,7 @@ from sqlalchemy.orm import selectinload
 
 from app.config import settings
 from app.models.user import User, UserSession
-from app.models.tenant import Tenant
+from app.models.tenant import Tenant, TenantStatus
 from app.models.tenant_user import TenantUser
 from app.schemas.auth import LoginResponse, TokenResponse, UserResponse, PermissionsResponse
 from app.tenant_db import TenantDatabaseManager
@@ -137,7 +137,7 @@ class AuthService:
         result = await self.db.execute(
             select(Tenant).where(
                 Tenant.database_name.isnot(None),
-                Tenant.status.in_(["active", "trial"])
+                Tenant.status.in_([TenantStatus.ACTIVE.value, TenantStatus.PROVISIONING.value])
             )
         )
         tenants = result.scalars().all()
