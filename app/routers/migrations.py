@@ -911,7 +911,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
             try:
                 async with engine.begin() as conn:
                     if schema_name:
-                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
                     for table_name in wave_tables:
                         if table_name in MIGRATION_TABLES:
@@ -938,7 +938,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
         try:
             async with engine.begin() as conn:
                 if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
                 # Combined ALTER statements for resumes table
                 alter_resumes_sql = """
@@ -1016,7 +1016,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
         try:
             async with engine.begin() as conn:
                 if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
                 for index_sql in MIGRATION_INDEXES:
                     try:
@@ -1083,7 +1083,7 @@ async def create_admin_user(
         async with engine.begin() as conn:
             # Set search_path if schema specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             await conn.execute(
                 text("""
@@ -1369,7 +1369,7 @@ async def copy_tenant_admin_to_users(
         async with engine.begin() as conn:
             # Set search_path to schema if specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             # Insert or update admin user in tenant's users table
             await conn.execute(
@@ -1673,7 +1673,7 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
         async with engine.begin() as conn:
             # Set search_path to schema if specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             # Seed permissions
             try:
@@ -2159,7 +2159,7 @@ async def seed_master_data(database_name: str, schema_name: Optional[str] = None
         async with engine.begin() as conn:
             # Set search_path to schema if specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             # Seed experience levels
             try:
