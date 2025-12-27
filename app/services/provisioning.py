@@ -298,6 +298,21 @@ class ProvisioningService:
                     )
                 """))
 
+                # Create jd_locations table (multiple locations per JD)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS jd_locations (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        jd_id UUID NOT NULL,
+                        location VARCHAR(255) NOT NULL,
+                        city VARCHAR(100),
+                        state VARCHAR(100),
+                        country VARCHAR(100),
+                        is_primary BOOLEAN DEFAULT FALSE,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)"))
+
                 # Create folders table
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS folders (
