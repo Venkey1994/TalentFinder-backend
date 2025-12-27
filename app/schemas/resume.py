@@ -45,7 +45,7 @@ class ResumeResponse(BaseModel):
 
     # Candidate Info
     candidate_name: Optional[str] = None
-    email: Optional[str] = Field(None, alias="candidate_email")
+    email: Optional[str] = Field(None, validation_alias="candidate_email")  # Read from ORM as candidate_email, output as email
     phone: Optional[str] = None
     current_title: Optional[str] = None
     current_company: Optional[str] = None

@@ -47,11 +47,14 @@ async def list_job_descriptions(
         page_size=page_size,
     )
 
+    # Convert ORM objects to dicts (locations not included in list view for performance)
+    items_dicts = [jd_service._jd_to_dict(jd, []) for jd in items]
+
     # Calculate total pages
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
     return JDListResponse(
-        items=items,
+        items=items_dicts,
         total=total,
         page=page,
         page_size=page_size,
@@ -77,7 +80,9 @@ async def get_job_description(
             detail="Job description not found",
         )
 
-    return jd
+    # Get locations and convert to dict
+    locations = await jd_service._get_jd_locations(jd.id)
+    return jd_service._jd_to_dict(jd, locations)
 
 
 @router.post("", response_model=JDResponse, status_code=status.HTTP_201_CREATED)

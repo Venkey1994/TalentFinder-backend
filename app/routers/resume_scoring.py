@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import BaseModel
 
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
 from app.database import get_db as get_main_db
@@ -52,8 +53,9 @@ async def score_resume(
         )
 
     from app.services.job_description import JDService
+    from app.models.resume import Resume
 
-    # Get JD data
+    # Get JD data for response
     jd_service = JDService(db, isolation_type=current_user.isolation_type)
     jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
 
@@ -63,29 +65,27 @@ async def score_resume(
             detail="Job description not found"
         )
 
-    jd_data = {
-        "id": str(jd.id),
-        "title": jd.title,
-        "department": jd.department or "",
-        "location": jd.location or "",
-        "description": jd.description or "",
-        "skills_required": jd.must_have_skills or [],
-        "nice_to_have_skills": jd.nice_to_have_skills or [],
-        "experience_required": f"{jd.experience_min or 0}-{jd.experience_max or 0} years",
-        "experience_min": jd.experience_min or 0,
-        "experience_max": jd.experience_max or 0,
-        "education_requirements": jd.education_requirements or {},
-        "industry_type": jd.industry_type or "",
-    }
+    # Use ResumeScoringService which saves to database
+    scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
 
-    scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
-    result = await scoring_service.score_resume(
-        jd_id=request.jd_id,
-        resume_id=request.resume_id,
-        jd_data=jd_data,
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-    )
+    try:
+        score = await scoring_service.score_resume(
+            tenant_id=current_user.tenant_id,
+            jd_id=request.jd_id,
+            resume_id=request.resume_id,
+            user_id=current_user.id,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e)
+        )
+
+    # Get resume details for response
+    from sqlalchemy import select
+    resume_query = select(Resume).where(Resume.id == request.resume_id)
+    resume_result = await db.execute(resume_query)
+    resume = resume_result.scalar_one_or_none()
 
     # Track usage in main database (based on plan)
     await track_resume_scoring(
@@ -96,7 +96,79 @@ async def score_resume(
         user_id=current_user.id,
     )
 
-    return result
+    # Convert ResumeScore model to response format
+    # Build breakdown array from scoring_details (criteria scores)
+    breakdown = []
+    criteria_scores = score.scoring_details or {}
+    for key, data in criteria_scores.items():
+        if isinstance(data, dict):
+            category_name = key.replace("_", " ").title()
+            breakdown.append({
+                "category": category_name,
+                "score": float(data.get("score", 0)) * 10,  # Convert 0-10 to 0-100
+                "reasoning": data.get("reasoning", "")
+            })
+
+    # Calculate match status from overall score
+    overall = float(score.overall_score) if score.overall_score else 0
+    if overall >= 70:
+        match_status = "exact_match"
+    elif overall >= 50:
+        match_status = "partial_match"
+    else:
+        match_status = "no_match"
+
+    # Calculate essential/non-essential from component scores
+    essential_score = 0
+    non_essential_score = 0
+    if score.skills_score and score.experience_score and score.education_score:
+        essential_score = float((score.skills_score + score.experience_score + score.education_score) / 3)
+    if score.cultural_fit_score:
+        non_essential_score = float(score.cultural_fit_score)
+
+    # Debug: Log resume data being returned
+    print(f"[SCORING-API] ========== RETURNING SCORE DATA ==========")
+    print(f"[SCORING-API] Resume found: {resume is not None}")
+    if resume:
+        print(f"[SCORING-API] candidate_name: {resume.candidate_name}")
+        print(f"[SCORING-API] candidate_email: {resume.candidate_email}")
+        print(f"[SCORING-API] phone: {resume.phone}")
+        print(f"[SCORING-API] current_title: {resume.current_title}")
+        print(f"[SCORING-API] current_company: {resume.current_company}")
+        print(f"[SCORING-API] location: {resume.location}")
+        print(f"[SCORING-API] experience_years: {resume.experience_years}")
+        print(f"[SCORING-API] education: {resume.education}")
+        print(f"[SCORING-API] skills: {resume.skills}")
+    print(f"[SCORING-API] ==========================================")
+
+    return {
+        "id": str(score.id),
+        "jd_id": str(score.job_description_id),
+        "jd_title": jd.title,
+        "resume_id": str(score.resume_id),
+        "candidate_name": resume.candidate_name if resume else None,
+        "candidate_email": resume.candidate_email if resume else None,
+        "phone": resume.phone if resume else None,
+        # Additional resume details for Personal Info tab
+        "current_title": resume.current_title if resume else None,
+        "current_company": resume.current_company if resume else None,
+        "location": resume.location if resume else None,
+        "experience_years": float(resume.experience_years) if resume and resume.experience_years else None,
+        "education": resume.education if resume else None,
+        "skills": resume.skills if resume else [],
+        "scored_by": str(score.scored_by) if score.scored_by else None,
+        "overall_score": overall,
+        "essential_score": essential_score,
+        "non_essential_score": non_essential_score,
+        "match_status": match_status,
+        "ai_summary": score.ai_summary,
+        "strengths": score.strengths or [],
+        "gaps": score.weaknesses or [],
+        "score_breakdown": breakdown,
+        "criteria_scores": score.scoring_details,
+        "unit_consumed": True,
+        "created_at": score.created_at.isoformat() if score.created_at else None,
+    }
 
 
 @router.post("/bulk")
@@ -207,7 +279,7 @@ async def get_bulk_scoring_status(
 @router.get("/jd/{jd_id}")
 async def list_jd_scored_resumes(
     jd_id: UUID,
-    match_status: Optional[str] = Query(None, description="excellent, partial, no_match"),
+    match_status: Optional[str] = Query(None, description="exact_match, partial_match, no_match"),
     score_min: Optional[float] = None,
     score_max: Optional[float] = None,
     search: Optional[str] = None,
@@ -217,18 +289,50 @@ async def list_jd_scored_resumes(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    List all scored resumes for a specific JD.
+    List all scored resumes for a specific JD from database.
     """
-    # TODO: Implement when we have a scores table
+    scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
+    result = await scoring_service.get_jd_scored_resumes(
+        jd_id=jd_id,
+        tenant_id=current_user.tenant_id,
+        match_status=match_status,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    # Count by score ranges (match status is computed from score)
+    from sqlalchemy import select, func, case
+    from app.models.resume_score import ResumeScore
+
+    # Count excellent (>= 70), partial (50-69), no_match (< 50)
+    excellent_query = select(func.count(ResumeScore.id)).where(
+        ResumeScore.job_description_id == jd_id,
+        ResumeScore.overall_score >= 70
+    )
+    partial_query = select(func.count(ResumeScore.id)).where(
+        ResumeScore.job_description_id == jd_id,
+        ResumeScore.overall_score >= 50,
+        ResumeScore.overall_score < 70
+    )
+    no_match_query = select(func.count(ResumeScore.id)).where(
+        ResumeScore.job_description_id == jd_id,
+        ResumeScore.overall_score < 50
+    )
+
+    excellent_count = (await db.execute(excellent_query)).scalar() or 0
+    partial_count = (await db.execute(partial_query)).scalar() or 0
+    no_match_count = (await db.execute(no_match_query)).scalar() or 0
+
     return {
-        "items": [],
-        "total": 0,
-        "page": page,
-        "page_size": page_size,
-        "total_pages": 0,
-        "excellent_count": 0,
-        "partial_count": 0,
-        "no_match_count": 0,
+        "items": result["items"],
+        "total": result["total"],
+        "page": result["page"],
+        "page_size": result["page_size"],
+        "total_pages": result["total_pages"],
+        "excellent_count": excellent_count,
+        "partial_count": partial_count,
+        "no_match_count": no_match_count,
     }
 
 
@@ -239,13 +343,77 @@ async def get_score_detail(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Get detailed scoring result including score breakdown.
+    Get detailed scoring result including score breakdown from database.
     """
-    # TODO: Implement when we have a scores table
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail="Score not found",
-    )
+    scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
+    score = await scoring_service.get_score_by_id(score_id, current_user.tenant_id)
+
+    if not score:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Score not found",
+        )
+
+    # Get JD and resume details
+    from sqlalchemy import select
+    from app.models.job_description import JobDescription
+    from app.models.resume import Resume
+
+    jd_result = await db.execute(select(JobDescription).where(JobDescription.id == score.job_description_id))
+    jd = jd_result.scalar_one_or_none()
+
+    resume_result = await db.execute(select(Resume).where(Resume.id == score.resume_id))
+    resume = resume_result.scalar_one_or_none()
+
+    # Build breakdown array from scoring_details (criteria scores)
+    breakdown = []
+    criteria_scores = score.scoring_details or {}
+    for key, data in criteria_scores.items():
+        if isinstance(data, dict):
+            category_name = key.replace("_", " ").title()
+            breakdown.append({
+                "category": category_name,
+                "score": float(data.get("score", 0)) * 10,
+                "reasoning": data.get("reasoning", "")
+            })
+
+    # Calculate match status from overall score
+    overall = float(score.overall_score) if score.overall_score else 0
+    if overall >= 70:
+        match_status = "exact_match"
+    elif overall >= 50:
+        match_status = "partial_match"
+    else:
+        match_status = "no_match"
+
+    # Calculate essential/non-essential from component scores
+    essential_score = 0
+    non_essential_score = 0
+    if score.skills_score and score.experience_score and score.education_score:
+        essential_score = float((score.skills_score + score.experience_score + score.education_score) / 3)
+    if score.cultural_fit_score:
+        non_essential_score = float(score.cultural_fit_score)
+
+    return {
+        "id": str(score.id),
+        "jd_id": str(score.job_description_id),
+        "jd_title": jd.title if jd else None,
+        "resume_id": str(score.resume_id),
+        "candidate_name": resume.candidate_name if resume else None,
+        "candidate_email": resume.candidate_email if resume else None,
+        "scored_by": str(score.scored_by) if score.scored_by else None,
+        "overall_score": overall,
+        "essential_score": essential_score,
+        "non_essential_score": non_essential_score,
+        "match_status": match_status,
+        "ai_summary": score.ai_summary,
+        "strengths": score.strengths or [],
+        "gaps": score.weaknesses or [],
+        "score_breakdown": breakdown,
+        "criteria_scores": score.scoring_details,
+        "unit_consumed": True,
+        "created_at": score.created_at.isoformat() if score.created_at else None,
+    }
 
 
 @router.post("/export/excel")

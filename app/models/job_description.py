@@ -92,7 +92,7 @@ class JobDescription(Base):
     # Relationships
     # tenant relationship removed for multi-db
     # created_by_user relationship removed for multi-db
-    locations = relationship("JDLocation", back_populates="job_description", cascade="all, delete-orphan", lazy="selectin")
+    # locations relationship removed - query separately due to schema isolation FK issues
     resume_scores = relationship("ResumeScore", back_populates="job_description", cascade="all, delete-orphan")
     assessments = relationship("Assessment", back_populates="job_description", cascade="all, delete-orphan")
     ai_match_sessions = relationship("AITalentMatchSession", back_populates="job_description", cascade="all, delete-orphan")
@@ -102,13 +102,10 @@ class JDLocation(Base):
     __tablename__ = "jd_locations"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="CASCADE"), nullable=False)
+    jd_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     location = Column(String(255), nullable=False)
     city = Column(String(100))
     state = Column(String(100))
     country = Column(String(100))
     is_primary = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
-
-    # Relationships
-    job_description = relationship("JobDescription", back_populates="locations")

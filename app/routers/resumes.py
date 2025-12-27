@@ -204,6 +204,12 @@ async def upload_single_resume(
 
     print(f"[USAGE-RESUME] ================================================")
 
+    # Debug: Log resume_data before returning
+    print(f"[RESUME-API] Returning resume_data:")
+    print(f"[RESUME-API] candidate_name: {resume_data.get('candidate_name')}")
+    print(f"[RESUME-API] email: {resume_data.get('email')}")
+    print(f"[RESUME-API] phone: {resume_data.get('phone')}")
+
     # resume_data is already a dict, can be directly serialized by FastAPI
     return resume_data
 
