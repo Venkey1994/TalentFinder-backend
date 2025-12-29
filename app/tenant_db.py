@@ -81,6 +81,22 @@ class TenantDatabaseManager:
 
         print(f"[AUTO-MIGRATION] Running migrations for: {database_name}")
 
+        # CREATE TABLE statements for tables that may not exist
+        CREATE_TABLE_STATEMENTS = [
+            """
+            CREATE TABLE IF NOT EXISTS jd_locations (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                jd_id UUID NOT NULL,
+                location VARCHAR(255) NOT NULL,
+                city VARCHAR(100),
+                state VARCHAR(100),
+                country VARCHAR(100),
+                is_primary BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ]
+
         # ALTER TABLE statements to ensure all required columns exist
         ALTER_STATEMENTS = [
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID",
@@ -125,6 +141,19 @@ class TenantDatabaseManager:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
             async with engine.begin() as conn:
+                # Run CREATE TABLE statements first
+                for stmt in CREATE_TABLE_STATEMENTS:
+                    try:
+                        await conn.execute(text(stmt))
+                    except Exception as e:
+                        print(f"[AUTO-MIGRATION] CREATE TABLE warning: {e}")
+
+                # Create index for jd_locations
+                try:
+                    await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)"))
+                except Exception:
+                    pass
+
                 # Run ALTER TABLE statements
                 success_count = 0
                 for stmt in ALTER_STATEMENTS:
@@ -187,6 +216,67 @@ class TenantDatabaseManager:
         """Set search path for schema isolation"""
         from sqlalchemy import text
         await session.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+    @classmethod
+    async def run_schema_migration(cls, database_name: str, schema_name: str, database_host: str = None, database_port: int = None) -> bool:
+        """
+        Run essential migrations for a specific schema.
+        Only runs once per schema per application session.
+        """
+        cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}/{schema_name}"
+
+        # Skip if already migrated this session
+        if cache_key in cls._migrated_databases:
+            return True
+
+        print(f"[AUTO-MIGRATION] Running schema migrations for: {database_name}.{schema_name}")
+
+        # CREATE TABLE statements for tables that may not exist
+        CREATE_TABLE_STATEMENTS = [
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".jd_locations (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                jd_id UUID NOT NULL,
+                location VARCHAR(255) NOT NULL,
+                city VARCHAR(100),
+                state VARCHAR(100),
+                country VARCHAR(100),
+                is_primary BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+        ]
+
+        INDEX_STATEMENTS = [
+            f'CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON "{schema_name}".jd_locations(jd_id)',
+        ]
+
+        try:
+            engine = await cls.get_engine(database_name, database_host, database_port)
+
+            async with engine.begin() as conn:
+                # Run CREATE TABLE statements
+                for stmt in CREATE_TABLE_STATEMENTS:
+                    try:
+                        await conn.execute(text(stmt))
+                        print(f"[AUTO-MIGRATION] Created jd_locations table in schema {schema_name}")
+                    except Exception as e:
+                        print(f"[AUTO-MIGRATION] CREATE TABLE warning for {schema_name}: {e}")
+
+                # Run INDEX statements
+                for stmt in INDEX_STATEMENTS:
+                    try:
+                        await conn.execute(text(stmt))
+                    except Exception:
+                        pass
+
+            # Mark as migrated
+            cls._migrated_databases.add(cache_key)
+            return True
+
+        except Exception as e:
+            print(f"[AUTO-MIGRATION] Error migrating schema {schema_name}: {e}")
+            return False
 
     @classmethod
     @asynccontextmanager

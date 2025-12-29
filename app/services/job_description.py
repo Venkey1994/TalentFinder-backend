@@ -19,9 +19,13 @@ class JDService:
 
     async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
         """Get locations for a JD separately to avoid FK issues with schema isolation."""
-        query = select(JDLocation).where(JDLocation.jd_id == jd_id)
-        result = await self.db.execute(query)
-        return list(result.scalars().all())
+        try:
+            query = select(JDLocation).where(JDLocation.jd_id == jd_id)
+            result = await self.db.execute(query)
+            return list(result.scalars().all())
+        except Exception:
+            # Return empty list if jd_locations table doesn't exist yet
+            return []
 
     def _jd_to_dict(self, jd: JobDescription, locations: List[JDLocation] = None) -> Dict[str, Any]:
         """
@@ -59,18 +63,7 @@ class JDService:
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
             "published_at": jd.published_at,
             "created_at": jd.created_at,
-            "updated_at": jd.updated_at,
-            "locations": [
-                {
-                    "id": loc.id,
-                    "location": loc.location,
-                    "city": loc.city,
-                    "state": loc.state,
-                    "country": loc.country,
-                    "is_primary": loc.is_primary,
-                }
-                for loc in (locations or [])
-            ],
+            "updated_at": jd.updated_at
         }
 
     async def get_jd_by_id(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
@@ -262,7 +255,8 @@ class JDService:
         jd.published_at = datetime.utcnow()
 
         # Get locations and convert to dict BEFORE commit
-        locations = await self._get_jd_locations(jd.id)
+        # locations = await self._get_jd_locations(jd.id)
+        locations= []
         jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()
         return jd_dict
@@ -275,7 +269,8 @@ class JDService:
         jd.status = "archived"
 
         # Get locations and convert to dict BEFORE commit
-        locations = await self._get_jd_locations(jd.id)
+        # locations = await self._get_jd_locations(jd.id)
+        locations= []
         jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()
         return jd_dict
