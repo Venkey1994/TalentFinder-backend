@@ -947,6 +947,87 @@ async def update_payment_status(
         )
 
 
+@router.post("/sync-database-config")
+async def sync_database_config(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Sync tenant database config from billing API.
+    Call this after plan upgrade if getting 401 errors.
+    """
+    from app.database import get_db, AsyncSessionLocal
+
+    try:
+        # First, get subscription info from billing API
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(
+                f"{ADMIN_API_URL}/subscriptions/{current_user.tenant_id}",
+                headers={"X-Internal-Key": "internal-service-key"}
+            )
+
+            if response.status_code == 200:
+                data = response.json()
+                subscription = data.get("data", data)
+
+                # Get database info from subscription
+                db_name = subscription.get("database_name")
+                schema_name = subscription.get("schema_name")
+
+                if db_name or schema_name:
+                    # Update tenant record in landlord database
+                    async with AsyncSessionLocal() as db:
+                        await db.execute(
+                            text("""
+                                UPDATE tenants
+                                SET database_name = COALESCE(:db_name, database_name),
+                                    schema_name = COALESCE(:schema_name, schema_name),
+                                    updated_at = NOW()
+                                WHERE id = :tenant_id
+                            """),
+                            {
+                                "db_name": db_name,
+                                "schema_name": schema_name,
+                                "tenant_id": current_user.tenant_id
+                            }
+                        )
+                        await db.commit()
+
+                    return {
+                        "status": "success",
+                        "message": "Database config synced",
+                        "database_name": db_name,
+                        "schema_name": schema_name
+                    }
+
+        # If billing API doesn't have the info, check if we already have it
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(
+                text("SELECT database_name, schema_name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": current_user.tenant_id}
+            )
+            row = result.fetchone()
+
+            if row and (row[0] or row[1]):
+                return {
+                    "status": "success",
+                    "message": "Database config already set",
+                    "database_name": row[0],
+                    "schema_name": row[1]
+                }
+
+        return {
+            "status": "warning",
+            "message": "No database config found. Plan upgrade may still be processing."
+        }
+
+    except Exception as e:
+        print(f"[DEBUG] Error syncing database config: {e}")
+        return {
+            "status": "error",
+            "message": str(e)
+        }
+
+
 # =============================================
 # PAYMENT METHODS ENDPOINTS
 # =============================================

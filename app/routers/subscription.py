@@ -215,8 +215,11 @@ async def get_current_subscription(
     """
     result = await db.execute(
         text("""
-            SELECT plan_id, name, status, trial_start_date, trial_end_date
-            FROM tenants WHERE id = :tenant_id
+            SELECT t.plan_id, t.name, t.status, t.trial_start_date, t.trial_end_date,
+                   p.plan_name, p.plan_tier, p.base_price, p.currency, p.billing_period
+            FROM tenants t
+            LEFT JOIN plans p ON t.plan_id = p.id
+            WHERE t.id = :tenant_id
         """),
         {"tenant_id": current_user.tenant_id}
     )
@@ -226,15 +229,11 @@ async def get_current_subscription(
         raise HTTPException(status_code=404, detail="Tenant not found")
 
     plan_id = tenant[0] or 1
-
-    # Get plan details
-    plan_names = {
-        1: {"name": "Free Trial", "tier": "FREE", "price": 0},
-        2: {"name": "Professional", "tier": "PROFESSIONAL", "price": 599},
-        21: {"name": "Intermediate", "tier": "PROFESSIONAL", "price": 6700},
-        3: {"name": "Enterprise", "tier": "ENTERPRISE", "price": 2999},
-    }
-    plan_info = plan_names.get(plan_id, plan_names[1])
+    plan_name = tenant[5] or "Free Trial"
+    plan_tier = tenant[6] or "FREE"
+    base_price = float(tenant[7]) if tenant[7] else 0
+    currency = tenant[8] or "INR"
+    billing_period = tenant[9] or "MONTHLY"
 
     # Get quota summary
     usage_service = UsageTrackingService(db)
@@ -244,10 +243,11 @@ async def get_current_subscription(
         "status": "success",
         "data": {
             "plan_id": plan_id,
-            "plan_name": plan_info["name"],
-            "plan_tier": plan_info["tier"],
-            "price": plan_info["price"],
-            "billing_interval": "MONTHLY",
+            "plan_name": plan_name,
+            "plan_tier": plan_tier,
+            "price": base_price,
+            "currency": currency,
+            "billing_interval": billing_period,
             "subscription_status": tenant[2] or "ACTIVE",
             "trial_start_date": tenant[3].isoformat() if tenant[3] else None,
             "trial_end_date": tenant[4].isoformat() if tenant[4] else None,

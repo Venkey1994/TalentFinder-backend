@@ -414,10 +414,13 @@ async def get_quota_status(
             result = await db.execute(
                 text("""
                     SELECT
-                        trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu,
-                        trial_start_date, trial_end_date, status, plan_id,
-                        user_limit, storage_limit_gb, name
-                    FROM tenants WHERE id = :tenant_id
+                        t.trial_credits_ru, t.trial_credits_rs, t.trial_credits_as, t.trial_credits_aiu,
+                        t.trial_start_date, t.trial_end_date, t.status, t.plan_id,
+                        t.user_limit, t.storage_limit_gb, t.name,
+                        p.plan_name, p.plan_tier, p.base_price, p.billing_period
+                    FROM tenants t
+                    LEFT JOIN plans p ON t.plan_id = p.id
+                    WHERE t.id = :tenant_id
                 """),
                 {"tenant_id": current_user.tenant_id}
             )
@@ -435,17 +438,11 @@ async def get_quota_status(
                 user_limit = row[8] or 5
                 storage_limit = row[9] or 10
 
-                # Determine plan name and base price based on plan_id
-                plan_config = {
-                    1: {"name": "Free Trial (STANDARD)", "tier": "TRIAL", "base_price": 0.0},
-                    2: {"name": "Professional", "tier": "PROFESSIONAL", "base_price": 15000.0},
-                    21: {"name": "Intermediate", "tier": "INTERMEDIATE", "base_price": 8000.0},
-                    3: {"name": "Enterprise", "tier": "ENTERPRISE", "base_price": 50000.0},
-                }
-                config = plan_config.get(plan_id, plan_config[1])
-                plan_name = config["name"]
-                plan_tier = config["tier"]
-                base_price = config["base_price"]
+                # Get plan info from joined plans table
+                plan_name = row[11] or "Free Trial"
+                plan_tier = row[12] or "TRIAL"
+                base_price = float(row[13]) if row[13] else 0.0
+                billing_period = row[14] or "MONTHLY"
 
                 print(f"[USAGE] Using local fallback for tenant {tenant_id}, plan: {plan_name}")
 
@@ -463,7 +460,7 @@ async def get_quota_status(
                             "base_price": base_price,
                             "monthly_price": None,
                             "annual_price": None,
-                            "billing_period": "MONTHLY",
+                            "billing_period": billing_period,
                         },
                         "billing_period": {
                             "start": trial_start.isoformat() + "Z" if trial_start else None,

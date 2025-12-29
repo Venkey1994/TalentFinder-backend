@@ -130,6 +130,19 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "jd_locations": """
+        CREATE TABLE IF NOT EXISTS jd_locations (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            jd_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
+            location VARCHAR(255) NOT NULL,
+            city VARCHAR(100),
+            state VARCHAR(100),
+            country VARCHAR(100),
+            is_primary BOOLEAN DEFAULT FALSE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
     "folders": """
         CREATE TABLE IF NOT EXISTS folders (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -568,6 +581,7 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_resumes_job_description_id ON resumes(job_description_id)",
     "CREATE INDEX IF NOT EXISTS idx_job_descriptions_status ON job_descriptions(status)",
     "CREATE INDEX IF NOT EXISTS idx_job_descriptions_created_by ON job_descriptions(created_by)",
+    "CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)",
     "CREATE INDEX IF NOT EXISTS idx_assessments_job_description_id ON assessments(job_description_id)",
     "CREATE INDEX IF NOT EXISTS idx_assessment_submissions_assessment_id ON assessment_submissions(assessment_id)",
     "CREATE INDEX IF NOT EXISTS idx_resume_scores_resume_id ON resume_scores(resume_id)",
@@ -855,7 +869,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     # Wave 2: Depends on wave 1
     WAVE_2_TABLES = ["job_descriptions", "role_permissions", "user_roles", "rbac_audit_log"]
     # Wave 3: Depends on wave 2
-    WAVE_3_TABLES = ["resumes", "assessments", "ai_talent_match_sessions", "interviews", "activity_logs"]
+    WAVE_3_TABLES = ["jd_locations", "resumes", "assessments", "ai_talent_match_sessions", "interviews", "activity_logs"]
     # Wave 4: Depends on wave 3
     WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results"]
 
@@ -911,7 +925,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
             try:
                 async with engine.begin() as conn:
                     if schema_name:
-                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
                     for table_name in wave_tables:
                         if table_name in MIGRATION_TABLES:
@@ -938,7 +952,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
         try:
             async with engine.begin() as conn:
                 if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
                 # Combined ALTER statements for resumes table
                 alter_resumes_sql = """
@@ -1016,7 +1030,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
         try:
             async with engine.begin() as conn:
                 if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
                 for index_sql in MIGRATION_INDEXES:
                     try:
@@ -1083,7 +1097,7 @@ async def create_admin_user(
         async with engine.begin() as conn:
             # Set search_path if schema specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             await conn.execute(
                 text("""
@@ -1369,7 +1383,7 @@ async def copy_tenant_admin_to_users(
         async with engine.begin() as conn:
             # Set search_path to schema if specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             # Insert or update admin user in tenant's users table
             await conn.execute(
@@ -1602,24 +1616,45 @@ async def apply_migrations_to_database(
     errors = [t for t in table_results if t.status == "error"]
     success = len(errors) == 0
 
-    # Release any locks held by the original db session
-    print(f"[MIGRATION] Releasing db session locks...")
+    # CRITICAL: Close the db session FIRST to release any locks on tenants table
+    # This allows the subsequent UPDATE to succeed
+    print(f"[MIGRATION] Closing db session to release locks...")
     try:
         import asyncio
-        await asyncio.wait_for(db.rollback(), timeout=5)
-        print(f"[MIGRATION] Released db session locks")
-    except asyncio.TimeoutError:
-        print(f"[MIGRATION] Warning: db.rollback() timed out - continuing anyway")
+        # Try to close/invalidate the connection to release locks
+        try:
+            await asyncio.wait_for(db.invalidate(), timeout=2)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(db.close(), timeout=2)
+        except Exception:
+            pass
+        print(f"[MIGRATION] DB session closed")
     except Exception as e:
-        print(f"[MIGRATION] Warning: Could not rollback db: {e}")
+        print(f"[MIGRATION] Warning: Could not close db session: {e}")
 
-    # Update tenant record using raw asyncpg (bypasses SQLAlchemy session issues)
+    # Now update tenant record using raw asyncpg (separate connection, no locks)
     if success and tenant_info and tenant_info.get("id"):
-        print(f"[MIGRATION] Attempting to update tenant record in database: {settings.DATABASE_NAME}")
+        tenant_id = tenant_info["id"]
+        # Convert UUID to string if needed for asyncpg
+        if hasattr(tenant_id, 'hex'):
+            tenant_id_str = str(tenant_id)
+        else:
+            tenant_id_str = str(tenant_id)
+
+        print(f"[MIGRATION] Updating tenant record: id={tenant_id_str}, database={settings.DATABASE_NAME}")
+        print(f"[MIGRATION] Setting: database_name={database_name}, schema_name={schema_name}")
+
         try:
             import asyncpg
             import asyncio
-            # Add timeout to prevent hanging
+            from uuid import UUID as PyUUID
+
+            # Convert string to UUID for asyncpg
+            tenant_uuid = PyUUID(tenant_id_str) if isinstance(tenant_id_str, str) else tenant_id
+
+            # Use short timeout
             conn = await asyncio.wait_for(
                 asyncpg.connect(
                     host=settings.DATABASE_HOST,
@@ -1627,28 +1662,31 @@ async def apply_migrations_to_database(
                     user=settings.DATABASE_USER,
                     password=settings.DATABASE_PASSWORD,
                     database=settings.DATABASE_NAME,
-                    timeout=10,  # Connection timeout
+                    timeout=5,
                 ),
-                timeout=15  # Overall timeout
+                timeout=8
             )
-            print(f"[MIGRATION] Connected to {settings.DATABASE_NAME}, executing UPDATE...")
-            await asyncio.wait_for(
+
+            # Execute update
+            result = await asyncio.wait_for(
                 conn.execute(
                     """
                     UPDATE tenants
                     SET database_name = $1, schema_name = $2, updated_at = NOW()
                     WHERE id = $3
                     """,
-                    database_name, schema_name, tenant_info["id"]
+                    database_name, schema_name, tenant_uuid
                 ),
-                timeout=10
+                timeout=5
             )
             await conn.close()
-            print(f"[MIGRATION] Updated tenant {tenant_info['id']} with database_name={database_name}, schema_name={schema_name}")
+            print(f"[MIGRATION] Updated tenant {tenant_id_str}: result={result}")
         except asyncio.TimeoutError:
             print(f"[MIGRATION] Warning: Timeout updating tenant - continuing anyway")
         except Exception as e:
             print(f"[MIGRATION] Warning: Failed to update tenant: {e}")
+            import traceback
+            traceback.print_exc()
 
     print(f"[MIGRATION] ========== RETURNING RESPONSE ==========")
     print(f"[MIGRATION] Success: {success}, Total tables: {len(table_results)}")
@@ -1673,7 +1711,7 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
         async with engine.begin() as conn:
             # Set search_path to schema if specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             # Seed permissions
             try:
@@ -2159,7 +2197,7 @@ async def seed_master_data(database_name: str, schema_name: Optional[str] = None
         async with engine.begin() as conn:
             # Set search_path to schema if specified
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             # Seed experience levels
             try:

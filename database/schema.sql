@@ -170,11 +170,11 @@ CREATE TABLE job_descriptions (
 CREATE TABLE jd_locations (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     jd_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
-    city VARCHAR(100) NOT NULL,
+    location VARCHAR(255) NOT NULL,
+    city VARCHAR(100),
     state VARCHAR(100),
     country VARCHAR(100),
-    radius_km INTEGER,
-    is_required BOOLEAN DEFAULT FALSE,
+    is_primary BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -556,6 +556,7 @@ CREATE INDEX idx_users_email ON users(email);
 CREATE INDEX idx_jd_tenant ON job_descriptions(tenant_id);
 CREATE INDEX idx_jd_status ON job_descriptions(status);
 CREATE INDEX idx_jd_created_by ON job_descriptions(created_by);
+CREATE INDEX idx_jd_locations_jd_id ON jd_locations(jd_id);
 
 -- Resumes
 CREATE INDEX idx_resumes_tenant ON resumes(tenant_id);

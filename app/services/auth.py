@@ -4,7 +4,7 @@ Authentication Service
 from datetime import datetime, timedelta
 from typing import Optional
 from uuid import UUID
-import jwt
+from jose import jwt, JWTError
 import bcrypt
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, text
@@ -92,9 +92,7 @@ class AuthService:
         try:
             payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
             return payload
-        except jwt.ExpiredSignatureError:
-            return None
-        except jwt.InvalidTokenError:
+        except JWTError:
             return None
 
     async def get_user_by_email(self, email: str) -> Optional[User]:
