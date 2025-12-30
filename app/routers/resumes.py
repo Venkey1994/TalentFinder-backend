@@ -176,7 +176,7 @@ async def upload_single_resume(
     print(f"[USAGE-RESUME] User ID: {current_user.id}")
 
     try:
-        from app.services.usage_tracking import track_usage_external
+        from app.services.usage_tracking import track_usage_external, UsageTrackingService, QuotaType
 
         result = await track_usage_external(
             api_key=str(current_user.tenant_id),
@@ -193,9 +193,28 @@ async def upload_single_resume(
 
         print(f"[USAGE-RESUME] API Response: {result}")
         if result.get("status") == "success":
-            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded for resume upload")
+            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded for resume upload (external)")
         else:
             print(f"[USAGE-RESUME] ✗ FAILED - {result.get('error', 'Unknown error')}")
+
+        # Also record locally for Recent Activity display
+        try:
+            service = UsageTrackingService(db)
+            await service.record_usage(
+                tenant_id=current_user.tenant_id,
+                quota_type=QuotaType.RESUME_UPLOAD,
+                amount=1,
+                operation_type="Resume Upload",
+                resource_id=str(resume_id),
+                user_id=current_user.id,
+                metadata={
+                    "file_name": file.filename,
+                    "file_size_kb": file_size_kb,
+                }
+            )
+            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded locally")
+        except Exception as local_e:
+            print(f"[USAGE-RESUME] ✗ Local recording failed: {local_e}")
 
     except Exception as e:
         print(f"[USAGE-RESUME] ✗ ERROR - Exception during usage tracking: {e}")

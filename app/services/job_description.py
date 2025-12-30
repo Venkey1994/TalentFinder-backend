@@ -7,7 +7,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, func
 
-from app.models.job_description import JobDescription, JDLocation
+from app.models.job_description import JobDescription, JDLocation, JDVersion
 from app.schemas.job_description import JDCreate, JDUpdate, JDGenerateRequest
 
 
@@ -246,7 +246,7 @@ class JDService:
         await self.db.commit()
         return jd_dict
 
-    async def publish_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
+    async def publish_jd(self, jd_id: UUID, tenant_id: UUID, user_id: UUID) -> Optional[Dict[str, Any]]:
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
             return None
@@ -254,12 +254,170 @@ class JDService:
         jd.status = "published"
         jd.published_at = datetime.utcnow()
 
-        # Get locations and convert to dict BEFORE commit
-        # locations = await self._get_jd_locations(jd.id)
-        locations= []
+        # Get locations for version snapshot
+        locations = await self._get_jd_locations(jd.id)
+        locations_snapshot = [
+            {
+                "id": str(loc.id),
+                "location": loc.location,
+                "city": loc.city,
+                "state": loc.state,
+                "country": loc.country,
+                "is_primary": loc.is_primary,
+            }
+            for loc in locations
+        ]
+
+        # Create version snapshot
+        await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
+
         jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()
         return jd_dict
+
+    async def _create_version_snapshot(
+        self,
+        jd: JobDescription,
+        tenant_id: UUID,
+        user_id: UUID,
+        locations_snapshot: List[Dict[str, Any]]
+    ) -> JDVersion:
+        """Create a version snapshot of the JD at time of publish."""
+        # Get next version number
+        version_number = await self._get_next_version_number(jd.id)
+
+        version = JDVersion(
+            jd_id=jd.id,
+            tenant_id=tenant_id,
+            version_number=version_number,
+            published_by=user_id,
+            published_at=datetime.utcnow(),
+            title=jd.title,
+            description=jd.description,
+            department=jd.department,
+            location=jd.location,
+            employment_type=jd.employment_type,
+            remote_type=jd.remote_type,
+            must_have_skills=jd.must_have_skills or [],
+            nice_to_have_skills=jd.nice_to_have_skills or [],
+            education_requirements=jd.education_requirements or {},
+            certifications=jd.certifications or [],
+            experience_min=jd.experience_min,
+            experience_max=jd.experience_max,
+            domain_keywords=jd.domain_keywords or [],
+            job_level=jd.job_level,
+            industry_type=jd.industry_type,
+            salary_min=jd.salary_min,
+            salary_max=jd.salary_max,
+            salary_currency=jd.salary_currency,
+            compensation_type=jd.compensation_type,
+            assessment_guidance=jd.assessment_guidance,
+            internal_comments=jd.internal_comments,
+            coding_required=jd.coding_required,
+            supported_languages=jd.supported_languages or [],
+            allow_overqualified=jd.allow_overqualified,
+            locations_snapshot=locations_snapshot,
+        )
+        self.db.add(version)
+        await self.db.flush()
+        return version
+
+    async def _get_next_version_number(self, jd_id: UUID) -> int:
+        """Get the next version number for a JD."""
+        query = select(func.max(JDVersion.version_number)).where(JDVersion.jd_id == jd_id)
+        result = await self.db.execute(query)
+        max_version = result.scalar()
+        return (max_version or 0) + 1
+
+    async def get_version_history(self, jd_id: UUID, tenant_id: UUID) -> List[Dict[str, Any]]:
+        """Get version history for a JD."""
+        query = select(JDVersion).where(JDVersion.jd_id == jd_id)
+        if not self.skip_tenant_filter:
+            query = query.where(JDVersion.tenant_id == tenant_id)
+        query = query.order_by(JDVersion.version_number.desc())
+
+        result = await self.db.execute(query)
+        versions = result.scalars().all()
+
+        return [self._version_to_dict(v) for v in versions]
+
+    async def get_version_by_number(
+        self, jd_id: UUID, tenant_id: UUID, version_number: int
+    ) -> Optional[Dict[str, Any]]:
+        """Get a specific version of a JD."""
+        query = select(JDVersion).where(
+            JDVersion.jd_id == jd_id,
+            JDVersion.version_number == version_number
+        )
+        if not self.skip_tenant_filter:
+            query = query.where(JDVersion.tenant_id == tenant_id)
+
+        result = await self.db.execute(query)
+        version = result.scalar_one_or_none()
+
+        if not version:
+            return None
+
+        return self._version_to_dict(version)
+
+    async def get_version_by_id(
+        self, version_id: UUID, tenant_id: UUID
+    ) -> Optional[Dict[str, Any]]:
+        """Get a specific version by its ID."""
+        query = select(JDVersion).where(JDVersion.id == version_id)
+        if not self.skip_tenant_filter:
+            query = query.where(JDVersion.tenant_id == tenant_id)
+
+        result = await self.db.execute(query)
+        version = result.scalar_one_or_none()
+
+        if not version:
+            return None
+
+        return self._version_to_dict(version)
+
+    def _version_to_dict(self, version: JDVersion) -> Dict[str, Any]:
+        """Convert JDVersion ORM object to dictionary."""
+        return {
+            "id": version.id,
+            "jd_id": version.jd_id,
+            "tenant_id": version.tenant_id,
+            "version_number": version.version_number,
+            "published_by": version.published_by,
+            "published_at": version.published_at,
+            "title": version.title,
+            "description": version.description,
+            "department": version.department,
+            "location": version.location,
+            "employment_type": version.employment_type,
+            "remote_type": version.remote_type,
+            "must_have_skills": version.must_have_skills or [],
+            "nice_to_have_skills": version.nice_to_have_skills or [],
+            "education_requirements": version.education_requirements or {},
+            "certifications": version.certifications or [],
+            "experience_min": version.experience_min,
+            "experience_max": version.experience_max,
+            "domain_keywords": version.domain_keywords or [],
+            "job_level": version.job_level,
+            "industry_type": version.industry_type,
+            "salary_min": version.salary_min,
+            "salary_max": version.salary_max,
+            "salary_currency": version.salary_currency,
+            "compensation_type": version.compensation_type,
+            "assessment_guidance": version.assessment_guidance,
+            "internal_comments": version.internal_comments,
+            "coding_required": version.coding_required,
+            "supported_languages": version.supported_languages or [],
+            "allow_overqualified": version.allow_overqualified,
+            "locations_snapshot": version.locations_snapshot or [],
+            "created_at": version.created_at,
+        }
+
+    async def get_current_version_number(self, jd_id: UUID) -> int:
+        """Get the current (latest) version number for a JD."""
+        query = select(func.max(JDVersion.version_number)).where(JDVersion.jd_id == jd_id)
+        result = await self.db.execute(query)
+        return result.scalar() or 0
 
     async def archive_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
         jd = await self.get_jd_by_id(jd_id, tenant_id)

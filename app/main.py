@@ -103,6 +103,7 @@ app.include_router(rbac.router, prefix="/api/v1/rbac", tags=["RBAC - Role Based 
 app.include_router(master_data.router, prefix="/api/v1/master-data", tags=["Master Data"])
 app.include_router(audits.router, prefix="/api/v1/audits", tags=["Audits & Trail"])
 app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Subscription & Usage"])
+app.include_router(subscription.router, prefix="/api/v1/subscriptions", tags=["Subscription & Usage"])  # Plural alias
 app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tags=["Support Tickets"])
 app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])

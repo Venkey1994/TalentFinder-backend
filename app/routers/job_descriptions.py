@@ -124,7 +124,7 @@ async def create_job_description(
             detail="Failed to create job description"
         )
 
-    # Track usage via external admin API
+    # Track usage via external admin API AND local database
     # jd_data is now a dictionary, not an ORM object
     print(f"[USAGE-JD] ========== JD CREATION USAGE TRACKING ==========")
     print(f"[USAGE-JD] JD ID: {jd_data['id']}")
@@ -134,7 +134,7 @@ async def create_job_description(
     print(f"[USAGE-JD] API Key: {current_user.api_key or 'NOT SET'}")
 
     try:
-        from app.services.usage_tracking import track_usage_external
+        from app.services.usage_tracking import track_usage_external, UsageTrackingService, QuotaType
 
         # Call the external usage API
         result = await track_usage_external(
@@ -152,9 +152,28 @@ async def create_job_description(
 
         print(f"[USAGE-JD] API Response: {result}")
         if result.get("status") == "success":
-            print(f"[USAGE-JD] ✓ SUCCESS - Usage recorded for JD creation")
+            print(f"[USAGE-JD] ✓ SUCCESS - Usage recorded for JD creation (external)")
         else:
             print(f"[USAGE-JD] ✗ FAILED - {result.get('error', 'Unknown error')}")
+
+        # Also record locally for Recent Activity display
+        try:
+            service = UsageTrackingService(tenant_db)
+            await service.record_usage(
+                tenant_id=current_user.tenant_id,
+                quota_type=QuotaType.MAX_JOBS,
+                amount=1,
+                operation_type="JD Creation",
+                resource_id=str(jd_data['id']),
+                user_id=current_user.id,
+                metadata={
+                    "job_title": jd_data['title'],
+                    "department": jd_data.get('department', ''),
+                }
+            )
+            print(f"[USAGE-JD] ✓ SUCCESS - Usage recorded locally")
+        except Exception as local_e:
+            print(f"[USAGE-JD] ✗ Local recording failed: {local_e}")
 
     except Exception as e:
         print(f"[USAGE-JD] ✗ ERROR - Exception during usage tracking: {e}")
@@ -283,15 +302,38 @@ async def publish_job_description(
 ):
     """
     Publish a job description, making it available for scoring and assessments.
+    Creates a version snapshot for audit trail.
+    Records usage to external admin API.
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
-    jd = await jd_service.publish_jd(jd_id, current_user.tenant_id)
+    jd = await jd_service.publish_jd(jd_id, current_user.tenant_id, current_user.id)
 
     if not jd:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Record usage to external admin API (talentflowapi.mo.vc)
+    try:
+        from app.services.usage_tracking import track_usage_external
+
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="max_jobs",
+            amount=1,
+            operation_type="jd_publish",
+            resource_id=str(jd_id),
+            metadata={
+                "jd_title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
+                "user_id": str(current_user.id),
+                "published_at": jd.get("published_at") if isinstance(jd, dict) else None,
+            },
+            tenant_id=str(current_user.tenant_id),
+        )
+    except Exception as e:
+        # Log error but don't fail the publish operation
+        print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
     return jd
 
@@ -378,3 +420,92 @@ async def get_jd_assessments(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,
     )
+
+
+# ==================== Version History Endpoints ====================
+
+@router.get("/{jd_id}/versions")
+async def get_jd_version_history(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get version history for a job description.
+    Returns all published versions with metadata.
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # First verify JD exists
+    jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    versions = await jd_service.get_version_history(jd_id, current_user.tenant_id)
+    return {
+        "jd_id": jd_id,
+        "current_version": await jd_service.get_current_version_number(jd_id),
+        "versions": versions,
+        "total": len(versions),
+    }
+
+
+@router.get("/{jd_id}/versions/{version_number}")
+async def get_jd_version(
+    jd_id: UUID,
+    version_number: int,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get a specific version of a job description.
+    Returns the full content of that version snapshot.
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # First verify JD exists
+    jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    version = await jd_service.get_version_by_number(jd_id, current_user.tenant_id, version_number)
+
+    if not version:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Version {version_number} not found for this job description",
+        )
+
+    return version
+
+
+@router.get("/{jd_id}/current-version")
+async def get_jd_current_version(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get the current (latest) version number for a job description.
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # First verify JD exists
+    jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    current_version = await jd_service.get_current_version_number(jd_id)
+    return {
+        "jd_id": jd_id,
+        "current_version": current_version,
+    }
