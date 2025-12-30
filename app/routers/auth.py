@@ -63,11 +63,11 @@ async def login(
     try:
         await log_audit(
             db=db,
-            tenant_id=result.get("tenant", {}).get("id") or result.get("user", {}).get("tenant_id"),
-            user_id=result.get("user", {}).get("id"),
+            tenant_id=result.user.tenant_id,
+            user_id=result.user.id,
             action=AuditAction.LOGIN,
             entity_type="user",
-            entity_id=result.get("user", {}).get("id"),
+            entity_id=result.user.id,
             details={"email": request.email},
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),

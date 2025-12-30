@@ -132,13 +132,30 @@ class AuthService:
         Used for non-admin user login.
         """
         # Get all active tenants with databases
+        # Use raw SQL to handle PostgreSQL enum type properly
         result = await self.db.execute(
-            select(Tenant).where(
-                Tenant.database_name.isnot(None),
-                Tenant.status.in_([TenantStatus.ACTIVE.value, TenantStatus.PROVISIONING.value])
-            )
+            text("""
+                SELECT * FROM tenants
+                WHERE database_name IS NOT NULL
+                AND status::text IN ('ACTIVE', 'PROVISIONING')
+            """)
         )
-        tenants = result.scalars().all()
+        rows = result.fetchall()
+
+        # Convert rows to Tenant objects
+        tenants = []
+        for row in rows:
+            tenant = Tenant()
+            tenant.id = row[0]
+            tenant.name = row[1]
+            tenant.subdomain = row[2]
+            tenant.status = row[3]
+            tenant.isolation_type = row[4]
+            tenant.database_name = row[5]
+            tenant.schema_name = row[6]
+            tenant.database_host = row[7]
+            tenant.database_port = row[8]
+            tenants.append(tenant)
 
         for tenant in tenants:
             try:
@@ -162,6 +179,32 @@ class AuthService:
                 continue
 
         return None
+
+    async def _detect_password_column(self, tenant_db: AsyncSession, schema_name: str = None) -> str:
+        """Detect which password column exists in the users table"""
+        table_schema = schema_name if schema_name else 'public'
+        try:
+            result = await tenant_db.execute(text("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = :schema
+                AND table_name = 'users'
+                AND column_name IN ('password_hash', 'hashed_password', 'password')
+            """), {"schema": table_schema})
+            cols = [row[0] for row in result.fetchall()]
+            print(f"[DEBUG] Login - Found password columns: {cols}")
+
+            # Prefer password_hash, then hashed_password, then password
+            if 'password_hash' in cols:
+                return 'password_hash'
+            elif 'hashed_password' in cols:
+                return 'hashed_password'
+            elif 'password' in cols:
+                return 'password'
+        except Exception as e:
+            print(f"[DEBUG] Login - Error detecting password column: {e}")
+
+        return 'password'  # Default fallback
 
     async def login(self, email: str, password: str) -> Optional[LoginResponse]:
         """
@@ -208,11 +251,15 @@ class AuthService:
                     except Exception as e:
                         print(f"[DEBUG] Login - Error setting search_path: {e}")
 
-                # Query user with password_hash column
+                # Detect the correct password column name
+                pwd_column = await self._detect_password_column(tenant_db, tenant.schema_name)
+                print(f"[DEBUG] Login - Using password column: {pwd_column}")
+
+                # Query user with detected password column
                 user_row = None
                 try:
-                    sql = text("""
-                        SELECT id, email, password_hash, full_name, avatar_url, phone,
+                    sql = text(f"""
+                        SELECT id, email, {pwd_column} as password_hash, full_name, avatar_url, phone,
                                role, permissions, is_active, last_login, created_at
                         FROM users
                         WHERE email = :email AND is_active = true

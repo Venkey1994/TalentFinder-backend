@@ -2,9 +2,9 @@
 User Schemas
 """
 from datetime import datetime
-from typing import Optional, List
+from typing import Optional, List, Union
 from uuid import UUID
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 
 from app.models.user import UserRole
 
@@ -13,7 +13,7 @@ class UserCreate(BaseModel):
     email: EmailStr
     password: str
     name: str
-    role: UserRole = UserRole.RECRUITER
+    role: str = "recruiter"  # Accept any role string (from RBAC or legacy)
     phone: Optional[str] = None
     can_create_jd: bool = False
     can_manage_jd: bool = False
@@ -25,12 +25,20 @@ class UserCreate(BaseModel):
     can_manage_settings: bool = False
     can_manage_users: bool = False
 
+    @field_validator('role', mode='before')
+    @classmethod
+    def normalize_role(cls, v):
+        """Convert UserRole enum to string if needed"""
+        if hasattr(v, 'value'):
+            return v.value
+        return str(v).lower() if v else "recruiter"
+
 
 class UserUpdate(BaseModel):
     email: Optional[EmailStr] = None
     password: Optional[str] = None
     name: Optional[str] = None
-    role: Optional[UserRole] = None
+    role: Optional[str] = None  # Accept any role string
     phone: Optional[str] = None
     avatar_url: Optional[str] = None
     is_active: Optional[bool] = None
@@ -44,12 +52,22 @@ class UserUpdate(BaseModel):
     can_manage_settings: Optional[bool] = None
     can_manage_users: Optional[bool] = None
 
+    @field_validator('role', mode='before')
+    @classmethod
+    def normalize_role(cls, v):
+        """Convert UserRole enum to string if needed"""
+        if v is None:
+            return None
+        if hasattr(v, 'value'):
+            return v.value
+        return str(v).lower()
+
 
 class UserListResponse(BaseModel):
     id: UUID
     email: str
     name: str
-    role: UserRole
+    role: str  # Return string to support dynamic roles
     phone: Optional[str]
     avatar_url: Optional[str]
     is_active: bool
@@ -58,6 +76,14 @@ class UserListResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+    @field_validator('role', mode='before')
+    @classmethod
+    def normalize_role(cls, v):
+        """Convert UserRole enum to string if needed"""
+        if hasattr(v, 'value'):
+            return v.value
+        return str(v) if v else "recruiter"
 
 
 class UserListPaginated(BaseModel):
