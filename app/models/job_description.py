@@ -109,3 +109,58 @@ class JDLocation(Base):
     country = Column(String(100))
     is_primary = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class JDVersion(Base):
+    """
+    Stores version history of Job Descriptions.
+    A new version is created each time a JD is published.
+    """
+    __tablename__ = "jd_versions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    jd_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False)
+
+    # Version Info
+    version_number = Column(Integer, nullable=False)
+    published_by = Column(UUID(as_uuid=True), nullable=False)
+    published_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    # Snapshot of all JD fields at time of publish
+    title = Column(String(255), nullable=False)
+    description = Column(Text, nullable=False)
+    department = Column(String(100))
+    location = Column(String(255))
+    employment_type = Column(String(50))
+    remote_type = Column(String(50))
+
+    # Skills and Requirements
+    must_have_skills = Column(JSONB, default=[])
+    nice_to_have_skills = Column(JSONB, default=[])
+    education_requirements = Column(JSONB, default={})
+    certifications = Column(JSONB, default=[])
+    experience_min = Column(Integer)
+    experience_max = Column(Integer)
+    domain_keywords = Column(JSONB, default=[])
+    job_level = Column(String(50))
+    industry_type = Column(String(100))
+
+    # Salary
+    salary_min = Column(DECIMAL(12, 2))
+    salary_max = Column(DECIMAL(12, 2))
+    salary_currency = Column(String(10), default="USD")
+    compensation_type = Column(String(20))
+
+    # Additional
+    assessment_guidance = Column(Text)
+    internal_comments = Column(Text)
+    coding_required = Column(Boolean, default=False)
+    supported_languages = Column(JSONB, default=[])
+    allow_overqualified = Column(Boolean, default=True)
+
+    # Locations snapshot (stored as JSON)
+    locations_snapshot = Column(JSONB, default=[])
+
+    # Metadata
+    created_at = Column(DateTime, default=datetime.utcnow)

@@ -23,14 +23,36 @@ class FolderService:
 
     async def list_folders(
         self, tenant_id: UUID, user_id: UUID
-    ) -> List[Folder]:
+    ) -> List[dict]:
         result = await self.db.execute(
             select(Folder)
             .where(Folder.tenant_id == tenant_id, Folder.created_by == user_id)
             .order_by(Folder.name)
         )
         folders = result.scalars().all()
-        return list(folders)
+
+        # Convert to dicts to avoid lazy loading issues
+        folder_dicts = []
+        for f in folders:
+            folder_dicts.append({
+                "id": f.id,
+                "name": f.name,
+                "parent_id": f.parent_id,
+                "resume_count": f.resume_count or 0,
+                "children": [],
+                "created_at": f.created_at,
+            })
+
+        # Build tree structure by assigning children
+        folder_map = {f["id"]: f for f in folder_dicts}
+        root_folders = []
+        for f in folder_dicts:
+            if f["parent_id"] and f["parent_id"] in folder_map:
+                folder_map[f["parent_id"]]["children"].append(f)
+            else:
+                root_folders.append(f)
+
+        return root_folders
 
     async def get_folder_tree(
         self, tenant_id: UUID, user_id: UUID
@@ -56,29 +78,53 @@ class FolderService:
         user_id: UUID,
         name: str,
         parent_id: Optional[UUID] = None,
-    ) -> Folder:
+    ) -> dict:
+        from datetime import datetime
+        import uuid as uuid_module
+
+        # Generate ID in Python to avoid refresh issues
+        folder_id = uuid_module.uuid4()
+        now = datetime.utcnow()
         folder = Folder(
+            id=folder_id,
             tenant_id=tenant_id,
             created_by=user_id,
             name=name,
             parent_id=parent_id,
+            resume_count=0,
+            created_at=now,
+            updated_at=now,
         )
         self.db.add(folder)
         await self.db.commit()
-        await self.db.refresh(folder)
-        return folder
+        # Return as dict to avoid lazy loading issues with relationships
+        return {
+            "id": folder_id,
+            "name": name,
+            "parent_id": parent_id,
+            "resume_count": 0,
+            "children": [],
+            "created_at": now,
+        }
 
     async def update_folder(
         self, folder_id: UUID, tenant_id: UUID, name: str
-    ) -> Optional[Folder]:
+    ) -> Optional[dict]:
         folder = await self.get_folder_by_id(folder_id, tenant_id)
         if not folder:
             return None
 
         folder.name = name
         await self.db.commit()
-        await self.db.refresh(folder)
-        return folder
+        # Return as dict to avoid lazy loading issues
+        return {
+            "id": folder.id,
+            "name": name,
+            "parent_id": folder.parent_id,
+            "resume_count": folder.resume_count or 0,
+            "children": [],
+            "created_at": folder.created_at,
+        }
 
     async def delete_folder(
         self,
