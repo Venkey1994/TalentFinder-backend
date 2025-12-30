@@ -224,6 +224,37 @@ class UsageTrackingService:
         quota_code = quota_type.value if isinstance(quota_type, QuotaType) else quota_type
 
         try:
+            # Check if table exists and create if not
+            try:
+                check_result = await self.db.execute(text("""
+                    SELECT EXISTS (
+                        SELECT FROM information_schema.tables
+                        WHERE table_name = 'usage_records'
+                    )
+                """))
+                table_exists = check_result.scalar()
+
+                if not table_exists:
+                    print(f"[USAGE] Creating usage_records table...")
+                    await self.db.execute(text("""
+                        CREATE TABLE IF NOT EXISTS usage_records (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id UUID NOT NULL,
+                            quota_type VARCHAR(50) NOT NULL,
+                            amount INTEGER NOT NULL DEFAULT 1,
+                            operation_type VARCHAR(100),
+                            resource_id VARCHAR(255),
+                            user_id UUID,
+                            metadata JSONB,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """))
+                    await self.db.commit()
+                    print(f"[USAGE] usage_records table created successfully")
+            except Exception as create_err:
+                print(f"[USAGE] Table check/creation error: {create_err}")
+                await self.db.rollback()
+
             # Serialize metadata to JSON string for JSONB column
             metadata_json = json.dumps(metadata) if metadata else None
 
@@ -408,7 +439,7 @@ async def track_resume_scoring(
         tenant_id=tenant_id,
         quota_type=QuotaType.RESUME_SCORING,
         amount=1,
-        operation_type="resume_scoring",
+        operation_type="Resume Scoring",
         resource_id=resume_id,
         user_id=user_id,
         metadata=metadata if metadata else None,
@@ -435,7 +466,7 @@ async def track_assessment(
         tenant_id=tenant_id,
         quota_type=QuotaType.ASSESSMENT,
         amount=1,
-        operation_type="assessment_evaluation",
+        operation_type="Assessment",
         resource_id=assessment_id,
         user_id=user_id,
         metadata=metadata if metadata else None,
@@ -459,7 +490,7 @@ async def track_ai_interview(
         tenant_id=tenant_id,
         quota_type=QuotaType.AI_INTERVIEW,
         amount=1,
-        operation_type="ai_interview_session",
+        operation_type="AI Interview",
         resource_id=interview_id,
         user_id=user_id,
         metadata=metadata if metadata else None,

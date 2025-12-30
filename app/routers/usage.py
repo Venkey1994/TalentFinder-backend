@@ -8,6 +8,7 @@ from typing import Optional, Dict, Any
 from uuid import UUID
 from datetime import datetime
 import httpx
+from sqlalchemy import text
 
 from app.dependencies import get_current_user, CurrentUser
 from app.tenant_db import TenantDatabaseManager
@@ -310,11 +311,56 @@ async def get_usage_history(
     Get usage history for the current tenant.
     """
     try:
-        async with TenantDatabaseManager.get_tenant_session(
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
             current_user.database_name,
+            current_user.schema_name,
             current_user.database_host,
             current_user.database_port,
+            current_user.isolation_type or "DATABASE",
         ) as tenant_db:
+
+            # Auto-create usage_records table if it doesn't exist
+            try:
+                # Check if table exists first (check in current schema)
+                schema_to_check = current_user.schema_name or 'public'
+                check_result = await tenant_db.execute(text("""
+                    SELECT EXISTS (
+                        SELECT FROM information_schema.tables
+                        WHERE table_schema = :schema_name AND table_name = 'usage_records'
+                    )
+                """), {"schema_name": schema_to_check})
+                table_exists = check_result.scalar()
+
+                if not table_exists:
+                    print(f"[USAGE] Creating usage_records table in schema {schema_to_check}")
+                    await tenant_db.execute(text("""
+                        CREATE TABLE IF NOT EXISTS usage_records (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id UUID NOT NULL,
+                            quota_type VARCHAR(50) NOT NULL,
+                            amount INTEGER NOT NULL DEFAULT 1,
+                            operation_type VARCHAR(100),
+                            resource_id VARCHAR(255),
+                            user_id UUID,
+                            metadata JSONB,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """))
+                    await tenant_db.execute(text("CREATE INDEX IF NOT EXISTS idx_usage_records_tenant ON usage_records(tenant_id)"))
+                    await tenant_db.execute(text("CREATE INDEX IF NOT EXISTS idx_usage_records_created_at ON usage_records(created_at)"))
+                    await tenant_db.commit()
+                    print(f"[USAGE] usage_records table created successfully in schema {schema_to_check}")
+            except Exception as create_err:
+                print(f"[USAGE] Table creation error: {create_err}")
+                import traceback
+                traceback.print_exc()
+                await tenant_db.rollback()
+                # Return empty history if table creation failed
+                return UsageResponse(
+                    status="success",
+                    data={"records": [], "total": 0, "limit": limit, "offset": offset},
+                )
+
             service = UsageTrackingService(tenant_db)
 
             # Map string to enum if provided
@@ -328,12 +374,20 @@ async def get_usage_history(
                 }
                 qt_enum = qt_map.get(quota_type)
 
-            history = await service.get_usage_history(
-                tenant_id=current_user.tenant_id,
-                limit=limit,
-                offset=offset,
-                quota_type=qt_enum,
-            )
+            try:
+                history = await service.get_usage_history(
+                    tenant_id=current_user.tenant_id,
+                    limit=limit,
+                    offset=offset,
+                    quota_type=qt_enum,
+                )
+            except Exception as history_err:
+                print(f"[USAGE] Error fetching history: {history_err}")
+                # Return empty history on error
+                return UsageResponse(
+                    status="success",
+                    data={"records": [], "total": 0, "limit": limit, "offset": offset},
+                )
 
             return UsageResponse(
                 status="success",
@@ -342,9 +396,10 @@ async def get_usage_history(
 
     except Exception as e:
         print(f"[USAGE] Error getting usage history: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to get usage history: {str(e)}"
+        # Return empty instead of error to not break the UI
+        return UsageResponse(
+            status="success",
+            data={"records": [], "total": 0, "limit": limit, "offset": offset},
         )
 
 
@@ -390,6 +445,121 @@ async def get_quota_status(
 
                 if quota_source and plan_name:
                     print(f"[USAGE] External API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
+
+                    # Override with local plan dates AND addon credits from company_settings
+                    try:
+                        from app.tenant_db import TenantDatabaseManager
+                        async with TenantDatabaseManager.get_tenant_session_with_schema(
+                            current_user.database_name,
+                            current_user.schema_name,
+                            current_user.database_host,
+                            current_user.database_port,
+                            current_user.isolation_type or "DATABASE",
+                        ) as tenant_db:
+                            # First, ensure addon columns exist (for existing databases)
+                            # PostgreSQL requires separate ALTER TABLE statements for each column
+                            try:
+                                for col in ["addon_credits_ru", "addon_credits_rs", "addon_credits_as", "addon_credits_aiu", "addon_credits_seats", "addon_credits_jobs"]:
+                                    try:
+                                        await tenant_db.execute(text(f"ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
+                                    except Exception:
+                                        pass  # Column may already exist
+                                await tenant_db.commit()
+                            except Exception as alter_err:
+                                print(f"[USAGE] Addon columns check: {alter_err}")
+                                await tenant_db.rollback()
+
+                            # Query plan dates AND addon credits (separate from plan limits)
+                            cs_result = await tenant_db.execute(
+                                text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name,
+                                        COALESCE(addon_credits_ru, 0), COALESCE(addon_credits_rs, 0),
+                                        COALESCE(addon_credits_as, 0), COALESCE(addon_credits_aiu, 0),
+                                        COALESCE(addon_credits_seats, 0), COALESCE(addon_credits_jobs, 0)
+                                        FROM company_settings LIMIT 1""")
+                            )
+                            cs_row = cs_result.fetchone()
+                            if cs_row:
+                                local_plan_start = cs_row[0]
+                                local_plan_end = cs_row[1]
+                                local_status = cs_row[2]
+                                local_plan_name = cs_row[3]
+                                # These are now ADDON credits only, not plan limits
+                                local_max_ru = cs_row[4]
+                                local_max_rs = cs_row[5]
+                                local_max_as = cs_row[6]
+                                local_max_aiu = cs_row[7]
+                                local_max_seats = cs_row[8]
+                                local_max_jobs = cs_row[9]
+                                print(f"[USAGE] Addon credits from company_settings: RU={local_max_ru}, RS={local_max_rs}, AS={local_max_as}, AIU={local_max_aiu}, seats={local_max_seats}, jobs={local_max_jobs}")
+
+                                # Override plan dates
+                                if local_plan_start and local_plan_end:
+                                    print(f"[USAGE] Overriding with local plan dates: start={local_plan_start}, end={local_plan_end}")
+                                    api_data["plan_start_date"] = local_plan_start.isoformat() + "Z" if hasattr(local_plan_start, 'isoformat') else str(local_plan_start)
+                                    api_data["plan_expiry_date"] = local_plan_end.isoformat() + "Z" if hasattr(local_plan_end, 'isoformat') else str(local_plan_end)
+                                    api_data["billing_period"] = {
+                                        "start": api_data["plan_start_date"],
+                                        "end": api_data["plan_expiry_date"],
+                                    }
+                                if local_status:
+                                    api_data["subscription_status"] = local_status
+                                if local_plan_name:
+                                    api_data["plan_name"] = local_plan_name
+
+                                # Add addon credits to quotas (merge with external API limits)
+                                quotas = api_data.get("quotas", {})
+
+                                # Helper function to safely add addon credits to a quota
+                                def add_addon_credits(quota_dict, addon_amount, quota_name):
+                                    if not addon_amount or addon_amount <= 0:
+                                        return
+
+                                    # Ensure subscription dict exists
+                                    if "subscription" not in quota_dict:
+                                        quota_dict["subscription"] = {
+                                            "limit": quota_dict.get("limit", 0),
+                                            "used": quota_dict.get("used", 0),
+                                            "remaining": quota_dict.get("remaining", 0),
+                                            "percentage": quota_dict.get("percentage", 0)
+                                        }
+
+                                    # Ensure addon dict exists
+                                    if "addon" not in quota_dict:
+                                        quota_dict["addon"] = {"remaining": 0, "total_purchased": 0, "total_consumed": 0}
+
+                                    # Add credits to addon section
+                                    quota_dict["addon"]["remaining"] = quota_dict["addon"].get("remaining", 0) + addon_amount
+                                    quota_dict["addon"]["total_purchased"] = quota_dict["addon"].get("total_purchased", 0) + addon_amount
+
+                                    # Update total remaining
+                                    quota_dict["total_remaining"] = quota_dict.get("total_remaining", 0) + addon_amount
+
+                                    print(f"[USAGE] Added {addon_amount} addon credits to {quota_name} quota (addon remaining: {quota_dict['addon']['remaining']}, total_remaining: {quota_dict['total_remaining']})")
+
+                                # Add addon credits for each quota type
+                                # Create quota entry if it doesn't exist (in case external API doesn't return it)
+                                for qt in ["RU", "RS", "AS", "AIU", "max_seats", "max_jobs"]:
+                                    if qt not in quotas:
+                                        quotas[qt] = {
+                                            "subscription": {"limit": 0, "used": 0, "remaining": 0, "percentage": 0},
+                                            "addon": {"remaining": 0, "total_purchased": 0, "total_consumed": 0},
+                                            "total_remaining": 0,
+                                            "status": "OK"
+                                        }
+
+                                add_addon_credits(quotas["RU"], local_max_ru, "RU")
+                                add_addon_credits(quotas["RS"], local_max_rs, "RS")
+                                add_addon_credits(quotas["AS"], local_max_as, "AS")
+                                add_addon_credits(quotas["AIU"], local_max_aiu, "AIU")
+                                add_addon_credits(quotas["max_seats"], local_max_seats, "max_seats")
+                                add_addon_credits(quotas["max_jobs"], local_max_jobs, "max_jobs")
+
+                                api_data["quotas"] = quotas
+                    except Exception as local_err:
+                        import traceback
+                        print(f"[USAGE] Could not fetch local data: {local_err}")
+                        traceback.print_exc()
+
                     return {
                         "status": "success",
                         "data": api_data,
@@ -417,7 +587,8 @@ async def get_quota_status(
                         t.trial_credits_ru, t.trial_credits_rs, t.trial_credits_as, t.trial_credits_aiu,
                         t.trial_start_date, t.trial_end_date, t.status, t.plan_id,
                         t.user_limit, t.storage_limit_gb, t.name,
-                        p.plan_name, p.plan_tier, p.base_price, p.billing_period
+                        p.plan_name, p.plan_tier, p.base_price, p.billing_period,
+                        t.created_at
                     FROM tenants t
                     LEFT JOIN plans p ON t.plan_id = p.id
                     WHERE t.id = :tenant_id
@@ -437,6 +608,7 @@ async def get_quota_status(
                 plan_id = row[7] or 1
                 user_limit = row[8] or 5
                 storage_limit = row[9] or 10
+                created_at = row[15]  # created_at column
 
                 # Get plan info from joined plans table
                 plan_name = row[11] or "Free Trial"
@@ -444,7 +616,40 @@ async def get_quota_status(
                 base_price = float(row[13]) if row[13] else 0.0
                 billing_period = row[14] or "MONTHLY"
 
+                # Try to get plan dates from tenant database (company_settings)
+                plan_start_date = None
+                plan_expiry_date = None
+                try:
+                    from app.tenant_db import TenantDatabaseManager
+                    async with TenantDatabaseManager.get_tenant_session(
+                        current_user.database_name,
+                        current_user.database_host,
+                        current_user.database_port,
+                    ) as tenant_db:
+                        cs_result = await tenant_db.execute(
+                            text("SELECT plan_start_date, plan_expiry_date FROM company_settings LIMIT 1")
+                        )
+                        cs_row = cs_result.fetchone()
+                        if cs_row:
+                            plan_start_date = cs_row[0]
+                            plan_expiry_date = cs_row[1]
+                            print(f"[USAGE] Got plan dates from company_settings: start={plan_start_date}, end={plan_expiry_date}")
+                except Exception as cs_err:
+                    print(f"[USAGE] Could not fetch plan dates from tenant DB: {cs_err}")
+
+                # Calculate trial dates if not set (use created_at as fallback)
+                from datetime import timedelta
+                if not trial_start and created_at:
+                    trial_start = created_at
+                if not trial_end and trial_start:
+                    trial_end = trial_start + timedelta(days=14)
+
                 print(f"[USAGE] Using local fallback for tenant {tenant_id}, plan: {plan_name}")
+
+                # Determine subscription status
+                subscription_status = "trial" if plan_id == 1 else "active"
+                if tenant_status:
+                    subscription_status = tenant_status.lower()
 
                 return {
                     "status": "success",
@@ -453,6 +658,7 @@ async def get_quota_status(
                         "is_trial": plan_id == 1,
                         "quota_source": "FREE_TRIAL" if plan_id == 1 else "SUBSCRIPTION_PLAN",
                         "plan_name": plan_name,
+                        "subscription_status": subscription_status,
                         "plan_info": {
                             "plan_id": plan_id,
                             "plan_name": plan_name,
@@ -462,9 +668,13 @@ async def get_quota_status(
                             "annual_price": None,
                             "billing_period": billing_period,
                         },
+                        "trial_start_date": trial_start.isoformat() + "Z" if trial_start else None,
+                        "trial_end_date": trial_end.isoformat() + "Z" if trial_end else None,
+                        "plan_start_date": plan_start_date.isoformat() + "Z" if plan_start_date else None,
+                        "plan_expiry_date": plan_expiry_date.isoformat() + "Z" if plan_expiry_date else None,
                         "billing_period": {
-                            "start": trial_start.isoformat() + "Z" if trial_start else None,
-                            "end": trial_end.isoformat() + "Z" if trial_end else None,
+                            "start": (plan_start_date.isoformat() + "Z" if plan_start_date else trial_start.isoformat() + "Z") if (plan_start_date or trial_start) else None,
+                            "end": (plan_expiry_date.isoformat() + "Z" if plan_expiry_date else trial_end.isoformat() + "Z") if (plan_expiry_date or trial_end) else None,
                         },
                         "quotas": {
                             "RU": {
