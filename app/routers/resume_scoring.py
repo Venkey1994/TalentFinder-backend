@@ -87,9 +87,9 @@ async def score_resume(
     resume_result = await db.execute(resume_query)
     resume = resume_result.scalar_one_or_none()
 
-    # Track usage in main database (based on plan)
+    # Track usage in tenant database for Recent Activity display
     await track_resume_scoring(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         resume_id=str(request.resume_id),
         jd_id=str(request.jd_id),
@@ -246,10 +246,10 @@ async def bulk_score_resumes(
         user_id=current_user.id,
     )
 
-    # Track usage for each scored resume (based on plan)
+    # Track usage for each scored resume in tenant database
     for resume_id in request.resume_ids:
         await track_resume_scoring(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             resume_id=str(resume_id),
             jd_id=str(request.jd_id),

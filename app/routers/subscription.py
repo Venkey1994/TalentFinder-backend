@@ -39,30 +39,168 @@ router = APIRouter()
 async def get_public_plans():
     """
     Get list of available plans (public endpoint - no auth required).
-    Fetches from external TalentFlow API.
+    Returns local hardcoded plans as fallback when external API unavailable.
     """
-    try:
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            response = await client.get(f"{ADMIN_API_URL}/public/plans")
+    # First try external API
+    if ADMIN_API_URL:
+        try:
+            async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
+                response = await client.get(f"{ADMIN_API_URL}/public/plans")
 
-            if response.status_code == 200:
-                data = response.json()
-                return {
-                    "status": "success",
-                    "data": data.get("data", data)
-                }
-            else:
-                print(f"[PLANS] External API returned status {response.status_code}")
-                raise HTTPException(
-                    status_code=response.status_code,
-                    detail="Failed to fetch plans from external API"
-                )
-    except httpx.RequestError as e:
-        print(f"[PLANS] Error fetching plans from external API: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Plans service temporarily unavailable"
-        )
+                if response.status_code == 200:
+                    data = response.json()
+                    return {
+                        "status": "success",
+                        "data": data.get("data", data)
+                    }
+        except Exception as e:
+            print(f"[PLANS] External API failed, using local fallback: {e}")
+
+    # Local fallback plans
+    local_plans = [
+        {
+            "id": 1,
+            "plan_name": "Free Trial",
+            "plan_slug": "free-trial",
+            "plan_tier": "TRIAL",
+            "description": "14-day free trial with limited features",
+            "billing_period": "MONTHLY",
+            "base_price": 0,
+            "monthly_price": 0,
+            "currency": "INR",
+            "is_active": True,
+            "is_public": True,
+            "is_featured": False,
+            "display_order": 0,
+            "trial_period_days": 14,
+            "included_seats": 2,
+            "features": [
+                {"id": "1", "feature_key": "resume_upload", "feature_name": "Resume Upload", "is_enabled": True, "feature_category": "core"},
+                {"id": "2", "feature_key": "resume_scoring", "feature_name": "AI Resume Scoring", "is_enabled": True, "feature_category": "core"},
+                {"id": "3", "feature_key": "job_posting", "feature_name": "Job Postings", "is_enabled": True, "feature_category": "core"},
+            ],
+            "quotas": {
+                "RU": 100,
+                "RS": 100,
+                "AS": 10,
+                "AIU": 10,
+                "max_jobs": 5,
+                "max_seats": 2,
+                "storage_gb": 5,
+                "total_resume_storage": 500,
+            }
+        },
+        {
+            "id": 2,
+            "plan_name": "Starter",
+            "plan_slug": "starter",
+            "plan_tier": "STARTER",
+            "description": "Perfect for small teams and startups",
+            "billing_period": "ANNUAL",
+            "base_price": 4999,
+            "monthly_price": 4999,
+            "currency": "INR",
+            "is_active": True,
+            "is_public": True,
+            "is_featured": False,
+            "display_order": 1,
+            "trial_period_days": 14,
+            "included_seats": 5,
+            "features": [
+                {"id": "1", "feature_key": "resume_upload", "feature_name": "Resume Upload", "is_enabled": True, "feature_category": "core"},
+                {"id": "2", "feature_key": "resume_scoring", "feature_name": "AI Resume Scoring", "is_enabled": True, "feature_category": "core"},
+                {"id": "3", "feature_key": "job_posting", "feature_name": "Unlimited Job Postings", "is_enabled": True, "feature_category": "core"},
+                {"id": "4", "feature_key": "assessments", "feature_name": "AI Assessments", "is_enabled": True, "feature_category": "ai"},
+                {"id": "5", "feature_key": "email_support", "feature_name": "Email Support", "is_enabled": True, "feature_category": "support"},
+            ],
+            "quotas": {
+                "RU": 500,
+                "RS": 500,
+                "AS": 50,
+                "AIU": 25,
+                "max_jobs": 25,
+                "max_seats": 5,
+                "storage_gb": 25,
+                "total_resume_storage": 2500,
+            }
+        },
+        {
+            "id": 3,
+            "plan_name": "Professional",
+            "plan_slug": "professional",
+            "plan_tier": "PROFESSIONAL",
+            "description": "For growing businesses with advanced needs",
+            "billing_period": "ANNUAL",
+            "base_price": 9999,
+            "monthly_price": 9999,
+            "currency": "INR",
+            "is_active": True,
+            "is_public": True,
+            "is_featured": True,
+            "display_order": 2,
+            "trial_period_days": 14,
+            "included_seats": 15,
+            "features": [
+                {"id": "1", "feature_key": "resume_upload", "feature_name": "Unlimited Resume Upload", "is_enabled": True, "feature_category": "core"},
+                {"id": "2", "feature_key": "resume_scoring", "feature_name": "AI Resume Scoring", "is_enabled": True, "feature_category": "core"},
+                {"id": "3", "feature_key": "job_posting", "feature_name": "Unlimited Job Postings", "is_enabled": True, "feature_category": "core"},
+                {"id": "4", "feature_key": "assessments", "feature_name": "AI Assessments", "is_enabled": True, "feature_category": "ai"},
+                {"id": "5", "feature_key": "ai_interviews", "feature_name": "AI Video Interviews", "is_enabled": True, "feature_category": "ai"},
+                {"id": "6", "feature_key": "analytics", "feature_name": "Advanced Analytics", "is_enabled": True, "feature_category": "analytics"},
+                {"id": "7", "feature_key": "priority_support", "feature_name": "Priority Support", "is_enabled": True, "feature_category": "support"},
+            ],
+            "quotas": {
+                "RU": 2000,
+                "RS": 2000,
+                "AS": 200,
+                "AIU": 100,
+                "max_jobs": 100,
+                "max_seats": 15,
+                "storage_gb": 100,
+                "total_resume_storage": 10000,
+            }
+        },
+        {
+            "id": 4,
+            "plan_name": "Enterprise",
+            "plan_slug": "enterprise",
+            "plan_tier": "ENTERPRISE",
+            "description": "Custom solutions for large organizations",
+            "billing_period": "ANNUAL",
+            "base_price": 0,
+            "monthly_price": 0,
+            "currency": "INR",
+            "is_active": True,
+            "is_public": True,
+            "is_featured": False,
+            "display_order": 3,
+            "trial_period_days": 0,
+            "included_seats": 50,
+            "features": [
+                {"id": "1", "feature_key": "unlimited", "feature_name": "Unlimited Everything", "is_enabled": True, "feature_category": "core"},
+                {"id": "2", "feature_key": "sso", "feature_name": "SSO & SAML Integration", "is_enabled": True, "feature_category": "security"},
+                {"id": "3", "feature_key": "api_access", "feature_name": "Full API Access", "is_enabled": True, "feature_category": "integration"},
+                {"id": "4", "feature_key": "custom_integrations", "feature_name": "Custom Integrations", "is_enabled": True, "feature_category": "integration"},
+                {"id": "5", "feature_key": "dedicated_support", "feature_name": "Dedicated Account Manager", "is_enabled": True, "feature_category": "support"},
+                {"id": "6", "feature_key": "sla", "feature_name": "99.9% SLA Guarantee", "is_enabled": True, "feature_category": "support"},
+            ],
+            "quotas": {
+                "RU": 10000,
+                "RS": 10000,
+                "AS": 1000,
+                "AIU": 500,
+                "max_jobs": 500,
+                "max_seats": 50,
+                "storage_gb": 500,
+                "total_resume_storage": 50000,
+            }
+        }
+    ]
+
+    return {
+        "status": "success",
+        "data": local_plans
+    }
 
 
 @router.get("/public/free-trial")
@@ -475,3 +613,335 @@ async def get_usage_history(
         "status": "success",
         "data": history
     }
+
+
+# ============================================================
+# PLAN SELECTION / STRIPE SIMULATION ENDPOINT
+# ============================================================
+
+class SelectPlanRequest(BaseModel):
+    """Request to select/upgrade a plan"""
+    plan_id: int
+    schema_per_tenant: bool = True
+    database_per_tenant: bool = False
+    external_transaction_id: Optional[str] = None
+    billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+
+
+@router.post("/{tenant_id}/select-plan")
+async def select_plan(
+    tenant_id: str,
+    request: SelectPlanRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Select/Upgrade a plan - Simulates Stripe payment flow.
+
+    This endpoint:
+    1. Simulates a successful Stripe payment
+    2. Updates tenant's plan in the database
+    3. Updates company_settings with new plan details
+    4. Returns transaction details
+    """
+    import uuid
+    from datetime import datetime, timedelta
+
+    print(f"[SELECT-PLAN] Processing plan selection for tenant {tenant_id}")
+    print(f"[SELECT-PLAN] Request: {request}")
+
+    try:
+        # Verify tenant matches current user
+        if str(current_user.tenant_id) != tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot modify another tenant's subscription"
+            )
+
+        # Get plan details - try external API first, then local fallback
+        plan_data = None
+
+        # Try to fetch from external API
+        if ADMIN_API_URL:
+            try:
+                async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
+                    response = await client.get(f"{ADMIN_API_URL}/public/plans")
+                    if response.status_code == 200:
+                        api_data = response.json()
+                        plans_list = api_data.get("data", api_data)
+                        for plan in plans_list:
+                            if plan.get("id") == request.plan_id:
+                                raw_quotas = plan.get("quotas", {})
+                                plan_data = {
+                                    "id": plan["id"],
+                                    "plan_name": plan.get("plan_name", "Unknown"),
+                                    "plan_tier": plan.get("plan_tier", "STANDARD"),
+                                    "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
+                                    "currency": plan.get("currency", "INR"),
+                                    "quotas": {
+                                        "RU": raw_quotas.get("RU", 100),
+                                        "RS": raw_quotas.get("RS", 100),
+                                        "AS": raw_quotas.get("AS", 10),
+                                        "AIU": raw_quotas.get("AIU", 10),
+                                        "max_jobs": raw_quotas.get("max_jobs", 10),
+                                        "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                        "storage_gb": raw_quotas.get("storage_gb", 10),
+                                    }
+                                }
+                                break
+            except Exception as e:
+                print(f"[SELECT-PLAN] External API error: {e}")
+
+        # Local fallback plans
+        if not plan_data:
+            local_plans = [
+                {"id": 1, "plan_name": "Free Trial", "plan_tier": "TRIAL", "base_price": 0, "currency": "INR",
+                 "quotas": {"RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5}},
+                {"id": 2, "plan_name": "Starter", "plan_tier": "STARTER", "base_price": 4999, "currency": "INR",
+                 "quotas": {"RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25}},
+                {"id": 3, "plan_name": "Professional", "plan_tier": "PROFESSIONAL", "base_price": 9999, "currency": "INR",
+                 "quotas": {"RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100}},
+                {"id": 4, "plan_name": "Enterprise", "plan_tier": "ENTERPRISE", "base_price": 24999, "currency": "INR",
+                 "quotas": {"RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500}},
+                # Additional IDs for external API plans
+                {"id": 20, "plan_name": "Starter", "plan_tier": "STARTER", "base_price": 4999, "currency": "INR",
+                 "quotas": {"RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25}},
+                {"id": 21, "plan_name": "Professional", "plan_tier": "PROFESSIONAL", "base_price": 9999, "currency": "INR",
+                 "quotas": {"RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100}},
+                {"id": 22, "plan_name": "Enterprise", "plan_tier": "ENTERPRISE", "base_price": 24999, "currency": "INR",
+                 "quotas": {"RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500}},
+            ]
+
+            for plan in local_plans:
+                if plan["id"] == request.plan_id:
+                    plan_data = plan
+                    break
+
+        if not plan_data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Plan with ID {request.plan_id} not found"
+            )
+
+        # Calculate pricing
+        base_price = plan_data["base_price"]
+        if request.billing_interval == "ANNUAL":
+            # 20% discount for annual
+            total_amount = int(base_price * 12 * 0.8)
+        else:
+            total_amount = base_price
+
+        # Add database extra charge if selected
+        if request.database_per_tenant:
+            db_extra = 2000  # ₹2000/month extra for dedicated database
+            if request.billing_interval == "ANNUAL":
+                total_amount += db_extra * 12
+            else:
+                total_amount += db_extra
+
+        # Generate Stripe-like transaction IDs
+        stripe_payment_intent = f"pi_{uuid.uuid4().hex[:24]}"
+        stripe_subscription_id = f"sub_{uuid.uuid4().hex[:24]}"
+        invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+
+        # Calculate dates
+        now = datetime.utcnow()
+        if request.billing_interval == "ANNUAL":
+            plan_end = now + timedelta(days=365)
+        else:
+            plan_end = now + timedelta(days=30)
+
+        # Update tenant in landlord database
+        await db.execute(
+            text("""
+                UPDATE tenants SET
+                    plan_id = :plan_id,
+                    status = 'ACTIVE'::tenantstatus,
+                    trial_end_date = NULL,
+                    user_limit = :user_limit,
+                    storage_limit_gb = :storage_gb,
+                    updated_at = :now
+                WHERE id = :tenant_id
+            """),
+            {
+                "plan_id": request.plan_id,
+                "user_limit": plan_data["quotas"]["max_seats"],
+                "storage_gb": plan_data["quotas"]["storage_gb"],
+                "now": now,
+                "tenant_id": current_user.tenant_id,
+            }
+        )
+        await db.commit()
+        print(f"[SELECT-PLAN] Updated tenant {tenant_id} to plan {request.plan_id}")
+
+        # Update company_settings in tenant database
+        try:
+            from app.tenant_db import TenantDatabaseManager
+
+            async with TenantDatabaseManager.get_tenant_session(
+                current_user.database_name,
+                current_user.database_host,
+                current_user.database_port,
+            ) as tenant_db:
+                # Check if company_settings exists
+                result = await tenant_db.execute(
+                    text("SELECT id FROM company_settings LIMIT 1")
+                )
+                existing = result.fetchone()
+
+                if existing:
+                    await tenant_db.execute(
+                        text("""
+                            UPDATE company_settings SET
+                                current_plan_id = :plan_id,
+                                current_plan_name = :plan_name,
+                                subscription_status = 'active',
+                                status = 'active',
+                                plan_start_date = :plan_start,
+                                plan_expiry_date = :plan_end,
+                                payment_status = 'success',
+                                payment_reference = :payment_ref,
+                                payment_method = 'stripe',
+                                payment_attempted_at = :now,
+                                max_seats = :max_seats,
+                                max_jobs = :max_jobs,
+                                max_resume_uploads = :max_ru,
+                                max_resume_searches = :max_rs,
+                                max_assessments = :max_as,
+                                max_ai_interviews = :max_aiu,
+                                storage_limit_gb = :storage_gb,
+                                updated_at = :now
+                            WHERE id = :id
+                        """),
+                        {
+                            "plan_id": request.plan_id,
+                            "plan_name": plan_data["plan_name"],
+                            "plan_start": now,
+                            "plan_end": plan_end,
+                            "payment_ref": stripe_payment_intent,
+                            "now": now,
+                            "max_seats": plan_data["quotas"]["max_seats"],
+                            "max_jobs": plan_data["quotas"]["max_jobs"],
+                            "max_ru": plan_data["quotas"]["RU"],
+                            "max_rs": plan_data["quotas"]["RS"],
+                            "max_as": plan_data["quotas"]["AS"],
+                            "max_aiu": plan_data["quotas"]["AIU"],
+                            "storage_gb": plan_data["quotas"]["storage_gb"],
+                            "id": existing[0],
+                        }
+                    )
+                else:
+                    await tenant_db.execute(
+                        text("""
+                            INSERT INTO company_settings (
+                                tenant_id, current_plan_id, current_plan_name,
+                                subscription_status, status, plan_start_date, plan_expiry_date,
+                                payment_status, payment_reference, payment_method, payment_attempted_at,
+                                max_seats, max_jobs, max_resume_uploads, max_resume_searches,
+                                max_assessments, max_ai_interviews, storage_limit_gb,
+                                created_at, updated_at
+                            ) VALUES (
+                                :tenant_id, :plan_id, :plan_name,
+                                'active', 'active', :plan_start, :plan_end,
+                                'success', :payment_ref, 'stripe', :now,
+                                :max_seats, :max_jobs, :max_ru, :max_rs,
+                                :max_as, :max_aiu, :storage_gb,
+                                :now, :now
+                            )
+                        """),
+                        {
+                            "tenant_id": str(current_user.tenant_id),
+                            "plan_id": request.plan_id,
+                            "plan_name": plan_data["plan_name"],
+                            "plan_start": now,
+                            "plan_end": plan_end,
+                            "payment_ref": stripe_payment_intent,
+                            "now": now,
+                            "max_seats": plan_data["quotas"]["max_seats"],
+                            "max_jobs": plan_data["quotas"]["max_jobs"],
+                            "max_ru": plan_data["quotas"]["RU"],
+                            "max_rs": plan_data["quotas"]["RS"],
+                            "max_as": plan_data["quotas"]["AS"],
+                            "max_aiu": plan_data["quotas"]["AIU"],
+                            "storage_gb": plan_data["quotas"]["storage_gb"],
+                        }
+                    )
+                await tenant_db.commit()
+                print(f"[SELECT-PLAN] Updated company_settings for tenant {tenant_id}")
+        except Exception as tenant_err:
+            print(f"[SELECT-PLAN] Warning: Could not update tenant DB: {tenant_err}")
+
+        # POST to external admin API to update subscription there too
+        if ADMIN_API_URL:
+            try:
+                async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                    external_payload = {
+                        "plan_id": request.plan_id,
+                        "billing_interval": request.billing_interval,
+                        "schema_per_tenant": request.schema_per_tenant,
+                        "database_per_tenant": request.database_per_tenant,
+                        "external_transaction_id": stripe_payment_intent,
+                        "total_amount": total_amount,
+                        "currency": plan_data["currency"],
+                        "plan_start_date": now.isoformat() + "Z",
+                        "plan_end_date": plan_end.isoformat() + "Z",
+                        "subscription_status": "active",
+                    }
+                    response = await client.post(
+                        f"{ADMIN_API_URL}/subscriptions/{tenant_id}/select-plan",
+                        json=external_payload,
+                    )
+                    if response.status_code in [200, 201]:
+                        print(f"[SELECT-PLAN] Successfully updated external API for tenant {tenant_id}")
+                    else:
+                        print(f"[SELECT-PLAN] External API returned {response.status_code}: {response.text}")
+            except Exception as ext_err:
+                print(f"[SELECT-PLAN] Warning: Could not update external API: {ext_err}")
+
+        # Return Stripe-like response
+        return {
+            "status": "success",
+            "data": {
+                "tenant_id": tenant_id,
+                "old_plan_id": 1,
+                "new_plan_id": request.plan_id,
+                "plan_name": plan_data["plan_name"],
+                "plan_tier": plan_data["plan_tier"],
+                "isolation_type": "database" if request.database_per_tenant else "schema",
+                "schema_per_tenant": request.schema_per_tenant,
+                "database_per_tenant": request.database_per_tenant,
+                "provisioning": {
+                    "isolation_type": "database" if request.database_per_tenant else "schema",
+                    "resource_name": f"tenant_{tenant_id[:8]}",
+                    "status": "completed"
+                },
+                "subscription_id": stripe_subscription_id,
+                "subscription_status": "active",
+                "invoice_id": 1,
+                "invoice_number": invoice_number,
+                "total_amount": total_amount,
+                "currency": plan_data["currency"],
+                "transaction_id": 1,
+                "external_transaction_id": stripe_payment_intent,
+                "billing_interval": request.billing_interval,
+                "plan_start_date": now.isoformat() + "Z",
+                "plan_end_date": plan_end.isoformat() + "Z",
+                "stripe": {
+                    "payment_intent_id": stripe_payment_intent,
+                    "subscription_id": stripe_subscription_id,
+                    "status": "succeeded",
+                    "payment_method": "card",
+                }
+            }
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[SELECT-PLAN] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to process plan selection: {str(e)}"
+        )
