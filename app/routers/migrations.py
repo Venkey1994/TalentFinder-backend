@@ -146,6 +146,7 @@ MIGRATION_TABLES = {
     "folders": """
         CREATE TABLE IF NOT EXISTS folders (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
             name VARCHAR(255) NOT NULL,
             description TEXT,
             color VARCHAR(50) DEFAULT '#3B82F6',
@@ -154,7 +155,8 @@ MIGRATION_TABLES = {
             folder_type VARCHAR(50) DEFAULT 'general',
             is_default BOOLEAN DEFAULT FALSE,
             metadata JSONB DEFAULT '{}',
-            created_by UUID REFERENCES users(id),
+            created_by UUID NOT NULL,
+            resume_count INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
