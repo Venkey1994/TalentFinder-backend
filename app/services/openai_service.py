@@ -605,7 +605,13 @@ Extract in JSON format:
             "job_level": "mid",
             "industry_type": "Technology",
             "coding_required": False,
-            "suggested_languages": []
+            "suggested_languages": [],
+            "locations": [],
+            "salary_min": None,
+            "salary_max": None,
+            "salary_currency": "USD",
+            "compensation_type": "yearly",
+            "must_have_comments": []
         }
 
     def _mock_score_resume(self) -> Dict:

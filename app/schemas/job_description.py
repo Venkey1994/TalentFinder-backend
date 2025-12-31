@@ -203,6 +203,13 @@ class JDGenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=10, description="Brief description of the job role")
 
 
+class ExtractedLocation(BaseModel):
+    """Location extracted from JD"""
+    city: Optional[str] = None
+    state: Optional[str] = None
+    country: Optional[str] = None
+
+
 class JDExtractedParams(BaseModel):
     """LLM extracted parameters from JD"""
     must_have_skills: List[str] = []
@@ -216,8 +223,15 @@ class JDExtractedParams(BaseModel):
     industry_type: Optional[str] = None
     coding_required: bool = False
     suggested_languages: List[str] = []
+    # New fields for extraction
+    locations: List[ExtractedLocation] = []
+    salary_min: Optional[int] = None
+    salary_max: Optional[int] = None
+    salary_currency: str = "USD"
+    compensation_type: str = "yearly"  # yearly, monthly, hourly, daily
+    must_have_comments: List[str] = []
 
-    @field_validator('experience_min', 'experience_max', mode='before')
+    @field_validator('experience_min', 'experience_max', 'salary_min', 'salary_max', mode='before')
     @classmethod
     def parse_experience(cls, v):
         """Convert 'Not Specified' and other invalid values to None"""
