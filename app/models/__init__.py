@@ -4,7 +4,7 @@ SQLAlchemy Models
 from app.models.tenant import Tenant, Plan, Subscription
 from app.models.user import User, UserSession
 from app.models.tenant_user import TenantUser, TenantUserRole, TenantBase
-from app.models.company_settings import CompanySettings, SubscriptionStatus, PaymentStatus
+from app.models.company_settings import CompanySettings, SubscriptionStatus, PaymentStatus, BillingTransaction
 from app.models.job_description import JobDescription, JDLocation
 from app.models.resume import Resume, Folder, ResumeUploadBatch, ResumeUploadItem
 from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
@@ -32,6 +32,7 @@ __all__ = [
     "CompanySettings",
     "SubscriptionStatus",
     "PaymentStatus",
+    "BillingTransaction",
     # JD
     "JobDescription",
     "JDLocation",

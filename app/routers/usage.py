@@ -621,10 +621,12 @@ async def get_quota_status(
                 plan_expiry_date = None
                 try:
                     from app.tenant_db import TenantDatabaseManager
-                    async with TenantDatabaseManager.get_tenant_session(
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
                         current_user.database_name,
+                        current_user.schema_name,
                         current_user.database_host,
                         current_user.database_port,
+                        current_user.isolation_type or "DATABASE",
                     ) as tenant_db:
                         cs_result = await tenant_db.execute(
                             text("SELECT plan_start_date, plan_expiry_date FROM company_settings LIMIT 1")
