@@ -591,6 +591,39 @@ MIGRATION_TABLES = {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    # Billing Transactions Table (for tracking billing history)
+    "billing_transactions": """
+        CREATE TABLE IF NOT EXISTS billing_transactions (
+            id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+            tenant_id UUID NOT NULL,
+            invoice_number VARCHAR(100) NOT NULL,
+            transaction_id VARCHAR(100),
+            external_transaction_id VARCHAR(255),
+            transaction_type VARCHAR(50) DEFAULT 'subscription',
+            status VARCHAR(50) DEFAULT 'paid',
+            amount DECIMAL(12, 2) NOT NULL,
+            currency VARCHAR(10) DEFAULT 'INR',
+            tax_amount DECIMAL(12, 2) DEFAULT 0,
+            discount_amount DECIMAL(12, 2) DEFAULT 0,
+            total_amount DECIMAL(12, 2) NOT NULL,
+            plan_id INTEGER,
+            plan_name VARCHAR(255),
+            addon_id INTEGER,
+            addon_name VARCHAR(255),
+            billing_interval VARCHAR(50),
+            billing_period_start TIMESTAMP,
+            billing_period_end TIMESTAMP,
+            payment_method VARCHAR(100),
+            card_last_four VARCHAR(4),
+            card_brand VARCHAR(50),
+            description TEXT,
+            extra_data JSONB DEFAULT '{}',
+            transaction_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -632,6 +665,11 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_master_industry_active ON master_industry_types(is_active)",
     # Company settings index
     "CREATE INDEX IF NOT EXISTS idx_company_settings_tenant ON company_settings(tenant_id)",
+    # Billing transactions indexes
+    "CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON billing_transactions(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON billing_transactions(invoice_number)",
+    "CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON billing_transactions(transaction_date DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_billing_transactions_type ON billing_transactions(transaction_type)",
     # Resume features indexes
     "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_id ON resumes(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active)",

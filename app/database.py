@@ -43,3 +43,24 @@ async def init_db():
     """
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+        # Fix ENUM columns - convert to VARCHAR if they exist as ENUM
+        try:
+            from sqlalchemy import text
+            # Convert tenantstatus ENUM to VARCHAR if it exists
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Check if column is ENUM type and convert to VARCHAR
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'tenants' AND column_name = 'status'
+                        AND udt_name = 'tenantstatus'
+                    ) THEN
+                        ALTER TABLE tenants ALTER COLUMN status TYPE VARCHAR(50) USING status::text;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Checked/fixed tenants.status column type")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during ENUM fix: {e}")

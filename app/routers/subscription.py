@@ -868,6 +868,49 @@ async def select_plan(
                     )
                 await tenant_db.commit()
                 print(f"[SELECT-PLAN] Updated company_settings for tenant {tenant_id}")
+
+                # Store billing transaction record
+                try:
+                    await tenant_db.execute(
+                        text("""
+                            INSERT INTO billing_transactions (
+                                id, tenant_id, invoice_number, transaction_id, external_transaction_id,
+                                transaction_type, status, amount, currency, tax_amount, discount_amount,
+                                total_amount, plan_id, plan_name, billing_interval,
+                                billing_period_start, billing_period_end, payment_method,
+                                description, extra_data, transaction_date, created_at, updated_at
+                            ) VALUES (
+                                uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                'subscription', 'paid', :amount, :currency, 0, 0,
+                                :total_amount, :plan_id, :plan_name, :billing_interval,
+                                :billing_period_start, :billing_period_end, 'card',
+                                :description, :extra_data, :transaction_date, :now, :now
+                            )
+                        """),
+                        {
+                            "tenant_id": current_user.tenant_id,
+                            "invoice_number": invoice_number,
+                            "transaction_id": f"txn_{uuid.uuid4().hex[:16]}",
+                            "external_transaction_id": stripe_payment_intent,
+                            "amount": total_amount,
+                            "currency": plan_data["currency"],
+                            "total_amount": total_amount,
+                            "plan_id": request.plan_id,
+                            "plan_name": plan_data["plan_name"],
+                            "billing_interval": request.billing_interval,
+                            "billing_period_start": now,
+                            "billing_period_end": plan_end,
+                            "description": f"Subscription to {plan_data['plan_name']} ({request.billing_interval})",
+                            "extra_data": {},
+                            "transaction_date": now,
+                            "now": now,
+                        }
+                    )
+                    await tenant_db.commit()
+                    print(f"[SELECT-PLAN] Stored billing transaction: {invoice_number}")
+                except Exception as billing_err:
+                    print(f"[SELECT-PLAN] Warning: Could not store billing record: {billing_err}")
+
         except Exception as tenant_err:
             print(f"[SELECT-PLAN] Warning: Could not update tenant DB: {tenant_err}")
 

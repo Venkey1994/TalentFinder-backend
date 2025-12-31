@@ -95,6 +95,73 @@ class TenantDatabaseManager:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS jd_versions (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                jd_id UUID NOT NULL,
+                tenant_id UUID NOT NULL,
+                version_number INTEGER NOT NULL,
+                published_by UUID NOT NULL,
+                published_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                title VARCHAR(255) NOT NULL,
+                description TEXT NOT NULL,
+                department VARCHAR(100),
+                location VARCHAR(255),
+                employment_type VARCHAR(50),
+                remote_type VARCHAR(50),
+                must_have_skills JSONB DEFAULT '[]',
+                nice_to_have_skills JSONB DEFAULT '[]',
+                education_requirements JSONB DEFAULT '{}',
+                certifications JSONB DEFAULT '[]',
+                experience_min INTEGER,
+                experience_max INTEGER,
+                domain_keywords JSONB DEFAULT '[]',
+                job_level VARCHAR(50),
+                industry_type VARCHAR(100),
+                salary_min DECIMAL(12, 2),
+                salary_max DECIMAL(12, 2),
+                salary_currency VARCHAR(10) DEFAULT 'USD',
+                compensation_type VARCHAR(20),
+                assessment_guidance TEXT,
+                internal_comments TEXT,
+                coding_required BOOLEAN DEFAULT FALSE,
+                supported_languages JSONB DEFAULT '[]',
+                allow_overqualified BOOLEAN DEFAULT TRUE,
+                locations_snapshot JSONB DEFAULT '[]',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS billing_transactions (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                invoice_number VARCHAR(100) NOT NULL,
+                transaction_id VARCHAR(100),
+                external_transaction_id VARCHAR(255),
+                transaction_type VARCHAR(50) DEFAULT 'subscription',
+                status VARCHAR(50) DEFAULT 'paid',
+                amount DECIMAL(12, 2) NOT NULL,
+                currency VARCHAR(10) DEFAULT 'INR',
+                tax_amount DECIMAL(12, 2) DEFAULT 0,
+                discount_amount DECIMAL(12, 2) DEFAULT 0,
+                total_amount DECIMAL(12, 2) NOT NULL,
+                plan_id INTEGER,
+                plan_name VARCHAR(255),
+                addon_id INTEGER,
+                addon_name VARCHAR(255),
+                billing_interval VARCHAR(50),
+                billing_period_start TIMESTAMP,
+                billing_period_end TIMESTAMP,
+                payment_method VARCHAR(100),
+                card_last_four VARCHAR(4),
+                card_brand VARCHAR(50),
+                description TEXT,
+                extra_data JSONB DEFAULT '{}',
+                transaction_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
@@ -135,6 +202,9 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_resumes_uploaded_by ON resumes(uploaded_by)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_file_hash ON resumes(file_hash)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_status ON resumes(status)",
+            "CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON billing_transactions(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON billing_transactions(invoice_number)",
+            "CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON billing_transactions(transaction_date DESC)",
         ]
 
         try:
@@ -151,6 +221,13 @@ class TenantDatabaseManager:
                 # Create index for jd_locations
                 try:
                     await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)"))
+                except Exception:
+                    pass
+
+                # Create indexes for jd_versions
+                try:
+                    await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_versions_jd_id ON jd_versions(jd_id)"))
+                    await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_versions_tenant_id ON jd_versions(tenant_id)"))
                 except Exception:
                     pass
 
@@ -245,10 +322,82 @@ class TenantDatabaseManager:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".jd_versions (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                jd_id UUID NOT NULL,
+                tenant_id UUID NOT NULL,
+                version_number INTEGER NOT NULL,
+                published_by UUID NOT NULL,
+                published_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                title VARCHAR(255) NOT NULL,
+                description TEXT NOT NULL,
+                department VARCHAR(100),
+                location VARCHAR(255),
+                employment_type VARCHAR(50),
+                remote_type VARCHAR(50),
+                must_have_skills JSONB DEFAULT '[]',
+                nice_to_have_skills JSONB DEFAULT '[]',
+                education_requirements JSONB DEFAULT '{{}}'::jsonb,
+                certifications JSONB DEFAULT '[]',
+                experience_min INTEGER,
+                experience_max INTEGER,
+                domain_keywords JSONB DEFAULT '[]',
+                job_level VARCHAR(50),
+                industry_type VARCHAR(100),
+                salary_min DECIMAL(12, 2),
+                salary_max DECIMAL(12, 2),
+                salary_currency VARCHAR(10) DEFAULT 'USD',
+                compensation_type VARCHAR(20),
+                assessment_guidance TEXT,
+                internal_comments TEXT,
+                coding_required BOOLEAN DEFAULT FALSE,
+                supported_languages JSONB DEFAULT '[]',
+                allow_overqualified BOOLEAN DEFAULT TRUE,
+                locations_snapshot JSONB DEFAULT '[]',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".billing_transactions (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                invoice_number VARCHAR(100) NOT NULL,
+                transaction_id VARCHAR(100),
+                external_transaction_id VARCHAR(255),
+                transaction_type VARCHAR(50) DEFAULT 'subscription',
+                status VARCHAR(50) DEFAULT 'paid',
+                amount DECIMAL(12, 2) NOT NULL,
+                currency VARCHAR(10) DEFAULT 'INR',
+                tax_amount DECIMAL(12, 2) DEFAULT 0,
+                discount_amount DECIMAL(12, 2) DEFAULT 0,
+                total_amount DECIMAL(12, 2) NOT NULL,
+                plan_id INTEGER,
+                plan_name VARCHAR(255),
+                addon_id INTEGER,
+                addon_name VARCHAR(255),
+                billing_interval VARCHAR(50),
+                billing_period_start TIMESTAMP,
+                billing_period_end TIMESTAMP,
+                payment_method VARCHAR(100),
+                card_last_four VARCHAR(4),
+                card_brand VARCHAR(50),
+                description TEXT,
+                extra_data JSONB DEFAULT '{{}}'::jsonb,
+                transaction_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
             f'CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON "{schema_name}".jd_locations(jd_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_jd_versions_jd_id ON "{schema_name}".jd_versions(jd_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_jd_versions_tenant_id ON "{schema_name}".jd_versions(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON "{schema_name}".billing_transactions(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON "{schema_name}".billing_transactions(invoice_number)',
+            f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON "{schema_name}".billing_transactions(transaction_date DESC)',
         ]
 
         try:
@@ -294,6 +443,9 @@ class TenantDatabaseManager:
         For DATABASE isolation, connects to dedicated database.
         """
         if isolation_type == "SCHEMA" and schema_name:
+            # Run auto-migration for schema isolation
+            await cls.run_schema_migration(database_name, schema_name, database_host, database_port)
+
             # Connect to tenant's database and set search_path to tenant's schema
             session_maker = await cls.get_session_maker(
                 database_name,  # Use tenant's database (e.g., talentflow_trail)
