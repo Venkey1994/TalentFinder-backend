@@ -28,17 +28,158 @@ class TenantUserService:
         salt = bcrypt.gensalt()
         return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
 
+    # RBAC permission code to legacy boolean field mapping
+    RBAC_TO_LEGACY_MAP = {
+        # Job Descriptions
+        "jd:create": "can_create_jd",
+        "jd:read": "can_manage_jd",
+        "jd:update": "can_manage_jd",
+        "jd:delete": "can_manage_jd",
+        # Resumes
+        "resumes:create": "can_upload_resumes",
+        "resumes:upload": "can_upload_resumes",
+        "resumes:read": "can_view_resumes",
+        "resumes:update": "can_upload_resumes",
+        "resumes:delete": "can_upload_resumes",
+        # Internal Database
+        "internal_db:read": "can_access_internal_db",
+        "internal_db:access": "can_access_internal_db",
+        # Assessments
+        "assessments:create": "can_create_assessments",
+        "assessments:read": "can_create_assessments",
+        "assessments:update": "can_create_assessments",
+        "assessments:delete": "can_create_assessments",
+        # Analytics
+        "analytics:read": "can_view_analytics",
+        "analytics:view": "can_view_analytics",
+        # Settings
+        "settings:read": "can_manage_settings",
+        "settings:update": "can_manage_settings",
+        "settings:manage": "can_manage_settings",
+        # Users
+        "users:create": "can_manage_users",
+        "users:read": "can_manage_users",
+        "users:update": "can_manage_users",
+        "users:delete": "can_manage_users",
+        "users:manage": "can_manage_users",
+    }
+
+    async def _get_rbac_role_permissions(self, role_code: str) -> Dict[str, bool]:
+        """
+        Fetch permissions for a role from the RBAC system and convert to legacy booleans.
+        Returns a dict of legacy permission booleans.
+        """
+        # Initialize all permissions as False
+        legacy_permissions = {
+            'can_create_jd': False,
+            'can_manage_jd': False,
+            'can_upload_resumes': False,
+            'can_view_resumes': False,
+            'can_access_internal_db': False,
+            'can_create_assessments': False,
+            'can_view_analytics': False,
+            'can_manage_settings': False,
+            'can_manage_users': False,
+        }
+
+        try:
+            # Query the RBAC role and its permissions
+            result = await self.db.execute(text("""
+                SELECT p.code
+                FROM roles r
+                JOIN role_permissions rp ON r.id = rp.role_id
+                JOIN permissions p ON rp.permission_id = p.id
+                WHERE LOWER(r.code) = LOWER(:role_code) OR LOWER(r.name) = LOWER(:role_code)
+            """), {"role_code": role_code})
+
+            permission_codes = [row[0] for row in result.fetchall()]
+            print(f"[DEBUG] RBAC permissions for role '{role_code}': {permission_codes}")
+
+            # Map RBAC permissions to legacy booleans
+            for perm_code in permission_codes:
+                legacy_field = self.RBAC_TO_LEGACY_MAP.get(perm_code)
+                if legacy_field:
+                    legacy_permissions[legacy_field] = True
+                    print(f"[DEBUG] Mapped {perm_code} -> {legacy_field} = True")
+
+        except Exception as e:
+            print(f"[DEBUG] Error fetching RBAC permissions for role '{role_code}': {e}")
+            # If RBAC tables don't exist or query fails, return defaults based on role
+            legacy_permissions = self._get_default_permissions_for_role(role_code)
+
+        return legacy_permissions
+
+    def _get_default_permissions_for_role(self, role_code: str) -> Dict[str, bool]:
+        """Get default permissions based on role name (fallback if RBAC not available)"""
+        role_lower = role_code.lower() if role_code else "recruiter"
+
+        if role_lower in ["admin", "tenant_admin"]:
+            return {
+                'can_create_jd': True,
+                'can_manage_jd': True,
+                'can_upload_resumes': True,
+                'can_view_resumes': True,
+                'can_access_internal_db': True,
+                'can_create_assessments': True,
+                'can_view_analytics': True,
+                'can_manage_settings': True,
+                'can_manage_users': True,
+            }
+        elif role_lower == "recruiter":
+            return {
+                'can_create_jd': True,
+                'can_manage_jd': True,
+                'can_upload_resumes': True,
+                'can_view_resumes': True,
+                'can_access_internal_db': True,
+                'can_create_assessments': True,
+                'can_view_analytics': True,
+                'can_manage_settings': False,
+                'can_manage_users': False,
+            }
+        else:  # viewer or unknown
+            return {
+                'can_create_jd': False,
+                'can_manage_jd': False,
+                'can_upload_resumes': False,
+                'can_view_resumes': True,
+                'can_access_internal_db': False,
+                'can_create_assessments': False,
+                'can_view_analytics': True,
+                'can_manage_settings': False,
+                'can_manage_users': False,
+            }
+
+    async def _get_current_schema(self) -> str:
+        """Get the current schema from search_path"""
+        try:
+            result = await self.db.execute(text("SHOW search_path"))
+            row = result.fetchone()
+            if row:
+                # search_path is comma-separated, first one is the current schema
+                schemas = [s.strip().strip('"') for s in row[0].split(',')]
+                for schema in schemas:
+                    if schema and schema != 'public' and not schema.startswith('$'):
+                        return schema
+        except Exception:
+            pass
+        return 'public'
+
     async def _get_password_column(self) -> str:
         """Detect which password column exists in this tenant's users table"""
+        # Get the current schema from search_path
+        current_schema = await self._get_current_schema()
+        print(f"[DEBUG] Current schema for password column detection: {current_schema}")
+
         # Query information_schema to find ALL password-like columns
         try:
             result = await self.db.execute(text("""
                 SELECT column_name, is_nullable
                 FROM information_schema.columns
-                WHERE table_schema = 'public'
+                WHERE table_schema = :schema
                 AND table_name = 'users'
                 AND column_name IN ('hashed_password', 'password_hash', 'password')
-            """))
+            """), {"schema": current_schema})
             rows = result.fetchall()
             print(f"[DEBUG] Found password columns: {rows}")
 
@@ -212,8 +353,15 @@ class TenantUserService:
             return role_str
         return "recruiter"  # Default
 
-    def _build_permissions(self, data: UserCreate) -> dict:
-        """Build permissions JSON from individual permission flags"""
+    def _build_permissions(self, data: UserCreate, rbac_permissions: Dict[str, bool] = None) -> dict:
+        """
+        Build permissions JSON.
+        If rbac_permissions is provided, use those (from RBAC role).
+        Otherwise fall back to individual permission flags from request.
+        """
+        if rbac_permissions:
+            return rbac_permissions
+
         return {
             'can_create_jd': data.can_create_jd,
             'can_manage_jd': data.can_manage_jd,
@@ -228,16 +376,29 @@ class TenantUserService:
 
     async def create_user(self, data: UserCreate) -> Dict[str, Any]:
         """Create a new user in tenant database"""
+        # Get the current schema from search_path
+        current_schema = await self._get_current_schema()
+        print(f"[DEBUG] Creating user in schema: {current_schema}")
+
+        # Get role code for RBAC lookup
+        role_code = data.role.value if hasattr(data.role, 'value') else str(data.role)
+        print(f"[DEBUG] User role: {role_code}")
+
+        # Fetch permissions from RBAC system based on role
+        rbac_permissions = await self._get_rbac_role_permissions(role_code)
+        print(f"[DEBUG] RBAC permissions for user: {rbac_permissions}")
+
         # Check which password columns exist
         has_password_col = False
         has_password_hash_col = False
+        cols = []
         try:
             schema_result = await self.db.execute(text("""
                 SELECT column_name
                 FROM information_schema.columns
-                WHERE table_schema = 'public' AND table_name = 'users'
+                WHERE table_schema = :schema AND table_name = 'users'
                 AND column_name IN ('password', 'password_hash', 'hashed_password')
-            """))
+            """), {"schema": current_schema})
             cols = [row[0] for row in schema_result.fetchall()]
             print(f"[DEBUG] Password columns in users table: {cols}")
             has_password_col = 'password' in cols
@@ -246,7 +407,7 @@ class TenantUserService:
             print(f"[DEBUG] Could not query schema: {e}")
 
         role_value = self._map_role(data.role)
-        permissions = self._build_permissions(data)
+        permissions = self._build_permissions(data, rbac_permissions)
 
         # Ensure password is provided
         if not data.password:
