@@ -250,6 +250,18 @@ class JDExtractedParams(BaseModel):
         """Convert 'Not Specified' and other invalid values to None"""
         return parse_int_or_none(v)
 
+    @field_validator('salary_currency', mode='before')
+    @classmethod
+    def parse_salary_currency(cls, v):
+        """Convert None to default USD"""
+        return v if v is not None else "USD"
+
+    @field_validator('compensation_type', mode='before')
+    @classmethod
+    def parse_compensation_type(cls, v):
+        """Convert None to default yearly"""
+        return v if v is not None else "yearly"
+
 
 class JDGenerateResponse(BaseModel):
     """Response from AI JD generation"""
