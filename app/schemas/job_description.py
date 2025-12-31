@@ -228,9 +228,21 @@ class JDExtractedParams(BaseModel):
     locations: List[ExtractedLocation] = []
     salary_min: Optional[int] = None
     salary_max: Optional[int] = None
-    salary_currency: str = "USD"
-    compensation_type: str = "yearly"  # yearly, monthly, hourly, daily
+    salary_currency: Optional[str] = "USD"
+    compensation_type: Optional[str] = "yearly"  # yearly, monthly, hourly, daily
     must_have_comments: List[str] = []
+
+    @field_validator('salary_currency', mode='before')
+    @classmethod
+    def parse_salary_currency(cls, v):
+        """Default to USD if None"""
+        return v if v else "USD"
+
+    @field_validator('compensation_type', mode='before')
+    @classmethod
+    def parse_compensation_type(cls, v):
+        """Default to yearly if None"""
+        return v if v else "yearly"
 
     @field_validator('experience_min', 'experience_max', 'salary_min', 'salary_max', mode='before')
     @classmethod
