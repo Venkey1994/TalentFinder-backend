@@ -624,6 +624,44 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    # Resume Upload Batches Table (for tracking bulk resume uploads)
+    "resume_upload_batches": """
+        CREATE TABLE IF NOT EXISTS resume_upload_batches (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            uploaded_by UUID NOT NULL,
+            batch_name VARCHAR(255),
+            total_files INTEGER NOT NULL,
+            completed INTEGER DEFAULT 0,
+            pending INTEGER DEFAULT 0,
+            duplicates INTEGER DEFAULT 0,
+            versions INTEGER DEFAULT 0,
+            errors INTEGER DEFAULT 0,
+            source VARCHAR(50),
+            status VARCHAR(20) DEFAULT 'processing',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            completed_at TIMESTAMP
+        )
+    """,
+
+    # Resume Upload Items Table (for tracking individual files in a batch)
+    # Note: No FK constraint on batch_id to avoid cross-schema issues in tenant isolation
+    "resume_upload_items": """
+        CREATE TABLE IF NOT EXISTS resume_upload_items (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            batch_id UUID NOT NULL,
+            resume_id UUID,
+            file_name VARCHAR(255) NOT NULL,
+            status VARCHAR(20) DEFAULT 'pending',
+            error_message TEXT,
+            candidate_name VARCHAR(255),
+            existing_location TEXT,
+            version_info TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            processed_at TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -688,6 +726,11 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_usage_records_quota_type ON usage_records(quota_type)",
     "CREATE INDEX IF NOT EXISTS idx_usage_records_created_at ON usage_records(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_quota ON usage_records(tenant_id, quota_type)",
+    # Resume upload batch indexes
+    "CREATE INDEX IF NOT EXISTS idx_resume_upload_batches_tenant ON resume_upload_batches(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_resume_upload_batches_status ON resume_upload_batches(status)",
+    "CREATE INDEX IF NOT EXISTS idx_resume_upload_items_batch ON resume_upload_items(batch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_resume_upload_items_status ON resume_upload_items(status)",
 ]
 
 

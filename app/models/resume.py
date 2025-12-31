@@ -127,16 +127,12 @@ class ResumeUploadBatch(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     completed_at = Column(DateTime)
 
-    # Relationships
-    items = relationship("ResumeUploadItem", back_populates="batch", cascade="all, delete-orphan")
-
-
 class ResumeUploadItem(Base):
     __tablename__ = "resume_upload_items"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    batch_id = Column(UUID(as_uuid=True), ForeignKey("resume_upload_batches.id", ondelete="CASCADE"), nullable=False)
-    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
+    batch_id = Column(UUID(as_uuid=True), nullable=False)  # No FK to avoid cross-schema issues
+    resume_id = Column(UUID(as_uuid=True))  # No FK to avoid cross-schema issues
     file_name = Column(String(255), nullable=False)
     status = Column(String(20), default="pending")
     error_message = Column(Text)
@@ -145,6 +141,3 @@ class ResumeUploadItem(Base):
     version_info = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)
     processed_at = Column(DateTime)
-
-    # Relationships
-    batch = relationship("ResumeUploadBatch", back_populates="items")

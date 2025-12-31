@@ -105,19 +105,52 @@ Return the output in this exact JSON format:
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
         "education_requirements": {{
-            "degree": "Bachelor's/Master's",
+            "degree": "diploma/bachelors/masters/associate/doctorate/none/others",
             "field": "Relevant field"
         }},
+        "experience_level": "entry/junior/mid/senior/architect/management",
         "certifications": ["cert1", "cert2"],
         "experience_min": 2,
         "experience_max": 5,
         "domain_keywords": ["keyword1", "keyword2"],
         "job_level": "junior/mid/senior/lead/executive",
-        "industry_type": "Technology/Finance/Healthcare/etc",
-        "coding_required": true/false,
-        "suggested_languages": ["Python", "JavaScript"]
+        "industry_type": "Technology/Finance/Healthcare/Manufacturing/Retail/Education/Real Estate/Consulting/Media/Other",
+        "coding_required": true,
+        "suggested_languages": ["Python", "JavaScript"],
+        "locations": [
+            {{"city": "City Name", "state": "State/Province", "country": "Country"}}
+        ],
+        "salary_min": 50000,
+        "salary_max": 80000,
+        "salary_currency": "USD",
+        "compensation_type": "yearly",
+        "must_have_comments": [
+            "Extract ALL mandatory conditions from the generated JD"
+        ]
     }}
-}}"""
+}}
+
+EXTRACTION RULES for extracted_params:
+1. For locations: Extract city/location from the brief. If "Remote" is mentioned, include {{"city": "Remote"}}
+2. For salary: If salary is mentioned, convert to numeric (e.g., "50K" = 50000, "5 LPA" = 500000, "₹10,000" = 10000)
+3. For compensation_type: yearly/monthly/hourly/daily based on salary context
+4. For must_have_comments: Extract ALL mandatory requirements from the generated JD - domain requirements, industry experience, any "must have" or "required" conditions
+5. For experience_level: Map to one of these exact values based on years mentioned:
+   - "entry" = 0-2 years (Entry Level)
+   - "junior" = 2-4 years (Junior Level)
+   - "mid" = 5-7 years (Mid Level)
+   - "senior" = 7-10 years (Senior Level)
+   - "architect" = 10+ years with system/architecture focus
+   - "management" = 10+ years with leadership/management focus
+6. For education degree: Map to one of these exact values:
+   - "diploma" = Diploma
+   - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
+   - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
+   - "associate" = Associate Degree
+   - "doctorate" = Doctorate / PhD / Ph.D
+   - "none" = No formal education required
+   - "others" = Any other education
+7. If a field is not mentioned in the brief, use null or empty array"""
 
         try:
             response = await self.async_client.chat.completions.create(
@@ -190,7 +223,8 @@ We are looking for a talented **{title}** to join our growing team. In this role
             "extracted_params": {
                 "must_have_skills": ["JavaScript", "Python", "Problem Solving"],
                 "nice_to_have_skills": ["React", "Node.js", "AWS"],
-                "education_requirements": {"degree": "Bachelor's", "field": "Computer Science or related"},
+                "education_requirements": {"degree": "bachelors", "field": "Computer Science or related"},
+                "experience_level": "mid",
                 "certifications": [],
                 "experience_min": 3,
                 "experience_max": 5,
@@ -198,7 +232,13 @@ We are looking for a talented **{title}** to join our growing team. In this role
                 "job_level": "mid",
                 "industry_type": "Technology",
                 "coding_required": True,
-                "suggested_languages": ["Python", "JavaScript"]
+                "suggested_languages": ["Python", "JavaScript"],
+                "locations": [],
+                "salary_min": None,
+                "salary_max": None,
+                "salary_currency": "USD",
+                "compensation_type": "yearly",
+                "must_have_comments": []
             }
         }
 
@@ -217,9 +257,10 @@ Extract and return in this exact JSON format:
     "must_have_skills": ["skill1", "skill2", "skill3"],
     "nice_to_have_skills": ["skill1", "skill2"],
     "education_requirements": {{
-        "degree": "Bachelor's/Master's/PhD/High School/Any",
+        "degree": "diploma/bachelors/masters/associate/doctorate/none/others",
         "field": "Computer Science or relevant field"
     }},
+    "experience_level": "entry/junior/mid/senior/architect/management",
     "certifications": ["cert1", "cert2"],
     "experience_min": 2,
     "experience_max": 5,
@@ -236,18 +277,38 @@ Extract and return in this exact JSON format:
     "salary_currency": "USD",
     "compensation_type": "yearly/monthly/hourly/daily",
     "must_have_comments": [
-        "Any special hiring notes, restrictions, or mandatory requirements mentioned",
-        "E.g.: Must be available for relocation, Must have valid work permit, etc."
+        "Extract ALL 'must have' or 'required' conditions from the JD"
     ]
 }}
 
 EXTRACTION RULES:
 1. For locations: Extract any city/location mentioned. If "Remote" is mentioned, include {{"city": "Remote"}}
-2. For salary: Extract salary range if mentioned. Convert to numeric values (e.g., "50K-80K" = 50000-80000, "5 LPA" = 500000)
+2. For salary: Extract salary range if mentioned. Convert to numeric values (e.g., "50K-80K" = 50000-80000, "5 LPA" = 500000, "₹10,000" = 10000)
 3. For compensation_type: Determine if salary is yearly, monthly, hourly based on context. Default to "yearly" if unclear.
-4. For must_have_comments: Extract any special notes, restrictions, or mandatory requirements that aren't skills but are important for hiring (visa requirements, relocation, notice period, etc.)
-5. For experience: Extract years of experience. "5+ years" means experience_min=5, experience_max=null. "3-5 years" means experience_min=3, experience_max=5
-6. For education: Extract the minimum required degree level and field of study
+4. For must_have_comments: CRITICAL - Extract ALL mandatory requirements and conditions from the JD. Look for phrases like "must have", "required", "mandatory", "essential", "necessary". Include:
+   - Domain knowledge requirements (e.g., "Must know healthcare domain", "Banking experience required")
+   - Industry experience requirements (e.g., "E-commerce background mandatory")
+   - Specific technology/tool mandates (e.g., "Must have worked with SAP")
+   - Work authorization/visa requirements
+   - Relocation/travel requirements
+   - Notice period requirements
+   - Any condition that uses words like "must", "required", "mandatory", "essential"
+   - Extract the EXACT phrase from the JD as a comment
+5. For experience_level: Map to one of these exact values based on years mentioned:
+   - "entry" = 0-2 years (Entry Level)
+   - "junior" = 2-4 years (Junior Level)
+   - "mid" = 5-7 years (Mid Level)
+   - "senior" = 7-10 years (Senior Level)
+   - "architect" = 10+ years with system/architecture focus
+   - "management" = 10+ years with leadership/management focus
+6. For education: Map to one of these exact values:
+   - "diploma" = Diploma
+   - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
+   - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
+   - "associate" = Associate Degree
+   - "doctorate" = Doctorate / PhD / Ph.D
+   - "none" = No formal education required
+   - "others" = Any other education
 7. For industry_type: Identify the industry sector the job belongs to
 
 Be specific and extract actual values mentioned in the job description. If a field is not mentioned, use null or empty array."""
@@ -597,7 +658,8 @@ Extract in JSON format:
         return {
             "must_have_skills": ["Communication", "Problem Solving", "Technical Skills"],
             "nice_to_have_skills": ["Leadership", "Project Management"],
-            "education_requirements": {"degree": "Bachelor's", "field": "Relevant Field"},
+            "education_requirements": {"degree": "bachelors", "field": "Relevant Field"},
+            "experience_level": "mid",
             "certifications": [],
             "experience_min": 2,
             "experience_max": 5,
