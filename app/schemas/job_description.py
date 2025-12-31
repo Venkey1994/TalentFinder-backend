@@ -218,6 +218,7 @@ class JDExtractedParams(BaseModel):
     certifications: List[str] = []
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
+    experience_level: Optional[str] = None  # entry, junior, mid, senior, architect, management
     domain_keywords: List[str] = []
     job_level: Optional[str] = None
     industry_type: Optional[str] = None
