@@ -239,70 +239,60 @@ class ProvisioningService:
                     )
                 """))
 
-                # Create job_descriptions table
+                # Create folders table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS folders (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        created_by UUID NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        parent_id UUID REFERENCES folders(id) ON DELETE CASCADE,
+                        resume_count INTEGER DEFAULT 0,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create job_descriptions table (full schema)
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS job_descriptions (
                         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        created_by UUID NOT NULL,
                         title VARCHAR(500) NOT NULL,
                         description TEXT,
                         requirements TEXT,
+                        department VARCHAR(100),
                         location VARCHAR(255),
                         employment_type VARCHAR(100),
+                        remote_type VARCHAR(50),
                         experience_level VARCHAR(100),
-                        salary_range VARCHAR(100),
+                        experience_min INTEGER,
+                        experience_max INTEGER,
+                        salary_min DECIMAL(12, 2),
+                        salary_max DECIMAL(12, 2),
+                        salary_currency VARCHAR(10) DEFAULT 'USD',
                         skills JSONB DEFAULT '[]',
+                        must_have_skills JSONB DEFAULT '[]',
+                        nice_to_have_skills JSONB DEFAULT '[]',
+                        education_requirements JSONB DEFAULT '{}',
+                        certifications JSONB DEFAULT '[]',
+                        domain_keywords JSONB DEFAULT '[]',
+                        boolean_string TEXT,
+                        embedding JSONB,
                         status VARCHAR(50) DEFAULT 'draft',
-                        created_by UUID REFERENCES users(id),
+                        published_at TIMESTAMP,
+                        applicants_count INTEGER DEFAULT 0,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """))
 
-                # Create resumes table
-                await conn.execute(text("""
-                    CREATE TABLE IF NOT EXISTS resumes (
-                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        candidate_name VARCHAR(255),
-                        candidate_email VARCHAR(255),
-                        candidate_phone VARCHAR(50),
-                        file_name VARCHAR(500),
-                        file_path TEXT,
-                        file_size INTEGER,
-                        parsed_data JSONB DEFAULT '{}',
-                        skills JSONB DEFAULT '[]',
-                        experience_years INTEGER,
-                        education JSONB DEFAULT '[]',
-                        status VARCHAR(50) DEFAULT 'pending',
-                        folder_id UUID,
-                        uploaded_by UUID REFERENCES users(id),
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """))
-
-                # Create assessments table
-                await conn.execute(text("""
-                    CREATE TABLE IF NOT EXISTS assessments (
-                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        title VARCHAR(500) NOT NULL,
-                        description TEXT,
-                        job_description_id UUID REFERENCES job_descriptions(id),
-                        assessment_type VARCHAR(100),
-                        duration_minutes INTEGER DEFAULT 60,
-                        passing_score INTEGER DEFAULT 70,
-                        questions JSONB DEFAULT '[]',
-                        status VARCHAR(50) DEFAULT 'draft',
-                        created_by UUID REFERENCES users(id),
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """))
-
-                # Create jd_locations table (multiple locations per JD)
+                # Create jd_locations table
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS jd_locations (
                         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        jd_id UUID NOT NULL,
+                        jd_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
                         location VARCHAR(255) NOT NULL,
                         city VARCHAR(100),
                         state VARCHAR(100),
@@ -313,19 +303,293 @@ class ProvisioningService:
                 """))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)"))
 
-                # Create folders table
+                # Create resumes table (full schema with embedding)
                 await conn.execute(text("""
-                    CREATE TABLE IF NOT EXISTS folders (
+                    CREATE TABLE IF NOT EXISTS resumes (
                         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                        name VARCHAR(255) NOT NULL,
-                        description TEXT,
-                        color VARCHAR(50),
-                        parent_id UUID REFERENCES folders(id),
-                        created_by UUID REFERENCES users(id),
+                        tenant_id UUID NOT NULL,
+                        uploaded_by UUID NOT NULL,
+                        folder_id UUID REFERENCES folders(id) ON DELETE SET NULL,
+                        candidate_name VARCHAR(255),
+                        candidate_email VARCHAR(255),
+                        phone VARCHAR(50),
+                        current_title VARCHAR(255),
+                        current_company VARCHAR(255),
+                        previous_company VARCHAR(255),
+                        location VARCHAR(255),
+                        notice_period VARCHAR(50),
+                        professional_summary TEXT,
+                        skills JSONB DEFAULT '[]',
+                        technical_skills JSONB DEFAULT '[]',
+                        soft_skills JSONB DEFAULT '[]',
+                        education JSONB DEFAULT '[]',
+                        experience JSONB DEFAULT '[]',
+                        certifications JSONB DEFAULT '[]',
+                        languages JSONB DEFAULT '[]',
+                        experience_years DECIMAL(4, 1),
+                        file_name VARCHAR(500) NOT NULL,
+                        file_path TEXT NOT NULL,
+                        file_size INTEGER,
+                        file_type VARCHAR(20),
+                        file_hash VARCHAR(64),
+                        extracted_text TEXT,
+                        embedding JSONB,
+                        status VARCHAR(50) DEFAULT 'processing',
+                        source VARCHAR(50) DEFAULT 'manual_upload',
+                        version INTEGER DEFAULT 1,
+                        parent_resume_id UUID,
+                        is_duplicate BOOLEAN DEFAULT FALSE,
+                        duplicate_of UUID,
+                        is_valid_resume BOOLEAN DEFAULT FALSE,
+                        is_active BOOLEAN DEFAULT TRUE,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """))
+
+                # Create resume_upload_batches table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resume_upload_batches (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        uploaded_by UUID NOT NULL,
+                        batch_name VARCHAR(255),
+                        total_files INTEGER NOT NULL,
+                        completed INTEGER DEFAULT 0,
+                        pending INTEGER DEFAULT 0,
+                        duplicates INTEGER DEFAULT 0,
+                        versions INTEGER DEFAULT 0,
+                        errors INTEGER DEFAULT 0,
+                        source VARCHAR(50),
+                        status VARCHAR(20) DEFAULT 'processing',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        completed_at TIMESTAMP
+                    )
+                """))
+
+                # Create resume_upload_items table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resume_upload_items (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        batch_id UUID NOT NULL REFERENCES resume_upload_batches(id) ON DELETE CASCADE,
+                        resume_id UUID,
+                        file_name VARCHAR(255) NOT NULL,
+                        status VARCHAR(20) DEFAULT 'pending',
+                        error_message TEXT,
+                        candidate_name VARCHAR(255),
+                        existing_location TEXT,
+                        version_info TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        processed_at TIMESTAMP
+                    )
+                """))
+
+                # Create ai_talent_match_sessions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS ai_talent_match_sessions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        run_by UUID NOT NULL,
+                        jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        search_query TEXT,
+                        min_similarity DECIMAL(3, 2) DEFAULT 0.5,
+                        max_results INTEGER DEFAULT 50,
+                        total_matches INTEGER DEFAULT 0,
+                        shortlisted INTEGER DEFAULT 0,
+                        rejected INTEGER DEFAULT 0,
+                        status VARCHAR(20) DEFAULT 'processing',
+                        error_message TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        completed_at TIMESTAMP
+                    )
+                """))
+
+                # Create ai_talent_match_results table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS ai_talent_match_results (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        session_id UUID NOT NULL REFERENCES ai_talent_match_sessions(id) ON DELETE CASCADE,
+                        resume_id UUID NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+                        similarity_score DECIMAL(5, 4) NOT NULL,
+                        ai_score DECIMAL(5, 2),
+                        final_score DECIMAL(5, 2),
+                        match_reasons JSONB DEFAULT '[]',
+                        concerns JSONB DEFAULT '[]',
+                        recommendation TEXT,
+                        candidate_name VARCHAR(255),
+                        candidate_title VARCHAR(255),
+                        candidate_skills JSONB,
+                        experience_years DECIMAL(4, 1),
+                        rank INTEGER,
+                        status VARCHAR(20) DEFAULT 'pending',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create resume_scores table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resume_scores (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        resume_id UUID NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+                        job_description_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        overall_score DECIMAL(5, 2),
+                        skills_score DECIMAL(5, 2),
+                        experience_score DECIMAL(5, 2),
+                        education_score DECIMAL(5, 2),
+                        cultural_fit_score DECIMAL(5, 2),
+                        scoring_details JSONB DEFAULT '{}',
+                        matched_skills JSONB DEFAULT '[]',
+                        missing_skills JSONB DEFAULT '[]',
+                        strengths JSONB DEFAULT '[]',
+                        weaknesses JSONB DEFAULT '[]',
+                        recommendation TEXT,
+                        ai_summary TEXT,
+                        scored_by UUID,
+                        scoring_model VARCHAR(100),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(resume_id, job_description_id)
+                    )
+                """))
+
+                # Create bulk_scoring_jobs table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS bulk_scoring_jobs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID,
+                        jd_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        initiated_by UUID NOT NULL,
+                        total_resumes INTEGER NOT NULL,
+                        completed INTEGER DEFAULT 0,
+                        failed INTEGER DEFAULT 0,
+                        status VARCHAR(20) DEFAULT 'queued',
+                        estimated_completion TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        completed_at TIMESTAMP
+                    )
+                """))
+
+                # Create bulk_scoring_items table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS bulk_scoring_items (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        job_id UUID NOT NULL REFERENCES bulk_scoring_jobs(id) ON DELETE CASCADE,
+                        resume_id UUID NOT NULL REFERENCES resumes(id),
+                        score_id UUID REFERENCES resume_scores(id),
+                        status VARCHAR(20) DEFAULT 'queued',
+                        error_message TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        processed_at TIMESTAMP
+                    )
+                """))
+
+                # Create assessments table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessments (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        created_by UUID NOT NULL,
+                        title VARCHAR(500) NOT NULL,
+                        description TEXT,
+                        duration_minutes INTEGER DEFAULT 30,
+                        hr_enabled BOOLEAN DEFAULT TRUE,
+                        hr_percentage INTEGER DEFAULT 0,
+                        hr_topics JSONB DEFAULT '[]',
+                        technical_enabled BOOLEAN DEFAULT TRUE,
+                        technical_percentage INTEGER DEFAULT 0,
+                        technical_topics JSONB DEFAULT '[]',
+                        coding_enabled BOOLEAN DEFAULT FALSE,
+                        coding_percentage INTEGER DEFAULT 0,
+                        coding_topics JSONB DEFAULT '[]',
+                        coding_languages JSONB DEFAULT '[]',
+                        status VARCHAR(50) DEFAULT 'draft',
+                        published_at TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create assessment_invitations table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_invitations (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        assessment_id UUID NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
+                        tenant_id UUID NOT NULL,
+                        invited_by UUID NOT NULL,
+                        candidate_name VARCHAR(255) NOT NULL,
+                        candidate_email VARCHAR(255) NOT NULL,
+                        resume_id UUID REFERENCES resumes(id),
+                        invitation_token UUID DEFAULT gen_random_uuid(),
+                        invitation_link TEXT,
+                        status VARCHAR(20) DEFAULT 'pending',
+                        sent_at TIMESTAMP,
+                        opened_at TIMESTAMP,
+                        started_at TIMESTAMP,
+                        completed_at TIMESTAMP,
+                        expires_at TIMESTAMP,
+                        consent_accepted BOOLEAN DEFAULT FALSE,
+                        consent_accepted_at TIMESTAMP,
+                        consent_ip VARCHAR(50),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create assessment_attempts table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_attempts (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        invitation_id UUID NOT NULL REFERENCES assessment_invitations(id) ON DELETE CASCADE,
+                        assessment_id UUID NOT NULL REFERENCES assessments(id),
+                        questions JSONB DEFAULT '[]',
+                        answers JSONB DEFAULT '[]',
+                        current_section VARCHAR(20),
+                        current_question INTEGER DEFAULT 0,
+                        auto_saved_at TIMESTAMP,
+                        started_at TIMESTAMP,
+                        completed_at TIMESTAMP,
+                        time_spent_seconds INTEGER,
+                        hr_score DECIMAL(5, 2),
+                        technical_score DECIMAL(5, 2),
+                        coding_score DECIMAL(5, 2),
+                        overall_score DECIMAL(5, 2),
+                        passed BOOLEAN,
+                        ai_evaluation JSONB DEFAULT '{}',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create assessment_questions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_questions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        attempt_id UUID NOT NULL REFERENCES assessment_attempts(id) ON DELETE CASCADE,
+                        section VARCHAR(20) NOT NULL,
+                        question_type VARCHAR(20) NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        question_text TEXT NOT NULL,
+                        options JSONB,
+                        correct_answer TEXT,
+                        coding_language VARCHAR(20),
+                        coding_starter_code TEXT,
+                        test_cases JSONB,
+                        candidate_answer TEXT,
+                        code_output TEXT,
+                        score DECIMAL(4, 2),
+                        ai_feedback TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create indexes
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resumes_tenant ON resumes(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resumes_folder ON resumes(folder_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_tenant ON job_descriptions(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_match_sessions_tenant ON ai_talent_match_sessions(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_match_results_session ON ai_talent_match_results(session_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resume_scores_resume ON resume_scores(resume_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resume_scores_jd ON resume_scores(job_description_id)"))
 
                 # ============================================
                 # RBAC Tables

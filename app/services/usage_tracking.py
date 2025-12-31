@@ -224,6 +224,37 @@ class UsageTrackingService:
         quota_code = quota_type.value if isinstance(quota_type, QuotaType) else quota_type
 
         try:
+            # Check if table exists and create if not
+            try:
+                check_result = await self.db.execute(text("""
+                    SELECT EXISTS (
+                        SELECT FROM information_schema.tables
+                        WHERE table_name = 'usage_records'
+                    )
+                """))
+                table_exists = check_result.scalar()
+
+                if not table_exists:
+                    print(f"[USAGE] Creating usage_records table...")
+                    await self.db.execute(text("""
+                        CREATE TABLE IF NOT EXISTS usage_records (
+                            id SERIAL PRIMARY KEY,
+                            tenant_id UUID NOT NULL,
+                            quota_type VARCHAR(50) NOT NULL,
+                            amount INTEGER NOT NULL DEFAULT 1,
+                            operation_type VARCHAR(100),
+                            resource_id VARCHAR(255),
+                            user_id UUID,
+                            metadata JSONB,
+                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """))
+                    await self.db.commit()
+                    print(f"[USAGE] usage_records table created successfully")
+            except Exception as create_err:
+                print(f"[USAGE] Table check/creation error: {create_err}")
+                await self.db.rollback()
+
             # Serialize metadata to JSON string for JSONB column
             metadata_json = json.dumps(metadata) if metadata else None
 
@@ -408,7 +439,7 @@ async def track_resume_scoring(
         tenant_id=tenant_id,
         quota_type=QuotaType.RESUME_SCORING,
         amount=1,
-        operation_type="resume_scoring",
+        operation_type="Resume Scoring",
         resource_id=resume_id,
         user_id=user_id,
         metadata=metadata if metadata else None,
@@ -435,7 +466,7 @@ async def track_assessment(
         tenant_id=tenant_id,
         quota_type=QuotaType.ASSESSMENT,
         amount=1,
-        operation_type="assessment_evaluation",
+        operation_type="Assessment",
         resource_id=assessment_id,
         user_id=user_id,
         metadata=metadata if metadata else None,
@@ -459,7 +490,7 @@ async def track_ai_interview(
         tenant_id=tenant_id,
         quota_type=QuotaType.AI_INTERVIEW,
         amount=1,
-        operation_type="ai_interview_session",
+        operation_type="AI Interview",
         resource_id=interview_id,
         user_id=user_id,
         metadata=metadata if metadata else None,
@@ -696,6 +727,52 @@ async def track_usage_external(
             "recorded": False,
             "error": str(e),
         }
+
+
+def track_usage_external_sync(
+    api_key: str,
+    quota_type: str,
+    amount: int = 1,
+    operation_type: Optional[str] = None,
+    resource_id: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Synchronous version of track_usage_external for Celery tasks.
+    """
+    import requests
+
+    effective_tenant_id = tenant_id or api_key
+    url = f"{ADMIN_API_URL}/external/usage/record"
+
+    payload = {
+        "tenant_id": effective_tenant_id,
+        "quota_type": quota_type,
+        "amount": amount,
+    }
+
+    if operation_type:
+        payload["operation_type"] = operation_type
+    if resource_id:
+        payload["resource_id"] = resource_id
+    if metadata:
+        payload["metadata"] = metadata
+
+    try:
+        response = requests.put(url, json=payload, timeout=10, verify=False)
+
+        if response.status_code == 200:
+            data = response.json()
+            print(f"[USAGE-EXTERNAL-SYNC] ✓ Recorded: {quota_type} x{amount}")
+            return {"status": "success", "recorded": True, "data": data}
+        else:
+            print(f"[USAGE-EXTERNAL-SYNC] ✗ HTTP {response.status_code}")
+            return {"status": "error", "recorded": False, "error": f"HTTP {response.status_code}"}
+
+    except Exception as e:
+        print(f"[USAGE-EXTERNAL-SYNC] ✗ Exception: {e}")
+        return {"status": "error", "recorded": False, "error": str(e)}
 
 
 async def track_jd_creation(

@@ -4,7 +4,7 @@ Based on rag.py reference implementation
 """
 import json
 from typing import Optional, List, Dict, Any
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, OpenAI
 from app.config import settings
 
 
@@ -15,8 +15,10 @@ class EmbeddingService:
         self.api_key = settings.OPENAI_API_KEY
         if self.api_key:
             self.client = AsyncOpenAI(api_key=self.api_key)
+            self.sync_client = OpenAI(api_key=self.api_key)
         else:
             self.client = None
+            self.sync_client = None
 
         # Using text-embedding-3-large for better quality (1536 dimensions)
         self.model = "text-embedding-3-large"
@@ -55,6 +57,36 @@ class EmbeddingService:
 
         except Exception as e:
             print(f"Error generating embedding: {e}")
+            return None
+
+    def generate_embedding_sync(self, text: str) -> Optional[List[float]]:
+        """
+        Synchronous version of generate_embedding for Celery tasks.
+        """
+        if not self.is_available() or not self.sync_client or not text or not text.strip():
+            return None
+
+        try:
+            # Clean and truncate text
+            clean_text = text.replace("\n", " ").strip()[:8000]
+
+            response = self.sync_client.embeddings.create(
+                model=self.model,
+                input=clean_text
+            )
+
+            embedding = response.data[0].embedding
+
+            # Ensure correct dimensions
+            if len(embedding) < self.dimensions:
+                embedding.extend([0.0] * (self.dimensions - len(embedding)))
+            elif len(embedding) > self.dimensions:
+                embedding = embedding[:self.dimensions]
+
+            return embedding
+
+        except Exception as e:
+            print(f"Error generating embedding (sync): {e}")
             return None
 
     def prepare_resume_text_for_embedding(self, parsed_data: Dict[str, Any]) -> str:

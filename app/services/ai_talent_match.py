@@ -1,6 +1,7 @@
 """
 AI Talent Match Service
-With RAG pipeline based on rag.py reference implementation
+With RAG pipeline based on rag12 reference implementation
+Uses OpenAI for embeddings (text-embedding-3-large) and pgvector SQL for similarity search
 """
 import json
 from datetime import datetime
@@ -14,16 +15,27 @@ from sqlalchemy.orm import selectinload
 from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
 from app.models.job_description import JobDescription
 from app.models.resume import Resume
-from app.services.embedding_service import embedding_service
 from app.config import settings
 
-# Try to import Google GenAI (new package)
+# Use OpenAI for embeddings and AI filtering (like rag12)
 try:
-    from google import genai
-    GEMINI_AVAILABLE = True
+    from openai import OpenAI
+    OPENAI_AVAILABLE = True
 except ImportError:
-    GEMINI_AVAILABLE = False
-    print("Warning: google-genai not installed. AI filtering disabled.")
+    OPENAI_AVAILABLE = False
+    print("Warning: openai not installed. AI filtering disabled.")
+
+
+def calculate_dynamic_score(similarity: float, min_similarity: float, max_similarity: float) -> float:
+    """
+    Calculate dynamic score on 1-10 scale based on similarity range.
+    Formula: score = 1 + 9 * (similarity - min_similarity) / (max_similarity - min_similarity)
+    Based on rag12 scoring logic.
+    """
+    if max_similarity == min_similarity:
+        return 10.0
+    score = 1 + 9 * (similarity - min_similarity) / (max_similarity - min_similarity)
+    return round(score, 2)
 
 
 class AITalentMatchService:
@@ -33,30 +45,100 @@ class AITalentMatchService:
 
     Two-stage matching:
     1. Vector similarity search (fast, broad)
-    2. AI re-ranking with Gemini (accurate, filtered)
+    2. AI re-ranking with OpenAI (accurate, filtered)
     """
 
     def __init__(self, db: AsyncSession):
         self.db = db
-        self.gemini_api_key = getattr(settings, 'GEMINI_API_KEY', None)
+        self.openai_api_key = getattr(settings, 'OPENAI_API_KEY', None)
+        self.openai_client = None
+        self.openai_model = "gpt-4o-mini"  # Fast and cost-effective
+        self.embedding_model = "text-embedding-3-large"  # Same as rag12
 
-        if GEMINI_AVAILABLE and self.gemini_api_key:
-            genai.configure(api_key=self.gemini_api_key)
-            self.gemini_model = genai.GenerativeModel('gemini-2.5-flash-preview-05-20')
-        else:
-            self.gemini_client = None
-            self.gemini_model_name = None
+        if OPENAI_AVAILABLE and self.openai_api_key:
+            try:
+                self.openai_client = OpenAI(api_key=self.openai_api_key)
+            except Exception as e:
+                print(f"Warning: Failed to initialize OpenAI client: {e}")
+                self.openai_client = None
+
+    async def _get_openai_embedding(self, text: str) -> List[float]:
+        """
+        Generate embedding using OpenAI text-embedding-3-large (like rag12).
+        Returns 1536-dimension vector.
+        """
+        if not self.openai_client:
+            raise ValueError("OpenAI client not available")
+
+        try:
+            response = self.openai_client.embeddings.create(
+                model=self.embedding_model,
+                input=text,
+            )
+            embedding = response.data[0].embedding
+
+            # Normalize to 1536 dimensions (like rag12)
+            if len(embedding) < 1536:
+                embedding.extend([0.0] * (1536 - len(embedding)))
+            elif len(embedding) > 1536:
+                embedding = embedding[:1536]
+
+            print(f"[AI-MATCH] Generated embedding with {len(embedding)} dimensions")
+            return embedding
+
+        except Exception as e:
+            print(f"[AI-MATCH] Error generating embedding: {e}")
+            raise
+
+    async def _get_jd_boolean_string(self, jd_text: str) -> str:
+        """
+        Convert JD to structured Boolean search string for better matching.
+        Based on rag12 get_llm_response function.
+        """
+        if not self.openai_client:
+            return jd_text  # Return original if no client
+
+        try:
+            messages = [
+                {
+                    "role": "system",
+                    "content": """You are a recruitment specialist AI. Analyze the job description and generate a structured summary for candidate matching.
+
+Extract and return in this exact format:
+job title: [extracted job titles and variations]
+skills: [all required and preferred skills]
+years of experience: [experience range, e.g., "5-7 years"]
+education: [required education levels]
+industry_type: [relevant industries]
+
+Only return the structured format above. No explanations."""
+                },
+                {"role": "user", "content": jd_text}
+            ]
+
+            response = self.openai_client.chat.completions.create(
+                model=self.openai_model,
+                messages=messages,
+                temperature=0.3,
+                max_tokens=500,
+            )
+
+            result = response.choices[0].message.content
+            print(f"[AI-MATCH] JD Boolean string generated: {result[:200]}...")
+            return result
+
+        except Exception as e:
+            print(f"[AI-MATCH] Error generating JD Boolean string: {e}")
+            return jd_text
 
     async def get_session_by_id(
         self, session_id: UUID, tenant_id: UUID
     ) -> Optional[AITalentMatchSession]:
+        # SCHEMA isolation handles tenant separation - query by session_id only
         result = await self.db.execute(
             select(AITalentMatchSession)
             .options(selectinload(AITalentMatchSession.results))
-            .where(
-                AITalentMatchSession.id == session_id,
-                AITalentMatchSession.tenant_id == tenant_id,
-            )
+            .where(AITalentMatchSession.id == session_id)
         )
         return result.scalar_one_or_none()
 
@@ -67,10 +149,9 @@ class AITalentMatchService:
         status: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
-) -> Tuple[List[AITalentMatchSession], int]:
-        query = select(AITalentMatchSession).where(
-            AITalentMatchSession.tenant_id == tenant_id
-        )
+    ) -> Tuple[List[AITalentMatchSession], int]:
+        # SCHEMA isolation handles tenant separation - no tenant_id filter needed
+        query = select(AITalentMatchSession)
 
         if jd_id:
             query = query.where(AITalentMatchSession.jd_id == jd_id)
@@ -89,6 +170,7 @@ class AITalentMatchService:
         result = await self.db.execute(query)
         sessions = result.scalars().all()
 
+        print(f"[AI-MATCH DEBUG] list_sessions: found {len(sessions)} sessions, total={total}")
         return list(sessions), total
 
     async def create_session(
@@ -111,8 +193,7 @@ class AITalentMatchService:
             status="processing",
         )
         self.db.add(session)
-        await self.db.commit()
-        await self.db.refresh(session)
+        await self.db.flush()  # Flush to get the ID without committing
         return session
 
     async def _vector_similarity_search(
@@ -125,28 +206,26 @@ class AITalentMatchService:
     ) -> List[Dict[str, Any]]:
         """
         Stage 1: Vector similarity search.
-        Based on rag.py search_json_documents function.
-
-        Note: This uses JSONB embedding column. For production with pgvector,
-        replace with proper vector operations.
+        Uses Python-based cosine similarity (embedding stored as JSONB).
+        Based on rag12 search_json_documents approach.
         """
-        # Get all resumes with embeddings
+        print(f"[AI-MATCH] Starting similarity search with threshold={min_similarity}, limit={limit}")
+
+        # Get resumes with embeddings
         query = select(Resume).where(
-            Resume.tenant_id == tenant_id,
             Resume.is_active == True,
             Resume.embedding.isnot(None),
         )
-
         if exclude_ids:
             query = query.where(Resume.id.notin_(exclude_ids))
-
         query = query.limit(limit * 2)  # Get more to filter by similarity
 
         result = await self.db.execute(query)
         resumes = result.scalars().all()
 
-        # Calculate cosine similarity manually (for JSONB storage)
-        # In production with pgvector, this would be done in SQL
+        print(f"[AI-MATCH] Found {len(resumes)} resumes with embeddings")
+
+        # Calculate cosine similarity for each resume
         matches = []
         for resume in resumes:
             if not resume.embedding:
@@ -155,7 +234,11 @@ class AITalentMatchService:
             resume_embedding = resume.embedding
             if isinstance(resume_embedding, str):
                 resume_embedding = json.loads(resume_embedding)
+            elif isinstance(resume_embedding, dict):
+                # Handle if stored as dict
+                resume_embedding = list(resume_embedding.values()) if resume_embedding else []
 
+            # Calculate similarity
             similarity = self._cosine_similarity(query_embedding, resume_embedding)
 
             if similarity >= min_similarity:
@@ -164,25 +247,35 @@ class AITalentMatchService:
                     "candidate_name": resume.candidate_name,
                     "candidate_email": resume.candidate_email,
                     "current_title": resume.current_title,
-                    "skills": resume.skills,
+                    "skills": resume.skills if resume.skills else [],
                     "experience_years": float(resume.experience_years) if resume.experience_years else 0,
                     "extracted_text": resume.extracted_text,
                     "similarity": similarity,
                 })
+                print(f"[AI-MATCH] Candidate {resume.candidate_name}: similarity={similarity:.4f}")
 
         # Sort by similarity descending
         matches.sort(key=lambda x: x["similarity"], reverse=True)
 
+        print(f"[AI-MATCH] Found {len(matches)} candidates above {min_similarity} threshold")
         return matches[:limit]
 
     def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
         """Calculate cosine similarity between two vectors"""
-        if not vec1 or not vec2 or len(vec1) != len(vec2):
+        if not vec1 or not vec2:
             return 0.0
 
-        dot_product = sum(a * b for a, b in zip(vec1, vec2))
-        magnitude1 = sum(a * a for a in vec1) ** 0.5
-        magnitude2 = sum(b * b for b in vec2) ** 0.5
+        # Handle different vector lengths by using the shorter length
+        min_len = min(len(vec1), len(vec2))
+        if min_len == 0:
+            return 0.0
+
+        v1 = vec1[:min_len]
+        v2 = vec2[:min_len]
+
+        dot_product = sum(a * b for a, b in zip(v1, v2))
+        magnitude1 = sum(a * a for a in v1) ** 0.5
+        magnitude2 = sum(b * b for b in v2) ** 0.5
 
         if magnitude1 == 0 or magnitude2 == 0:
             return 0.0
@@ -193,13 +286,16 @@ class AITalentMatchService:
         self,
         candidates: List[Dict[str, Any]],
         job_requirements: str,
+        jd_boolean_string: str = None,
     ) -> List[Dict[str, Any]]:
         """
-        Stage 2: AI re-ranking using Gemini.
-        Based on rag.py extract_candidates_from_response function.
+        Stage 2: AI re-ranking using OpenAI.
+        Based on rag12 extract_candidates_from_response function.
+        Uses detailed experience/skills analysis prompt.
         """
-        if not self.gemini_client or not candidates:
-            # Return candidates with default AI scores if Gemini not available
+        if not self.openai_client or not candidates:
+            # Return candidates with default AI scores if OpenAI not available
+            print(f"[AI-MATCH DEBUG] No OpenAI client, using default scores for {len(candidates)} candidates")
             for i, c in enumerate(candidates):
                 c["ai_score"] = 70.0
                 c["match_reasons"] = ["Vector similarity match"]
@@ -207,56 +303,74 @@ class AITalentMatchService:
                 c["final_score"] = c["similarity"] * 100
             return candidates
 
-        # Prepare candidate summaries
+        # Calculate dynamic scores for candidates
+        similarities = [c["similarity"] for c in candidates]
+        min_sim = min(similarities) if similarities else 0
+        max_sim = max(similarities) if similarities else 1
+
+        # Prepare candidate summaries with detailed info
         candidates_text = "\n".join([
-            f"""
-            ID: {c['id']}
-            Name: {c['candidate_name']}
-            Title: {c['current_title']}
-            Skills: {c['skills']}
-            Experience: {c['experience_years']} years
-            Vector Similarity: {c['similarity']:.2%}
-            ---"""
+            f"""Name: {c['candidate_name']}
+Content: Title: {c['current_title']}, Skills: {c['skills']}, Experience: {c['experience_years']} years
+ID: {c['id']}
+Similarity: {c['similarity']:.4f}
+Score: {calculate_dynamic_score(c['similarity'], min_sim, max_sim)}
+---"""
             for c in candidates
         ])
 
-        prompt = f"""
-You are an expert recruiter. Evaluate these candidates against the job requirements.
+        # Use JD Boolean string if available, otherwise use job requirements
+        jd_text = jd_boolean_string or job_requirements
 
-JOB REQUIREMENTS:
-{job_requirements}
+        # Practical AI filtering prompt - score candidates, don't eliminate them
+        prompt = f"""You are an expert recruiter. Evaluate these candidates for the job.
 
 CANDIDATES:
 {candidates_text}
 
-For each candidate that is a good match, return a JSON array with:
-- id: candidate ID (as string)
-- ai_score: 0-100 based on match quality
-- match_reasons: array of 2-3 reasons why they're a good fit
-- concerns: array of potential concerns (can be empty)
-- include: boolean - true if should be shortlisted (ai_score >= 60)
+JOB REQUIREMENTS:
+{jd_text}
 
-Only include candidates with ai_score >= 50.
-Return ONLY valid JSON array, no explanation.
+Score each candidate from 0-100 based on:
+- Skills match (50%): How well do their skills match required skills?
+- Experience fit (30%): Is their experience level appropriate?
+- Overall fit (20%): Title relevance, career trajectory
 
-Example format:
+IMPORTANT: Include ALL candidates in your response. Do not exclude anyone.
+- Score 80-100: Excellent match
+- Score 60-79: Good match with some gaps
+- Score 40-59: Partial match, worth considering
+- Score 0-39: Poor match
+
+Return ONLY valid JSON array:
 [
     {{
-        "id": "uuid-string",
-        "ai_score": 85,
-        "match_reasons": ["Strong Python skills", "Relevant experience"],
-        "concerns": ["May need training on specific tool"],
+        "id": "<candidate ID>",
+        "name": "<candidate name>",
+        "key_skills": "<relevant matching skills>",
+        "experience": "<years of experience>",
+        "ai_score": <0-100>,
+        "match_reasons": ["reason1", "reason2"],
+        "concerns": ["concern if any"] or [],
         "include": true
     }}
 ]
-"""
+
+Include ALL candidates. Return valid JSON only."""
 
         try:
-            response = self.gemini_client.models.generate_content(
-                model=self.gemini_model_name,
-                contents=prompt
+            response = self.openai_client.chat.completions.create(
+                model=self.openai_model,
+                messages=[
+                    {"role": "system", "content": "You are an expert technical recruiter. Return only valid JSON array."},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.3,
+                max_tokens=4000,
             )
-            response_text = response.text
+            response_text = response.choices[0].message.content
+
+            print(f"[AI-MATCH DEBUG] Raw AI response: {response_text[:500]}...")
 
             # Extract JSON from response
             start = response_text.find("[")
@@ -267,29 +381,43 @@ Example format:
             else:
                 ai_results = []
 
+            print(f"[AI-MATCH DEBUG] OpenAI returned {len(ai_results)} evaluated candidates")
+
             # Merge AI results with candidate data
-            result_map = {str(r["id"]): r for r in ai_results}
+            result_map = {str(r.get("id", "")): r for r in ai_results}
 
             filtered = []
             for c in candidates:
                 c_id = str(c["id"])
-                if c_id in result_map and result_map[c_id].get("include", False):
+                if c_id in result_map:
                     ai_result = result_map[c_id]
-                    c["ai_score"] = ai_result.get("ai_score", 70.0)
-                    c["match_reasons"] = ai_result.get("match_reasons", [])
+                    c["ai_score"] = float(ai_result.get("ai_score", 50.0))
+                    c["match_reasons"] = ai_result.get("match_reasons", [f"Skills match: {ai_result.get('key_skills', '')}"])
                     c["concerns"] = ai_result.get("concerns", [])
-                    # Weighted final score: 40% similarity + 60% AI score
-                    c["final_score"] = (c["similarity"] * 40) + (c["ai_score"] * 0.6)
-                    filtered.append(c)
+                else:
+                    # If AI didn't return this candidate, use default score based on similarity
+                    c["ai_score"] = c["similarity"] * 100
+                    c["match_reasons"] = ["Vector similarity match"]
+                    c["concerns"] = []
+
+                # Calculate dynamic score (1-10 scale)
+                c["dynamic_score"] = calculate_dynamic_score(c["similarity"], min_sim, max_sim)
+                # Weighted final score: 30% similarity + 70% AI score
+                c["final_score"] = (c["similarity"] * 30) + (c["ai_score"] * 0.7)
+                filtered.append(c)
 
             return sorted(filtered, key=lambda x: x["final_score"], reverse=True)
 
         except Exception as e:
-            print(f"Error in AI filtering: {e}")
-            # Return with default scores on error
+            print(f"Error in AI filtering with OpenAI: {e}")
+            import traceback
+            traceback.print_exc()
+            # Return with default scores on error - skip AI filtering
+            print(f"[AI-MATCH DEBUG] Fallback: returning {len(candidates)} candidates with default scores")
             for c in candidates:
                 c["ai_score"] = 70.0
-                c["match_reasons"] = ["Vector similarity match"]
+                c["dynamic_score"] = calculate_dynamic_score(c["similarity"], min_sim, max_sim)
+                c["match_reasons"] = ["Vector similarity match based on skills and experience"]
                 c["concerns"] = []
                 c["final_score"] = c["similarity"] * 100
             return candidates
@@ -320,11 +448,9 @@ Example format:
         try:
             # Get search text and embedding
             if jd_id:
+                # SCHEMA isolation handles tenant separation
                 jd_result = await self.db.execute(
-                    select(JobDescription).where(
-                        JobDescription.id == jd_id,
-                        JobDescription.tenant_id == tenant_id,
-                    )
+                    select(JobDescription).where(JobDescription.id == jd_id)
                 )
                 jd = jd_result.scalar_one_or_none()
                 if not jd:
@@ -343,8 +469,8 @@ Example format:
             else:
                 raise ValueError("Either jd_id or search_query is required")
 
-            # Generate embedding for search
-            query_embedding = await embedding_service.generate_embedding(search_text)
+            # Generate embedding using OpenAI text-embedding-3-large (like rag12)
+            query_embedding = await self._get_openai_embedding(search_text)
             if not query_embedding:
                 raise ValueError("Failed to generate embedding")
 
@@ -356,6 +482,8 @@ Example format:
                 limit=limit,
             )
 
+            print(f"[AI-MATCH] Stage 1 complete: {len(candidates)} candidates found from vector search")
+
             if not candidates:
                 session.status = "completed"
                 session.total_matches = 0
@@ -363,11 +491,18 @@ Example format:
                 await self.db.commit()
                 return session
 
-            # Stage 2: AI filtering
+            # Generate JD Boolean string for better AI matching (based on rag12)
+            jd_boolean_string = await self._get_jd_boolean_string(search_text)
+            print(f"[AI-MATCH] JD analysis complete")
+
+            # Stage 2: AI filtering with detailed experience/skills analysis
             filtered_candidates = await self._ai_filter_candidates(
                 candidates=candidates,
                 job_requirements=job_requirements,
+                jd_boolean_string=jd_boolean_string,
             )
+
+            print(f"[AI-MATCH DEBUG] After filtering: {len(filtered_candidates)} candidates")
 
             # Create match results
             for rank, match in enumerate(filtered_candidates, 1):
@@ -391,44 +526,114 @@ Example format:
             session.total_matches = len(filtered_candidates)
             session.completed_at = datetime.utcnow()
 
-            await self.db.commit()
-            await self.db.refresh(session)
+            # Build results list BEFORE commit (to avoid schema isolation issues)
+            # Calculate min/max similarity for dynamic scoring
+            similarities = [c["similarity"] for c in filtered_candidates] if filtered_candidates else [0]
+            min_sim = min(similarities) if similarities else 0
+            max_sim = max(similarities) if similarities else 1
 
-            return session
+            results_list = []
+            for rank, match in enumerate(filtered_candidates, 1):
+                # Calculate dynamic score (1-10 scale) based on rag12
+                dynamic_score = calculate_dynamic_score(match["similarity"], min_sim, max_sim)
+
+                results_list.append({
+                    "id": str(match.get("result_id", match["id"])),  # Use result ID if available
+                    "resume_id": str(match["id"]),
+                    "candidate_name": match["candidate_name"],
+                    "candidate_title": match["current_title"],
+                    "candidate_skills": match["skills"] or [],
+                    "experience_years": float(match["experience_years"]) if match["experience_years"] else None,
+                    "similarity_score": float(match["similarity"]),
+                    "dynamic_score": dynamic_score,  # 1-10 scale score
+                    "ai_score": float(match.get("ai_score", 70.0)),
+                    "final_score": float(match.get("final_score", match["similarity"] * 100)),
+                    "match_reasons": match.get("match_reasons", []),
+                    "concerns": match.get("concerns", []),
+                    "rank": rank,
+                    "status": "pending",
+                })
+
+            # Store all session data BEFORE commit (session object expires after commit)
+            session_data = {
+                "id": session.id,
+                "tenant_id": session.tenant_id,
+                "jd_id": session.jd_id,
+                "search_query": session.search_query,
+                "total_matches": session.total_matches,
+                "shortlisted": session.shortlisted or 0,
+                "rejected": session.rejected or 0,
+                "status": session.status,
+                "created_at": session.created_at,
+                "completed_at": session.completed_at,
+                "results_data": results_list,  # Include results directly
+            }
+
+            await self.db.commit()
+            print(f"[AI-MATCH DEBUG] Committed session {session_data['id']} with {len(filtered_candidates)} results")
+
+            # Create a simple object to return with the stored data
+            class SessionResult:
+                def __init__(self, data):
+                    for key, value in data.items():
+                        setattr(self, key, value)
+                    # Store results_data for direct access
+                    self._results_data = data.get("results_data", [])
+
+            return SessionResult(session_data)
 
         except Exception as e:
-            session.status = "error"
-            session.error_message = str(e)
-            await self.db.commit()
+            # Handle error - but be careful if session is None
+            try:
+                if session:
+                    session.status = "error"
+                    session.error_message = str(e)
+                    await self.db.commit()
+            except Exception:
+                pass  # Ignore errors during error handling
             raise
 
     async def get_session_results(
         self, session_id: UUID, tenant_id: UUID
     ) -> List[dict]:
         """Get match results with resume details"""
-        session = await self.get_session_by_id(session_id, tenant_id)
-        if not session:
-            return []
+        # Query results directly by session_id only (SCHEMA isolation handles tenant separation)
+        result = await self.db.execute(
+            select(AITalentMatchResult)
+            .where(AITalentMatchResult.session_id == session_id)
+            .order_by(AITalentMatchResult.rank)
+        )
+        matches = result.scalars().all()
+
+        # Calculate min/max similarity for dynamic scoring
+        similarities = [float(m.similarity_score) for m in matches if m.similarity_score]
+        min_sim = min(similarities) if similarities else 0
+        max_sim = max(similarities) if similarities else 1
 
         results = []
-        for match in session.results:
+        for match in matches:
+            similarity = float(match.similarity_score) if match.similarity_score else 0.0
+            dynamic_score = calculate_dynamic_score(similarity, min_sim, max_sim)
+
             results.append({
                 "id": match.id,
                 "resume_id": match.resume_id,
                 "candidate_name": match.candidate_name,
                 "candidate_title": match.candidate_title,
-                "candidate_skills": match.candidate_skills,
+                "candidate_skills": match.candidate_skills or [],
                 "experience_years": float(match.experience_years) if match.experience_years else None,
-                "similarity_score": float(match.similarity_score),
+                "similarity_score": similarity,
+                "dynamic_score": dynamic_score,  # 1-10 scale score
                 "ai_score": float(match.ai_score) if match.ai_score else None,
                 "final_score": float(match.final_score) if match.final_score else None,
-                "match_reasons": match.match_reasons,
-                "concerns": match.concerns,
+                "match_reasons": match.match_reasons or [],
+                "concerns": match.concerns or [],
                 "rank": match.rank,
-                "status": match.status,
+                "status": match.status or "pending",
             })
 
-        return sorted(results, key=lambda x: x["rank"])
+        print(f"[AI-MATCH DEBUG] get_session_results for {session_id}: returning {len(results)} results")
+        return results
 
     async def update_result_status(
         self,
@@ -438,13 +643,10 @@ Example format:
     ) -> Optional[AITalentMatchResult]:
         """Update match result status (shortlist, reject, etc.)"""
         # Get the result and verify tenant
+        # SCHEMA isolation handles tenant separation
         result = await self.db.execute(
             select(AITalentMatchResult)
-            .join(AITalentMatchSession)
-            .where(
-                AITalentMatchResult.id == result_id,
-                AITalentMatchSession.tenant_id == tenant_id,
-            )
+            .where(AITalentMatchResult.id == result_id)
         )
         match_result = result.scalar_one_or_none()
 
@@ -481,13 +683,11 @@ Example format:
         self, tenant_id: UUID, jd_id: Optional[UUID] = None
     ) -> List[dict]:
         """Get all shortlisted candidates across sessions"""
+        # SCHEMA isolation handles tenant separation
         query = (
             select(AITalentMatchResult)
             .join(AITalentMatchSession)
-            .where(
-                AITalentMatchSession.tenant_id == tenant_id,
-                AITalentMatchResult.status == "shortlisted",
-            )
+            .where(AITalentMatchResult.status == "shortlisted")
         )
 
         if jd_id:

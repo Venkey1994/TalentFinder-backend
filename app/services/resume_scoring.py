@@ -262,16 +262,64 @@ class ScoringService:
             else:
                 match_status_val = "no_match"
 
+            # Build breakdown array from scoring_details (criteria scores)
+            breakdown = []
+            criteria_scores = score.scoring_details or {}
+            for key, data in criteria_scores.items():
+                if isinstance(data, dict):
+                    category_name = key.replace("_", " ").title()
+                    breakdown.append({
+                        "category": category_name,
+                        "rating": int(float(data.get("score", 0))),
+                        "max_rating": 10,
+                        "match_status": "Excellent" if float(data.get("score", 0)) >= 7 else "Good" if float(data.get("score", 0)) >= 5 else "Partial" if float(data.get("score", 0)) >= 3 else "Poor",
+                        "requirement": "Required" if key in ["must_have_skills", "experience", "education"] else "Preferred",
+                        "score": int(float(data.get("score", 0)) * 10),
+                        "reasoning": data.get("reasoning", "")
+                    })
+
+            # Calculate essential/non-essential from component scores
+            essential_score = 0
+            non_essential_score = 0
+            if score.skills_score and score.experience_score and score.education_score:
+                essential_score = float((score.skills_score + score.experience_score + score.education_score) / 3)
+            if score.cultural_fit_score:
+                non_essential_score = float(score.cultural_fit_score)
+
             items.append({
                 "id": str(score.id),
                 "resume_id": str(resume.id),
                 "candidate_name": resume.candidate_name,
                 "candidate_email": resume.candidate_email,
+                "phone": resume.phone,
+                # Resume details for Personal Info tab
+                "current_title": resume.current_title,
+                "current_company": resume.current_company,
+                "location": resume.location,
+                "experience_years": float(resume.experience_years) if resume.experience_years else None,
+                "professional_summary": resume.professional_summary,
+                # Skills
+                "skills": resume.skills or [],
+                "technical_skills": resume.technical_skills or [],
+                "soft_skills": resume.soft_skills or [],
+                # Education and experience
+                "education": resume.education or [],
+                "education_details": resume.education or [],
+                "experience": resume.experience or [],
+                "experience_details": resume.experience or [],
+                "certifications": resume.certifications or [],
+                "languages": resume.languages or [],
+                # Scoring results
                 "overall_score": overall,
+                "essential_score": essential_score,
+                "non_essential_score": non_essential_score,
                 "match_status": match_status_val,
                 "ai_summary": score.ai_summary,
                 "strengths": score.strengths or [],
                 "gaps": score.weaknesses or [],
+                # Detailed scoring breakdown
+                "score_breakdown": breakdown,
+                "criteria_scores": score.scoring_details or {},
                 "created_at": score.created_at.isoformat() if score.created_at else None,
             })
 

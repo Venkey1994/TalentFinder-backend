@@ -15,10 +15,18 @@ class FolderService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    async def get_folder_by_id(self, folder_id: UUID, tenant_id: UUID) -> Optional[Folder]:
-        result = await self.db.execute(
-            select(Folder).where(Folder.id == folder_id, Folder.tenant_id == tenant_id)
+    async def get_folder_by_id(
+        self, folder_id: UUID, tenant_id: UUID, user_id: Optional[UUID] = None
+    ) -> Optional[Folder]:
+        """Get folder by ID with optional user isolation"""
+        query = select(Folder).where(
+            Folder.id == folder_id,
+            Folder.tenant_id == tenant_id
         )
+        if user_id:
+            query = query.where(Folder.created_by == user_id)
+
+        result = await self.db.execute(query)
         return result.scalar_one_or_none()
 
     async def list_folders(
@@ -108,9 +116,10 @@ class FolderService:
         }
 
     async def update_folder(
-        self, folder_id: UUID, tenant_id: UUID, name: str
+        self, folder_id: UUID, tenant_id: UUID, user_id: UUID, name: str
     ) -> Optional[dict]:
-        folder = await self.get_folder_by_id(folder_id, tenant_id)
+        """Update folder - user can only update their own folders"""
+        folder = await self.get_folder_by_id(folder_id, tenant_id, user_id)
         if not folder:
             return None
 
@@ -130,9 +139,11 @@ class FolderService:
         self,
         folder_id: UUID,
         tenant_id: UUID,
+        user_id: UUID,
         move_resumes_to: Optional[UUID] = None,
     ) -> bool:
-        folder = await self.get_folder_by_id(folder_id, tenant_id)
+        """Delete folder - user can only delete their own folders"""
+        folder = await self.get_folder_by_id(folder_id, tenant_id, user_id)
         if not folder:
             return False
 

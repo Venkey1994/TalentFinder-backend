@@ -87,9 +87,9 @@ async def score_resume(
     resume_result = await db.execute(resume_query)
     resume = resume_result.scalar_one_or_none()
 
-    # Track usage in main database (based on plan)
+    # Track usage in tenant database for Recent Activity display
     await track_resume_scoring(
-        db=main_db,
+        db=db,
         tenant_id=current_user.tenant_id,
         resume_id=str(request.resume_id),
         jd_id=str(request.jd_id),
@@ -154,8 +154,19 @@ async def score_resume(
         "current_company": resume.current_company if resume else None,
         "location": resume.location if resume else None,
         "experience_years": float(resume.experience_years) if resume and resume.experience_years else None,
-        "education": resume.education if resume else None,
+        "professional_summary": resume.professional_summary if resume else None,
+        # Skills
         "skills": resume.skills if resume else [],
+        "technical_skills": resume.technical_skills if resume else [],
+        "soft_skills": resume.soft_skills if resume else [],
+        # Education and experience
+        "education": resume.education if resume else None,
+        "education_details": resume.education if resume else [],
+        "experience": resume.experience if resume else [],
+        "experience_details": resume.experience if resume else [],
+        "certifications": resume.certifications if resume else [],
+        "languages": resume.languages if resume else [],
+        # Scoring results
         "scored_by": str(score.scored_by) if score.scored_by else None,
         "overall_score": overall,
         "essential_score": essential_score,
@@ -246,10 +257,10 @@ async def bulk_score_resumes(
         user_id=current_user.id,
     )
 
-    # Track usage for each scored resume (based on plan)
+    # Track usage for each scored resume in tenant database
     for resume_id in request.resume_ids:
         await track_resume_scoring(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             resume_id=str(resume_id),
             jd_id=str(request.jd_id),

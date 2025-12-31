@@ -494,6 +494,11 @@ MIGRATION_TABLES = {
             max_resume_searches INTEGER DEFAULT 100,
             max_assessments INTEGER DEFAULT 10,
             max_ai_interviews INTEGER DEFAULT 10,
+            -- Addon credits (separate from plan limits, default 0)
+            addon_credits_ru INTEGER DEFAULT 0,
+            addon_credits_rs INTEGER DEFAULT 0,
+            addon_credits_as INTEGER DEFAULT 0,
+            addon_credits_aiu INTEGER DEFAULT 0,
             storage_limit_gb INTEGER DEFAULT 5,
             trial_start_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             trial_end_date TIMESTAMP,
@@ -571,6 +576,21 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    # Usage Records Table (for tracking quota usage history)
+    "usage_records": """
+        CREATE TABLE IF NOT EXISTS usage_records (
+            id SERIAL PRIMARY KEY,
+            tenant_id UUID NOT NULL,
+            quota_type VARCHAR(50) NOT NULL,
+            amount INTEGER NOT NULL DEFAULT 1,
+            operation_type VARCHAR(100),
+            resource_id VARCHAR(255),
+            user_id UUID,
+            metadata JSONB,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -625,6 +645,11 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_match_results_session ON ai_talent_match_results(session_id)",
     "CREATE INDEX IF NOT EXISTS idx_match_results_resume ON ai_talent_match_results(resume_id)",
     "CREATE INDEX IF NOT EXISTS idx_match_results_status ON ai_talent_match_results(status)",
+    # Usage records indexes
+    "CREATE INDEX IF NOT EXISTS idx_usage_records_tenant ON usage_records(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_records_quota_type ON usage_records(quota_type)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_records_created_at ON usage_records(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_usage_records_tenant_quota ON usage_records(tenant_id, quota_type)",
 ]
 
 
@@ -971,6 +996,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]';
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]';
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]';
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64);
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT;
@@ -1793,6 +1819,7 @@ ALTER TABLE resumes
 ADD COLUMN IF NOT EXISTS professional_summary TEXT,
 ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]',
+ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS embedding JSONB,
 ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
 

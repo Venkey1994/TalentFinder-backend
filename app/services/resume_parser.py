@@ -10,7 +10,7 @@ import subprocess
 from io import BytesIO
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, OpenAI
 
 # Try to import optional dependencies
 try:
@@ -60,6 +60,11 @@ class ParsedCertification(BaseModel):
     date_obtained: Optional[str] = None
 
 
+class ParsedLanguage(BaseModel):
+    name: Optional[str] = None
+    proficiency: Optional[str] = None  # Native, Fluent, Conversational, Basic
+
+
 class ParsedResume(BaseModel):
     candidate_name: Optional[str] = None
     email: Optional[str] = None
@@ -75,6 +80,7 @@ class ParsedResume(BaseModel):
     experience: Optional[List[Dict[str, Any]]] = None
     education: Optional[List[Dict[str, Any]]] = None
     certifications: Optional[List[Any]] = None  # Can be list of strings or dicts
+    languages: Optional[List[Dict[str, Any]]] = None  # [{name: "English", proficiency: "Fluent"}, ...]
     total_experience_years: Optional[float] = None
     notice_period: Optional[str] = None
     is_valid_resume: bool = False
@@ -90,8 +96,10 @@ class ResumeParserService:
         self.openai_api_key = openai_api_key or getattr(settings, 'OPENAI_API_KEY', None)
         if self.openai_api_key:
             self.client = AsyncOpenAI(api_key=self.openai_api_key)
+            self.sync_client = OpenAI(api_key=self.openai_api_key)
         else:
             self.client = None
+            self.sync_client = None
 
     def extract_text_from_pdf(self, file_content: bytes) -> str:
         """
@@ -264,6 +272,10 @@ Return a JSON object with EXACTLY these fields:
     {"degree": "Bachelor of Science in Computer Science", "institution": "University Name", "year": "2020", "gpa": "3.5"}
   ],
   "certifications": ["AWS Certified", "PMP"],
+  "languages": [
+    {"name": "English", "proficiency": "Native"},
+    {"name": "Spanish", "proficiency": "Fluent"}
+  ],
   "notice_period": "30 days or Immediate",
   "is_valid_resume": true
 }
@@ -277,8 +289,9 @@ Extraction Rules:
 6. Experience: List all work experiences with title, company, dates, description
 7. Education: Extract degree, institution, graduation year, GPA if mentioned
 8. Certifications: Extract all certifications mentioned
-9. total_experience_years: Calculate from work experience dates (as decimal, e.g., 5.5)
-10. is_valid_resume: true if this appears to be a valid resume
+9. Languages: Extract all languages mentioned with proficiency level (Native, Fluent, Conversational, Basic)
+10. total_experience_years: Calculate from work experience dates (as decimal, e.g., 5.5)
+11. is_valid_resume: true if this appears to be a valid resume
 
 Return JSON format only. Use null for missing string fields, [] for missing arrays."""
 
@@ -341,6 +354,7 @@ Return JSON format only. Use null for missing string fields, [] for missing arra
                 experience=data.get('experience', []),
                 education=data.get('education', []),
                 certifications=data.get('certifications', []),
+                languages=data.get('languages', []),
                 notice_period=data.get('notice_period'),
                 is_valid_resume=data.get('is_valid_resume', False)
             )
@@ -361,6 +375,114 @@ Return JSON format only. Use null for missing string fields, [] for missing arra
         parsed = await self.parse_resume_with_ai(text)
 
         return parsed
+
+    def parse_resume_with_ai_sync(self, text: str) -> ParsedResume:
+        """
+        Synchronous version of parse_resume_with_ai for Celery tasks.
+        """
+        if not self.sync_client or not text.strip():
+            return ParsedResume(is_valid_resume=False)
+
+        try:
+            system_prompt = """You are an expert resume parser. Extract structured data from the resume text.
+
+Core Directive:
+Analyze the raw text and populate EVERY field using ONLY explicit data found in the content.
+Never infer missing data. If a field has no direct evidence, set it to null or [].
+
+Return a JSON object with EXACTLY these fields:
+{
+  "candidate_name": "Full name",
+  "email": "email@example.com",
+  "phone": "+1234567890",
+  "location": "City, Country",
+  "current_title": "Current job title from most recent experience",
+  "current_company": "Current company name from most recent experience",
+  "previous_company": "Previous company name from second most recent experience",
+  "professional_summary": "Summary text if present",
+  "skills": ["skill1", "skill2"],
+  "technical_skills": ["Python", "JavaScript"],
+  "soft_skills": ["Leadership", "Communication"],
+  "total_experience_years": 5.0,
+  "experience": [
+    {"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}
+  ],
+  "education": [
+    {"degree": "Bachelor of Science in Computer Science", "institution": "University Name", "year": "2020", "gpa": "3.5"}
+  ],
+  "certifications": ["AWS Certified", "PMP"],
+  "languages": [
+    {"name": "English", "proficiency": "Native"},
+    {"name": "Spanish", "proficiency": "Fluent"}
+  ],
+  "notice_period": "30 days or Immediate",
+  "is_valid_resume": true
+}
+
+Return JSON format only. Use null for missing string fields, [] for missing arrays."""
+
+            response = self.sync_client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"Parse this resume:\n\n{text[:8000]}"}
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.1
+            )
+
+            content = response.choices[0].message.content
+            data = json.loads(content)
+
+            # Extract current title and company from experience if not directly provided
+            current_title = data.get('current_title')
+            current_company = data.get('current_company')
+            previous_company = data.get('previous_company')
+
+            experience_list = data.get('experience') or []
+            if experience_list and len(experience_list) > 0:
+                first_exp = experience_list[0] if isinstance(experience_list[0], dict) else {}
+                if not current_title:
+                    current_title = first_exp.get('title') or first_exp.get('job_title') or first_exp.get('position')
+                if not current_company:
+                    current_company = first_exp.get('company') or first_exp.get('company_name') or first_exp.get('employer')
+                if len(experience_list) > 1 and not previous_company:
+                    second_exp = experience_list[1] if isinstance(experience_list[1], dict) else {}
+                    previous_company = second_exp.get('company') or second_exp.get('company_name') or second_exp.get('employer')
+
+            return ParsedResume(
+                candidate_name=data.get('candidate_name'),
+                email=data.get('email'),
+                phone=data.get('phone'),
+                location=data.get('location'),
+                current_title=current_title,
+                current_company=current_company,
+                previous_company=previous_company,
+                professional_summary=data.get('professional_summary'),
+                skills=data.get('skills', []),
+                technical_skills=data.get('technical_skills', []),
+                soft_skills=data.get('soft_skills', []),
+                total_experience_years=data.get('total_experience_years'),
+                experience=data.get('experience', []),
+                education=data.get('education', []),
+                certifications=data.get('certifications', []),
+                languages=data.get('languages', []),
+                notice_period=data.get('notice_period'),
+                is_valid_resume=data.get('is_valid_resume', False)
+            )
+
+        except Exception as e:
+            print(f"Error parsing resume with AI (sync): {e}")
+            return ParsedResume(is_valid_resume=False)
+
+    def parse_resume_sync(self, file_content: bytes, filename: str) -> ParsedResume:
+        """Synchronous version for Celery tasks"""
+        text = self.extract_text(file_content, filename)
+
+        if not text:
+            return ParsedResume(is_valid_resume=False)
+
+        return self.parse_resume_with_ai_sync(text)
 
     async def validate_resume_quick(self, file_content: bytes, filename: str) -> Dict[str, Any]:
         """
