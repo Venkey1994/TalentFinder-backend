@@ -166,6 +166,7 @@ class TenantDatabaseManager:
 
         # ALTER TABLE statements to ensure all required columns exist
         ALTER_STATEMENTS = [
+            # resumes table
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS phone VARCHAR(50)",
@@ -188,6 +189,41 @@ class TenantDatabaseManager:
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT 'manual_upload'",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]'",
+            # folders table
+            "ALTER TABLE folders ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            "ALTER TABLE folders ADD COLUMN IF NOT EXISTS created_by UUID",
+            "ALTER TABLE folders ADD COLUMN IF NOT EXISTS resume_count INTEGER DEFAULT 0",
+            # job_descriptions table
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual'",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_stage VARCHAR(20) DEFAULT 'create'",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]'",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(20)",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT '[]'",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(50)",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100)",
+            # assessments table
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_id UUID",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT '[]'",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_enabled BOOLEAN DEFAULT TRUE",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_percentage INTEGER DEFAULT 0",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_topics JSONB DEFAULT '[]'",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_enabled BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_percentage INTEGER DEFAULT 0",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT '[]'",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT '[]'",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP",
+            # jd_versions table
+            "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
         ]
 
         # Fix source column type if it's enum (convert to varchar)
@@ -451,6 +487,8 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP',
+            # jd_versions table
+            f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
         ]
 
         try:
