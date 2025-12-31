@@ -216,6 +216,12 @@ class ProvisioningService:
                 await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
                 await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
 
+                # Set search_path for SCHEMA isolation
+                schema_name = getattr(tenant, 'schema_name', None)
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    print(f"[PROVISIONING] Set search_path to schema: {schema_name}")
+
                 # Create users table
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS users (
@@ -706,6 +712,11 @@ class ProvisioningService:
             engine = create_async_engine(tenant_url)
 
             async with engine.begin() as conn:
+                # Set search_path for SCHEMA isolation
+                schema_name = getattr(tenant, 'schema_name', None)
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
                 # ============================================
                 # Seed Default Permissions
                 # ============================================
