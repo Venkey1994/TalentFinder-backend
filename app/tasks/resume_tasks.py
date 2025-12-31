@@ -1,0 +1,295 @@
+"""
+Celery Tasks for Resume Processing
+Handles async bulk resume uploads
+"""
+import os
+import hashlib
+from datetime import datetime
+from uuid import UUID, uuid4
+from typing import Optional
+
+from sqlalchemy import create_engine, update
+from sqlalchemy.orm import sessionmaker, Session
+
+from app.celery_app import celery_app
+from app.config import settings
+from app.models.resume import Resume, ResumeUploadBatch, ResumeUploadItem
+from app.services.resume_parser import get_resume_parser
+from app.services.embedding_service import EmbeddingService
+
+
+def get_sync_session(database_name: str) -> Session:
+    """Create a synchronous database session for Celery tasks"""
+    db_url = settings.get_tenant_database_url(database_name, sync=True)
+    engine = create_engine(db_url)
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    return SessionLocal()
+
+
+def compute_file_hash(file_content: bytes) -> str:
+    """Compute SHA-256 hash of file content"""
+    return hashlib.sha256(file_content).hexdigest()
+
+
+@celery_app.task(bind=True, max_retries=3, default_retry_delay=60)
+def process_resume_task(
+    self,
+    batch_id: str,
+    batch_item_id: str,
+    tenant_id: str,
+    user_id: str,
+    file_path: str,
+    file_name: str,
+    folder_id: Optional[str],
+    database_name: str,
+    store_in_internal_db: bool = True,
+):
+    """
+    Process a single resume file asynchronously.
+
+    Args:
+        batch_id: The batch this resume belongs to
+        batch_item_id: The specific batch item ID
+        tenant_id: Tenant UUID
+        user_id: User who uploaded
+        file_path: Path to the saved file
+        file_name: Original file name
+        folder_id: Optional folder to store in
+        database_name: Tenant database name
+        store_in_internal_db: Whether to also store in internal DB
+    """
+    db = None
+    try:
+        db = get_sync_session(database_name)
+
+        # Read file content
+        with open(file_path, 'rb') as f:
+            file_content = f.read()
+
+        file_ext = os.path.splitext(file_name)[1]
+        file_hash = compute_file_hash(file_content)
+
+        # Check for duplicates
+        existing = db.query(Resume).filter(
+            Resume.tenant_id == UUID(tenant_id),
+            Resume.file_hash == file_hash,
+            Resume.is_active == True,
+        ).first()
+
+        # Create resume record
+        resume = Resume(
+            tenant_id=UUID(tenant_id),
+            uploaded_by=UUID(user_id),
+            folder_id=UUID(folder_id) if folder_id else None,
+            file_name=file_name,
+            file_path=file_path,
+            file_size=len(file_content),
+            file_type=file_ext.lstrip("."),
+            file_hash=file_hash,
+            status="processing",
+            is_duplicate=existing is not None,
+            duplicate_of=existing.id if existing else None,
+        )
+        db.add(resume)
+        db.flush()
+        resume_id = resume.id
+
+        # Parse resume
+        try:
+            parser = get_resume_parser()
+            parsed = parser.parse_resume_sync(file_content, file_name)
+
+            resume.candidate_name = parsed.candidate_name
+            resume.candidate_email = parsed.email
+            resume.phone = parsed.phone
+            resume.location = parsed.location
+            resume.current_title = parsed.current_title
+            resume.current_company = parsed.current_company
+            resume.previous_company = parsed.previous_company
+            resume.professional_summary = parsed.professional_summary
+            resume.skills = parsed.skills or []
+            resume.technical_skills = parsed.technical_skills or []
+            resume.soft_skills = parsed.soft_skills or []
+            resume.experience = parsed.experience or []
+            resume.education = parsed.education or []
+            resume.certifications = parsed.certifications or []
+            resume.languages = parsed.languages or []
+            resume.experience_years = parsed.total_experience_years
+            resume.notice_period = parsed.notice_period
+            resume.is_valid_resume = parsed.is_valid_resume
+            resume.extracted_text = parser.extract_text(file_content, file_name)
+            resume.status = "parsed"
+
+            print(f"[CELERY-RESUME] Parsed: {file_name} -> {parsed.candidate_name}")
+
+        except Exception as e:
+            print(f"[CELERY-RESUME] Parse error for {file_name}: {e}")
+            resume.status = "error"
+            db.commit()
+            update_batch_item(db, batch_item_id, "error", resume_id, str(e))
+            update_batch_counts(db, batch_id)
+            return {"status": "error", "error": str(e)}
+
+        # Generate embedding
+        if resume.status == "parsed":
+            try:
+                embedding_svc = EmbeddingService()
+                parsed_data = {
+                    "candidate_name": resume.candidate_name,
+                    "current_title": resume.current_title,
+                    "professional_summary": resume.professional_summary,
+                    "skills": resume.skills,
+                    "technical_skills": resume.technical_skills,
+                    "soft_skills": resume.soft_skills,
+                    "experience": resume.experience,
+                    "education": resume.education,
+                    "certifications": resume.certifications,
+                    "languages": resume.languages,
+                    "location": resume.location,
+                }
+                text_for_embedding = embedding_svc.prepare_resume_text_for_embedding(parsed_data)
+                embedding = embedding_svc.generate_embedding_sync(text_for_embedding)
+
+                if embedding:
+                    resume.embedding = embedding
+                    resume.status = "ready"
+                    print(f"[CELERY-RESUME] Embedding generated for: {file_name}")
+
+            except Exception as e:
+                print(f"[CELERY-RESUME] Embedding error for {file_name}: {e}")
+                # Keep status as parsed if embedding fails
+
+        db.commit()
+
+        # Update batch item status
+        update_batch_item(db, batch_item_id, "completed", resume_id)
+        update_batch_counts(db, batch_id)
+
+        # Track usage via external API
+        try:
+            from app.services.usage_tracking import track_usage_external_sync
+            track_usage_external_sync(
+                api_key=tenant_id,
+                quota_type="RU",
+                amount=1,
+                operation_type="resume_upload_bulk",
+                resource_id=str(resume_id),
+                tenant_id=tenant_id,
+                metadata={
+                    "file_name": file_name,
+                    "file_size_kb": len(file_content) // 1024,
+                    "batch_id": batch_id,
+                }
+            )
+        except Exception as e:
+            print(f"[CELERY-RESUME] Usage tracking error: {e}")
+
+        print(f"[CELERY-RESUME] Completed: {file_name} (resume_id: {resume_id})")
+
+        return {
+            "status": "success",
+            "resume_id": str(resume_id),
+            "candidate_name": resume.candidate_name,
+        }
+
+    except Exception as e:
+        print(f"[CELERY-RESUME] Task error: {e}")
+        import traceback
+        traceback.print_exc()
+
+        # Update batch item with error
+        if db:
+            try:
+                update_batch_item(db, batch_item_id, "error", None, str(e))
+                update_batch_counts(db, batch_id)
+            except:
+                pass
+
+        # Retry on failure
+        raise self.retry(exc=e)
+
+    finally:
+        if db:
+            db.close()
+
+
+def update_batch_item(
+    db: Session,
+    batch_item_id: str,
+    status: str,
+    resume_id: Optional[UUID] = None,
+    error_message: Optional[str] = None,
+):
+    """Update a batch item's status"""
+    db.execute(
+        update(ResumeUploadItem)
+        .where(ResumeUploadItem.id == UUID(batch_item_id))
+        .values(
+            status=status,
+            resume_id=resume_id,
+            error_message=error_message,
+        )
+    )
+    db.commit()
+
+
+def update_batch_counts(db: Session, batch_id: str):
+    """Update batch completion counts"""
+    batch = db.query(ResumeUploadBatch).filter(
+        ResumeUploadBatch.id == UUID(batch_id)
+    ).first()
+
+    if not batch:
+        return
+
+    # Count items by status
+    items = db.query(ResumeUploadItem).filter(
+        ResumeUploadItem.batch_id == UUID(batch_id)
+    ).all()
+
+    completed = sum(1 for i in items if i.status == "completed")
+    errors = sum(1 for i in items if i.status == "error")
+    duplicates = sum(1 for i in items if i.status == "duplicate")
+    pending = sum(1 for i in items if i.status in ("pending", "processing"))
+
+    batch.completed = completed
+    batch.errors = errors
+    batch.duplicates = duplicates
+    batch.pending = pending
+
+    # Check if all items are processed
+    if pending == 0:
+        batch.status = "completed"
+        batch.completed_at = datetime.utcnow()
+
+    db.commit()
+
+
+@celery_app.task(bind=True)
+def process_bulk_batch(self, batch_id: str, database_name: str):
+    """
+    Monitor a bulk batch and update its status.
+    Called periodically to check batch completion.
+    """
+    try:
+        db = get_sync_session(database_name)
+        update_batch_counts(db, batch_id)
+
+        batch = db.query(ResumeUploadBatch).filter(
+            ResumeUploadBatch.id == UUID(batch_id)
+        ).first()
+
+        if batch:
+            print(f"[CELERY-BATCH] Batch {batch_id}: {batch.completed}/{batch.total_files} completed, {batch.pending} pending")
+            return {
+                "batch_id": batch_id,
+                "status": batch.status,
+                "completed": batch.completed,
+                "total": batch.total_files,
+            }
+
+    except Exception as e:
+        print(f"[CELERY-BATCH] Error checking batch {batch_id}: {e}")
+    finally:
+        if db:
+            db.close()

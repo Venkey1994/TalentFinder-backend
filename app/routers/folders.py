@@ -37,11 +37,13 @@ async def get_folder(
 ):
     """
     Get a specific folder with its resumes count.
+    User can only access their own folders.
     """
     folder_service = FolderService(db)
     folder = await folder_service.get_folder_by_id(
         folder_id=folder_id,
         tenant_id=current_user.tenant_id,
+        user_id=current_user.id,  # User isolation
     )
 
     if not folder:
@@ -81,11 +83,13 @@ async def update_folder(
 ):
     """
     Update folder name or move to different parent.
+    User can only update their own folders.
     """
     folder_service = FolderService(db)
     folder = await folder_service.update_folder(
         folder_id=folder_id,
         tenant_id=current_user.tenant_id,
+        user_id=current_user.id,  # User isolation
         name=request.name,
     )
 
@@ -108,11 +112,13 @@ async def delete_folder(
     """
     Delete a folder.
     Resumes in the folder will be moved to the specified folder or root.
+    User can only delete their own folders.
     """
     folder_service = FolderService(db)
     success = await folder_service.delete_folder(
         folder_id=folder_id,
         tenant_id=current_user.tenant_id,
+        user_id=current_user.id,  # User isolation
         move_resumes_to=move_resumes_to,
     )
 

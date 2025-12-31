@@ -2,8 +2,8 @@
 Company Settings Model
 Stores tenant's subscription and plan information in their isolated database
 """
-from sqlalchemy import Column, String, DateTime, Integer, Enum as SQLEnum
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Column, String, DateTime, Integer, Enum as SQLEnum, Text, Numeric, ForeignKey
+from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
 import uuid
 import enum
@@ -26,6 +26,13 @@ class PaymentStatus(str, enum.Enum):
     PENDING = "pending"
     SUCCESS = "success"
     FAILED = "failed"
+
+
+class TransactionType(str, enum.Enum):
+    SUBSCRIPTION = "subscription"
+    ADDON = "addon"
+    REFUND = "refund"
+    CREDIT = "credit"
 
 
 class CompanySettings(TenantBase):
@@ -116,5 +123,57 @@ class CompanySettings(TenantBase):
     zip_code = Column(String(20), nullable=True)
 
     # Timestamps
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class BillingTransaction(TenantBase):
+    """
+    Billing transaction model for tenant-isolated databases.
+    Stores all billing transactions including subscriptions, addons, refunds.
+    """
+    __tablename__ = "billing_transactions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+
+    # Transaction identifiers
+    invoice_number = Column(String(100), nullable=False, index=True)  # INV-YYYYMMDD-XXXXXX
+    transaction_id = Column(String(100), nullable=True)  # Internal transaction ID
+    external_transaction_id = Column(String(255), nullable=True)  # Stripe payment_intent_id
+
+    # Transaction type and status
+    transaction_type = Column(String(50), default="subscription")  # subscription, addon, refund, credit
+    status = Column(String(50), default="paid")  # paid, pending, failed, refunded
+
+    # Amount details
+    amount = Column(Numeric(12, 2), nullable=False)
+    currency = Column(String(10), default="INR")
+    tax_amount = Column(Numeric(12, 2), default=0)
+    discount_amount = Column(Numeric(12, 2), default=0)
+    total_amount = Column(Numeric(12, 2), nullable=False)
+
+    # Plan/Addon details
+    plan_id = Column(Integer, nullable=True)
+    plan_name = Column(String(255), nullable=True)
+    addon_id = Column(Integer, nullable=True)
+    addon_name = Column(String(255), nullable=True)
+
+    # Billing details
+    billing_interval = Column(String(50), nullable=True)  # MONTHLY, ANNUAL
+    billing_period_start = Column(DateTime, nullable=True)
+    billing_period_end = Column(DateTime, nullable=True)
+
+    # Payment method
+    payment_method = Column(String(100), nullable=True)  # card, upi, netbanking
+    card_last_four = Column(String(4), nullable=True)
+    card_brand = Column(String(50), nullable=True)  # visa, mastercard
+
+    # Additional data
+    description = Column(Text, nullable=True)
+    extra_data = Column(JSONB, nullable=True)
+
+    # Timestamps
+    transaction_date = Column(DateTime, default=datetime.utcnow, index=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

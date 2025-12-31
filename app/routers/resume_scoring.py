@@ -154,8 +154,19 @@ async def score_resume(
         "current_company": resume.current_company if resume else None,
         "location": resume.location if resume else None,
         "experience_years": float(resume.experience_years) if resume and resume.experience_years else None,
-        "education": resume.education if resume else None,
+        "professional_summary": resume.professional_summary if resume else None,
+        # Skills
         "skills": resume.skills if resume else [],
+        "technical_skills": resume.technical_skills if resume else [],
+        "soft_skills": resume.soft_skills if resume else [],
+        # Education and experience
+        "education": resume.education if resume else None,
+        "education_details": resume.education if resume else [],
+        "experience": resume.experience if resume else [],
+        "experience_details": resume.experience if resume else [],
+        "certifications": resume.certifications if resume else [],
+        "languages": resume.languages if resume else [],
+        # Scoring results
         "scored_by": str(score.scored_by) if score.scored_by else None,
         "overall_score": overall,
         "essential_score": essential_score,

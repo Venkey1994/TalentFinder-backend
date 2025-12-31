@@ -59,6 +59,7 @@ class ResumeResponse(BaseModel):
     experience: List[Any] = []
     experience_years: Optional[Decimal] = None
     certifications: List[Any] = []  # Can be strings or objects with date, certification_name, issuing_organization
+    languages: List[Any] = []  # Can be strings or objects with name, proficiency
     professional_summary: Optional[str] = None
     location: Optional[str] = None
     notice_period: Optional[str] = None
@@ -71,6 +72,7 @@ class ResumeResponse(BaseModel):
     # Metadata
     source: str = "manual_upload"
     version: int = 1
+    version_count: int = 1  # Total number of versions for this candidate
     is_duplicate: bool = False
 
     created_at: datetime
