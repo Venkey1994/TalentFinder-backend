@@ -27,7 +27,7 @@ class JDService:
             # Return empty list if jd_locations table doesn't exist yet
             return []
 
-    def _jd_to_dict(self, jd: JobDescription, locations: List[JDLocation] = None) -> Dict[str, Any]:
+    def _jd_to_dict(self, jd: JobDescription, locations: List[JDLocation] = None, applicants_count: int = 0, scored_resumes_count: int = 0) -> Dict[str, Any]:
         """
         Convert JD ORM object to dictionary while session is active.
         This avoids SQLAlchemy lazy loading issues when FastAPI serializes the response.
@@ -57,13 +57,17 @@ class JDService:
             "compensation_type": jd.compensation_type,
             "assessment_guidance": jd.assessment_guidance,
             "internal_comments": jd.internal_comments,
+            "must_have_comments": jd.must_have_comments or [],
             "coding_required": jd.coding_required,
             "supported_languages": jd.supported_languages or [],
             "allow_overqualified": jd.allow_overqualified,
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
+            "creation_stage": jd.creation_stage or "create",
             "published_at": jd.published_at,
             "created_at": jd.created_at,
-            "updated_at": jd.updated_at
+            "updated_at": jd.updated_at,
+            "applicants_count": applicants_count,
+            "scored_resumes_count": scored_resumes_count,
         }
 
     async def get_jd_by_id(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
@@ -145,6 +149,7 @@ class JDService:
             coding_required=data.coding_required,
             supported_languages=data.supported_languages,
             allow_overqualified=data.allow_overqualified,
+            creation_stage=data.creation_stage or "create",
         )
         # First, add and flush the JD to ensure it exists in database
         self.db.add(jd)
@@ -213,10 +218,12 @@ class JDService:
             "compensation_type": jd.compensation_type,
             "assessment_guidance": jd.assessment_guidance,
             "internal_comments": jd.internal_comments,
+            "must_have_comments": jd.must_have_comments or [],
             "coding_required": jd.coding_required,
             "supported_languages": jd.supported_languages or [],
             "allow_overqualified": jd.allow_overqualified,
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
+            "creation_stage": jd.creation_stage or "create",
             "published_at": jd.published_at,
             "created_at": jd.created_at,
             "updated_at": jd.updated_at,
@@ -313,6 +320,7 @@ class JDService:
             compensation_type=jd.compensation_type,
             assessment_guidance=jd.assessment_guidance,
             internal_comments=jd.internal_comments,
+            must_have_comments=jd.must_have_comments or [],
             coding_required=jd.coding_required,
             supported_languages=jd.supported_languages or [],
             allow_overqualified=jd.allow_overqualified,
@@ -406,6 +414,7 @@ class JDService:
             "compensation_type": version.compensation_type,
             "assessment_guidance": version.assessment_guidance,
             "internal_comments": version.internal_comments,
+            "must_have_comments": version.must_have_comments or [],
             "coding_required": version.coding_required,
             "supported_languages": version.supported_languages or [],
             "allow_overqualified": version.allow_overqualified,

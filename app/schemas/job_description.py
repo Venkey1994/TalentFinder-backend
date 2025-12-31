@@ -67,9 +67,13 @@ class JDCreate(BaseModel):
     # Additional
     assessment_guidance: Optional[str] = None
     internal_comments: Optional[str] = None
+    must_have_comments: List[str] = []  # Must-Have Comments
     coding_required: bool = False
     supported_languages: List[str] = []
     allow_overqualified: bool = True
+
+    # Stage tracking for drafts
+    creation_stage: Optional[str] = "create"  # create, extract, review
 
     # Locations
     locations: List[LocationSchema] = []
@@ -100,11 +104,13 @@ class JDUpdate(BaseModel):
 
     assessment_guidance: Optional[str] = None
     internal_comments: Optional[str] = None
+    must_have_comments: Optional[List[str]] = None  # Must-Have Comments
     coding_required: Optional[bool] = None
     supported_languages: Optional[List[str]] = None
     allow_overqualified: Optional[bool] = None
 
     status: Optional[str] = None
+    creation_stage: Optional[str] = None  # create, extract, review
     locations: Optional[List[LocationSchema]] = None
 
 
@@ -138,12 +144,14 @@ class JDResponse(BaseModel):
 
     assessment_guidance: Optional[str] = None
     internal_comments: Optional[str] = None
+    must_have_comments: List[str] = []  # Must-Have Comments
     coding_required: bool = False
     supported_languages: List[str] = []
     allow_overqualified: bool = True
 
     creation_method: str = "manual"
     status: str = "draft"
+    creation_stage: str = "create"  # create, extract, review - where user left off
     published_at: Optional[datetime] = None
 
     locations: List[LocationSchema] = []
@@ -195,6 +203,13 @@ class JDGenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=10, description="Brief description of the job role")
 
 
+class ExtractedLocation(BaseModel):
+    """Location extracted from JD"""
+    city: Optional[str] = None
+    state: Optional[str] = None
+    country: Optional[str] = None
+
+
 class JDExtractedParams(BaseModel):
     """LLM extracted parameters from JD"""
     must_have_skills: List[str] = []
@@ -208,8 +223,15 @@ class JDExtractedParams(BaseModel):
     industry_type: Optional[str] = None
     coding_required: bool = False
     suggested_languages: List[str] = []
+    # New fields for extraction
+    locations: List[ExtractedLocation] = []
+    salary_min: Optional[int] = None
+    salary_max: Optional[int] = None
+    salary_currency: str = "USD"
+    compensation_type: str = "yearly"  # yearly, monthly, hourly, daily
+    must_have_comments: List[str] = []
 
-    @field_validator('experience_min', 'experience_max', mode='before')
+    @field_validator('experience_min', 'experience_max', 'salary_min', 'salary_max', mode='before')
     @classmethod
     def parse_experience(cls, v):
         """Convert 'Not Specified' and other invalid values to None"""

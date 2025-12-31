@@ -242,10 +242,17 @@ async def upload_bulk_resumes(
     main_db: AsyncSession = Depends(get_main_db),
 ):
     """
-    Upload multiple resume files at once.
-    Returns a batch ID to track progress.
+    Upload multiple resume files at once using async processing.
+    Returns a batch ID to track progress - files are processed in background.
     **Consumes 1 Resume Upload Unit (RU) per file**
     """
+    import os
+    import aiofiles
+    from uuid import uuid4
+    from app.config import settings
+    from app.models.resume import ResumeUploadItem
+    from app.tasks.resume_tasks import process_resume_task
+
     # Check quota before bulk upload
     from app.services.usage_tracking import check_quota_external
 
@@ -273,62 +280,68 @@ async def upload_bulk_resumes(
 
     resume_service = ResumeService(db)
 
+    # Filter valid files
+    valid_files = [f for f in files if f.content_type in allowed_types]
+    if not valid_files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid resume files provided. Allowed: PDF, DOC, DOCX"
+        )
+
     # Create batch
     batch = await resume_service.create_upload_batch(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        file_count=len(files),
+        file_count=len(valid_files),
     )
 
-    # Process each file
-    for file in files:
-        if file.content_type not in allowed_types:
-            continue  # Skip invalid files
+    # Ensure upload directory exists
+    upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
+    os.makedirs(upload_dir, exist_ok=True)
 
+    # Save files and queue Celery tasks
+    for file in valid_files:
+        # Read file content
         file_content = await file.read()
-        file_size_kb = len(file_content) // 1024
 
-        resume_data, resume_id = await resume_service.upload_resume(
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
+        # Generate unique file path
+        file_ext = os.path.splitext(file.filename)[1]
+        unique_name = f"{uuid4()}{file_ext}"
+        file_path = os.path.join(upload_dir, unique_name)
+
+        # Save file to disk
+        async with aiofiles.open(file_path, "wb") as f:
+            await f.write(file_content)
+
+        # Create batch item record
+        batch_item = ResumeUploadItem(
+            batch_id=batch.id,
             file_name=file.filename,
-            file_content=file_content,
-            folder_id=folder_id,
+            status="processing",
+        )
+        db.add(batch_item)
+        await db.flush()
+
+        # Queue Celery task
+        process_resume_task.delay(
+            batch_id=str(batch.id),
+            batch_item_id=str(batch_item.id),
+            tenant_id=str(current_user.tenant_id),
+            user_id=str(current_user.id),
+            file_path=file_path,
+            file_name=file.filename,
+            folder_id=str(folder_id) if folder_id else None,
             database_name=current_user.database_name,
+            store_in_internal_db=True,
         )
 
-        # Track usage for each successful upload (based on plan)
-        if resume_data:
-            await track_resume_upload(
-                db=main_db,
-                tenant_id=current_user.tenant_id,
-                resume_id=str(resume_id),
-                user_id=current_user.id,
-                file_size_kb=file_size_kb,
-            )
+        print(f"[BULK-UPLOAD] Queued task for: {file.filename} (batch: {batch.id})")
 
-            # Track usage via external admin API
-            try:
-                from app.services.usage_tracking import track_usage_external
+    await db.commit()
 
-                await track_usage_external(
-                    api_key=str(current_user.tenant_id),
-                    quota_type="RU",  # Resume Upload quota
-                    amount=1,
-                    operation_type="resume_upload_bulk",
-                    resource_id=str(resume_id),
-                    tenant_id=str(current_user.tenant_id),
-                    metadata={
-                        "file_name": file.filename,
-                        "file_size_kb": file_size_kb,
-                        "batch_id": str(batch.id),
-                    }
-                )
-                print(f"[USAGE-RESUME] ✓ Bulk upload - recorded for {file.filename}")
-            except Exception as e:
-                print(f"[USAGE-RESUME] ✗ Bulk upload tracking error: {e}")
+    print(f"[BULK-UPLOAD] Batch {batch.id} created with {len(valid_files)} files queued for processing")
 
-    # Return batch status
+    # Return batch status immediately
     return await resume_service.get_batch_status(
         batch_id=batch.id,
         tenant_id=current_user.tenant_id,

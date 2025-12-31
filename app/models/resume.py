@@ -71,6 +71,7 @@ class Resume(Base):
     education = Column(JSONB, default=[])
     experience = Column(JSONB, default=[])
     certifications = Column(JSONB, default=[])
+    languages = Column(JSONB, default=[])  # [{name: "English", proficiency: "Fluent"}, ...]
     experience_years = Column(DECIMAL(4, 1))
 
     # File Info

@@ -31,14 +31,42 @@ class ScoringResponse(BaseModel):
     resume_id: UUID
     candidate_name: Optional[str] = None
     candidate_email: Optional[str] = None
+    phone: Optional[str] = None
     scored_by: UUID
     scored_by_name: Optional[str] = None
 
+    # Candidate details from resume
+    current_title: Optional[str] = None
+    current_company: Optional[str] = None
+    location: Optional[str] = None
+    experience_years: Optional[float] = None
+    professional_summary: Optional[str] = None
+
+    # Skills
+    skills: List[str] = []
+    technical_skills: List[str] = []
+    soft_skills: List[str] = []
+
+    # Education and experience
+    education: Optional[List] = []
+    education_details: Optional[List] = []
+    experience: Optional[List] = []
+    experience_details: Optional[List] = []
+    certifications: Optional[List] = []
+    languages: Optional[List] = []
+
+    # Scoring results
     overall_score: Decimal  # 0-100
+    essential_score: Optional[Decimal] = None
+    non_essential_score: Optional[Decimal] = None
     match_status: MatchStatus
     ai_summary: Optional[str] = None
     strengths: List[str] = []
     gaps: List[str] = []
+
+    # Detailed scoring breakdown
+    score_breakdown: Optional[List] = []
+    criteria_scores: Optional[dict] = {}
 
     unit_consumed: bool = True
     created_at: datetime

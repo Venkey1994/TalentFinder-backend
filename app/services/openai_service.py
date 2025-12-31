@@ -217,7 +217,7 @@ Extract and return in this exact JSON format:
     "must_have_skills": ["skill1", "skill2", "skill3"],
     "nice_to_have_skills": ["skill1", "skill2"],
     "education_requirements": {{
-        "degree": "Bachelor's/Master's/PhD",
+        "degree": "Bachelor's/Master's/PhD/High School/Any",
         "field": "Computer Science or relevant field"
     }},
     "certifications": ["cert1", "cert2"],
@@ -225,12 +225,32 @@ Extract and return in this exact JSON format:
     "experience_max": 5,
     "domain_keywords": ["keyword1", "keyword2", "keyword3"],
     "job_level": "junior/mid/senior/lead/executive",
-    "industry_type": "Technology/Finance/Healthcare/etc",
+    "industry_type": "Technology/Finance/Healthcare/Manufacturing/Retail/Education/Real Estate/Consulting/Media/Other",
     "coding_required": true,
-    "suggested_languages": ["Python", "JavaScript"]
+    "suggested_languages": ["Python", "JavaScript"],
+    "locations": [
+        {{"city": "City Name", "state": "State/Province", "country": "Country"}}
+    ],
+    "salary_min": 50000,
+    "salary_max": 80000,
+    "salary_currency": "USD",
+    "compensation_type": "yearly/monthly/hourly/daily",
+    "must_have_comments": [
+        "Any special hiring notes, restrictions, or mandatory requirements mentioned",
+        "E.g.: Must be available for relocation, Must have valid work permit, etc."
+    ]
 }}
 
-Be specific and extract actual skills, certifications, and requirements mentioned in the job description."""
+EXTRACTION RULES:
+1. For locations: Extract any city/location mentioned. If "Remote" is mentioned, include {{"city": "Remote"}}
+2. For salary: Extract salary range if mentioned. Convert to numeric values (e.g., "50K-80K" = 50000-80000, "5 LPA" = 500000)
+3. For compensation_type: Determine if salary is yearly, monthly, hourly based on context. Default to "yearly" if unclear.
+4. For must_have_comments: Extract any special notes, restrictions, or mandatory requirements that aren't skills but are important for hiring (visa requirements, relocation, notice period, etc.)
+5. For experience: Extract years of experience. "5+ years" means experience_min=5, experience_max=null. "3-5 years" means experience_min=3, experience_max=5
+6. For education: Extract the minimum required degree level and field of study
+7. For industry_type: Identify the industry sector the job belongs to
+
+Be specific and extract actual values mentioned in the job description. If a field is not mentioned, use null or empty array."""
 
         try:
             response = await self.async_client.chat.completions.create(
@@ -585,7 +605,13 @@ Extract in JSON format:
             "job_level": "mid",
             "industry_type": "Technology",
             "coding_required": False,
-            "suggested_languages": []
+            "suggested_languages": [],
+            "locations": [],
+            "salary_min": None,
+            "salary_max": None,
+            "salary_currency": "USD",
+            "compensation_type": "yearly",
+            "must_have_comments": []
         }
 
     def _mock_score_resume(self) -> Dict:
