@@ -729,6 +729,52 @@ async def track_usage_external(
         }
 
 
+def track_usage_external_sync(
+    api_key: str,
+    quota_type: str,
+    amount: int = 1,
+    operation_type: Optional[str] = None,
+    resource_id: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+    tenant_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Synchronous version of track_usage_external for Celery tasks.
+    """
+    import requests
+
+    effective_tenant_id = tenant_id or api_key
+    url = f"{ADMIN_API_URL}/external/usage/record"
+
+    payload = {
+        "tenant_id": effective_tenant_id,
+        "quota_type": quota_type,
+        "amount": amount,
+    }
+
+    if operation_type:
+        payload["operation_type"] = operation_type
+    if resource_id:
+        payload["resource_id"] = resource_id
+    if metadata:
+        payload["metadata"] = metadata
+
+    try:
+        response = requests.put(url, json=payload, timeout=10, verify=False)
+
+        if response.status_code == 200:
+            data = response.json()
+            print(f"[USAGE-EXTERNAL-SYNC] ✓ Recorded: {quota_type} x{amount}")
+            return {"status": "success", "recorded": True, "data": data}
+        else:
+            print(f"[USAGE-EXTERNAL-SYNC] ✗ HTTP {response.status_code}")
+            return {"status": "error", "recorded": False, "error": f"HTTP {response.status_code}"}
+
+    except Exception as e:
+        print(f"[USAGE-EXTERNAL-SYNC] ✗ Exception: {e}")
+        return {"status": "error", "recorded": False, "error": str(e)}
+
+
 async def track_jd_creation(
     api_key: str,
     jd_id: str,

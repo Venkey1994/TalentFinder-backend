@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.ai_talent_match import AITalentMatchService
-from app.dependencies import get_current_user, require_permission
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User
 
 router = APIRouter()
@@ -34,6 +34,7 @@ class AIMatchResultItem(BaseModel):
     candidate_skills: Optional[List[str]]
     experience_years: Optional[float]
     similarity_score: float
+    dynamic_score: Optional[float] = None  # 1-10 scale score based on rag12
     ai_score: Optional[float]
     final_score: Optional[float]
     match_reasons: List[str] = []
@@ -75,8 +76,8 @@ class UpdateResultStatusRequest(BaseModel):
 @router.post("/run", response_model=AIMatchSessionResponse)
 async def run_ai_talent_match(
     request: AIMatchRunRequest,
-    current_user: User = Depends(require_permission("can_view_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Run AI Talent Match using RAG pipeline.
@@ -105,11 +106,9 @@ async def run_ai_talent_match(
             limit=request.limit,
         )
 
-        # Get results
-        results = await ai_match_service.get_session_results(
-            session_id=session.id,
-            tenant_id=current_user.tenant_id,
-        )
+        # Get results from session object (already built before commit)
+        results = getattr(session, '_results_data', []) or getattr(session, 'results_data', [])
+        print(f"[AI-MATCH] Returning {len(results)} results to client")
 
         return AIMatchSessionResponse(
             id=session.id,
@@ -130,6 +129,9 @@ async def run_ai_talent_match(
             detail=str(e),
         )
     except Exception as e:
+        import traceback
+        print(f"[AI-MATCH ERROR] {str(e)}")
+        print(traceback.format_exc())
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Match failed: {str(e)}",
@@ -142,8 +144,8 @@ async def list_match_sessions(
     status: Optional[str] = Query(None, description="Filter by status: processing, completed, error"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     List all AI Talent Match sessions.
@@ -182,8 +184,8 @@ async def list_match_sessions(
 @router.get("/sessions/{session_id}", response_model=AIMatchSessionResponse)
 async def get_match_session(
     session_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get a specific AI Talent Match session with results.
@@ -223,8 +225,8 @@ async def get_match_session(
 @router.get("/sessions/{session_id}/results")
 async def get_session_results(
     session_id: UUID,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get match results for a session.
@@ -254,8 +256,8 @@ async def get_session_results(
 async def update_result_status(
     result_id: UUID,
     request: UpdateResultStatusRequest,
-    current_user: User = Depends(require_permission("can_view_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Update the status of a match result (shortlist, reject, etc.)
@@ -286,8 +288,8 @@ async def update_result_status(
 @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_session(
     session_id: UUID,
-    current_user: User = Depends(require_permission("can_view_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Delete a match session and its results.
@@ -308,8 +310,8 @@ async def delete_session(
 @router.get("/shortlisted")
 async def get_shortlisted_candidates(
     jd_id: Optional[UUID] = None,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get all shortlisted candidates across sessions.
@@ -327,8 +329,8 @@ async def get_shortlisted_candidates(
 async def submit_matches_for_scoring(
     session_id: UUID,
     resume_ids: List[UUID],
-    current_user: User = Depends(require_permission("can_view_resumes")),
-    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Submit selected AI Talent Match results for Resume Scoring.

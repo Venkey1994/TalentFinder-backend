@@ -36,6 +36,8 @@ async def list_job_descriptions(
     List all job descriptions for the tenant.
     Supports filtering by status and search.
     """
+    from sqlalchemy import text
+
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
@@ -47,8 +49,17 @@ async def list_job_descriptions(
         page_size=page_size,
     )
 
-    # Convert ORM objects to dicts (locations not included in list view for performance)
-    items_dicts = [jd_service._jd_to_dict(jd, []) for jd in items]
+    # Get count of resumes with embeddings (potential AI match candidates)
+    try:
+        result = await tenant_db.execute(
+            text("SELECT COUNT(*) FROM resumes WHERE is_active = true AND embedding IS NOT NULL")
+        )
+        applicants_count = result.scalar() or 0
+    except Exception:
+        applicants_count = 0
+
+    # Convert ORM objects to dicts with applicants count
+    items_dicts = [jd_service._jd_to_dict(jd, [], applicants_count=applicants_count) for jd in items]
 
     # Calculate total pages
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1

@@ -74,6 +74,7 @@ class JobDescription(Base):
     # Additional
     assessment_guidance = Column(Text)
     internal_comments = Column(Text)
+    must_have_comments = Column(JSONB, default=[])  # Must-Have Comments array
     coding_required = Column(Boolean, default=False)
     supported_languages = Column(JSONB, default=[])  # For coding assessment
     allow_overqualified = Column(Boolean, default=True)
@@ -81,6 +82,7 @@ class JobDescription(Base):
     # Metadata
     creation_method = Column(String(50), default="manual")
     status = Column(String(50), default="draft")
+    creation_stage = Column(String(20), default="create")  # create, extract, review - tracks where user left off for drafts
     published_at = Column(DateTime)
 
     # Vector embedding for AI Talent Match (requires pgvector extension)
@@ -155,6 +157,7 @@ class JDVersion(Base):
     # Additional
     assessment_guidance = Column(Text)
     internal_comments = Column(Text)
+    must_have_comments = Column(JSONB, default=[])  # Must-Have Comments array
     coding_required = Column(Boolean, default=False)
     supported_languages = Column(JSONB, default=[])
     allow_overqualified = Column(Boolean, default=True)

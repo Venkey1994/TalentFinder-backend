@@ -996,6 +996,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS professional_summary TEXT;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]';
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]';
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS experience JSONB DEFAULT '[]';
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64);
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS extracted_text TEXT;
@@ -1818,6 +1819,7 @@ ALTER TABLE resumes
 ADD COLUMN IF NOT EXISTS professional_summary TEXT,
 ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]',
+ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS embedding JSONB,
 ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
 

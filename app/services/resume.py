@@ -23,7 +23,7 @@ class ResumeService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
-    def _resume_to_dict(self, resume: Resume) -> Dict[str, Any]:
+    def _resume_to_dict(self, resume: Resume, version_count: int = 1) -> Dict[str, Any]:
         """
         Convert Resume ORM object to dictionary while session is active.
         This avoids SQLAlchemy lazy loading issues when FastAPI serializes the response.
@@ -48,6 +48,7 @@ class ResumeService:
             "experience": resume.experience or [],
             "experience_years": resume.experience_years,
             "certifications": resume.certifications or [],
+            "languages": resume.languages or [],
             "professional_summary": resume.professional_summary,
             "location": resume.location,
             "notice_period": resume.notice_period,
@@ -56,6 +57,7 @@ class ResumeService:
             "file_type": resume.file_type,
             "source": resume.source.value if hasattr(resume.source, 'value') else str(resume.source) if resume.source else "manual_upload",
             "version": resume.version or 1,
+            "version_count": version_count,  # Total versions for this candidate
             "is_duplicate": resume.is_duplicate or False,
             "created_at": resume.created_at,
             "updated_at": resume.updated_at,
@@ -243,6 +245,7 @@ class ResumeService:
                 resume.experience = parsed.experience or []
                 resume.education = parsed.education or []
                 resume.certifications = parsed.certifications or []
+                resume.languages = parsed.languages or []
                 resume.experience_years = parsed.total_experience_years
                 resume.notice_period = parsed.notice_period
                 resume.is_valid_resume = parsed.is_valid_resume
@@ -267,6 +270,7 @@ class ResumeService:
                     "experience": resume.experience,
                     "education": resume.education,
                     "certifications": resume.certifications,
+                    "languages": resume.languages,
                     "location": resume.location,
                 }
                 text_for_embedding = embedding_service.prepare_resume_text_for_embedding(parsed_data)
@@ -360,6 +364,7 @@ class ResumeService:
             resume.experience = parsed.experience or []
             resume.education = parsed.education or []
             resume.certifications = parsed.certifications or []
+            resume.languages = parsed.languages or []
             resume.experience_years = parsed.total_experience_years
             resume.notice_period = parsed.notice_period
             resume.is_valid_resume = parsed.is_valid_resume
@@ -384,6 +389,7 @@ class ResumeService:
                 "experience": resume.experience,
                 "education": resume.education,
                 "certifications": resume.certifications,
+                "languages": resume.languages,
                 "location": resume.location,
             }
             text_for_embedding = embedding_service.prepare_resume_text_for_embedding(parsed_data)
