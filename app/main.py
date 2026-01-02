@@ -33,6 +33,7 @@ from app.routers import (
     dashboard,
     billing,
     external_usage,
+    plan_queue,
 )
 from app.middleware import TenantMiddleware
 
@@ -134,6 +135,7 @@ app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
 app.include_router(billing.router, prefix="/api/v1/billing", tags=["Billing & Invoices"])
 app.include_router(dashboard.router, prefix="/api/v1", tags=["Dashboard"])
+app.include_router(plan_queue.router, prefix="/api/v1/plan-queue", tags=["Plan Queue"])
 
 
 # ---------------------------

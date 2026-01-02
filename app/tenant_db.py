@@ -163,6 +163,33 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS queued_plan_upgrades (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                current_plan_id INTEGER,
+                current_plan_name VARCHAR(255),
+                new_plan_id INTEGER NOT NULL,
+                new_plan_name VARCHAR(255) NOT NULL,
+                payment_amount DECIMAL(12, 2) NOT NULL,
+                payment_currency VARCHAR(10) DEFAULT 'INR',
+                payment_id VARCHAR(100),
+                external_payment_id VARCHAR(255),
+                billing_interval VARCHAR(50) NOT NULL,
+                isolation_type VARCHAR(20) DEFAULT 'DATABASE',
+                status VARCHAR(20) DEFAULT 'PENDING',
+                auto_apply_date TIMESTAMP,
+                terms_accepted BOOLEAN DEFAULT FALSE,
+                terms_accepted_at TIMESTAMP,
+                applied_at TIMESTAMP,
+                cancelled_at TIMESTAMP,
+                cancelled_reason TEXT,
+                plan_quotas JSONB DEFAULT '{}',
+                extra_data JSONB DEFAULT '{}',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
@@ -263,6 +290,9 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON billing_transactions(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON billing_transactions(invoice_number)",
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON billing_transactions(transaction_date DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_tenant_id ON queued_plan_upgrades(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_status ON queued_plan_upgrades(status)",
+            "CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_auto_apply ON queued_plan_upgrades(auto_apply_date)",
         ]
 
         try:
@@ -448,6 +478,33 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".queued_plan_upgrades (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                current_plan_id INTEGER,
+                current_plan_name VARCHAR(255),
+                new_plan_id INTEGER NOT NULL,
+                new_plan_name VARCHAR(255) NOT NULL,
+                payment_amount DECIMAL(12, 2) NOT NULL,
+                payment_currency VARCHAR(10) DEFAULT 'INR',
+                payment_id VARCHAR(100),
+                external_payment_id VARCHAR(255),
+                billing_interval VARCHAR(50) NOT NULL,
+                isolation_type VARCHAR(20) DEFAULT 'DATABASE',
+                status VARCHAR(20) DEFAULT 'PENDING',
+                auto_apply_date TIMESTAMP,
+                terms_accepted BOOLEAN DEFAULT FALSE,
+                terms_accepted_at TIMESTAMP,
+                applied_at TIMESTAMP,
+                cancelled_at TIMESTAMP,
+                cancelled_reason TEXT,
+                plan_quotas JSONB DEFAULT '{{}}'::jsonb,
+                extra_data JSONB DEFAULT '{{}}'::jsonb,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
@@ -457,6 +514,9 @@ class TenantDatabaseManager:
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON "{schema_name}".billing_transactions(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON "{schema_name}".billing_transactions(invoice_number)',
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON "{schema_name}".billing_transactions(transaction_date DESC)',
+            f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_tenant_id ON "{schema_name}".queued_plan_upgrades(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_status ON "{schema_name}".queued_plan_upgrades(status)',
+            f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_auto_apply ON "{schema_name}".queued_plan_upgrades(auto_apply_date)',
         ]
 
         # ALTER statements to add missing columns to existing tables

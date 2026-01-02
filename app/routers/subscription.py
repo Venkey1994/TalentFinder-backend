@@ -626,6 +626,13 @@ class SelectPlanRequest(BaseModel):
     database_per_tenant: bool = False
     external_transaction_id: Optional[str] = None
     billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+    force_immediate: bool = False  # If true with T&C acceptance, apply immediately
+
+
+class ApplyQueuedUpgradeRequest(BaseModel):
+    """Request to apply a queued upgrade immediately"""
+    queued_upgrade_id: str
+    terms_accepted: bool = False  # Must be True to proceed
 
 
 @router.post("/{tenant_id}/select-plan")
@@ -640,11 +647,16 @@ async def select_plan(
 
     This endpoint:
     1. Simulates a successful Stripe payment
-    2. Updates tenant's plan in the database
-    3. Updates company_settings with new plan details
+    2. If tenant has active paid plan:
+       - Queues the upgrade for when current plan expires
+       - Returns queued upgrade details
+    3. If no active plan or trial:
+       - Updates tenant's plan immediately
+       - Updates company_settings with new plan details
     4. Returns transaction details
     """
     import uuid
+    import json
     from datetime import datetime, timedelta
 
     print(f"[SELECT-PLAN] Processing plan selection for tenant {tenant_id}")
@@ -657,6 +669,56 @@ async def select_plan(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Cannot modify another tenant's subscription"
             )
+
+        # Check if tenant has an active paid plan
+        result = await db.execute(
+            text("""
+                SELECT plan_id, status, trial_end_date, name
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": current_user.tenant_id}
+        )
+        tenant_row = result.fetchone()
+
+        current_plan_id = tenant_row[0] if tenant_row else None
+        tenant_status = tenant_row[1] if tenant_row else None
+
+        # Check company_settings for plan expiry date
+        has_active_paid_plan = False
+        plan_expiry_date = None
+        current_plan_name = None
+
+        try:
+            from app.tenant_db import TenantDatabaseManager
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            ) as tenant_db:
+                cs_result = await tenant_db.execute(
+                    text("""
+                        SELECT current_plan_id, current_plan_name, subscription_status,
+                               plan_expiry_date, plan_start_date
+                        FROM company_settings LIMIT 1
+                    """)
+                )
+                cs_row = cs_result.fetchone()
+
+                if cs_row:
+                    current_plan_id = cs_row[0] or current_plan_id
+                    current_plan_name = cs_row[1]
+                    subscription_status = cs_row[2]
+                    plan_expiry_date = cs_row[3]
+
+                    # Has active paid plan if: plan_id > 1 (not trial), status is active, and not expired
+                    if current_plan_id and current_plan_id > 1 and subscription_status == 'active':
+                        if plan_expiry_date and plan_expiry_date > datetime.utcnow():
+                            has_active_paid_plan = True
+                            print(f"[SELECT-PLAN] Tenant has active plan: {current_plan_name} (ID: {current_plan_id}), expires: {plan_expiry_date}")
+        except Exception as e:
+            print(f"[SELECT-PLAN] Could not check company_settings: {e}")
 
         # Get plan details - try external API first, then local fallback
         plan_data = None
@@ -726,26 +788,188 @@ async def select_plan(
         # Calculate pricing
         base_price = plan_data["base_price"]
         if request.billing_interval == "ANNUAL":
-            # 20% discount for annual
-            total_amount = int(base_price * 12 * 0.8)
+            total_amount = int(base_price * 12 * 0.8)  # 20% discount
         else:
             total_amount = base_price
 
         # Add database extra charge if selected
         if request.database_per_tenant:
-            db_extra = 2000  # ₹2000/month extra for dedicated database
+            db_extra = 2000
             if request.billing_interval == "ANNUAL":
                 total_amount += db_extra * 12
             else:
                 total_amount += db_extra
 
-        # Generate Stripe-like transaction IDs
+        # Generate transaction IDs
         stripe_payment_intent = f"pi_{uuid.uuid4().hex[:24]}"
         stripe_subscription_id = f"sub_{uuid.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-
-        # Calculate dates
         now = datetime.utcnow()
+
+        # ================================================================
+        # QUEUE LOGIC: If tenant has active paid plan, queue the upgrade
+        # ================================================================
+        if has_active_paid_plan and not request.force_immediate:
+            print(f"[SELECT-PLAN] Queueing upgrade for tenant {tenant_id} (has active plan)")
+
+            # Store queued upgrade in tenant database
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    current_user.database_name,
+                    current_user.schema_name,
+                    current_user.database_host,
+                    current_user.database_port,
+                    current_user.isolation_type or "DATABASE",
+                ) as tenant_db:
+                    queued_id = uuid.uuid4()
+
+                    await tenant_db.execute(
+                        text("""
+                            INSERT INTO queued_plan_upgrades (
+                                id, tenant_id, current_plan_id, current_plan_name,
+                                new_plan_id, new_plan_name, payment_amount, payment_currency,
+                                payment_id, external_payment_id, billing_interval, isolation_type,
+                                status, auto_apply_date, plan_quotas, extra_data,
+                                created_at, updated_at
+                            ) VALUES (
+                                :id, :tenant_id, :current_plan_id, :current_plan_name,
+                                :new_plan_id, :new_plan_name, :payment_amount, :payment_currency,
+                                :payment_id, :external_payment_id, :billing_interval, :isolation_type,
+                                'PENDING', :auto_apply_date, :plan_quotas, :extra_data,
+                                :now, :now
+                            )
+                        """),
+                        {
+                            "id": queued_id,
+                            "tenant_id": current_user.tenant_id,
+                            "current_plan_id": current_plan_id,
+                            "current_plan_name": current_plan_name,
+                            "new_plan_id": request.plan_id,
+                            "new_plan_name": plan_data["plan_name"],
+                            "payment_amount": total_amount,
+                            "payment_currency": plan_data["currency"],
+                            "payment_id": f"txn_{uuid.uuid4().hex[:16]}",
+                            "external_payment_id": stripe_payment_intent,
+                            "billing_interval": request.billing_interval,
+                            "isolation_type": "DATABASE" if request.database_per_tenant else "SCHEMA",
+                            "auto_apply_date": plan_expiry_date,
+                            "plan_quotas": json.dumps(plan_data["quotas"]),
+                            "extra_data": json.dumps({
+                                "schema_per_tenant": request.schema_per_tenant,
+                                "database_per_tenant": request.database_per_tenant,
+                                "stripe_subscription_id": stripe_subscription_id,
+                                "invoice_number": invoice_number,
+                            }),
+                            "now": now,
+                        }
+                    )
+                    await tenant_db.commit()
+                    print(f"[SELECT-PLAN] Queued upgrade {queued_id} for tenant {tenant_id}")
+
+                    # POST to external admin API to sync the queued upgrade
+                    if ADMIN_API_URL:
+                        try:
+                            async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+                                queue_payload = {
+                                    "tenant_id": str(tenant_id),
+                                    "new_plan_id": request.plan_id,
+                                    "reason": f"User upgrade from {current_plan_name} to {plan_data['plan_name']}",
+                                    "notes": f"Payment: {stripe_payment_intent}, Billing: {request.billing_interval}",
+                                    "acknowledged_features": list(plan_data.get("quotas", {}).keys()) if plan_data.get("quotas") else None,
+                                }
+                                queue_response = await client.post(
+                                    f"{ADMIN_API_URL}/plan-queue/upgrade",
+                                    json=queue_payload,
+                                )
+                                if queue_response.status_code < 400:
+                                    print(f"[SELECT-PLAN] Synced queued upgrade to admin API: {queue_response.json()}")
+                                else:
+                                    print(f"[SELECT-PLAN] Warning: Admin API queue sync failed: {queue_response.text}")
+                        except Exception as admin_err:
+                            print(f"[SELECT-PLAN] Warning: Could not sync queue to admin API: {admin_err}")
+                            # Don't fail the request if admin sync fails - local queue is enough
+
+                    # Also store a billing transaction for the payment
+                    await tenant_db.execute(
+                        text("""
+                            INSERT INTO billing_transactions (
+                                id, tenant_id, invoice_number, transaction_id, external_transaction_id,
+                                transaction_type, status, amount, currency, tax_amount, discount_amount,
+                                total_amount, plan_id, plan_name, billing_interval,
+                                billing_period_start, billing_period_end, payment_method,
+                                description, extra_data, transaction_date, created_at, updated_at
+                            ) VALUES (
+                                uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :external_transaction_id,
+                                'subscription', 'paid', :amount, :currency, 0, 0,
+                                :total_amount, :plan_id, :plan_name, :billing_interval,
+                                :billing_period_start, :billing_period_end, 'card',
+                                :description, :extra_data, :transaction_date, :now, :now
+                            )
+                        """),
+                        {
+                            "tenant_id": current_user.tenant_id,
+                            "invoice_number": invoice_number,
+                            "transaction_id": f"txn_{uuid.uuid4().hex[:16]}",
+                            "external_transaction_id": stripe_payment_intent,
+                            "amount": total_amount,
+                            "currency": plan_data["currency"],
+                            "total_amount": total_amount,
+                            "plan_id": request.plan_id,
+                            "plan_name": plan_data["plan_name"],
+                            "billing_interval": request.billing_interval,
+                            "billing_period_start": plan_expiry_date,  # Starts when current plan ends
+                            "billing_period_end": (plan_expiry_date + timedelta(days=365 if request.billing_interval == "ANNUAL" else 30)) if plan_expiry_date else None,
+                            "description": f"Queued upgrade to {plan_data['plan_name']} ({request.billing_interval}) - will apply on {plan_expiry_date.strftime('%Y-%m-%d') if plan_expiry_date else 'plan expiry'}",
+                            "extra_data": json.dumps({"queued": True, "queued_upgrade_id": str(queued_id)}),
+                            "transaction_date": now,
+                            "now": now,
+                        }
+                    )
+                    await tenant_db.commit()
+
+            except Exception as queue_err:
+                print(f"[SELECT-PLAN] Error queueing upgrade: {queue_err}")
+                import traceback
+                traceback.print_exc()
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to queue plan upgrade: {str(queue_err)}"
+                )
+
+            # Return queued response
+            return {
+                "status": "success",
+                "data": {
+                    "queued": True,
+                    "queued_upgrade_id": str(queued_id),
+                    "tenant_id": tenant_id,
+                    "current_plan_id": current_plan_id,
+                    "current_plan_name": current_plan_name,
+                    "new_plan_id": request.plan_id,
+                    "new_plan_name": plan_data["plan_name"],
+                    "plan_tier": plan_data["plan_tier"],
+                    "total_amount": total_amount,
+                    "currency": plan_data["currency"],
+                    "billing_interval": request.billing_interval,
+                    "auto_apply_date": plan_expiry_date.isoformat() + "Z" if plan_expiry_date else None,
+                    "current_plan_expires": plan_expiry_date.isoformat() + "Z" if plan_expiry_date else None,
+                    "message": f"Your upgrade to {plan_data['plan_name']} has been queued. It will automatically apply when your current plan expires on {plan_expiry_date.strftime('%B %d, %Y') if plan_expiry_date else 'expiry date'}. You can also apply it immediately by accepting the terms and conditions.",
+                    "invoice_number": invoice_number,
+                    "external_transaction_id": stripe_payment_intent,
+                    "stripe": {
+                        "payment_intent_id": stripe_payment_intent,
+                        "subscription_id": stripe_subscription_id,
+                        "status": "succeeded",
+                        "payment_method": "card",
+                    }
+                }
+            }
+
+        # ================================================================
+        # IMMEDIATE APPLICATION: No active plan or force_immediate
+        # ================================================================
+        # Calculate dates
         if request.billing_interval == "ANNUAL":
             plan_end = now + timedelta(days=365)
         else:
@@ -901,7 +1125,7 @@ async def select_plan(
                             "billing_period_start": now,
                             "billing_period_end": plan_end,
                             "description": f"Subscription to {plan_data['plan_name']} ({request.billing_interval})",
-                            "extra_data": {},
+                            "extra_data": json.dumps({}),
                             "transaction_date": now,
                             "now": now,
                         }
@@ -940,6 +1164,48 @@ async def select_plan(
                         print(f"[SELECT-PLAN] External API returned {response.status_code}: {response.text}")
             except Exception as ext_err:
                 print(f"[SELECT-PLAN] Warning: Could not update external API: {ext_err}")
+
+        # POST billing invoice to external invoices API (INR)
+        # Prices are tax-inclusive, so we reverse-calculate the base amount
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                # Tax is inclusive in the total amount (18% GST)
+                base_amount = round(float(total_amount) / 1.18, 2)
+                tax_amount = round(float(total_amount) - base_amount, 2)
+                invoice_payload = {
+                    "tenant_id": tenant_id,
+                    "reason": "NEW_SUBSCRIPTION",
+                    "amount_inr": base_amount,
+                    "tax_amount_inr": tax_amount,
+                    "discount_amount_inr": 0.0,
+                    "due_date": (now + timedelta(days=30)).strftime("%Y-%m-%d"),
+                    "line_items": [
+                        {
+                            "description": f"Subscription to {plan_data['plan_name']} ({request.billing_interval})",
+                            "quantity": 1,
+                            "unit_price": base_amount
+                        }
+                    ],
+                    "previous_plan_id": 1,  # From trial/free
+                    "new_plan_id": request.plan_id,
+                    "subscription_id": stripe_subscription_id,
+                    "stripe_invoice_id": invoice_number,
+                    "metadata": {
+                        "billing_interval": request.billing_interval,
+                        "plan_name": plan_data["plan_name"],
+                        "upgrade_source": "data_plane"
+                    }
+                }
+                invoice_response = await client.post(
+                    f"{ADMIN_API_URL}/external/invoices/billing",
+                    json=invoice_payload,
+                )
+                if invoice_response.status_code in [200, 201]:
+                    print(f"[SELECT-PLAN] Successfully created billing invoice for tenant {tenant_id}")
+                else:
+                    print(f"[SELECT-PLAN] Invoice API returned {invoice_response.status_code}: {invoice_response.text}")
+        except Exception as inv_err:
+            print(f"[SELECT-PLAN] Warning: Could not create external invoice: {inv_err}")
 
         # Return Stripe-like response
         return {
@@ -987,4 +1253,420 @@ async def select_plan(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to process plan selection: {str(e)}"
+        )
+
+
+# ============================================================
+# QUEUED UPGRADES ENDPOINTS
+# ============================================================
+
+@router.get("/queued-upgrades")
+async def list_queued_upgrades(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    List all queued plan upgrades for the current tenant.
+    Returns pending upgrades that will auto-apply when current plan expires.
+    Always fetches from external admin API only (local DB is for backup reference only).
+    """
+    tenant_id = str(current_user.tenant_id)
+
+    # Always fetch from external admin API only
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin API not configured"
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+            # Get pending upgrade for this tenant
+            response = await client.get(
+                f"{ADMIN_API_URL}/plan-queue/pending/{tenant_id}"
+            )
+
+            if response.status_code == 404:
+                # No pending upgrades - this is normal
+                return {
+                    "status": "success",
+                    "data": {
+                        "queued_upgrades": [],
+                        "all_upgrades": [],
+                        "total_pending": 0,
+                        "total": 0,
+                        "queue_status": None,
+                        "source": "admin_api",
+                    }
+                }
+
+            if response.status_code != 200:
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=f"Admin API error: {response.text}"
+                )
+
+            api_data = response.json()
+            pending = api_data.get("data")
+
+            # Also get queue status for more details
+            status_response = await client.get(
+                f"{ADMIN_API_URL}/plan-queue/status/{tenant_id}"
+            )
+            status_data = status_response.json() if status_response.status_code == 200 else {}
+
+            queued_upgrades = []
+            if pending:
+                queued_upgrades.append({
+                    "id": pending.get("id"),
+                    "current_plan_id": pending.get("from_plan_id"),
+                    "current_plan_name": pending.get("from_plan_name"),
+                    "new_plan_id": pending.get("to_plan_id"),
+                    "new_plan_name": pending.get("to_plan_name"),
+                    "status": pending.get("status", "SCHEDULED"),
+                    "auto_apply_date": pending.get("scheduled_date"),
+                    "days_until_activation": pending.get("days_until_activation"),
+                    "reason": pending.get("reason"),
+                    "notes": pending.get("notes"),
+                    "can_cancel": pending.get("can_cancel", True),
+                    "created_at": pending.get("created_at"),
+                })
+
+            return {
+                "status": "success",
+                "data": {
+                    "queued_upgrades": queued_upgrades,
+                    "all_upgrades": queued_upgrades,
+                    "total_pending": len(queued_upgrades),
+                    "total": len(queued_upgrades),
+                    "queue_status": status_data.get("data"),
+                    "source": "admin_api",
+                }
+            }
+    except HTTPException:
+        raise
+    except Exception as api_err:
+        print(f"[QUEUED-UPGRADES] Admin API error: {api_err}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Admin API unavailable: {str(api_err)}"
+        )
+
+
+@router.post("/queued-upgrades/{upgrade_id}/apply")
+async def apply_queued_upgrade(
+    upgrade_id: str,
+    request: ApplyQueuedUpgradeRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Apply a queued upgrade immediately.
+    Requires terms acceptance to forfeit remaining credits on current plan.
+    """
+    import uuid
+    from datetime import datetime, timedelta
+    from app.tenant_db import TenantDatabaseManager
+
+    if not request.terms_accepted:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You must accept the terms and conditions to apply this upgrade immediately. Remaining credits on your current plan will be forfeited."
+        )
+
+    now = datetime.utcnow()
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            # Get the queued upgrade
+            result = await tenant_db.execute(
+                text("""
+                    SELECT id, new_plan_id, new_plan_name, payment_amount, payment_currency,
+                           billing_interval, isolation_type, plan_quotas, extra_data, status
+                    FROM queued_plan_upgrades
+                    WHERE id = :upgrade_id AND tenant_id = :tenant_id
+                """),
+                {"upgrade_id": upgrade_id, "tenant_id": current_user.tenant_id}
+            )
+            row = result.fetchone()
+
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Queued upgrade not found"
+                )
+
+            if row[9] != "PENDING":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Upgrade cannot be applied - status is {row[9]}"
+                )
+
+            new_plan_id = row[1]
+            new_plan_name = row[2]
+            payment_amount = float(row[3]) if row[3] else 0
+            currency = row[4] or "INR"
+            billing_interval = row[5]
+            isolation_type = row[6]
+            plan_quotas = row[7] or {}
+            extra_data = row[8] or {}
+
+            # Calculate plan end date
+            if billing_interval == "ANNUAL":
+                plan_end = now + timedelta(days=365)
+            else:
+                plan_end = now + timedelta(days=30)
+
+            # Update queued upgrade status
+            await tenant_db.execute(
+                text("""
+                    UPDATE queued_plan_upgrades SET
+                        status = 'APPLIED',
+                        terms_accepted = TRUE,
+                        terms_accepted_at = :now,
+                        applied_at = :now,
+                        updated_at = :now
+                    WHERE id = :upgrade_id
+                """),
+                {"upgrade_id": upgrade_id, "now": now}
+            )
+
+            # Update company_settings with new plan
+            await tenant_db.execute(
+                text("""
+                    UPDATE company_settings SET
+                        current_plan_id = :plan_id,
+                        current_plan_name = :plan_name,
+                        subscription_status = 'active',
+                        status = 'active',
+                        plan_start_date = :plan_start,
+                        plan_expiry_date = :plan_end,
+                        max_seats = :max_seats,
+                        max_jobs = :max_jobs,
+                        max_resume_uploads = :max_ru,
+                        max_resume_searches = :max_rs,
+                        max_assessments = :max_as,
+                        max_ai_interviews = :max_aiu,
+                        storage_limit_gb = :storage_gb,
+                        updated_at = :now
+                """),
+                {
+                    "plan_id": new_plan_id,
+                    "plan_name": new_plan_name,
+                    "plan_start": now,
+                    "plan_end": plan_end,
+                    "max_seats": plan_quotas.get("max_seats", 5),
+                    "max_jobs": plan_quotas.get("max_jobs", 10),
+                    "max_ru": plan_quotas.get("RU", 100),
+                    "max_rs": plan_quotas.get("RS", 100),
+                    "max_as": plan_quotas.get("AS", 10),
+                    "max_aiu": plan_quotas.get("AIU", 10),
+                    "storage_gb": plan_quotas.get("storage_gb", 10),
+                    "now": now,
+                }
+            )
+            await tenant_db.commit()
+
+        # Update tenant in landlord database
+        await db.execute(
+            text("""
+                UPDATE tenants SET
+                    plan_id = :plan_id,
+                    status = 'ACTIVE'::tenantstatus,
+                    user_limit = :user_limit,
+                    storage_limit_gb = :storage_gb,
+                    updated_at = :now
+                WHERE id = :tenant_id
+            """),
+            {
+                "plan_id": new_plan_id,
+                "user_limit": plan_quotas.get("max_seats", 5),
+                "storage_gb": plan_quotas.get("storage_gb", 10),
+                "now": now,
+                "tenant_id": current_user.tenant_id,
+            }
+        )
+        await db.commit()
+
+        print(f"[APPLY-UPGRADE] Applied queued upgrade {upgrade_id} for tenant {current_user.tenant_id}")
+
+        # POST billing invoice to external invoices API for the applied upgrade (INR)
+        # Prices are tax-inclusive, so we reverse-calculate the base amount
+        if ADMIN_API_URL:
+            try:
+                async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                    # Tax is inclusive in the total amount (18% GST)
+                    base_amount = round(float(payment_amount) / 1.18, 2)
+                    tax_amount = round(float(payment_amount) - base_amount, 2)
+                    # Get current plan id from extra_data if available
+                    previous_plan = extra_data.get("previous_plan_id", 1) if isinstance(extra_data, dict) else 1
+                    invoice_payload = {
+                        "tenant_id": str(current_user.tenant_id),
+                        "reason": "PLAN_UPGRADE",
+                        "amount_inr": base_amount,
+                        "tax_amount_inr": tax_amount,
+                        "discount_amount_inr": 0.0,
+                        "due_date": (now + timedelta(days=30)).strftime("%Y-%m-%d"),
+                        "line_items": [
+                            {
+                                "description": f"Upgrade to {new_plan_name} ({billing_interval})",
+                                "quantity": 1,
+                                "unit_price": base_amount
+                            }
+                        ],
+                        "previous_plan_id": previous_plan,
+                        "new_plan_id": new_plan_id,
+                        "subscription_id": extra_data.get("stripe_subscription_id", "") if isinstance(extra_data, dict) else "",
+                        "metadata": {
+                            "billing_interval": billing_interval,
+                            "plan_name": new_plan_name,
+                            "queued_upgrade_id": upgrade_id,
+                            "upgraded_by": current_user.email if hasattr(current_user, 'email') else "system",
+                            "upgrade_source": "data_plane"
+                        }
+                    }
+                    invoice_response = await client.post(
+                        f"{ADMIN_API_URL}/external/invoices/billing",
+                        json=invoice_payload,
+                    )
+                    if invoice_response.status_code in [200, 201]:
+                        print(f"[APPLY-UPGRADE] Successfully created billing invoice for tenant {current_user.tenant_id}")
+                    else:
+                        print(f"[APPLY-UPGRADE] Invoice API returned {invoice_response.status_code}: {invoice_response.text}")
+            except Exception as inv_err:
+                print(f"[APPLY-UPGRADE] Warning: Could not create external invoice: {inv_err}")
+
+        return {
+            "status": "success",
+            "data": {
+                "applied": True,
+                "upgrade_id": upgrade_id,
+                "new_plan_id": new_plan_id,
+                "new_plan_name": new_plan_name,
+                "plan_start_date": now.isoformat() + "Z",
+                "plan_end_date": plan_end.isoformat() + "Z",
+                "message": f"Successfully upgraded to {new_plan_name}. Your new plan is now active.",
+            }
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[APPLY-UPGRADE] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to apply upgrade: {str(e)}"
+        )
+
+
+@router.delete("/queued-upgrades/{upgrade_id}")
+async def cancel_queued_upgrade(
+    upgrade_id: str,
+    reason: Optional[str] = None,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Cancel a queued upgrade.
+    Note: Refunds should be handled separately through the billing system.
+    """
+    from datetime import datetime
+    from app.tenant_db import TenantDatabaseManager
+
+    now = datetime.utcnow()
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            # Check if upgrade exists and is pending
+            result = await tenant_db.execute(
+                text("""
+                    SELECT id, status, new_plan_name, payment_amount, payment_currency
+                    FROM queued_plan_upgrades
+                    WHERE id = :upgrade_id AND tenant_id = :tenant_id
+                """),
+                {"upgrade_id": upgrade_id, "tenant_id": current_user.tenant_id}
+            )
+            row = result.fetchone()
+
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Queued upgrade not found"
+                )
+
+            if row[1] != "PENDING":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Upgrade cannot be cancelled - status is {row[1]}"
+                )
+
+            # Update status to cancelled
+            await tenant_db.execute(
+                text("""
+                    UPDATE queued_plan_upgrades SET
+                        status = 'CANCELLED',
+                        cancelled_at = :now,
+                        cancelled_reason = :reason,
+                        updated_at = :now
+                    WHERE id = :upgrade_id
+                """),
+                {"upgrade_id": upgrade_id, "now": now, "reason": reason or "Cancelled by user"}
+            )
+            await tenant_db.commit()
+
+            print(f"[CANCEL-UPGRADE] Cancelled queued upgrade {upgrade_id}")
+
+            # Sync cancellation to external admin API
+            admin_sync_result = None
+            if ADMIN_API_URL:
+                try:
+                    async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+                        cancel_payload = {
+                            "cancellation_reason": reason or "Cancelled by user"
+                        }
+                        admin_response = await client.delete(
+                            f"{ADMIN_API_URL}/plan-queue/{upgrade_id}",
+                            json=cancel_payload,
+                        )
+                        if admin_response.status_code < 400:
+                            admin_sync_result = admin_response.json()
+                            print(f"[CANCEL-UPGRADE] Synced cancellation to admin API: {admin_sync_result}")
+                        else:
+                            print(f"[CANCEL-UPGRADE] Warning: Admin API cancel sync failed: {admin_response.text}")
+                except Exception as admin_err:
+                    print(f"[CANCEL-UPGRADE] Warning: Could not sync cancellation to admin API: {admin_err}")
+                    # Don't fail the request if admin sync fails - local cancellation is enough
+
+            return {
+                "status": "success",
+                "data": {
+                    "cancelled": True,
+                    "upgrade_id": upgrade_id,
+                    "plan_name": row[2],
+                    "refund_amount": float(row[3]) if row[3] else 0,
+                    "refund_currency": row[4] or "INR",
+                    "message": f"Queued upgrade to {row[2]} has been cancelled. A refund of {row[4] or 'INR'} {float(row[3]) if row[3] else 0} will be processed.",
+                    "admin_sync": admin_sync_result is not None,
+                }
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANCEL-UPGRADE] Error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to cancel upgrade: {str(e)}"
         )
