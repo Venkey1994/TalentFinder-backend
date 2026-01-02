@@ -680,8 +680,9 @@ async def get_resume_versions(
 @router.get("/{resume_id}/download")
 async def download_resume(
     resume_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    token: Optional[str] = Query(None, description="Auth token for iframe/embed preview"),
     db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user),
 ):
     """
     Download/preview the resume file.
@@ -705,11 +706,150 @@ async def download_resume(
     # Get filename for content disposition
     filename = os.path.basename(file_path)
 
+    # Determine content type based on file extension
+    ext = os.path.splitext(filename)[1].lower()
+    content_type = "application/pdf" if ext == ".pdf" else "application/octet-stream"
+
     # Return file with inline disposition so it opens in browser
     return FileResponse(
         file_path,
         filename=filename,
-        headers={"Content-Disposition": f"inline; filename=\"{filename}\""}
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f"inline; filename=\"{filename}\"",
+            "Content-Type": content_type,
+        }
+    )
+
+
+@router.get("/{resume_id}/preview")
+async def preview_resume(
+    resume_id: UUID,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Preview resume file - converts DOCX/DOC to PDF for inline viewing.
+    """
+    from fastapi.responses import FileResponse
+    import os
+    import subprocess
+    import tempfile
+    import shutil
+
+    resume_service = ResumeService(db)
+    file_path = await resume_service.get_resume_file_path(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not file_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume file not found",
+        )
+
+    filename = os.path.basename(file_path)
+    ext = os.path.splitext(filename)[1].lower()
+
+    # If already PDF, return directly
+    if ext == ".pdf":
+        return FileResponse(
+            file_path,
+            filename=filename,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"inline; filename=\"{filename}\"",
+                "Content-Type": "application/pdf",
+            }
+        )
+
+    # For DOCX/DOC, convert to PDF using LibreOffice
+    if ext in [".docx", ".doc"]:
+        try:
+            # Create temp directory for conversion
+            temp_dir = tempfile.mkdtemp()
+            pdf_filename = os.path.splitext(filename)[0] + ".pdf"
+
+            print(f"[PREVIEW] Converting {file_path} to PDF in {temp_dir}")
+
+            # Convert using LibreOffice (full path with proper env)
+            env = os.environ.copy()
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+            result = subprocess.run(
+                [
+                    "/usr/bin/libreoffice",
+                    "--headless",
+                    "--convert-to", "pdf",
+                    "--outdir", temp_dir,
+                    file_path
+                ],
+                capture_output=True,
+                timeout=60,
+                env=env
+            )
+
+            print(f"[PREVIEW] LibreOffice stdout: {result.stdout.decode()}")
+            print(f"[PREVIEW] LibreOffice stderr: {result.stderr.decode()}")
+            print(f"[PREVIEW] LibreOffice return code: {result.returncode}")
+
+            pdf_path = os.path.join(temp_dir, pdf_filename)
+            print(f"[PREVIEW] Looking for PDF at: {pdf_path}")
+            print(f"[PREVIEW] PDF exists: {os.path.exists(pdf_path)}")
+
+            # List temp dir contents
+            print(f"[PREVIEW] Temp dir contents: {os.listdir(temp_dir)}")
+
+            if os.path.exists(pdf_path):
+                # Read the PDF content
+                with open(pdf_path, 'rb') as f:
+                    pdf_content = f.read()
+
+                print(f"[PREVIEW] PDF size: {len(pdf_content)} bytes")
+
+                # Clean up temp directory
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+                # Return PDF response
+                from fastapi.responses import Response
+                return Response(
+                    content=pdf_content,
+                    media_type="application/pdf",
+                    headers={
+                        "Content-Disposition": f"inline; filename=\"{pdf_filename}\"",
+                        "Content-Type": "application/pdf",
+                    }
+                )
+            else:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail=f"Failed to convert document to PDF - output not found. stderr: {result.stderr.decode()}"
+                )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Document conversion timed out"
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            import traceback
+            print(f"[PREVIEW] Error: {traceback.format_exc()}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to convert document: {str(e)}"
+            )
+
+    # For other formats, return as-is
+    return FileResponse(
+        file_path,
+        filename=filename,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f"inline; filename=\"{filename}\"",
+        }
     )
 
 
