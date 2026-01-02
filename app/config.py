@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     ENVIRONMENT: str = "development"
+    FRONTEND_URL: str = "http://localhost:3000"  # Frontend URL for email links
 
     # Database - ALL values MUST come from environment
     DATABASE_HOST: str = ""  # Required: Set in .env

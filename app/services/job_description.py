@@ -290,8 +290,12 @@ class JDService:
             for loc in locations
         ]
 
-        # Create version snapshot
-        await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
+        # Create version snapshot (optional - skip if table doesn't exist)
+        try:
+            await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
+        except Exception as e:
+            # Log but don't fail publish if versioning fails (table may not exist)
+            print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
 
         jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()

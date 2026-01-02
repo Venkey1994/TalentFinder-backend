@@ -164,9 +164,9 @@ async def create_job_description(
 
         print(f"[USAGE-JD] API Response: {result}")
         if result.get("status") == "success":
-            print(f"[USAGE-JD] ✓ SUCCESS - Usage recorded for JD creation (external)")
+            print(f"[USAGE-JD] SUCCESS - Usage recorded for JD creation (external)")
         else:
-            print(f"[USAGE-JD] ✗ FAILED - {result.get('error', 'Unknown error')}")
+            print(f"[USAGE-JD] FAILED - {result.get('error', 'Unknown error')}")
 
         # Also record locally for Recent Activity display
         try:
@@ -183,12 +183,12 @@ async def create_job_description(
                     "department": jd_data.get('department', ''),
                 }
             )
-            print(f"[USAGE-JD] ✓ SUCCESS - Usage recorded locally")
+            print(f"[USAGE-JD] SUCCESS - Usage recorded locally")
         except Exception as local_e:
-            print(f"[USAGE-JD] ✗ Local recording failed: {local_e}")
+            print(f"[USAGE-JD] Local recording failed: {local_e}")
 
     except Exception as e:
-        print(f"[USAGE-JD] ✗ ERROR - Exception during usage tracking: {e}")
+        print(f"[USAGE-JD] ERROR - Exception during usage tracking: {e}")
         import traceback
         traceback.print_exc()
 
