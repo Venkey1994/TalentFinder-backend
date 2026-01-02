@@ -28,6 +28,7 @@ from app.routers import (
     support_tickets,
     usage,
     addons,
+    dashboard,
     billing,
 )
 from app.middleware import TenantMiddleware
@@ -109,6 +110,7 @@ app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tag
 app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
 app.include_router(billing.router, prefix="/api/v1/billing", tags=["Billing & Invoices"])
+app.include_router(dashboard.router, prefix="/api/v1", tags=["Dashboard"])
 
 
 # ---------------------------

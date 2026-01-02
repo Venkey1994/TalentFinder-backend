@@ -684,9 +684,11 @@ async def download_resume(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Download the resume file.
+    Download/preview the resume file.
+    Opens inline in browser for preview.
     """
     from fastapi.responses import FileResponse
+    import os
 
     resume_service = ResumeService(db)
     file_path = await resume_service.get_resume_file_path(
@@ -700,7 +702,15 @@ async def download_resume(
             detail="Resume file not found",
         )
 
-    return FileResponse(file_path)
+    # Get filename for content disposition
+    filename = os.path.basename(file_path)
+
+    # Return file with inline disposition so it opens in browser
+    return FileResponse(
+        file_path,
+        filename=filename,
+        headers={"Content-Disposition": f"inline; filename=\"{filename}\""}
+    )
 
 
 @router.get("/stats/summary")
