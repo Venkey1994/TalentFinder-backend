@@ -1,9 +1,11 @@
 """
 TalentFlow API - Main Application
 """
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
+import traceback
 
 from app.config import settings
 from app.database import init_db
@@ -29,6 +31,7 @@ from app.routers import (
     usage,
     addons,
     billing,
+    external_usage,
 )
 from app.middleware import TenantMiddleware
 
@@ -71,6 +74,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# ---------------------------
+# GLOBAL EXCEPTION HANDLER
+# ---------------------------
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Handle all unhandled exceptions with proper CORS headers."""
+    print(f"[ERROR] Unhandled exception: {exc}")
+    traceback.print_exc()
+    return JSONResponse(
+        status_code=500,
+        content={"detail": str(exc)},
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Credentials": "true",
+        }
+    )
+
+
 # ---------------------------
 # TENANT MIDDLEWARE
 # ---------------------------
@@ -107,6 +129,7 @@ app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Su
 app.include_router(subscription.router, prefix="/api/v1/subscriptions", tags=["Subscription & Usage"])  # Plural alias
 app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tags=["Support Tickets"])
 app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
+app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=["External Usage (API Key Auth)"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
 app.include_router(billing.router, prefix="/api/v1/billing", tags=["Billing & Invoices"])
 
