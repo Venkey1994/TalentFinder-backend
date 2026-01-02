@@ -343,17 +343,6 @@ async def complete_registration(
         registration_ip = registration_data.get("ip_address", client_ip)
         registration_user_agent = registration_data.get("user_agent", user_agent)
 
-        # Generate subdomain from company name (lowercase, alphanumeric only, min 3 chars)
-        import re
-        company_name = registration_data["company_name"]
-        subdomain = re.sub(r'[^a-z0-9]', '', company_name.lower())[:20]
-        if len(subdomain) < 3:
-            # Fallback: use email domain
-            email_domain = registration_data["email"].split('@')[1].split('.')[0]
-            subdomain = re.sub(r'[^a-z0-9]', '', email_domain.lower())[:20]
-        if len(subdomain) < 3:
-            subdomain = "tenant"  # Final fallback
-
         # Prepare payload for upstream TalentFlow API with IP address
         # Use password from request_body if provided (frontend sends actual password)
         # Otherwise fallback to registration_data (for backwards compatibility)
@@ -361,6 +350,16 @@ async def complete_registration(
         actual_full_name = request_body.full_name if request_body.full_name else registration_data["full_name"]
         actual_company_name = request_body.company_name if request_body.company_name else registration_data["company_name"]
         actual_phone = request_body.phone_number if request_body.phone_number else registration_data.get("phone_number")
+
+        # Generate subdomain from ACTUAL company name (the current value, not stored value)
+        import re
+        subdomain = re.sub(r'[^a-z0-9]', '', actual_company_name.lower())[:20]
+        if len(subdomain) < 3:
+            # Fallback: use email domain
+            email_domain = registration_data["email"].split('@')[1].split('.')[0]
+            subdomain = re.sub(r'[^a-z0-9]', '', email_domain.lower())[:20]
+        if len(subdomain) < 3:
+            subdomain = "tenant"  # Final fallback
 
         # Use selected plan_id from registration, default to 1 (free trial)
         selected_plan_id = registration_data.get("plan_id")
@@ -404,9 +403,6 @@ async def complete_registration(
             print(f"[DEBUG] Response status: {response.status_code}")
             print(f"[DEBUG] Response body: {response.text}")
             logger.info(f"External API response: status={response.status_code}, body={response.text[:500]}")
-
-        # Clean up pending registration
-        pending_registrations.pop(email_lower, None)
 
         if response.status_code >= 400:
             error_detail = "Registration failed"
@@ -474,6 +470,9 @@ async def complete_registration(
             print(f"[SIGNUP] Error copying admin user: {e}")
             print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
             # Don't fail the registration if admin copy fails
+
+        # Clean up pending registration ONLY after successful registration
+        pending_registrations.pop(email_lower, None)
 
         # Return success with tokens if available
         try:

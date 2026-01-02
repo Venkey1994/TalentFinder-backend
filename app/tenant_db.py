@@ -124,6 +124,7 @@ class TenantDatabaseManager:
                 compensation_type VARCHAR(20),
                 assessment_guidance TEXT,
                 internal_comments TEXT,
+                must_have_comments JSONB DEFAULT '[]',
                 coding_required BOOLEAN DEFAULT FALSE,
                 supported_languages JSONB DEFAULT '[]',
                 allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -162,10 +163,58 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS queued_plan_upgrades (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                current_plan_id INTEGER,
+                current_plan_name VARCHAR(255),
+                new_plan_id INTEGER NOT NULL,
+                new_plan_name VARCHAR(255) NOT NULL,
+                payment_amount DECIMAL(12, 2) NOT NULL,
+                payment_currency VARCHAR(10) DEFAULT 'INR',
+                payment_id VARCHAR(100),
+                external_payment_id VARCHAR(255),
+                billing_interval VARCHAR(50) NOT NULL,
+                isolation_type VARCHAR(20) DEFAULT 'DATABASE',
+                status VARCHAR(20) DEFAULT 'PENDING',
+                auto_apply_date TIMESTAMP,
+                terms_accepted BOOLEAN DEFAULT FALSE,
+                terms_accepted_at TIMESTAMP,
+                applied_at TIMESTAMP,
+                cancelled_at TIMESTAMP,
+                cancelled_reason TEXT,
+                plan_quotas JSONB DEFAULT '{}',
+                extra_data JSONB DEFAULT '{}',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
         ALTER_STATEMENTS = [
+            # assessments table
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            # jd_versions table
+            "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
+            # assessment_invitations table - core columns
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS invited_by UUID",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS invitation_link TEXT",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS consent_accepted BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS consent_accepted_at TIMESTAMP",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS consent_ip VARCHAR(50)",
+            # assessment_invitations table - refund columns
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_status VARCHAR(20) DEFAULT 'none'",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_reason TEXT",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_requested_by UUID",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_requested_at TIMESTAMP",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_processed_by UUID",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_processed_at TIMESTAMP",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_rejection_reason TEXT",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS errors JSONB DEFAULT '[]'",
             # resumes table
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID",
@@ -241,6 +290,9 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON billing_transactions(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON billing_transactions(invoice_number)",
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON billing_transactions(transaction_date DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_tenant_id ON queued_plan_upgrades(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_status ON queued_plan_upgrades(status)",
+            "CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_auto_apply ON queued_plan_upgrades(auto_apply_date)",
         ]
 
         try:
@@ -387,6 +439,7 @@ class TenantDatabaseManager:
                 compensation_type VARCHAR(20),
                 assessment_guidance TEXT,
                 internal_comments TEXT,
+                must_have_comments JSONB DEFAULT '[]',
                 coding_required BOOLEAN DEFAULT FALSE,
                 supported_languages JSONB DEFAULT '[]',
                 allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -425,6 +478,33 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".queued_plan_upgrades (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                current_plan_id INTEGER,
+                current_plan_name VARCHAR(255),
+                new_plan_id INTEGER NOT NULL,
+                new_plan_name VARCHAR(255) NOT NULL,
+                payment_amount DECIMAL(12, 2) NOT NULL,
+                payment_currency VARCHAR(10) DEFAULT 'INR',
+                payment_id VARCHAR(100),
+                external_payment_id VARCHAR(255),
+                billing_interval VARCHAR(50) NOT NULL,
+                isolation_type VARCHAR(20) DEFAULT 'DATABASE',
+                status VARCHAR(20) DEFAULT 'PENDING',
+                auto_apply_date TIMESTAMP,
+                terms_accepted BOOLEAN DEFAULT FALSE,
+                terms_accepted_at TIMESTAMP,
+                applied_at TIMESTAMP,
+                cancelled_at TIMESTAMP,
+                cancelled_reason TEXT,
+                plan_quotas JSONB DEFAULT '{{}}'::jsonb,
+                extra_data JSONB DEFAULT '{{}}'::jsonb,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
@@ -434,10 +514,27 @@ class TenantDatabaseManager:
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON "{schema_name}".billing_transactions(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON "{schema_name}".billing_transactions(invoice_number)',
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON "{schema_name}".billing_transactions(transaction_date DESC)',
+            f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_tenant_id ON "{schema_name}".queued_plan_upgrades(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_status ON "{schema_name}".queued_plan_upgrades(status)',
+            f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_auto_apply ON "{schema_name}".queued_plan_upgrades(auto_apply_date)',
         ]
 
         # ALTER statements to add missing columns to existing tables
         ALTER_STATEMENTS = [
+            # assessments table
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS tenant_id UUID',
+            # jd_versions table
+            f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
+            # assessment_invitations table
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_status VARCHAR(20) DEFAULT \'none\'',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_reason TEXT',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_requested_by UUID',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_requested_at TIMESTAMP',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_processed_by UUID',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_processed_at TIMESTAMP',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_rejection_reason TEXT',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS errors JSONB DEFAULT \'[]\'',
             # folders table
             f'ALTER TABLE "{schema_name}".folders ADD COLUMN IF NOT EXISTS tenant_id UUID',
             f'ALTER TABLE "{schema_name}".folders ADD COLUMN IF NOT EXISTS created_by UUID',
@@ -487,10 +584,8 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP',
-            # jd_versions table
-            f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
         ]
-
+        
         try:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
@@ -509,6 +604,18 @@ class TenantDatabaseManager:
                         await conn.execute(text(stmt))
                     except Exception:
                         pass
+
+                # Run ALTER statements to add missing columns
+                alter_success = 0
+                for stmt in ALTER_STATEMENTS:
+                    try:
+                        await conn.execute(text(stmt))
+                        alter_success += 1
+                    except Exception:
+                        pass  # Column may already exist or table doesn't exist
+
+                if alter_success > 0:
+                    print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
 
                 # Run ALTER statements to add missing columns
                 alter_success = 0

@@ -17,6 +17,20 @@ class JDService:
         # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
         self.skip_tenant_filter = (isolation_type == "SCHEMA")
 
+    async def _get_user_name(self, user_id: UUID) -> Optional[str]:
+        """Get user name by ID from users table."""
+        try:
+            from sqlalchemy import text
+            result = await self.db.execute(
+                text("SELECT full_name FROM users WHERE id = :user_id"),
+                {"user_id": user_id}
+            )
+            row = result.fetchone()
+            return row[0] if row else None
+        except Exception as e:
+            print(f"Error getting user name: {e}")
+            return None
+
     async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
         """Get locations for a JD separately to avoid FK issues with schema isolation."""
         try:
@@ -27,7 +41,7 @@ class JDService:
             # Return empty list if jd_locations table doesn't exist yet
             return []
 
-    def _jd_to_dict(self, jd: JobDescription, locations: List[JDLocation] = None, applicants_count: int = 0, scored_resumes_count: int = 0) -> Dict[str, Any]:
+    def _jd_to_dict(self, jd: JobDescription, locations: List[JDLocation] = None, applicants_count: int = 0, scored_resumes_count: int = 0, created_by_name: str = None) -> Dict[str, Any]:
         """
         Convert JD ORM object to dictionary while session is active.
         This avoids SQLAlchemy lazy loading issues when FastAPI serializes the response.
@@ -36,6 +50,7 @@ class JDService:
             "id": jd.id,
             "tenant_id": jd.tenant_id,
             "created_by": jd.created_by,
+            "created_by_name": created_by_name,
             "title": jd.title,
             "description": jd.description,
             "department": jd.department,
@@ -275,8 +290,12 @@ class JDService:
             for loc in locations
         ]
 
-        # Create version snapshot
-        await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
+        # Create version snapshot (optional - skip if table doesn't exist)
+        try:
+            await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
+        except Exception as e:
+            # Log but don't fail publish if versioning fails (table may not exist)
+            print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
 
         jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()
