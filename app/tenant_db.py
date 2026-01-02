@@ -246,6 +246,13 @@ class TenantDatabaseManager:
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP",
             # jd_versions table
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
+            # company_settings table - addon credits columns
+            "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_ru INTEGER DEFAULT 0",
+            "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_rs INTEGER DEFAULT 0",
+            "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_as INTEGER DEFAULT 0",
+            "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_aiu INTEGER DEFAULT 0",
+            "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_seats INTEGER DEFAULT 0",
+            "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_jobs INTEGER DEFAULT 0",
         ]
 
         # Fix source column type if it's enum (convert to varchar)

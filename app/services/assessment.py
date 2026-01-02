@@ -481,6 +481,8 @@ class AssessmentService:
         tenant_id: UUID,
         passed: Optional[bool] = None,
         score_min: Optional[float] = None,
+        score_max: Optional[float] = None,
+        search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[AssessmentAttempt], int]:
@@ -502,12 +504,25 @@ class AssessmentService:
             query = query.where(AssessmentAttempt.passed == passed)
 
         if score_min is not None:
-            query = query.where(AssessmentAttempt.percentage >= score_min)
+            query = query.where(AssessmentAttempt.overall_score >= score_min)
+
+        if score_max is not None:
+            query = query.where(AssessmentAttempt.overall_score <= score_max)
+
+        if search:
+            # Search by candidate name or email
+            search_term = f"%{search}%"
+            query = query.where(
+                or_(
+                    AssessmentInvitation.candidate_name.ilike(search_term),
+                    AssessmentInvitation.candidate_email.ilike(search_term),
+                )
+            )
 
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
-        query = query.order_by(AssessmentAttempt.percentage.desc())
+        query = query.order_by(AssessmentAttempt.overall_score.desc().nullslast())
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
@@ -803,14 +818,22 @@ class AssessmentService:
         invitations = result.unique().scalars().all()
 
         # Get user names for invited_by
+        # Use raw SQL to avoid User model tenant_id column issue in schema-isolated tenants
+        from sqlalchemy import text
         user_ids = list(set([inv.invited_by for inv in invitations if inv.invited_by]))
         user_map = {}
         if user_ids:
-            users_result = await self.db.execute(
-                select(User).where(User.id.in_(user_ids))
-            )
-            for user in users_result.scalars().all():
-                user_map[str(user.id)] = {"name": user.full_name, "email": user.email}
+            # Convert UUIDs to strings for SQL IN clause
+            user_ids_str = ", ".join([f"'{str(uid)}'" for uid in user_ids])
+            try:
+                result = await self.db.execute(
+                    text(f"SELECT id, name, email FROM users WHERE id IN ({user_ids_str})")
+                )
+                for row in result.all():
+                    user_map[str(row.id)] = {"name": row.name, "email": row.email}
+            except Exception as e:
+                # If query fails, just continue without user info
+                pass
 
         # Format response
         items = []

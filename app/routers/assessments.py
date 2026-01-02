@@ -688,7 +688,7 @@ async def list_assessment_results(
     List completed assessment results.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    return await assessment_service.list_results(
+    attempts, total = await assessment_service.list_results(
         assessment_id=assessment_id,
         tenant_id=current_user.tenant_id,
         passed=passed,
@@ -697,6 +697,45 @@ async def list_assessment_results(
         search=search,
         page=page,
         page_size=page_size,
+    )
+
+    # Calculate stats
+    passed_count = sum(1 for a in attempts if a.passed)
+    failed_count = sum(1 for a in attempts if a.passed is False)
+    scores = [float(a.overall_score) for a in attempts if a.overall_score is not None]
+    average_score = sum(scores) / len(scores) if scores else None
+
+    # Build response items
+    items = []
+    for attempt in attempts:
+        # Get invitation info for candidate details
+        invitation = attempt.invitation
+        items.append(AssessmentAttemptResponse(
+            id=attempt.id,
+            invitation_id=attempt.invitation_id,
+            assessment_id=attempt.assessment_id,
+            candidate_name=invitation.candidate_name if invitation else "Unknown",
+            candidate_email=invitation.candidate_email if invitation else "",
+            started_at=attempt.started_at,
+            completed_at=attempt.completed_at,
+            time_spent_seconds=attempt.time_spent_seconds,
+            hr_score=attempt.hr_score,
+            technical_score=attempt.technical_score,
+            coding_score=attempt.coding_score,
+            overall_score=attempt.overall_score,
+            passed=attempt.passed,
+            created_at=attempt.created_at,
+        ))
+
+    return AssessmentResultsListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        completed_count=total,
+        passed_count=passed_count,
+        failed_count=failed_count,
+        average_score=average_score,
     )
 
 
