@@ -8,7 +8,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 from typing import Optional
 
-from sqlalchemy import create_engine, update
+from sqlalchemy import create_engine, update, text
 from sqlalchemy.orm import sessionmaker, Session
 
 from app.celery_app import celery_app
@@ -18,12 +18,19 @@ from app.services.resume_parser import get_resume_parser
 from app.services.embedding_service import EmbeddingService
 
 
-def get_sync_session(database_name: str) -> Session:
+def get_sync_session(database_name: str, schema_name: str = None) -> Session:
     """Create a synchronous database session for Celery tasks"""
     db_url = settings.get_tenant_database_url(database_name, sync=True)
     engine = create_engine(db_url)
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-    return SessionLocal()
+    session = SessionLocal()
+
+    # Set search_path to tenant schema if provided
+    if schema_name:
+        session.execute(text(f"SET search_path TO {schema_name}, public"))
+        session.commit()
+
+    return session
 
 
 def compute_file_hash(file_content: bytes) -> str:
@@ -42,6 +49,7 @@ def process_resume_task(
     file_name: str,
     folder_id: Optional[str],
     database_name: str,
+    schema_name: str = None,
     store_in_internal_db: bool = True,
 ):
     """
@@ -60,7 +68,7 @@ def process_resume_task(
     """
     db = None
     try:
-        db = get_sync_session(database_name)
+        db = get_sync_session(database_name, schema_name)
 
         # Read file content
         with open(file_path, 'rb') as f:
@@ -76,6 +84,22 @@ def process_resume_task(
             Resume.is_active == True,
         ).first()
 
+        # If duplicate found, skip creating new resume and mark as duplicate
+        if existing:
+            print(f"[CELERY-RESUME] Duplicate detected: {file_name} matches existing resume {existing.id}")
+            update_batch_item(db, batch_item_id, "duplicate", existing.id, f"Duplicate of {existing.candidate_name or existing.file_name}")
+            update_batch_counts(db, batch_id)
+            # Clean up the uploaded file
+            try:
+                os.remove(file_path)
+            except:
+                pass
+            return {
+                "status": "duplicate",
+                "existing_resume_id": str(existing.id),
+                "candidate_name": existing.candidate_name,
+            }
+
         # Create resume record
         resume = Resume(
             tenant_id=UUID(tenant_id),
@@ -87,8 +111,7 @@ def process_resume_task(
             file_type=file_ext.lstrip("."),
             file_hash=file_hash,
             status="processing",
-            is_duplicate=existing is not None,
-            duplicate_of=existing.id if existing else None,
+            is_duplicate=False,
         )
         db.add(resume)
         db.flush()

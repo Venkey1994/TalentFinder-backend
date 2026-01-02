@@ -318,6 +318,162 @@ class ResumeService:
 
         return resume_dict, stored_resume_id
 
+    async def upload_resume_version(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        file_name: str,
+        file_content: bytes,
+        parent_resume_id: UUID,
+        folder_id: Optional[UUID] = None,
+        parse_resume: bool = True,
+        generate_embedding: bool = True,
+        database_name: Optional[str] = None,
+    ) -> tuple[Dict[str, Any], UUID]:
+        """
+        Upload a new version of an existing resume.
+        Links to the parent resume and increments version number.
+        """
+        # Get the parent resume
+        parent = await self.get_resume_by_id(parent_resume_id, tenant_id)
+        if not parent:
+            raise ValueError("Parent resume not found")
+
+        # Get current max version for this candidate
+        version_result = await self.db.execute(
+            select(func.max(Resume.version)).where(
+                Resume.tenant_id == tenant_id,
+                Resume.candidate_email == parent.candidate_email,
+                Resume.is_active == True
+            )
+        )
+        max_version = version_result.scalar() or 1
+        new_version = max_version + 1
+
+        # Generate unique file path
+        file_ext = os.path.splitext(file_name)[1]
+        unique_name = f"{uuid4()}{file_ext}"
+        file_path = os.path.join(settings.UPLOAD_DIR, str(tenant_id), unique_name)
+
+        # Ensure directory exists
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+
+        # Save file
+        async with aiofiles.open(file_path, "wb") as f:
+            await f.write(file_content)
+
+        # Compute file hash
+        file_hash = self._compute_file_hash(file_content)
+
+        # Create resume record with version info
+        resume = Resume(
+            tenant_id=tenant_id,
+            uploaded_by=user_id,
+            folder_id=folder_id or parent.folder_id,
+            file_name=file_name,
+            file_path=file_path,
+            file_size=len(file_content),
+            file_type=file_ext.lstrip("."),
+            file_hash=file_hash,
+            status="processing",
+            version=new_version,
+            parent_resume_id=parent_resume_id,
+            is_duplicate=False,
+        )
+        self.db.add(resume)
+        await self.db.flush()
+
+        stored_resume_id = resume.id
+
+        # Parse resume if enabled
+        if parse_resume:
+            try:
+                parser = get_resume_parser()
+                parsed = await parser.parse_resume(file_content, file_name)
+
+                resume.candidate_name = parsed.candidate_name or parent.candidate_name
+                resume.candidate_email = parsed.email or parent.candidate_email
+                resume.phone = parsed.phone or parent.phone
+                resume.location = parsed.location or parent.location
+                resume.current_title = parsed.current_title
+                resume.current_company = parsed.current_company
+                resume.previous_company = parsed.previous_company
+                resume.professional_summary = parsed.professional_summary
+                resume.skills = parsed.skills or []
+                resume.technical_skills = parsed.technical_skills or []
+                resume.soft_skills = parsed.soft_skills or []
+                resume.experience = parsed.experience or []
+                resume.education = parsed.education or []
+                resume.certifications = parsed.certifications or []
+                resume.languages = parsed.languages or []
+                resume.experience_years = parsed.total_experience_years
+                resume.notice_period = parsed.notice_period
+                resume.is_valid_resume = parsed.is_valid_resume
+                resume.extracted_text = parser.extract_text(file_content, file_name)
+                resume.status = "parsed"
+
+            except Exception as e:
+                print(f"Error parsing resume version: {e}")
+                resume.status = "error"
+
+        # Generate embedding if enabled
+        if generate_embedding and resume.status == "parsed":
+            try:
+                parsed_data = {
+                    "candidate_name": resume.candidate_name,
+                    "current_title": resume.current_title,
+                    "professional_summary": resume.professional_summary,
+                    "skills": resume.skills,
+                    "technical_skills": resume.technical_skills,
+                    "soft_skills": resume.soft_skills,
+                    "experience": resume.experience,
+                    "education": resume.education,
+                    "certifications": resume.certifications,
+                    "languages": resume.languages,
+                    "location": resume.location,
+                }
+                text_for_embedding = embedding_service.prepare_resume_text_for_embedding(parsed_data)
+                embedding = await embedding_service.generate_embedding(text_for_embedding)
+                if embedding:
+                    resume.embedding = embedding
+                    resume.status = "ready"
+
+            except Exception as e:
+                print(f"Error generating embedding for version: {e}")
+
+        # Update folder resume count
+        if resume.folder_id:
+            await self._update_folder_count(resume.folder_id)
+
+        # Convert to dict before commit
+        resume_dict = self._resume_to_dict(resume)
+
+        # Prepare KB metadata
+        kb_metadata = {
+            "resume_id": str(stored_resume_id),
+            "candidate_name": resume.candidate_name,
+            "candidate_email": resume.candidate_email,
+            "current_title": resume.current_title,
+            "location": resume.location,
+            "skills": resume.skills,
+            "experience_years": float(resume.experience_years) if resume.experience_years else None,
+            "version": new_version,
+            "parent_resume_id": str(parent_resume_id),
+        }
+
+        await self.db.commit()
+
+        # Load into knowledge base
+        try:
+            kb_service = get_knowledge_base_service(str(tenant_id), database_name=database_name)
+            if kb_service:
+                kb_service.add_resume_file(file_path, metadata=kb_metadata)
+                print(f"[RESUME] Added version {new_version} to knowledge base: {file_path}")
+        except Exception as e:
+            print(f"[ERROR] Failed to add resume version to knowledge base: {e}")
+
+        return resume_dict, stored_resume_id
+
     async def _update_folder_count(self, folder_id: UUID):
         """Update resume count in folder"""
         count_result = await self.db.execute(
@@ -410,15 +566,24 @@ class ResumeService:
     async def create_upload_batch(
         self, tenant_id: UUID, user_id: UUID, file_count: int
     ) -> ResumeUploadBatch:
+        batch_id = uuid4()
+        now = datetime.utcnow()
         batch = ResumeUploadBatch(
+            id=batch_id,
             tenant_id=tenant_id,
             uploaded_by=user_id,
             total_files=file_count,
             pending=file_count,
+            completed=0,
+            duplicates=0,
+            versions=0,
+            errors=0,
+            status="processing",
+            created_at=now,
         )
         self.db.add(batch)
-        await self.db.commit()
-        await self.db.refresh(batch)
+        await self.db.flush()  # Flush to get ID but don't commit yet
+        # Return the batch directly - all values are already set
         return batch
 
     async def get_batch_status(
@@ -426,13 +591,21 @@ class ResumeService:
     ) -> Optional[ResumeUploadBatch]:
         result = await self.db.execute(
             select(ResumeUploadBatch)
-            .options(selectinload(ResumeUploadBatch.items))
             .where(
                 ResumeUploadBatch.id == batch_id,
                 ResumeUploadBatch.tenant_id == tenant_id,
             )
         )
         return result.scalar_one_or_none()
+
+    async def get_batch_items(
+        self, batch_id: UUID
+    ) -> List[ResumeUploadItem]:
+        result = await self.db.execute(
+            select(ResumeUploadItem)
+            .where(ResumeUploadItem.batch_id == batch_id)
+        )
+        return list(result.scalars().all())
 
     async def check_duplicate(
         self, tenant_id: UUID, file_hash: str
