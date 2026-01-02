@@ -1,6 +1,7 @@
 """
 Resume Router
 """
+import hashlib
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
@@ -15,6 +16,7 @@ from app.schemas.resume import (
     ResumeVersionResponse,
 )
 from app.services.resume import ResumeService
+from app.services.folder import FolderService
 from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
 from app.services.usage_tracking import track_resume_upload
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
@@ -148,7 +150,47 @@ async def upload_single_resume(
     file_content = await file.read()
     file_size_kb = len(file_content) // 1024
 
+    # Check for duplicate before uploading
+    file_hash = hashlib.sha256(file_content).hexdigest()
     resume_service = ResumeService(db)
+
+    existing = await resume_service.check_duplicate(
+        tenant_id=current_user.tenant_id,
+        file_hash=file_hash,
+    )
+
+    if existing:
+        # Get folder info if exists
+        folder_name = None
+        folder_path = "My Resumes"
+        if existing.folder_id:
+            folder_service = FolderService(db)
+            folder = await folder_service.get_folder_by_id(existing.folder_id, current_user.tenant_id)
+            if folder:
+                folder_name = folder.name
+                folder_path = f"My Resumes / {folder.name}"
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "This resume already exists in the system",
+                "is_exact_duplicate": True,  # File hash matches exactly
+                "existing_resume": {
+                    "id": str(existing.id),
+                    "candidate_name": existing.candidate_name or existing.file_name,
+                    "email": existing.candidate_email or "",
+                    "file_name": existing.file_name,
+                    "file_size": existing.file_size or 0,
+                    "folder_id": str(existing.folder_id) if existing.folder_id else None,
+                    "folder_name": folder_name,
+                    "folder_path": folder_path,
+                    "upload_date": str(existing.created_at) if existing.created_at else None,
+                    "version": existing.version or 1,
+                },
+                "content_differences": []  # Empty for exact duplicates
+            }
+        )
+
     resume_data, resume_id = await resume_service.upload_resume(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
@@ -193,9 +235,9 @@ async def upload_single_resume(
 
         print(f"[USAGE-RESUME] API Response: {result}")
         if result.get("status") == "success":
-            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded for resume upload (external)")
+            print(f"[USAGE-RESUME] SUCCESS - Usage recorded for resume upload (external)")
         else:
-            print(f"[USAGE-RESUME] ✗ FAILED - {result.get('error', 'Unknown error')}")
+            print(f"[USAGE-RESUME] FAILED - {result.get('error', 'Unknown error')}")
 
         # Also record locally for Recent Activity display
         try:
@@ -212,12 +254,12 @@ async def upload_single_resume(
                     "file_size_kb": file_size_kb,
                 }
             )
-            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded locally")
+            print(f"[USAGE-RESUME] SUCCESS - Usage recorded locally")
         except Exception as local_e:
-            print(f"[USAGE-RESUME] ✗ Local recording failed: {local_e}")
+            print(f"[USAGE-RESUME] Local recording failed: {local_e}")
 
     except Exception as e:
-        print(f"[USAGE-RESUME] ✗ ERROR - Exception during usage tracking: {e}")
+        print(f"[USAGE-RESUME] ERROR - Exception during usage tracking: {e}")
         import traceback
         traceback.print_exc()
 
@@ -299,13 +341,59 @@ async def upload_bulk_resumes(
     upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
     os.makedirs(upload_dir, exist_ok=True)
 
-    # Save files and queue Celery tasks
+    # Check for duplicates first before processing
+    duplicates_found = []
+    files_to_process = []
+
     for file in valid_files:
         # Read file content
         file_content = await file.read()
 
+        # Compute file hash
+        file_hash = hashlib.sha256(file_content).hexdigest()
+
+        # Check for existing resume with same hash
+        existing = await resume_service.check_duplicate(
+            tenant_id=current_user.tenant_id,
+            file_hash=file_hash,
+        )
+
+        if existing:
+            duplicates_found.append({
+                "file_name": file.filename,
+                "existing_id": str(existing.id),
+                "existing_name": existing.candidate_name or existing.file_name,
+            })
+        else:
+            files_to_process.append({
+                "file": file,
+                "content": file_content,
+                "hash": file_hash,
+            })
+
+    # If all files are duplicates, return error
+    if duplicates_found and not files_to_process:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "All uploaded files are duplicates of existing resumes",
+                "duplicates": duplicates_found,
+            }
+        )
+
+    # Update batch count if some files were duplicates
+    if duplicates_found:
+        batch.duplicates = len(duplicates_found)
+        batch.total_files = len(files_to_process)
+        batch.pending = len(files_to_process)
+
+    # Save files and queue Celery tasks for non-duplicate files
+    for file_data in files_to_process:
+        file_content = file_data["content"]
+        original_file = file_data["file"]
+
         # Generate unique file path
-        file_ext = os.path.splitext(file.filename)[1]
+        file_ext = os.path.splitext(original_file.filename)[1]
         unique_name = f"{uuid4()}{file_ext}"
         file_path = os.path.join(upload_dir, unique_name)
 
@@ -316,7 +404,7 @@ async def upload_bulk_resumes(
         # Create batch item record
         batch_item = ResumeUploadItem(
             batch_id=batch.id,
-            file_name=file.filename,
+            file_name=original_file.filename,
             status="processing",
         )
         db.add(batch_item)
@@ -329,23 +417,25 @@ async def upload_bulk_resumes(
             tenant_id=str(current_user.tenant_id),
             user_id=str(current_user.id),
             file_path=file_path,
-            file_name=file.filename,
+            file_name=original_file.filename,
             folder_id=str(folder_id) if folder_id else None,
             database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
             store_in_internal_db=True,
         )
 
-        print(f"[BULK-UPLOAD] Queued task for: {file.filename} (batch: {batch.id})")
+        print(f"[BULK-UPLOAD] Queued task for: {original_file.filename} (batch: {batch.id})")
+
+    # Log duplicate info if any
+    if duplicates_found:
+        print(f"[BULK-UPLOAD] Skipped {len(duplicates_found)} duplicate files: {[d['file_name'] for d in duplicates_found]}")
 
     await db.commit()
 
     print(f"[BULK-UPLOAD] Batch {batch.id} created with {len(valid_files)} files queued for processing")
 
-    # Return batch status immediately
-    return await resume_service.get_batch_status(
-        batch_id=batch.id,
-        tenant_id=current_user.tenant_id,
-    )
+    # Return batch status immediately - return the batch object directly
+    return batch
 
 
 @router.get("/upload/batch/{batch_id}", response_model=UploadBatchResponse)
@@ -396,6 +486,129 @@ async def resolve_duplicate(
         )
 
     return result
+
+
+@router.post("/upload/resolve-duplicate-upload", response_model=ResumeResponse)
+async def resolve_duplicate_and_upload(
+    file: UploadFile = File(...),
+    existing_resume_id: UUID = Form(...),
+    action: str = Form(...),  # 'discard', 'overwrite', 'version'
+    folder_id: Optional[UUID] = Form(None),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
+):
+    """
+    Resolve a duplicate and upload the resume.
+
+    Actions:
+    - 'discard': Don't upload, keep existing resume (returns existing resume)
+    - 'overwrite': Delete existing and save new (consumes 1 upload unit)
+    - 'version': Keep existing, save new as version (consumes 1 upload unit)
+    """
+    if action not in ['discard', 'overwrite', 'version']:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid action. Must be 'discard', 'overwrite', or 'version'"
+        )
+
+    resume_service = ResumeService(db)
+
+    # Get existing resume
+    existing = await resume_service.get_resume(
+        resume_id=existing_resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Existing resume not found"
+        )
+
+    # Handle discard action
+    if action == 'discard':
+        return existing
+
+    # For overwrite and version, check quota
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RU",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
+    # Read file content
+    file_content = await file.read()
+    file_size_kb = len(file_content) // 1024
+
+    if action == 'overwrite':
+        # Delete existing resume
+        await resume_service.delete_resume(
+            resume_id=existing_resume_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+        )
+
+        # Upload new resume
+        resume_data, resume_id = await resume_service.upload_resume(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_name=file.filename,
+            file_content=file_content,
+            folder_id=folder_id or existing.folder_id,
+            database_name=current_user.database_name,
+        )
+
+    elif action == 'version':
+        # Upload as new version (linked to existing resume)
+        resume_data, resume_id = await resume_service.upload_resume_version(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_name=file.filename,
+            file_content=file_content,
+            parent_resume_id=existing_resume_id,
+            folder_id=folder_id or existing.folder_id,
+            database_name=current_user.database_name,
+        )
+
+    # Track usage
+    await track_resume_upload(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        resume_id=str(resume_id),
+        user_id=current_user.id,
+        file_size_kb=file_size_kb,
+    )
+
+    # Track usage via external API
+    try:
+        from app.services.usage_tracking import track_usage_external
+
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=1,
+            operation_type=f"resume_upload_{action}",
+            resource_id=str(resume_id),
+            tenant_id=str(current_user.tenant_id),
+            metadata={
+                "file_name": file.filename,
+                "file_size_kb": file_size_kb,
+                "action": action,
+                "existing_resume_id": str(existing_resume_id),
+            }
+        )
+    except Exception as e:
+        print(f"[USAGE-RESUME] Usage tracking error: {e}")
+
+    return resume_data
 
 
 @router.put("/{resume_id}/move")
@@ -471,9 +684,11 @@ async def download_resume(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Download the resume file.
+    Download/preview the resume file.
+    Opens inline in browser for preview.
     """
     from fastapi.responses import FileResponse
+    import os
 
     resume_service = ResumeService(db)
     file_path = await resume_service.get_resume_file_path(
@@ -487,7 +702,15 @@ async def download_resume(
             detail="Resume file not found",
         )
 
-    return FileResponse(file_path)
+    # Get filename for content disposition
+    filename = os.path.basename(file_path)
+
+    # Return file with inline disposition so it opens in browser
+    return FileResponse(
+        file_path,
+        filename=filename,
+        headers={"Content-Disposition": f"inline; filename=\"{filename}\""}
+    )
 
 
 @router.get("/stats/summary")

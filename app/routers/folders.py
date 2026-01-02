@@ -66,12 +66,18 @@ async def create_folder(
     Folders are user-specific (My Resumes).
     """
     folder_service = FolderService(db)
-    return await folder_service.create_folder(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        name=request.name,
-        parent_id=request.parent_id,
-    )
+    try:
+        return await folder_service.create_folder(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            name=request.name,
+            parent_id=request.parent_id,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create folder: {str(e)}",
+        )
 
 
 @router.put("/{folder_id}", response_model=FolderResponse)

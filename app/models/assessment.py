@@ -26,6 +26,14 @@ class InvitationStatus(str, enum.Enum):
     COMPLETED = "completed"
     EXPIRED = "expired"
     ABANDONED = "abandoned"
+    FAILED = "failed"
+
+
+class RefundStatus(str, enum.Enum):
+    NONE = "none"
+    REQUESTED = "requested"
+    APPROVED = "approved"
+    REJECTED = "rejected"
 
 
 class QuestionType(str, enum.Enum):
@@ -63,7 +71,7 @@ class Assessment(Base):
     coding_languages = Column(JSONB, default=[])  # Supported: java, python, c, cpp, php
 
     # Metadata
-    status = Column(Enum(AssessmentStatus), default=AssessmentStatus.DRAFT)
+    status = Column(Enum(AssessmentStatus, native_enum=False), default=AssessmentStatus.DRAFT)
     published_at = Column(DateTime)
 
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -91,7 +99,7 @@ class AssessmentInvitation(Base):
     # Invitation
     invitation_token = Column(UUID(as_uuid=True), default=uuid.uuid4)
     invitation_link = Column(Text)
-    status = Column(Enum(InvitationStatus), default=InvitationStatus.PENDING)
+    status = Column(Enum(InvitationStatus, native_enum=False), default=InvitationStatus.PENDING)
 
     # Timestamps
     sent_at = Column(DateTime)
@@ -104,6 +112,19 @@ class AssessmentInvitation(Base):
     consent_accepted = Column(Boolean, default=False)
     consent_accepted_at = Column(DateTime)
     consent_ip = Column(String(50))
+
+    # Refund tracking
+    refund_status = Column(Enum(RefundStatus, native_enum=False), default=RefundStatus.NONE)
+    refund_reason = Column(Text)
+    refund_requested_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    refund_requested_at = Column(DateTime)
+    refund_processed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    refund_processed_at = Column(DateTime)
+    refund_rejection_reason = Column(Text)
+    unit_consumed = Column(Boolean, default=False)
+
+    # Error tracking
+    errors = Column(JSONB, default=[])
 
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -158,7 +179,7 @@ class AssessmentQuestion(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False)
     section = Column(String(20), nullable=False)  # hr, technical, coding
-    question_type = Column(Enum(QuestionType), nullable=False)
+    question_type = Column(Enum(QuestionType, native_enum=False), nullable=False)
     sequence = Column(Integer, nullable=False)
 
     question_text = Column(Text, nullable=False)

@@ -366,7 +366,7 @@ async def purchase_addon(
                 await tenant_db.commit()
                 print(f"[ADDON-PURCHASE] Update affected {rows_updated} row(s)")
 
-                print(f"[ADDON-PURCHASE] ✓ Updated {addon_column}: {current_value} -> {new_value}")
+                print(f"[ADDON-PURCHASE] Updated {addon_column}: {current_value} -> {new_value}")
 
                 # Verify the update was successful
                 verify_result = await tenant_db.execute(
@@ -374,7 +374,7 @@ async def purchase_addon(
                 )
                 verify_row = verify_result.fetchone()
                 verified_value = verify_row[0] if verify_row else 0
-                print(f"[ADDON-PURCHASE] ✓ Verified {addon_column} = {verified_value}")
+                print(f"[ADDON-PURCHASE] Verified {addon_column} = {verified_value}")
 
                 # Store billing transaction record for addon purchase
                 try:
@@ -409,18 +409,18 @@ async def purchase_addon(
                         }
                     )
                     await tenant_db.commit()
-                    print(f"[ADDON-PURCHASE] ✓ Stored billing transaction: {invoice_number}")
+                    print(f"[ADDON-PURCHASE] Stored billing transaction: {invoice_number}")
                 except Exception as billing_err:
-                    print(f"[ADDON-PURCHASE] ⚠ Could not store billing record: {billing_err}")
+                    print(f"[ADDON-PURCHASE] Could not store billing record: {billing_err}")
 
             else:
-                print(f"[ADDON-PURCHASE] ⚠ Unknown quota type: {quota_type}")
+                print(f"[ADDON-PURCHASE] Unknown quota type: {quota_type}")
 
     except Exception as e:
-        print(f"[ADDON-PURCHASE] ✗ Error updating quota: {e}")
+        print(f"[ADDON-PURCHASE] Error updating quota: {e}")
         # Don't fail the purchase, just log the error
 
-    print(f"[ADDON-PURCHASE] ✓ Purchase completed: {transaction_id}")
+    print(f"[ADDON-PURCHASE] Purchase completed: {transaction_id}")
     print(f"[ADDON-PURCHASE] ==========================================")
 
     return {

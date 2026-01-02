@@ -2,19 +2,26 @@
 Assessment Service
 """
 from datetime import datetime, timedelta
-from typing import Optional, List, Tuple
+from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy import select, update, func, and_, or_, case
+from sqlalchemy.orm import selectinload, joinedload
+import csv
+import io
+import json
 
 from app.models.assessment import (
     Assessment,
     AssessmentInvitation,
     AssessmentAttempt,
     AssessmentQuestion,
+    AssessmentStatus,
+    InvitationStatus,
+    RefundStatus,
 )
 from app.models.job_description import JobDescription
+from app.models.user import User
 
 
 class AssessmentService:
@@ -44,7 +51,7 @@ class AssessmentService:
         search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> Tuple[List[Assessment], int]:
+    ) -> Tuple[List[Dict[str, Any]], int]:
         query = select(Assessment)
         if not self.skip_tenant_filter:
             query = query.where(Assessment.tenant_id == tenant_id)
@@ -67,28 +74,69 @@ class AssessmentService:
         result = await self.db.execute(query)
         assessments = result.scalars().all()
 
-        return list(assessments), total
+        # Fetch JD titles for all assessments
+        jd_ids = [a.jd_id for a in assessments if a.jd_id]
+        jd_titles = {}
+        if jd_ids:
+            jd_result = await self.db.execute(
+                select(JobDescription.id, JobDescription.title).where(JobDescription.id.in_(jd_ids))
+            )
+            jd_titles = {row[0]: row[1] for row in jd_result.fetchall()}
+
+        # Build response with jd_title
+        assessment_list = []
+        for a in assessments:
+            assessment_list.append({
+                "id": a.id,
+                "tenant_id": a.tenant_id,
+                "jd_id": a.jd_id,
+                "jd_title": jd_titles.get(a.jd_id, "Unknown"),
+                "created_by": a.created_by,
+                "created_by_name": None,
+                "title": a.title,
+                "description": a.description,
+                "duration_minutes": a.duration_minutes,
+                "hr_enabled": a.hr_enabled,
+                "hr_percentage": a.hr_percentage,
+                "hr_topics": a.hr_topics or [],
+                "technical_enabled": a.technical_enabled,
+                "technical_percentage": a.technical_percentage,
+                "technical_topics": a.technical_topics or [],
+                "coding_enabled": a.coding_enabled,
+                "coding_percentage": a.coding_percentage,
+                "coding_topics": a.coding_topics or [],
+                "coding_languages": a.coding_languages or [],
+                "status": a.status,
+                "published_at": a.published_at,
+                "invitations_count": 0,
+                "completed_count": 0,
+                "passed_count": 0,
+                "created_at": a.created_at,
+                "updated_at": a.updated_at,
+            })
+
+        return assessment_list, total
 
     async def create_assessment(
-        self, tenant_id: UUID, user_id: UUID, data: dict
+        self, tenant_id: UUID, user_id: UUID, data
     ) -> Assessment:
         assessment = Assessment(
             tenant_id=tenant_id,
-            jd_id=data.get("jd_id"),
+            jd_id=data.jd_id,
             created_by=user_id,
-            title=data.get("title"),
-            description=data.get("description"),
+            title=data.title,
+            description=data.description,
             duration_minutes=30,  # Fixed 30 minutes as per requirements
-            hr_enabled=data.get("hr_enabled", True),
-            hr_percentage=data.get("hr_percentage", 20),
-            hr_topics=data.get("hr_topics", []),
-            technical_enabled=data.get("technical_enabled", True),
-            technical_percentage=data.get("technical_percentage", 60),
-            technical_topics=data.get("technical_topics", []),
-            coding_enabled=data.get("coding_enabled", False),
-            coding_percentage=data.get("coding_percentage", 20),
-            coding_topics=data.get("coding_topics", []),
-            coding_languages=data.get("coding_languages", []),
+            hr_enabled=data.hr_enabled,
+            hr_percentage=data.hr_percentage,
+            hr_topics=data.hr_topics or [],
+            technical_enabled=data.technical_enabled,
+            technical_percentage=data.technical_percentage,
+            technical_topics=data.technical_topics or [],
+            coding_enabled=data.coding_enabled,
+            coding_percentage=data.coding_percentage,
+            coding_topics=data.coding_topics or [],
+            coding_languages=data.coding_languages or [],
         )
         self.db.add(assessment)
         await self.db.commit()
@@ -96,14 +144,16 @@ class AssessmentService:
         return assessment
 
     async def update_assessment(
-        self, assessment_id: UUID, tenant_id: UUID, data: dict
+        self, assessment_id: UUID, tenant_id: UUID, data
     ) -> Optional[Assessment]:
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return None
 
-        for key, value in data.items():
-            if hasattr(assessment, key):
+        # Handle both dict and Pydantic model
+        update_data = data.model_dump(exclude_unset=True) if hasattr(data, 'model_dump') else data
+        for key, value in update_data.items():
+            if hasattr(assessment, key) and value is not None:
                 setattr(assessment, key, value)
 
         await self.db.commit()
@@ -118,9 +168,22 @@ class AssessmentService:
             return None
 
         assessment.status = "published"
+        assessment.published_at = datetime.utcnow()
         await self.db.commit()
         await self.db.refresh(assessment)
         return assessment
+
+    async def delete_assessment(
+        self, assessment_id: UUID, tenant_id: UUID
+    ) -> bool:
+        """Delete an assessment."""
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not assessment:
+            return False
+
+        await self.db.delete(assessment)
+        await self.db.commit()
+        return True
 
     async def invite_candidate(
         self,
@@ -129,12 +192,17 @@ class AssessmentService:
         candidate_name: str,
         candidate_email: str,
         resume_id: Optional[UUID] = None,
+        invited_by: Optional[UUID] = None,
     ) -> AssessmentInvitation:
+        from app.services.email import send_assessment_invitation_email
+
         token = str(uuid4())
         expires_at = datetime.utcnow() + timedelta(days=7)
 
         invitation = AssessmentInvitation(
             assessment_id=assessment_id,
+            tenant_id=tenant_id,
+            invited_by=invited_by,
             candidate_name=candidate_name,
             candidate_email=candidate_email,
             resume_id=resume_id,
@@ -145,7 +213,30 @@ class AssessmentService:
         await self.db.commit()
         await self.db.refresh(invitation)
 
-        # TODO: Send email invitation
+        # Get assessment title for email
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        assessment_title = assessment.title if assessment else "Assessment"
+
+        # Send invitation email
+        invitation_link = f"/assessment/take/{token}"
+        success, message = send_assessment_invitation_email(
+            to_email=candidate_email,
+            candidate_name=candidate_name,
+            assessment_title=assessment_title,
+            invitation_link=invitation_link,
+            expires_at=expires_at,
+        )
+
+        # Update invitation status if email sent successfully
+        if success:
+            invitation.status = InvitationStatus.SENT
+            invitation.sent_at = datetime.utcnow()
+            invitation.invitation_link = invitation_link
+            await self.db.commit()
+            await self.db.refresh(invitation)
+            print(f"[ASSESSMENT] Invitation email sent to {candidate_email}")
+        else:
+            print(f"[ASSESSMENT] Failed to send invitation email: {message}")
 
         return invitation
 
@@ -154,6 +245,7 @@ class AssessmentService:
         assessment_id: UUID,
         tenant_id: UUID,
         candidates: List[dict],
+        invited_by: Optional[UUID] = None,
     ) -> List[AssessmentInvitation]:
         invitations = []
         for candidate in candidates:
@@ -163,9 +255,50 @@ class AssessmentService:
                 candidate_name=candidate.get("candidate_name"),
                 candidate_email=candidate.get("candidate_email"),
                 resume_id=candidate.get("resume_id"),
+                invited_by=invited_by,
             )
             invitations.append(invitation)
         return invitations
+
+    # Alias methods used by router
+    async def create_invitation(
+        self,
+        assessment_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        data: dict,
+    ) -> AssessmentInvitation:
+        """Create invitation - alias for invite_candidate (used by router)."""
+        return await self.invite_candidate(
+            assessment_id=assessment_id,
+            tenant_id=tenant_id,
+            candidate_name=data.candidate_name if hasattr(data, 'candidate_name') else data.get("candidate_name"),
+            candidate_email=data.candidate_email if hasattr(data, 'candidate_email') else data.get("candidate_email"),
+            resume_id=data.resume_id if hasattr(data, 'resume_id') else data.get("resume_id"),
+            invited_by=user_id,
+        )
+
+    async def create_bulk_invitations(
+        self,
+        assessment_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        candidates: List[dict],
+    ) -> List[AssessmentInvitation]:
+        """Create bulk invitations - alias for bulk_invite (used by router)."""
+        return await self.bulk_invite(
+            assessment_id=assessment_id,
+            tenant_id=tenant_id,
+            candidates=[
+                {
+                    "candidate_name": c.candidate_name if hasattr(c, 'candidate_name') else c.get("candidate_name"),
+                    "candidate_email": c.candidate_email if hasattr(c, 'candidate_email') else c.get("candidate_email"),
+                    "resume_id": c.resume_id if hasattr(c, 'resume_id') else c.get("resume_id"),
+                }
+                for c in candidates
+            ],
+            invited_by=user_id,
+        )
 
     async def get_invitation_by_token(
         self, token: str
@@ -187,7 +320,7 @@ class AssessmentService:
         if not invitation or not consent_accepted:
             return None
 
-        if invitation.status != "pending":
+        if invitation.status != InvitationStatus.PENDING:
             return None
 
         # Create attempt
@@ -405,3 +538,410 @@ class AssessmentService:
             }
             for a in assessments
         ]
+
+    # ==================== NEW API METHODS ====================
+
+    # 1. Stats Summary API
+    async def get_stats(self, tenant_id: UUID) -> Dict[str, Any]:
+        """Get dashboard statistics for assessments."""
+        try:
+            # Assessment counts by status
+            assessment_query = select(
+                func.count(Assessment.id).label('total'),
+                func.sum(case((Assessment.status == AssessmentStatus.PUBLISHED, 1), else_=0)).label('active'),
+                func.sum(case((Assessment.status == AssessmentStatus.DRAFT, 1), else_=0)).label('draft'),
+                func.sum(case((Assessment.status == AssessmentStatus.CLOSED, 1), else_=0)).label('closed'),
+                func.sum(case((Assessment.status == AssessmentStatus.ARCHIVED, 1), else_=0)).label('archived'),
+            )
+            if not self.skip_tenant_filter:
+                assessment_query = assessment_query.where(Assessment.tenant_id == tenant_id)
+
+            assessment_result = await self.db.execute(assessment_query)
+            assessment_stats = assessment_result.first()
+
+            # Invitation stats (basic - without new columns that may not exist)
+            invitation_query = select(
+                func.count(AssessmentInvitation.id).label('total_invitations'),
+                func.sum(case((AssessmentInvitation.status == InvitationStatus.COMPLETED, 1), else_=0)).label('completed'),
+            )
+            if not self.skip_tenant_filter:
+                invitation_query = invitation_query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+            invitation_result = await self.db.execute(invitation_query)
+            invitation_stats = invitation_result.first()
+
+            # Attempt stats (passed/failed/avg score)
+            attempt_query = select(
+                func.count(AssessmentAttempt.id).label('total_tested'),
+                func.sum(case((AssessmentAttempt.passed == True, 1), else_=0)).label('passed'),
+                func.sum(case((AssessmentAttempt.passed == False, 1), else_=0)).label('failed'),
+                func.avg(AssessmentAttempt.overall_score).label('avg_score'),
+            ).join(AssessmentInvitation).where(AssessmentAttempt.completed_at.isnot(None))
+
+            if not self.skip_tenant_filter:
+                attempt_query = attempt_query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+            attempt_result = await self.db.execute(attempt_query)
+            attempt_stats = attempt_result.first()
+
+            total_tested = attempt_stats.total_tested or 0
+            total_passed = attempt_stats.passed or 0
+            avg_pass_rate = (total_passed / total_tested * 100) if total_tested > 0 else None
+
+            return {
+                "total_assessments": assessment_stats.total or 0,
+                "active_assessments": assessment_stats.active or 0,
+                "draft_assessments": assessment_stats.draft or 0,
+                "closed_assessments": assessment_stats.closed or 0,
+                "archived_assessments": assessment_stats.archived or 0,
+                "total_invitations": invitation_stats.total_invitations or 0,
+                "total_candidates_tested": total_tested,
+                "total_passed": total_passed,
+                "total_failed": attempt_stats.failed or 0,
+                "average_pass_rate": round(avg_pass_rate, 1) if avg_pass_rate else None,
+                "average_score": round(float(attempt_stats.avg_score), 1) if attempt_stats.avg_score else None,
+                "units_consumed": invitation_stats.completed or 0,  # Use completed count as proxy
+                "units_refunded": 0,  # Not available without new columns
+            }
+        except Exception as e:
+            print(f"[STATS] Error getting stats: {e}")
+            # Return empty stats on error
+            return {
+                "total_assessments": 0,
+                "active_assessments": 0,
+                "draft_assessments": 0,
+                "closed_assessments": 0,
+                "archived_assessments": 0,
+                "total_invitations": 0,
+                "total_candidates_tested": 0,
+                "total_passed": 0,
+                "total_failed": 0,
+                "average_pass_rate": None,
+                "average_score": None,
+                "units_consumed": 0,
+                "units_refunded": 0,
+            }
+
+    # 2. Clone Assessment API
+    async def clone_assessment(
+        self, assessment_id: UUID, tenant_id: UUID, user_id: UUID, new_title: Optional[str] = None
+    ) -> Optional[Assessment]:
+        """Clone an existing assessment."""
+        original = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not original:
+            return None
+
+        cloned_title = new_title or f"{original.title} (Copy)"
+
+        cloned = Assessment(
+            tenant_id=tenant_id,
+            jd_id=original.jd_id,
+            created_by=user_id,
+            title=cloned_title,
+            description=original.description,
+            duration_minutes=original.duration_minutes,
+            hr_enabled=original.hr_enabled,
+            hr_percentage=original.hr_percentage,
+            hr_topics=original.hr_topics or [],
+            technical_enabled=original.technical_enabled,
+            technical_percentage=original.technical_percentage,
+            technical_topics=original.technical_topics or [],
+            coding_enabled=original.coding_enabled,
+            coding_percentage=original.coding_percentage,
+            coding_topics=original.coding_topics or [],
+            coding_languages=original.coding_languages or [],
+            status=AssessmentStatus.DRAFT,  # Always create as draft
+        )
+
+        self.db.add(cloned)
+        await self.db.commit()
+        await self.db.refresh(cloned)
+        return cloned
+
+    # 3. Export Results API
+    async def export_results(
+        self, assessment_id: UUID, tenant_id: UUID, format: str = "csv", include_details: bool = False
+    ) -> Tuple[Optional[str], Optional[bytes]]:
+        """Export assessment results to CSV/Excel/JSON."""
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not assessment:
+            return None, None
+
+        # Get all completed attempts with invitation data
+        query = (
+            select(AssessmentAttempt, AssessmentInvitation)
+            .join(AssessmentInvitation)
+            .where(
+                AssessmentInvitation.assessment_id == assessment_id,
+                AssessmentAttempt.completed_at.isnot(None),
+            )
+            .order_by(AssessmentAttempt.overall_score.desc())
+        )
+
+        result = await self.db.execute(query)
+        rows = result.all()
+
+        # Prepare data
+        export_data = []
+        for attempt, invitation in rows:
+            row = {
+                "candidate_name": invitation.candidate_name,
+                "candidate_email": invitation.candidate_email,
+                "started_at": attempt.started_at.isoformat() if attempt.started_at else "",
+                "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else "",
+                "time_spent_minutes": round(attempt.time_spent_seconds / 60, 1) if attempt.time_spent_seconds else 0,
+                "hr_score": float(attempt.hr_score) if attempt.hr_score else 0,
+                "technical_score": float(attempt.technical_score) if attempt.technical_score else 0,
+                "coding_score": float(attempt.coding_score) if attempt.coding_score else 0,
+                "overall_score": float(attempt.overall_score) if attempt.overall_score else 0,
+                "passed": "Yes" if attempt.passed else "No",
+                "status": invitation.status.value if invitation.status else "unknown",
+            }
+            export_data.append(row)
+
+        if format == "json":
+            return "application/json", json.dumps(export_data, indent=2).encode('utf-8')
+
+        elif format == "csv":
+            if not export_data:
+                return "text/csv", b"No results to export"
+
+            output = io.StringIO()
+            writer = csv.DictWriter(output, fieldnames=export_data[0].keys())
+            writer.writeheader()
+            writer.writerows(export_data)
+            return "text/csv", output.getvalue().encode('utf-8')
+
+        elif format == "excel":
+            # For Excel, we'll return CSV format with Excel-compatible headers
+            # A full Excel implementation would require openpyxl library
+            if not export_data:
+                return "text/csv", b"No results to export"
+
+            output = io.StringIO()
+            writer = csv.DictWriter(output, fieldnames=export_data[0].keys())
+            writer.writeheader()
+            writer.writerows(export_data)
+            return "application/vnd.ms-excel", output.getvalue().encode('utf-8')
+
+        return None, None
+
+    # 4. Audit Trail API
+    async def get_audit_trail(
+        self,
+        tenant_id: UUID,
+        assessment_id: Optional[UUID] = None,
+        status: Optional[str] = None,
+        refund_status: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[Dict], int, Dict]:
+        """Get audit trail for all assessment invitations."""
+        query = (
+            select(AssessmentInvitation)
+            .options(
+                joinedload(AssessmentInvitation.assessment).joinedload(Assessment.job_description),
+            )
+        )
+
+        if not self.skip_tenant_filter:
+            query = query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+        if assessment_id:
+            query = query.where(AssessmentInvitation.assessment_id == assessment_id)
+
+        if status:
+            query = query.where(AssessmentInvitation.status == status)
+
+        if refund_status:
+            query = query.where(AssessmentInvitation.refund_status == refund_status)
+
+        if date_from:
+            query = query.where(AssessmentInvitation.created_at >= date_from)
+
+        if date_to:
+            query = query.where(AssessmentInvitation.created_at <= date_to)
+
+        if search:
+            query = query.where(
+                or_(
+                    AssessmentInvitation.candidate_name.ilike(f"%{search}%"),
+                    AssessmentInvitation.candidate_email.ilike(f"%{search}%"),
+                )
+            )
+
+        # Count total
+        count_subquery = query.subquery()
+        count_query = select(func.count()).select_from(count_subquery)
+        total = (await self.db.execute(count_query)).scalar() or 0
+
+        # Get stats
+        stats_query = select(
+            func.sum(case((AssessmentInvitation.status == InvitationStatus.COMPLETED, 1), else_=0)).label('completed'),
+            func.sum(case((AssessmentInvitation.status == InvitationStatus.FAILED, 1), else_=0)).label('failed'),
+            func.sum(case((AssessmentInvitation.status == InvitationStatus.STARTED, 1), else_=0)).label('in_progress'),
+            func.sum(case((AssessmentInvitation.status == InvitationStatus.PENDING, 1), else_=0)).label('not_started'),
+            func.sum(case((AssessmentInvitation.status == InvitationStatus.EXPIRED, 1), else_=0)).label('expired'),
+            func.sum(case((AssessmentInvitation.unit_consumed == True, 1), else_=0)).label('units_consumed'),
+            func.sum(case((AssessmentInvitation.refund_status == RefundStatus.REQUESTED, 1), else_=0)).label('refunds_pending'),
+            func.sum(case((AssessmentInvitation.refund_status == RefundStatus.APPROVED, 1), else_=0)).label('refunds_approved'),
+        )
+        if not self.skip_tenant_filter:
+            stats_query = stats_query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+        stats_result = await self.db.execute(stats_query)
+        stats = stats_result.first()
+
+        # Pagination
+        query = query.order_by(AssessmentInvitation.created_at.desc())
+        query = query.offset((page - 1) * page_size).limit(page_size)
+
+        result = await self.db.execute(query)
+        invitations = result.unique().scalars().all()
+
+        # Get user names for invited_by
+        user_ids = list(set([inv.invited_by for inv in invitations if inv.invited_by]))
+        user_map = {}
+        if user_ids:
+            users_result = await self.db.execute(
+                select(User).where(User.id.in_(user_ids))
+            )
+            for user in users_result.scalars().all():
+                user_map[str(user.id)] = {"name": user.full_name, "email": user.email}
+
+        # Format response
+        items = []
+        for inv in invitations:
+            invited_by_info = user_map.get(str(inv.invited_by), {})
+            items.append({
+                "id": inv.id,
+                "tenant_id": inv.tenant_id,
+                "assessment_id": inv.assessment_id,
+                "assessment_title": inv.assessment.title if inv.assessment else "Unknown",
+                "jd_id": inv.assessment.jd_id if inv.assessment else None,
+                "jd_title": inv.assessment.job_description.title if inv.assessment and inv.assessment.job_description else "Unknown",
+                "candidate_name": inv.candidate_name,
+                "candidate_email": inv.candidate_email,
+                "invited_by": inv.invited_by,
+                "invited_by_name": invited_by_info.get("name"),
+                "invited_by_email": invited_by_info.get("email"),
+                "invited_date": inv.created_at,
+                "expires_at": inv.expires_at,
+                "started_at": inv.started_at,
+                "completed_at": inv.completed_at,
+                "completion_status": inv.status,
+                "unit_consumed": inv.unit_consumed or False,
+                "consent_accepted": inv.consent_accepted or False,
+                "consent_accepted_at": inv.consent_accepted_at,
+                "consent_ip": inv.consent_ip,
+                "errors": inv.errors or [],
+                "refund_status": inv.refund_status or RefundStatus.NONE,
+                "refund_reason": inv.refund_reason,
+                "refund_requested_by": inv.refund_requested_by,
+                "refund_requested_at": inv.refund_requested_at,
+                "refund_processed_by": inv.refund_processed_by,
+                "refund_processed_at": inv.refund_processed_at,
+                "refund_rejection_reason": inv.refund_rejection_reason,
+            })
+
+        summary_stats = {
+            "total_completed": stats.completed or 0,
+            "total_failed": stats.failed or 0,
+            "total_in_progress": stats.in_progress or 0,
+            "total_not_started": stats.not_started or 0,
+            "total_expired": stats.expired or 0,
+            "units_consumed": stats.units_consumed or 0,
+            "refunds_pending": stats.refunds_pending or 0,
+            "refunds_approved": stats.refunds_approved or 0,
+        }
+
+        return items, total, summary_stats
+
+    # 5. Request Refund API
+    async def request_refund(
+        self, invitation_id: UUID, tenant_id: UUID, user_id: UUID, reason: str
+    ) -> Optional[AssessmentInvitation]:
+        """Request a refund for a failed assessment."""
+        query = select(AssessmentInvitation).where(AssessmentInvitation.id == invitation_id)
+        if not self.skip_tenant_filter:
+            query = query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+        result = await self.db.execute(query)
+        invitation = result.scalar_one_or_none()
+
+        if not invitation:
+            return None
+
+        # Can only request refund for failed assessments with consumed units
+        if invitation.status != InvitationStatus.FAILED:
+            raise ValueError("Refund can only be requested for failed assessments")
+
+        if not invitation.unit_consumed:
+            raise ValueError("No unit was consumed for this assessment")
+
+        if invitation.refund_status != RefundStatus.NONE:
+            raise ValueError(f"Refund already {invitation.refund_status.value}")
+
+        invitation.refund_status = RefundStatus.REQUESTED
+        invitation.refund_reason = reason
+        invitation.refund_requested_by = user_id
+        invitation.refund_requested_at = datetime.utcnow()
+
+        await self.db.commit()
+        await self.db.refresh(invitation)
+        return invitation
+
+    # 6. Process Refund API (Approve/Reject)
+    async def process_refund(
+        self, invitation_id: UUID, tenant_id: UUID, user_id: UUID, action: str, rejection_reason: Optional[str] = None
+    ) -> Tuple[Optional[AssessmentInvitation], int]:
+        """Process (approve/reject) a refund request. Returns (invitation, units_restored)."""
+        query = select(AssessmentInvitation).where(AssessmentInvitation.id == invitation_id)
+        if not self.skip_tenant_filter:
+            query = query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+        result = await self.db.execute(query)
+        invitation = result.scalar_one_or_none()
+
+        if not invitation:
+            return None, 0
+
+        if invitation.refund_status != RefundStatus.REQUESTED:
+            raise ValueError("No pending refund request for this invitation")
+
+        units_restored = 0
+
+        if action == "approve":
+            invitation.refund_status = RefundStatus.APPROVED
+            invitation.refund_processed_by = user_id
+            invitation.refund_processed_at = datetime.utcnow()
+            invitation.unit_consumed = False  # Restore the unit
+            units_restored = 1
+            # TODO: Update tenant quota (add 1 unit back)
+
+        elif action == "reject":
+            if not rejection_reason:
+                raise ValueError("Rejection reason is required")
+            invitation.refund_status = RefundStatus.REJECTED
+            invitation.refund_processed_by = user_id
+            invitation.refund_processed_at = datetime.utcnow()
+            invitation.refund_rejection_reason = rejection_reason
+
+        await self.db.commit()
+        await self.db.refresh(invitation)
+        return invitation, units_restored
+
+    # Helper: Get invitation by ID
+    async def get_invitation_by_id(
+        self, invitation_id: UUID, tenant_id: UUID
+    ) -> Optional[AssessmentInvitation]:
+        """Get an invitation by ID."""
+        query = select(AssessmentInvitation).where(AssessmentInvitation.id == invitation_id)
+        if not self.skip_tenant_filter:
+            query = query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()

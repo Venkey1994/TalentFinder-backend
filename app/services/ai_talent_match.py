@@ -32,9 +32,9 @@ def calculate_dynamic_score(similarity: float, min_similarity: float, max_simila
     Formula: score = 1 + 9 * (similarity - min_similarity) / (max_similarity - min_similarity)
     Based on rag12 scoring logic.
     """
-    if max_similarity == min_similarity:
+    if max_similarity == min_similarity: 
         return 10.0
-    score = 1 + 9 * (similarity - min_similarity) / (max_similarity - min_similarity)
+    score =   + 9 * (similarity - min_similarity) / (max_similarity - min_similarity)
     return round(score, 2)
 
 
