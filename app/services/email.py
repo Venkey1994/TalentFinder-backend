@@ -407,3 +407,183 @@ async def send_otp_email(email: str, full_name: str = "") -> Tuple[bool, str]:
         otp_storage.pop(email.lower(), None)
 
     return success, message
+
+
+# ============================================
+# Assessment Invitation Email
+# ============================================
+
+def send_assessment_invitation_email(
+    to_email: str,
+    candidate_name: str,
+    assessment_title: str,
+    invitation_link: str,
+    expires_at: datetime,
+    company_name: str = "TalentFlow",
+) -> Tuple[bool, str]:
+    """
+    Send assessment invitation email to candidate.
+    Returns (success, message)
+    """
+    # Build full invitation URL
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    full_link = f"{base_url}{invitation_link}"
+
+    # Format expiry date
+    expiry_str = expires_at.strftime("%B %d, %Y at %I:%M %p UTC") if expires_at else "7 days"
+
+    # Development mode: if SMTP not configured, log instead of sending
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning("=" * 60)
+        logger.warning("DEVELOPMENT MODE: SMTP not configured")
+        logger.warning(f"Assessment Invitation Email")
+        logger.warning(f"To: {to_email}")
+        logger.warning(f"Candidate: {candidate_name}")
+        logger.warning(f"Assessment: {assessment_title}")
+        logger.warning(f"Link: {full_link}")
+        logger.warning(f"Expires: {expiry_str}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("ASSESSMENT INVITATION EMAIL (Dev Mode)")
+        print(f"To: {to_email}")
+        print(f"Candidate: {candidate_name}")
+        print(f"Assessment: {assessment_title}")
+        print(f"Link: {full_link}")
+        print(f"Expires: {expiry_str}")
+        print("=" * 60 + "\n")
+        return True, "Invitation email logged (SMTP not configured - check console)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'You are invited to take: {assessment_title}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        # Plain text version
+        text_content = f"""
+Hi {candidate_name},
+
+You have been invited to take an assessment: {assessment_title}
+
+Click here to start your assessment:
+{full_link}
+
+This invitation will expire on {expiry_str}.
+
+Important Instructions:
+- Ensure you have a stable internet connection
+- Find a quiet place without distractions
+- Complete the assessment in one sitting
+- Your responses will be automatically saved
+
+Good luck!
+
+Best regards,
+{company_name} Recruitment Team
+"""
+
+        # HTML version
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <!-- Header -->
+            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">Assessment Invitation</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9); font-size: 14px;">{company_name}</p>
+            </div>
+
+            <!-- Content -->
+            <div style="padding: 40px 32px;">
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    Hi <strong>{candidate_name}</strong>,
+                </p>
+
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    You have been invited to take an assessment:
+                </p>
+
+                <!-- Assessment Title Box -->
+                <div style="background: linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%); border: 2px solid #10B981; border-radius: 12px; padding: 20px; text-align: center; margin-bottom: 24px;">
+                    <div style="font-size: 20px; font-weight: 700; color: #065F46;">
+                        {assessment_title}
+                    </div>
+                </div>
+
+                <!-- CTA Button -->
+                <div style="text-align: center; margin-bottom: 24px;">
+                    <a href="{full_link}" style="display: inline-block; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600; font-size: 16px;">
+                        Start Assessment
+                    </a>
+                </div>
+
+                <p style="margin: 0 0 16px; color: #6B7280; font-size: 14px; line-height: 1.6; text-align: center;">
+                    This invitation expires on: <strong>{expiry_str}</strong>
+                </p>
+
+                <!-- Instructions -->
+                <div style="background-color: #F9FAFB; border-radius: 8px; padding: 16px; margin-top: 24px;">
+                    <p style="margin: 0 0 12px; color: #374151; font-size: 14px; font-weight: 600;">Important Instructions:</p>
+                    <ul style="margin: 0; padding-left: 20px; color: #6B7280; font-size: 13px; line-height: 1.8;">
+                        <li>Ensure you have a stable internet connection</li>
+                        <li>Find a quiet place without distractions</li>
+                        <li>Complete the assessment in one sitting</li>
+                        <li>Your responses will be automatically saved</li>
+                    </ul>
+                </div>
+
+                <p style="margin: 24px 0 0; color: #374151; font-size: 14px;">
+                    Good luck!
+                </p>
+            </div>
+
+            <!-- Footer -->
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
+                    &copy; 2025 {company_name}. All rights reserved.
+                </p>
+                <p style="margin: 8px 0 0; color: #9CA3AF; font-size: 11px;">
+                    If you did not expect this email, please ignore it.
+                </p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        # Connect and send
+        logger.info(f"Sending assessment invitation to {to_email}")
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        logger.info(f"Assessment invitation sent to {to_email}")
+        return True, "Invitation email sent successfully"
+
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(f"SMTP authentication failed: {e}")
+        # Fall back to dev mode
+        print("\n" + "=" * 60)
+        print("SMTP AUTH FAILED - Assessment Invitation (Dev Mode)")
+        print(f"To: {to_email}")
+        print(f"Assessment: {assessment_title}")
+        print(f"Link: {full_link}")
+        print("=" * 60 + "\n")
+        return True, "Invitation logged (SMTP auth failed - check console)"
+    except Exception as e:
+        logger.error(f"Email send error: {e}")
+        return False, f"Failed to send invitation email: {str(e)}"

@@ -696,7 +696,7 @@ async def track_usage_external(
 
             if response.status_code == 200:
                 data = response.json()
-                print(f"[USAGE-EXTERNAL] ✓ SUCCESS - Recorded: {quota_type} x{amount}")
+                print(f"[USAGE-EXTERNAL] SUCCESS - Recorded: {quota_type} x{amount}")
                 return {
                     "status": "success",
                     "recorded": True,
@@ -705,7 +705,7 @@ async def track_usage_external(
             elif response.status_code == 402:
                 # Quota exhausted
                 data = response.json()
-                print(f"[USAGE-EXTERNAL] ✗ QUOTA EXHAUSTED - {quota_type}")
+                print(f"[USAGE-EXTERNAL] QUOTA EXHAUSTED - {quota_type}")
                 return {
                     "status": "error",
                     "recorded": False,
@@ -713,7 +713,7 @@ async def track_usage_external(
                     "detail": data.get("detail", {}),
                 }
             else:
-                print(f"[USAGE-EXTERNAL] ✗ FAILED - HTTP {response.status_code}: {response.text}")
+                print(f"[USAGE-EXTERNAL] FAILED - HTTP {response.status_code}: {response.text}")
                 return {
                     "status": "error",
                     "recorded": False,
@@ -721,7 +721,7 @@ async def track_usage_external(
                 }
 
     except Exception as e:
-        print(f"[USAGE-EXTERNAL] ✗ EXCEPTION: {e}")
+        print(f"[USAGE-EXTERNAL] EXCEPTION: {e}")
         return {
             "status": "error",
             "recorded": False,
@@ -764,14 +764,14 @@ def track_usage_external_sync(
 
         if response.status_code == 200:
             data = response.json()
-            print(f"[USAGE-EXTERNAL-SYNC] ✓ Recorded: {quota_type} x{amount}")
+            print(f"[USAGE-EXTERNAL-SYNC] Recorded: {quota_type} x{amount}")
             return {"status": "success", "recorded": True, "data": data}
         else:
-            print(f"[USAGE-EXTERNAL-SYNC] ✗ HTTP {response.status_code}")
+            print(f"[USAGE-EXTERNAL-SYNC] HTTP {response.status_code}")
             return {"status": "error", "recorded": False, "error": f"HTTP {response.status_code}"}
 
     except Exception as e:
-        print(f"[USAGE-EXTERNAL-SYNC] ✗ Exception: {e}")
+        print(f"[USAGE-EXTERNAL-SYNC] Exception: {e}")
         return {"status": "error", "recorded": False, "error": str(e)}
 
 

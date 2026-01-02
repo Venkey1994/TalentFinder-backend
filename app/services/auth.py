@@ -209,7 +209,7 @@ class AuthService:
     async def login(self, email: str, password: str) -> Optional[LoginResponse]:
         """
         Login with email + password.
-        1. Find tenant by admin_email → check tenant password first
+        1. Find tenant by admin_email - check tenant password first
         2. If not found, search all tenants for user with this email
         3. Authenticate against tenant DB users table
         """

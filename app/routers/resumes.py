@@ -193,9 +193,9 @@ async def upload_single_resume(
 
         print(f"[USAGE-RESUME] API Response: {result}")
         if result.get("status") == "success":
-            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded for resume upload (external)")
+            print(f"[USAGE-RESUME] SUCCESS - Usage recorded for resume upload (external)")
         else:
-            print(f"[USAGE-RESUME] ✗ FAILED - {result.get('error', 'Unknown error')}")
+            print(f"[USAGE-RESUME] FAILED - {result.get('error', 'Unknown error')}")
 
         # Also record locally for Recent Activity display
         try:
@@ -212,12 +212,12 @@ async def upload_single_resume(
                     "file_size_kb": file_size_kb,
                 }
             )
-            print(f"[USAGE-RESUME] ✓ SUCCESS - Usage recorded locally")
+            print(f"[USAGE-RESUME] SUCCESS - Usage recorded locally")
         except Exception as local_e:
-            print(f"[USAGE-RESUME] ✗ Local recording failed: {local_e}")
+            print(f"[USAGE-RESUME] Local recording failed: {local_e}")
 
     except Exception as e:
-        print(f"[USAGE-RESUME] ✗ ERROR - Exception during usage tracking: {e}")
+        print(f"[USAGE-RESUME] ERROR - Exception during usage tracking: {e}")
         import traceback
         traceback.print_exc()
 

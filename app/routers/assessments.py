@@ -2,10 +2,13 @@
 Assessment Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import Optional, List
 from uuid import UUID
+from datetime import datetime
+import io
 
 from app.database import get_db
 from app.schemas.assessment import (
@@ -23,17 +26,191 @@ from app.schemas.assessment import (
     CandidateAssessmentStart,
     AssessmentProgressResponse,
     CandidateAnswerSubmit,
+    # New schemas for 6 APIs
+    AssessmentStatsResponse,
+    AssessmentCloneRequest,
+    AssessmentCloneResponse,
+    ExportFormat,
+    AuditTrailListResponse,
+    RefundRequestCreate,
+    RefundRequestResponse,
+    RefundProcessRequest,
+    RefundProcessResponse,
 )
 from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User
-from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, RefundStatus
 
 router = APIRouter()
 
 
 # ==================== RECRUITER ENDPOINTS ====================
+
+# 1. Stats Summary API (Must be before /{assessment_id} route)
+@router.get("/stats", response_model=AssessmentStatsResponse)
+async def get_assessment_stats(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get dashboard statistics for assessments.
+
+    Returns:
+    - Total/Active/Draft/Closed/Archived assessment counts
+    - Total invitations and candidates tested
+    - Pass/Fail counts and average pass rate
+    - Units consumed and refunded
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    stats = await assessment_service.get_stats(tenant_id=current_user.tenant_id)
+    return AssessmentStatsResponse(**stats)
+
+
+# 4. Audit Trail API (Must be before /{assessment_id} route)
+@router.get("/audit-trail", response_model=AuditTrailListResponse)
+async def get_audit_trail(
+    assessment_id: Optional[UUID] = None,
+    status: Optional[str] = None,
+    refund_status: Optional[str] = None,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
+    search: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get audit trail for all assessment invitations.
+
+    Provides compliance logging including:
+    - Candidate info and invitation status
+    - Consent tracking
+    - Unit consumption
+    - Refund status and history
+    - Error logs
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    items, total, stats = await assessment_service.get_audit_trail(
+        tenant_id=current_user.tenant_id,
+        assessment_id=assessment_id,
+        status=status,
+        refund_status=refund_status,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    return AuditTrailListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        **stats,
+    )
+
+
+# 5. Request Refund API (Must be before /{assessment_id} route)
+@router.post("/audit-trail/{invitation_id}/refund", response_model=RefundRequestResponse)
+async def request_refund(
+    invitation_id: UUID,
+    request: RefundRequestCreate,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Request a refund for a failed assessment.
+
+    Requirements:
+    - Assessment must have status 'failed'
+    - Unit must have been consumed
+    - No existing refund request
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        invitation = await assessment_service.request_refund(
+            invitation_id=invitation_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            reason=request.reason,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    if not invitation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found",
+        )
+
+    return RefundRequestResponse(
+        invitation_id=invitation.id,
+        refund_status=invitation.refund_status,
+        refund_reason=invitation.refund_reason,
+        refund_requested_at=invitation.refund_requested_at,
+    )
+
+
+# 6. Process Refund API (Approve/Reject) - Must be before /{assessment_id} route
+@router.put("/audit-trail/{invitation_id}/refund", response_model=RefundProcessResponse)
+async def process_refund(
+    invitation_id: UUID,
+    request: RefundProcessRequest,
+    current_user: CurrentUser = Depends(require_permission("can_manage_refunds")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Approve or reject a refund request.
+
+    Requires 'can_manage_refunds' permission.
+
+    Actions:
+    - 'approve': Restores 1 assessment unit to tenant quota
+    - 'reject': Requires rejection_reason
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        invitation, units_restored = await assessment_service.process_refund(
+            invitation_id=invitation_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=request.action.value,
+            rejection_reason=request.rejection_reason,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    if not invitation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found",
+        )
+
+    message = (
+        f"Refund approved. {units_restored} unit(s) restored."
+        if request.action.value == "approve"
+        else "Refund request rejected."
+    )
+
+    return RefundProcessResponse(
+        invitation_id=invitation.id,
+        refund_status=invitation.refund_status,
+        units_restored=units_restored,
+        message=message,
+    )
+
 
 @router.get("", response_model=AssessmentListResponse)
 async def list_assessments(
@@ -61,7 +238,7 @@ async def list_assessments(
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
     return AssessmentListResponse(
-        items=[AssessmentResponse.model_validate(a) for a in assessments],
+        items=[AssessmentResponse(**a) for a in assessments],
         total=total,
         page=page,
         page_size=page_size,
@@ -90,7 +267,41 @@ async def get_assessment(
             detail="Assessment not found",
         )
 
-    return assessment
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
 
 
 @router.post("", response_model=AssessmentResponse, status_code=status.HTTP_201_CREATED)
@@ -122,10 +333,46 @@ async def create_assessment(
         )
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    return await assessment_service.create_assessment(
+    assessment = await assessment_service.create_assessment(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         data=request,
+    )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=current_user.name,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
     )
 
 
@@ -152,7 +399,41 @@ async def update_assessment(
             detail="Assessment not found or cannot be updated",
         )
 
-    return assessment
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
 
 
 @router.post("/{assessment_id}/publish", response_model=AssessmentResponse)
@@ -176,7 +457,41 @@ async def publish_assessment(
             detail="Assessment not found",
         )
 
-    return assessment
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
 
 
 @router.delete("/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -186,7 +501,7 @@ async def delete_assessment(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Delete an assessment (only drafts can be deleted).
+    Delete an assessment.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
     success = await assessment_service.delete_assessment(
@@ -196,8 +511,8 @@ async def delete_assessment(
 
     if not success:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot delete published assessments",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
         )
 
 
@@ -230,11 +545,37 @@ async def invite_candidate(
         )
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    return await assessment_service.create_invitation(
+
+    # Get assessment to fetch title
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    invitation = await assessment_service.create_invitation(
         assessment_id=assessment_id,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         data=request,
+    )
+
+    # Build proper response with assessment_title
+    return InvitationResponse(
+        id=invitation.id,
+        assessment_id=invitation.assessment_id,
+        assessment_title=assessment.title,
+        candidate_name=invitation.candidate_name,
+        candidate_email=invitation.candidate_email,
+        resume_id=invitation.resume_id,
+        invitation_token=invitation.invitation_token,
+        invitation_link=f"/assessment/take/{invitation.invitation_token}",
+        status=invitation.status,
+        sent_at=invitation.sent_at,
+        opened_at=invitation.opened_at,
+        started_at=invitation.started_at,
+        completed_at=invitation.completed_at,
+        expires_at=invitation.expires_at,
+        consent_accepted=invitation.consent_accepted or False,
+        created_at=invitation.created_at,
     )
 
 
@@ -272,12 +613,41 @@ async def bulk_invite_candidates(
         )
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    return await assessment_service.create_bulk_invitations(
+
+    # Get assessment to fetch title
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    invitations = await assessment_service.create_bulk_invitations(
         assessment_id=assessment_id,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         candidates=request.candidates,
     )
+
+    # Build proper responses with assessment_title
+    return [
+        InvitationResponse(
+            id=inv.id,
+            assessment_id=inv.assessment_id,
+            assessment_title=assessment.title,
+            candidate_name=inv.candidate_name,
+            candidate_email=inv.candidate_email,
+            resume_id=inv.resume_id,
+            invitation_token=inv.invitation_token,
+            invitation_link=f"/assessment/take/{inv.invitation_token}",
+            status=inv.status,
+            sent_at=inv.sent_at,
+            opened_at=inv.opened_at,
+            started_at=inv.started_at,
+            completed_at=inv.completed_at,
+            expires_at=inv.expires_at,
+            consent_accepted=inv.consent_accepted or False,
+            created_at=inv.created_at,
+        )
+        for inv in invitations
+    ]
 
 
 @router.get("/{assessment_id}/invitations", response_model=InvitationListResponse)
@@ -327,6 +697,101 @@ async def list_assessment_results(
         search=search,
         page=page,
         page_size=page_size,
+    )
+
+
+# 2. Clone Assessment API
+@router.post("/{assessment_id}/clone", response_model=AssessmentCloneResponse)
+async def clone_assessment(
+    assessment_id: UUID,
+    request: AssessmentCloneRequest = None,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Clone/duplicate an existing assessment.
+
+    - Creates a new assessment with all settings copied from the original
+    - New assessment is created in 'draft' status
+    - Optionally provide a new title (defaults to "Original Title (Copy)")
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    new_title = request.new_title if request else None
+
+    cloned = await assessment_service.clone_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        new_title=new_title,
+    )
+
+    if not cloned:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    return AssessmentCloneResponse(
+        original_id=assessment_id,
+        cloned_id=cloned.id,
+        cloned_title=cloned.title,
+    )
+
+
+# 3. Export Results API
+@router.get("/{assessment_id}/results/export")
+async def export_assessment_results(
+    assessment_id: UUID,
+    format: ExportFormat = Query(ExportFormat.CSV),
+    include_details: bool = Query(False),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Export assessment results to CSV, Excel, or JSON.
+
+    Formats:
+    - csv: Standard CSV file
+    - excel: Excel-compatible file
+    - json: JSON array of results
+
+    Options:
+    - include_details: Include individual question responses (default: false)
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    content_type, data = await assessment_service.export_results(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        format=format.value,
+        include_details=include_details,
+    )
+
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found or no results to export",
+        )
+
+    # Determine file extension
+    extension_map = {
+        "csv": "csv",
+        "excel": "xlsx",
+        "json": "json",
+    }
+    extension = extension_map.get(format.value, "csv")
+
+    # Get assessment title for filename
+    assessment = await assessment_service.get_assessment(assessment_id, current_user.tenant_id)
+    filename = f"{assessment.title.replace(' ', '_')}_results.{extension}" if assessment else f"results.{extension}"
+
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+        },
     )
 
 
