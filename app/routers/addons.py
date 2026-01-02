@@ -130,6 +130,7 @@ async def get_plan_settings():
         "data": {
             "yearlyDiscountPercentage": 20,
             "databasePerTenantMonthlyPrice": 500,
+            "trialDays": 14,
             "updatedAt": None,
             "updatedBy": None
         }
