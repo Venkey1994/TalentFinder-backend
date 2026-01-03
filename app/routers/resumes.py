@@ -738,6 +738,15 @@ async def preview_resume(
     import shutil
 
     resume_service = ResumeService(db)
+
+    # First check if resume exists in database
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found in database",
+        )
+
     file_path = await resume_service.get_resume_file_path(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
@@ -746,7 +755,7 @@ async def preview_resume(
     if not file_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Resume file not found",
+            detail=f"Resume file not found on disk. Stored path: {resume.file_path}",
         )
 
     filename = os.path.basename(file_path)
@@ -766,28 +775,64 @@ async def preview_resume(
 
     # For DOCX/DOC, convert to PDF using LibreOffice
     if ext in [".docx", ".doc"]:
+        # Check if LibreOffice is installed
+        libreoffice_path = "/usr/bin/libreoffice"
+        if not os.path.exists(libreoffice_path):
+            # Try alternative paths
+            for alt_path in ["/usr/bin/soffice", "/usr/local/bin/libreoffice", "/snap/bin/libreoffice"]:
+                if os.path.exists(alt_path):
+                    libreoffice_path = alt_path
+                    break
+            else:
+                # LibreOffice not installed - return original file for download
+                print(f"[PREVIEW] LibreOffice not installed, returning original DOCX for download")
+                return FileResponse(
+                    file_path,
+                    filename=filename,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={
+                        "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                        "X-Preview-Fallback": "true",
+                    }
+                )
+
         try:
             # Create temp directory for conversion
             temp_dir = tempfile.mkdtemp()
             pdf_filename = os.path.splitext(filename)[0] + ".pdf"
 
-            print(f"[PREVIEW] Converting {file_path} to PDF in {temp_dir}")
+            # Copy source file to temp dir to avoid path/permission issues
+            temp_source = os.path.join(temp_dir, filename)
+            shutil.copy2(file_path, temp_source)
+
+            print(f"[PREVIEW] Converting {temp_source} to PDF in {temp_dir}")
+            print(f"[PREVIEW] Source file exists: {os.path.exists(temp_source)}, size: {os.path.getsize(temp_source)}")
 
             # Convert using LibreOffice (full path with proper env)
             env = os.environ.copy()
             env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            env["HOME"] = temp_dir  # LibreOffice needs HOME directory
+
+            # Create a unique user profile for this conversion to avoid locking issues
+            user_profile = os.path.join(temp_dir, "profile")
+            os.makedirs(user_profile, exist_ok=True)
 
             result = subprocess.run(
                 [
-                    "/usr/bin/libreoffice",
+                    libreoffice_path,
                     "--headless",
+                    "--nofirststartwizard",
+                    "--nologo",
+                    "--norestore",
+                    f"-env:UserInstallation=file://{user_profile}",
                     "--convert-to", "pdf",
                     "--outdir", temp_dir,
-                    file_path
+                    temp_source
                 ],
                 capture_output=True,
-                timeout=60,
-                env=env
+                timeout=120,
+                env=env,
+                cwd=temp_dir  # Run from temp dir
             )
 
             print(f"[PREVIEW] LibreOffice stdout: {result.stdout.decode()}")
@@ -822,24 +867,44 @@ async def preview_resume(
                     }
                 )
             else:
+                # Conversion failed - return original file for download
                 shutil.rmtree(temp_dir, ignore_errors=True)
-                raise HTTPException(
-                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                    detail=f"Failed to convert document to PDF - output not found. stderr: {result.stderr.decode()}"
+                print(f"[PREVIEW] PDF conversion failed, returning original DOCX for download")
+                return FileResponse(
+                    file_path,
+                    filename=filename,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={
+                        "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                        "X-Preview-Fallback": "true",
+                        "X-Conversion-Error": result.stderr.decode()[:200] if result.stderr else "Unknown error",
+                    }
                 )
         except subprocess.TimeoutExpired:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Document conversion timed out"
+            print(f"[PREVIEW] LibreOffice timed out, returning original file")
+            return FileResponse(
+                file_path,
+                filename=filename,
+                media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                headers={
+                    "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                    "X-Preview-Fallback": "true",
+                }
             )
         except HTTPException:
             raise
         except Exception as e:
             import traceback
             print(f"[PREVIEW] Error: {traceback.format_exc()}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to convert document: {str(e)}"
+            # Return original file instead of error
+            return FileResponse(
+                file_path,
+                filename=filename,
+                media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                headers={
+                    "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                    "X-Preview-Fallback": "true",
+                }
             )
 
     # For other formats, return as-is

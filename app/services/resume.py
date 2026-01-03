@@ -727,8 +727,39 @@ class ResumeService:
     ) -> Optional[str]:
         """Get the file path for a resume"""
         resume = await self.get_resume_by_id(resume_id, tenant_id)
-        if resume and resume.file_path and os.path.exists(resume.file_path):
-            return resume.file_path
+        if not resume:
+            print(f"[PREVIEW] Resume not found: {resume_id}")
+            return None
+
+        if not resume.file_path:
+            print(f"[PREVIEW] Resume has no file_path: {resume_id}")
+            return None
+
+        file_path = resume.file_path
+
+        # Handle relative paths by making them absolute
+        if not os.path.isabs(file_path):
+            # Try relative to current working directory
+            abs_path = os.path.abspath(file_path)
+            if os.path.exists(abs_path):
+                return abs_path
+
+            # Try relative to the app directory
+            app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            alt_path = os.path.join(app_dir, file_path.lstrip('./'))
+            if os.path.exists(alt_path):
+                return alt_path
+
+            print(f"[PREVIEW] File not found at relative paths:")
+            print(f"  - Tried: {abs_path}")
+            print(f"  - Tried: {alt_path}")
+            print(f"  - Stored path: {file_path}")
+            return None
+
+        if os.path.exists(file_path):
+            return file_path
+
+        print(f"[PREVIEW] File not found at absolute path: {file_path}")
         return None
 
     async def get_resume_stats(self, tenant_id: UUID, user_id: Optional[UUID] = None) -> Dict[str, Any]:
