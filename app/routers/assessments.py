@@ -874,39 +874,83 @@ async def complete_candidate_assessment(
 ):
     """
     Complete the assessment (manual submit or auto-submit at 30 min).
-    **Consumes 1 Assessment Unit**
+    **Consumes 1 Assessment Unit (AS)** - UN01
     """
-    assessment_service = AssessmentService(db)
-    result = await assessment_service.complete_assessment(attempt_id)
-
-    if not result:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not complete assessment",
-        )
-
-    # Track assessment usage
-    # Get attempt with assessment to find tenant_id
+    # Get attempt and assessment to find tenant_id for unit consumption
     attempt_result = await db.execute(
         select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
     )
     attempt = attempt_result.scalar_one_or_none()
 
-    if attempt:
-        # Get the assessment to find tenant_id
-        assessment_result = await db.execute(
-            select(Assessment).where(Assessment.id == attempt.assessment_id)
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment attempt not found",
         )
-        assessment = assessment_result.scalar_one_or_none()
 
-        if assessment:
-            # Track assessment usage (based on plan)
-            await track_assessment(
-                db=db,
-                tenant_id=assessment.tenant_id,
-                assessment_id=str(attempt_id),
-                assessment_type="online_assessment",
-                candidate_id=str(attempt.candidate_email) if hasattr(attempt, 'candidate_email') else None,
-            )
+    assessment_result = await db.execute(
+        select(Assessment).where(Assessment.id == attempt.assessment_id)
+    )
+    assessment = assessment_result.scalar_one_or_none()
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # UN01: Consume 1 Assessment unit from tenant's shared pool
+    from app.services.unit_pool import UnitPoolService
+
+    unit_pool_service = UnitPoolService(db)
+    success, remaining, error_msg = await unit_pool_service.consume_units(
+        tenant_id=assessment.tenant_id,
+        unit_type="AS",
+        units=1,
+        user_id=assessment.created_by,  # Use assessment creator as user
+        entity_type="assessment",
+        entity_id=attempt_id,
+        entity_name=assessment.title,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "error": "INSUFFICIENT_UNITS",
+                "message": error_msg or "Insufficient Assessment units. Please contact your administrator.",
+                "unit_type": "AS",
+                "remaining_units": remaining,
+            }
+        )
+
+    # Now complete the assessment
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.complete_assessment(attempt_id)
+
+    if not result:
+        # Refund the unit since completion failed
+        await unit_pool_service.refund_units(
+            tenant_id=assessment.tenant_id,
+            unit_type="AS",
+            units=1,
+            user_id=assessment.created_by,
+            reason="Assessment completion failed - refunding unit",
+            entity_type="assessment",
+            entity_id=attempt_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not complete assessment",
+        )
+
+    # Track assessment usage (legacy tracking)
+    await track_assessment(
+        db=db,
+        tenant_id=assessment.tenant_id,
+        assessment_id=str(attempt_id),
+        assessment_type="online_assessment",
+        candidate_id=str(attempt.candidate_email) if hasattr(attempt, 'candidate_email') else None,
+    )
 
     return result

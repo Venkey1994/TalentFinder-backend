@@ -3,6 +3,7 @@ User Management Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 
@@ -15,8 +16,184 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User, UserRole
+from app.services.email import (
+    send_user_limit_reached_notification,
+    send_user_limit_approaching_notification,
+)
+from app.services.tenant_admin import (
+    validate_tenant_admin_deactivation,
+    validate_tenant_admin_role_change,
+    TenantAdminService,
+)
 
 router = APIRouter()
+
+
+# ============================================
+# User Limit Enforcement (RBAC01)
+# ============================================
+
+async def get_user_limits(
+    tenant_db: AsyncSession,
+    main_db: AsyncSession,
+    tenant_id: UUID,
+) -> Dict[str, Any]:
+    """
+    Get current active user count and maximum allowed users from plan.
+    Returns {"current": int, "max": int, "plan_name": str}
+    """
+    # Get active user count from tenant DB
+    try:
+        result = await tenant_db.execute(
+            text("SELECT COUNT(*) FROM users WHERE is_active = true")
+        )
+        active_count = result.scalar() or 0
+    except Exception as e:
+        print(f"[DEBUG] Error getting active user count: {e}")
+        active_count = 0
+
+    # Get max_seats from company_settings in tenant DB
+    max_seats = 5  # Default
+    plan_name = "Free Trial"
+    try:
+        result = await tenant_db.execute(
+            text("SELECT max_seats, current_plan_name FROM company_settings LIMIT 1")
+        )
+        row = result.fetchone()
+        if row:
+            max_seats = row[0] or 5
+            plan_name = row[1] or "Free Trial"
+    except Exception as e:
+        print(f"[DEBUG] Error getting max_seats from company_settings: {e}")
+        # Fall back to tenant table in main DB
+        try:
+            result = await main_db.execute(
+                text("SELECT user_limit, name FROM tenants WHERE id = :tid"),
+                {"tid": tenant_id}
+            )
+            row = result.fetchone()
+            if row:
+                max_seats = row[0] or 5
+                plan_name = row[1] or "Free Trial"
+        except Exception as e2:
+            print(f"[DEBUG] Error getting user_limit from tenants: {e2}")
+
+    return {
+        "current": active_count,
+        "max": max_seats,
+        "plan_name": plan_name,
+        "remaining": max(0, max_seats - active_count) if max_seats != -1 else -1,
+        "is_unlimited": max_seats == -1,
+    }
+
+
+async def check_user_limit(
+    tenant_db: AsyncSession,
+    main_db: AsyncSession,
+    tenant_id: UUID,
+    current_user: CurrentUser,
+    request: Request,
+    action: str = "create",
+) -> Dict[str, Any]:
+    """
+    Check if adding/activating a user would exceed the plan limit.
+    Returns limit info and raises HTTPException if limit exceeded.
+    """
+    limits = await get_user_limits(tenant_db, main_db, tenant_id)
+
+    # Unlimited plan - no restrictions
+    if limits["is_unlimited"]:
+        return limits
+
+    current_count = limits["current"]
+    max_users = limits["max"]
+
+    # Calculate percentage used
+    percentage_used = int((current_count / max_users) * 100) if max_users > 0 else 0
+
+    # Check if limit would be exceeded by adding one more user
+    if current_count >= max_users:
+        # Log audit for limit exceeded
+        try:
+            await log_audit(
+                db=main_db,
+                tenant_id=tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_LIMIT_EXCEEDED,
+                entity_type="user",
+                entity_id=None,
+                details={
+                    "action_attempted": action,
+                    "current_users": current_count,
+                    "max_users": max_users,
+                    "plan_name": limits["plan_name"],
+                },
+                ip_address=request.client.host if request.client else None,
+                user_agent=request.headers.get("user-agent"),
+            )
+        except Exception as e:
+            print(f"[DEBUG] Failed to log USER_LIMIT_EXCEEDED audit: {e}")
+
+        # Send notification to admin
+        try:
+            send_user_limit_reached_notification(
+                to_email=current_user.email,
+                admin_name=current_user.name or current_user.email,
+                company_name=limits["plan_name"],
+                current_users=current_count,
+                max_users=max_users,
+                plan_name=limits["plan_name"],
+            )
+        except Exception as e:
+            print(f"[DEBUG] Failed to send user limit notification: {e}")
+
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "USER_LIMIT_EXCEEDED",
+                "message": f"Your plan allows a maximum of {max_users} users. You currently have {current_count} active users.",
+                "current_users": current_count,
+                "max_users": max_users,
+                "plan_name": limits["plan_name"],
+                "action_required": "Deactivate existing users or upgrade your plan to add more team members.",
+            }
+        )
+
+    # Check if approaching limit (80%) and send warning
+    if percentage_used >= 80 and action == "create":
+        try:
+            # Log approaching limit
+            await log_audit(
+                db=main_db,
+                tenant_id=tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_LIMIT_APPROACHING,
+                entity_type="user",
+                entity_id=None,
+                details={
+                    "current_users": current_count,
+                    "max_users": max_users,
+                    "percentage_used": percentage_used,
+                    "remaining_seats": max_users - current_count,
+                },
+                ip_address=request.client.host if request.client else None,
+                user_agent=request.headers.get("user-agent"),
+            )
+
+            # Send approaching limit notification
+            send_user_limit_approaching_notification(
+                to_email=current_user.email,
+                admin_name=current_user.name or current_user.email,
+                company_name=limits["plan_name"],
+                current_users=current_count,
+                max_users=max_users,
+                plan_name=limits["plan_name"],
+                percentage_used=percentage_used,
+            )
+        except Exception as e:
+            print(f"[DEBUG] Failed to send approaching limit notification: {e}")
+
+    return limits
 
 
 def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
@@ -287,7 +464,18 @@ async def create_user(
 ):
     """
     Create a new user within the tenant.
+    Enforces user limit based on subscription plan (RBAC01).
     """
+    # RBAC01: Check user limit before creating
+    await check_user_limit(
+        tenant_db=db,
+        main_db=main_db,
+        tenant_id=current_user.tenant_id,
+        current_user=current_user,
+        request=req,
+        action="create",
+    )
+
     user_service = TenantUserService(db)
 
     # Check if email already exists
@@ -330,7 +518,29 @@ async def update_user(
 ):
     """
     Update a user's information and permissions.
+    RBAC02: Validates role changes to ensure at least one Tenant Admin remains.
     """
+    # RBAC02: If role is being changed, validate it won't leave tenant without admin
+    if request.role:
+        new_role = request.role.value if hasattr(request.role, 'value') else str(request.role)
+        is_valid, error_message = await validate_tenant_admin_role_change(
+            tenant_db=db,
+            main_db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=user_id,
+            new_role=new_role,
+            current_user_id=current_user.id,
+            request=req,
+        )
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "LAST_ADMIN_ROLE_CHANGE_BLOCKED",
+                    "message": error_message,
+                }
+            )
+
     user_service = TenantUserService(db)
     user = await user_service.update_user(
         user_id=user_id,
@@ -375,11 +585,30 @@ async def deactivate_user(
 ):
     """
     Deactivate a user (soft delete).
+    RBAC02: Ensures at least one Tenant Admin remains active.
     """
     if user_id == current_user.id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot deactivate yourself",
+        )
+
+    # RBAC02: Validate that this won't leave tenant without an admin
+    is_valid, error_message = await validate_tenant_admin_deactivation(
+        tenant_db=db,
+        main_db=main_db,
+        tenant_id=current_user.tenant_id,
+        user_id=user_id,
+        current_user_id=current_user.id,
+        request=req,
+    )
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "LAST_ADMIN_DEACTIVATION_BLOCKED",
+                "message": error_message,
+            }
         )
 
     user_service = TenantUserService(db)
@@ -422,7 +651,18 @@ async def activate_user(
 ):
     """
     Reactivate a deactivated user.
+    Enforces user limit based on subscription plan (RBAC01).
     """
+    # RBAC01: Check user limit before activating
+    await check_user_limit(
+        tenant_db=db,
+        main_db=main_db,
+        tenant_id=current_user.tenant_id,
+        current_user=current_user,
+        request=req,
+        action="activate",
+    )
+
     user_service = TenantUserService(db)
     success = await user_service.activate_user(user_id=user_id)
 
@@ -452,3 +692,87 @@ async def activate_user(
         pass
 
     return {"message": "User activated successfully"}
+
+
+# ============================================
+# User Count Visibility (RBAC01)
+# ============================================
+
+@router.get("/limits/status")
+async def get_user_limits_status(
+    req: Request,
+    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """
+    Get current user count and plan limits (RBAC01 Requirement).
+    Returns visibility into active user count vs subscription plan limits.
+    """
+    limits = await get_user_limits(db, main_db, current_user.tenant_id)
+
+    # Calculate percentage
+    if limits["is_unlimited"]:
+        percentage_used = 0
+        status_level = "healthy"
+    else:
+        percentage_used = int((limits["current"] / limits["max"]) * 100) if limits["max"] > 0 else 0
+        if percentage_used >= 100:
+            status_level = "exceeded"
+        elif percentage_used >= 80:
+            status_level = "warning"
+        else:
+            status_level = "healthy"
+
+    # Log audit for checking user count
+    try:
+        await log_audit(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_COUNT_CHECK,
+            entity_type="user_limits",
+            entity_id=None,
+            details={
+                "current_users": limits["current"],
+                "max_users": limits["max"],
+                "percentage_used": percentage_used,
+            },
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
+    return {
+        "current_users": limits["current"],
+        "max_users": limits["max"] if not limits["is_unlimited"] else "Unlimited",
+        "remaining_seats": limits["remaining"] if not limits["is_unlimited"] else "Unlimited",
+        "percentage_used": percentage_used,
+        "is_unlimited": limits["is_unlimited"],
+        "plan_name": limits["plan_name"],
+        "status": status_level,
+        "can_add_users": limits["is_unlimited"] or limits["current"] < limits["max"],
+    }
+
+
+@router.get("/count")
+async def get_active_user_count(
+    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """
+    Get simple active user count (RBAC01).
+    Lightweight endpoint for quick user count checks.
+    """
+    try:
+        result = await db.execute(
+            text("SELECT COUNT(*) FROM users WHERE is_active = true")
+        )
+        active_count = result.scalar() or 0
+    except Exception as e:
+        print(f"[DEBUG] Error getting active user count: {e}")
+        active_count = 0
+
+    return {"active_users": active_count}

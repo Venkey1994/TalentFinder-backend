@@ -491,6 +491,302 @@ def require_tenant_admin(
     return current_user
 
 
+# ==========================================
+# RBAC03: BILLING MANAGER ROLE CHECKS
+# ==========================================
+
+def is_billing_manager(current_user: CurrentUser) -> bool:
+    """
+    Check if current user is a Billing Manager (RBAC03).
+    """
+    role = (current_user.role or "").lower()
+    return role == "billing_manager"
+
+
+# ==========================================
+# RBAC05: VIEWER ROLE (READ-ONLY) CHECKS
+# ==========================================
+
+def is_viewer(current_user: CurrentUser) -> bool:
+    """
+    Check if current user is a Viewer (RBAC05).
+    Viewers have read-only access to reports/dashboards only.
+    """
+    role = (current_user.role or "").lower()
+    return role == "viewer"
+
+
+class ViewerActionBlockedException(HTTPException):
+    """Exception for blocking operational actions by Viewer role (RBAC05)"""
+    def __init__(self, action: str, action_type: str = "operational"):
+        detail = {
+            "error": "VIEWER_ACTION_BLOCKED",
+            "message": f"Viewer role does not have permission to perform {action}.",
+            "role": "viewer",
+            "action_type": action_type,
+            "action_attempted": action,
+            "access_level": "read_only",
+            "help_text": "Viewers have read-only access to reports and dashboards only. Contact your administrator for elevated access.",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Viewer-Blocked": "true", "X-Action-Type": action_type}
+        )
+
+
+class ViewerDownloadBlockedException(HTTPException):
+    """Exception for blocking data download/export by Viewer role (RBAC05)"""
+    def __init__(self, export_type: str):
+        detail = {
+            "error": "VIEWER_EXPORT_BLOCKED",
+            "message": f"Viewer role is not permitted to export data as {export_type}.",
+            "role": "viewer",
+            "export_type": export_type,
+            "access_level": "read_only",
+            "help_text": "Data export requires elevated permissions. Contact your administrator to request export access.",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Viewer-Blocked": "true", "X-Export-Blocked": "true"}
+        )
+
+
+class ViewerPermissionExpansionBlockedException(HTTPException):
+    """Exception for blocking permission expansion for Viewer role (RBAC05)"""
+    def __init__(self):
+        detail = {
+            "error": "VIEWER_PERMISSION_EXPANSION_BLOCKED",
+            "message": "Viewer role cannot be granted additional feature-level permissions.",
+            "role": "viewer",
+            "access_level": "read_only",
+            "help_text": "To grant additional permissions, the user must be assigned a different role (e.g., Recruiter, Standard User).",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Viewer-Blocked": "true", "X-Permission-Expansion-Blocked": "true"}
+        )
+
+
+def block_viewer_operation(operation: str, operation_type: str = "operational"):
+    """
+    Dependency factory to block Viewer from performing any operational actions (RBAC05).
+    Viewers are strictly read-only - no create, update, delete, or execute actions.
+
+    Usage:
+        @router.post("/resumes")
+        async def upload_resume(
+            current_user: CurrentUser = Depends(block_viewer_operation("resume_upload", "create"))
+        ):
+            ...
+    """
+    async def operation_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        if is_viewer(current_user):
+            raise ViewerActionBlockedException(
+                action=operation,
+                action_type=operation_type
+            )
+        return current_user
+
+    return operation_checker
+
+
+def block_viewer_download(export_type: str = "data"):
+    """
+    Dependency factory to block Viewer from downloading/exporting data (RBAC05).
+    Unless explicitly allowed by policy, viewers cannot export data.
+
+    Usage:
+        @router.get("/resumes/export")
+        async def export_resumes(
+            current_user: CurrentUser = Depends(block_viewer_download("Excel"))
+        ):
+            ...
+    """
+    async def download_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        if is_viewer(current_user):
+            # Check if viewer has explicit export permission (policy override)
+            permissions = getattr(current_user, 'permissions', {})
+            if isinstance(permissions, dict) and permissions.get('can_export', False):
+                return current_user  # Policy allows export
+            raise ViewerDownloadBlockedException(export_type=export_type)
+        return current_user
+
+    return download_checker
+
+
+def require_viewer_access(
+    current_user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """
+    Dependency for viewer-accessible read-only endpoints (RBAC05).
+    Allows viewers to access read-only reports and dashboards.
+    """
+    # All authenticated users can access viewer endpoints
+    # (Viewer role has minimum read-only access)
+    return current_user
+
+
+# ==========================================
+# RBAC04: STANDARD USER ROLE CHECKS
+# ==========================================
+
+def is_standard_user(current_user: CurrentUser) -> bool:
+    """
+    Check if current user is a Standard User (RBAC04).
+    Standard Users have ZERO implicit permissions.
+    """
+    role = (current_user.role or "").lower()
+    return role == "standard_user"
+
+
+def check_explicit_permission(current_user: CurrentUser, permission: str) -> bool:
+    """
+    Check if Standard User has explicit permission granted (RBAC04).
+    Standard Users ONLY get access if explicitly granted.
+    Returns True if permission is granted, False otherwise.
+    """
+    # Non-standard users use normal permission checks
+    if not is_standard_user(current_user):
+        return True
+
+    # Standard users need explicit permission
+    permissions = getattr(current_user, 'permissions', {})
+    if isinstance(permissions, dict):
+        return permissions.get(permission, False)
+
+    # Check direct attributes
+    if hasattr(current_user, permission):
+        return getattr(current_user, permission, False)
+
+    return False
+
+
+class StandardUserAccessDenied(HTTPException):
+    """Exception for Standard User access denial with clear messaging (RBAC04)"""
+    def __init__(self, feature: str, permission_required: str):
+        detail = {
+            "error": "ACCESS_DENIED",
+            "message": f"You do not have permission to access {feature}.",
+            "role": "standard_user",
+            "permission_required": permission_required,
+            "action_required": "Contact your Tenant Admin to request access to this feature.",
+            "help_text": "Standard Users require explicit permission grants for all platform features.",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Permission-Required": permission_required}
+        )
+
+
+def require_explicit_permission(permission: str, feature_name: str = None):
+    """
+    Dependency factory to require explicit permission for Standard Users (RBAC04).
+    Standard Users have ZERO implicit permissions - everything must be explicitly granted.
+
+    Usage:
+        @router.post("/resumes")
+        async def upload_resume(
+            current_user: CurrentUser = Depends(require_explicit_permission("can_upload_resumes", "Resume Upload"))
+        ):
+            ...
+    """
+    async def permission_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        # Tenant admin has all permissions
+        if current_user.is_tenant_admin or (current_user.role or "").lower() in ["admin", "tenant_admin"]:
+            return current_user
+
+        # For Standard Users, check explicit permission
+        if is_standard_user(current_user):
+            if not check_explicit_permission(current_user, permission):
+                raise StandardUserAccessDenied(
+                    feature=feature_name or permission.replace("can_", "").replace("_", " ").title(),
+                    permission_required=permission
+                )
+
+        # For other roles, check the permission attribute
+        if hasattr(current_user, permission):
+            if not getattr(current_user, permission, False):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Permission denied: {permission} required",
+                )
+
+        return current_user
+
+    return permission_checker
+
+
+def require_billing_manager(
+    current_user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """
+    Dependency to require billing manager role (RBAC03).
+    """
+    if not is_billing_manager(current_user) and not current_user.is_tenant_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Billing manager or tenant admin access required",
+        )
+    return current_user
+
+
+def block_billing_manager_operation(operation: str):
+    """
+    Dependency factory to block Billing Manager from performing operational actions (RBAC03).
+    Use this on endpoints that should be blocked for billing_manager role.
+
+    Usage:
+        @router.post("/resumes")
+        async def upload_resume(
+            current_user: CurrentUser = Depends(block_billing_manager_operation("resume_upload"))
+        ):
+            ...
+    """
+    async def operation_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        if is_billing_manager(current_user):
+            # Check if user has explicit permission override
+            permissions = getattr(current_user, 'permissions', {})
+            if isinstance(permissions, dict):
+                # Map operation to permission
+                permission_map = {
+                    "resume_upload": "can_upload_resumes",
+                    "jd_create": "can_create_jd",
+                    "assessment_create": "can_create_assessments",
+                    "user_manage": "can_manage_users",
+                    "settings_manage": "can_manage_settings",
+                }
+                perm_key = permission_map.get(operation)
+                if perm_key and permissions.get(perm_key, False):
+                    return current_user  # Explicit permission granted
+
+            # Block the operation
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "OPERATION_BLOCKED",
+                    "message": f"Billing Manager does not have access to {operation.replace('_', ' ')}.",
+                    "role": "billing_manager",
+                    "operation_attempted": operation,
+                    "action_required": "Contact your Tenant Admin to request access to this feature.",
+                }
+            )
+        return current_user
+
+    return operation_checker
+
+
 def require_rbac_permission(permission_code: str) -> Callable:
     """
     Dependency factory to require a specific RBAC permission.
@@ -742,3 +1038,344 @@ async def enforce_read_only_check(
     except Exception as e:
         print(f"[PS06] Error in read-only enforcement: {e}")
         # Don't block on check failure - log and continue
+
+
+# ==========================================
+# RBAC06: FEATURE FLAG ENFORCEMENT
+# ==========================================
+
+class FeatureAccessDeniedException(HTTPException):
+    """Exception raised when user doesn't have feature access (RBAC06)"""
+    def __init__(self, feature: str, reason: str = None, plan_issue: bool = False):
+        detail = {
+            "error": "FEATURE_ACCESS_DENIED",
+            "message": f"You do not have access to the '{feature}' feature.",
+            "feature": feature,
+            "reason": reason or "Feature not enabled for your account",
+            "plan_issue": plan_issue,
+            "action_required": "Contact your Tenant Admin to request access to this feature." if not plan_issue
+                             else "This feature is not available in your current plan. Contact support to upgrade.",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Feature-Blocked": feature}
+        )
+
+
+def require_feature_flag(feature_code: str, feature_name: str = None):
+    """
+    Dependency factory to require a specific feature flag (RBAC06).
+    Checks both plan availability and user permission.
+    Changes take effect immediately without requiring re-login.
+
+    Usage:
+        from app.dependencies import require_feature_flag
+
+        @router.post("/resumes/upload")
+        async def upload_resume(
+            current_user: CurrentUser = Depends(require_feature_flag("resume_upload", "Resume Upload"))
+        ):
+            ...
+    """
+    async def feature_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        # Tenant admin has all features
+        if current_user.is_tenant_admin or (current_user.role or "").lower() in ["admin", "tenant_admin"]:
+            return current_user
+
+        try:
+            from app.services.feature_permissions import FeatureFlag, check_feature_access
+            from app.database import AsyncSessionLocal
+
+            # Validate feature code
+            try:
+                feature = FeatureFlag(feature_code)
+            except ValueError:
+                # Unknown feature, allow access (fail open for undefined features)
+                return current_user
+
+            # Get database sessions for feature check
+            async with AsyncSessionLocal() as main_db:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=current_user.database_name,
+                    schema_name=current_user.schema_name,
+                    database_host=current_user.database_host,
+                    database_port=current_user.database_port,
+                    isolation_type=current_user.isolation_type or "DATABASE",
+                ) as tenant_db:
+                    has_access, reason = await check_feature_access(
+                        tenant_db=tenant_db,
+                        main_db=main_db,
+                        user_id=current_user.id,
+                        tenant_id=current_user.tenant_id,
+                        feature=feature,
+                    )
+
+                    if not has_access:
+                        plan_issue = "plan" in reason.lower() if reason else False
+                        raise FeatureAccessDeniedException(
+                            feature=feature_name or feature_code,
+                            reason=reason,
+                            plan_issue=plan_issue,
+                        )
+
+            return current_user
+
+        except FeatureAccessDeniedException:
+            raise
+        except ImportError:
+            # Feature permissions service not available, allow access
+            print(f"[RBAC06] Feature permissions service not available, allowing access")
+            return current_user
+        except Exception as e:
+            # On error, allow access (fail open)
+            print(f"[RBAC06] Error checking feature access: {e}")
+            return current_user
+
+    return feature_checker
+
+
+async def check_feature_access_for_user(
+    current_user: CurrentUser,
+    feature_code: str,
+) -> tuple:
+    """
+    Check if user has access to a feature. Returns (has_access, reason).
+    Use this for conditional logic without blocking.
+
+    Usage:
+        has_access, reason = await check_feature_access_for_user(current_user, "ai_interview")
+        if not has_access:
+            return {"message": reason, "available": False}
+    """
+    # Tenant admin has all features
+    if current_user.is_tenant_admin or (current_user.role or "").lower() in ["admin", "tenant_admin"]:
+        return (True, "Admin access")
+
+    try:
+        from app.services.feature_permissions import FeatureFlag, check_feature_access
+        from app.database import AsyncSessionLocal
+
+        try:
+            feature = FeatureFlag(feature_code)
+        except ValueError:
+            return (True, "Unknown feature")
+
+        async with AsyncSessionLocal() as main_db:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                database_name=current_user.database_name,
+                schema_name=current_user.schema_name,
+                database_host=current_user.database_host,
+                database_port=current_user.database_port,
+                isolation_type=current_user.isolation_type or "DATABASE",
+            ) as tenant_db:
+                return await check_feature_access(
+                    tenant_db=tenant_db,
+                    main_db=main_db,
+                    user_id=current_user.id,
+                    tenant_id=current_user.tenant_id,
+                    feature=feature,
+                )
+
+    except Exception as e:
+        print(f"[RBAC06] Error in feature access check: {e}")
+        return (True, "Check failed, access granted")
+
+
+def get_user_enabled_features(current_user: CurrentUser) -> list:
+    """
+    Get list of enabled feature codes for a user.
+    Use for UI to show/hide features dynamically.
+
+    Note: This is a synchronous helper that reads from current_user.
+    For fresh data, use the async service methods.
+    """
+    if current_user.is_tenant_admin or (current_user.role or "").lower() in ["admin", "tenant_admin"]:
+        # Admin has all features
+        from app.services.feature_permissions import FeatureFlag
+        return [f.value for f in FeatureFlag]
+
+    enabled = []
+    # Check permission attributes
+    permission_to_feature = {
+        "can_upload_resumes": "resume_upload",
+        "can_access_internal_db": "resume_database_access",
+        "can_run_scoring": "resume_scoring",
+        "can_create_assessments": "assessment",
+        "can_run_ai_interviews": "ai_interview",
+        "can_api_access": "api_access",
+        "can_view_analytics": "reporting",
+        "can_create_jd": "jd_create",
+        "can_manage_jd": "jd_manage",
+        "can_run_ai_match": "ai_talent_match",
+        "can_bulk_operations": "bulk_operations",
+        "can_export": "export_data",
+    }
+
+    for perm, feature in permission_to_feature.items():
+        if getattr(current_user, perm, False):
+            enabled.append(feature)
+
+    return enabled
+
+
+class FeatureFlagInfo:
+    """Helper class for feature flag information in responses"""
+    def __init__(self, current_user: CurrentUser):
+        self.enabled_features = get_user_enabled_features(current_user)
+        self.is_admin = current_user.is_tenant_admin or (current_user.role or "").lower() in ["admin", "tenant_admin"]
+
+    def has_feature(self, feature_code: str) -> bool:
+        return self.is_admin or feature_code in self.enabled_features
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled_features": self.enabled_features,
+            "is_admin": self.is_admin,
+            "feature_count": len(self.enabled_features),
+        }
+
+
+# ==========================================
+# RBAC07: DEPENDENCY ENFORCEMENT HELPERS
+# ==========================================
+
+class DependencyRevocationBlockedException(HTTPException):
+    """Exception when trying to revoke a permission that is a dependency of an enabled permission (RBAC07)"""
+    def __init__(self, feature: str, blocking_parents: list):
+        parent_names = ", ".join(p.get("name", p.get("code", "Unknown")) for p in blocking_parents)
+        detail = {
+            "error": "DEPENDENCY_REVOCATION_BLOCKED",
+            "message": f"Cannot disable '{feature}' because it is required by: {parent_names}",
+            "feature": feature,
+            "blocked_by": blocking_parents,
+            "action_required": "Disable the parent permissions first before disabling this dependency.",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Dependency-Blocked": "true"}
+        )
+
+
+class DependencyPlanBlockedException(HTTPException):
+    """Exception when enabling a feature whose dependencies are not in plan (RBAC07)"""
+    def __init__(self, feature: str, missing_deps: list, plan_name: str):
+        dep_names = ", ".join(d if isinstance(d, str) else d.get("name", d.get("code", "Unknown")) for d in missing_deps)
+        detail = {
+            "error": "DEPENDENCY_PLAN_BLOCKED",
+            "message": f"Cannot enable '{feature}' - required dependencies not available in {plan_name} plan: {dep_names}",
+            "feature": feature,
+            "missing_dependencies": missing_deps,
+            "plan_name": plan_name,
+            "action_required": "Upgrade to a plan that includes all required features.",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Dependency-Plan-Blocked": "true"}
+        )
+
+
+def get_feature_dependencies(feature_code: str) -> dict:
+    """
+    Get dependency information for a feature (RBAC07).
+    Returns dict with dependencies and dependent parents.
+    """
+    try:
+        from app.services.feature_permissions import (
+            FeatureFlag,
+            get_dependency_info,
+        )
+        feature = FeatureFlag(feature_code)
+        return get_dependency_info(feature)
+    except ValueError:
+        return {
+            "feature": feature_code,
+            "requires": [],
+            "required_by": [],
+            "has_dependencies": False,
+            "is_dependency": False,
+        }
+    except Exception as e:
+        print(f"[RBAC07] Error getting feature dependencies: {e}")
+        return {
+            "feature": feature_code,
+            "requires": [],
+            "required_by": [],
+            "has_dependencies": False,
+            "is_dependency": False,
+        }
+
+
+async def validate_feature_dependencies(
+    feature_code: str,
+    enabled: bool,
+    current_user: CurrentUser,
+) -> tuple:
+    """
+    Validate if a feature can be enabled/disabled based on dependencies (RBAC07).
+    Returns (is_valid, message, auto_enable_deps).
+
+    For enabling: checks if all dependencies are in plan, returns deps to auto-enable.
+    For disabling: checks if any parent permissions are enabled and would block.
+    """
+    try:
+        from app.services.feature_permissions import (
+            FeatureFlag,
+            FeaturePermissionService,
+            get_all_dependencies,
+            get_dependent_parents,
+            FEATURE_METADATA,
+        )
+        from app.database import AsyncSessionLocal
+
+        feature = FeatureFlag(feature_code)
+
+        async with AsyncSessionLocal() as main_db:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                database_name=current_user.database_name,
+                schema_name=current_user.schema_name,
+                database_host=current_user.database_host,
+                database_port=current_user.database_port,
+                isolation_type=current_user.isolation_type or "DATABASE",
+            ) as tenant_db:
+                service = FeaturePermissionService(tenant_db, main_db)
+                plan_id = await service.get_tenant_plan_id(current_user.tenant_id)
+                plan_features = service.get_plan_features(plan_id)
+
+                if enabled:
+                    # Check dependencies for enabling
+                    dependencies = get_all_dependencies(feature)
+                    missing_in_plan = [d for d in dependencies if d not in plan_features]
+                    if missing_in_plan:
+                        return (
+                            False,
+                            f"Dependencies not in plan: {', '.join(d.value for d in missing_in_plan)}",
+                            [],
+                        )
+                    return (True, "OK", [d.value for d in dependencies])
+                else:
+                    # Check blocking parents for disabling
+                    user_flags = await service.get_user_feature_flags(current_user.id)
+                    parents = get_dependent_parents(feature)
+                    blocking = [p for p in parents if user_flags.get(p.value, False)]
+                    if blocking:
+                        blocking_info = [
+                            {"code": p.value, "name": FEATURE_METADATA.get(p, {}).get("name", p.value)}
+                            for p in blocking
+                        ]
+                        return (
+                            False,
+                            f"Blocked by: {', '.join(b['name'] for b in blocking_info)}",
+                            blocking_info,
+                        )
+                    return (True, "OK", [])
+
+    except ValueError:
+        return (True, "Unknown feature", [])
+    except Exception as e:
+        print(f"[RBAC07] Error validating dependencies: {e}")
+        return (True, "Validation skipped", [])

@@ -36,20 +36,33 @@ async def score_resume(
 ):
     """
     Score a single resume against a JD.
-    **Consumes 1 Resume Scoring Unit (RS)**
+    **Consumes 1 Resume Scoring Unit (RS)** - UN01
     """
-    # Check quota before scoring
-    from app.services.usage_tracking import check_quota_external
+    # UN01: Consume 1 Resume Scoring unit from tenant's shared pool
+    from app.services.unit_pool import UnitPoolService
 
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="RS",
+    unit_pool_service = UnitPoolService(main_db)
+    success, remaining, error_msg = await unit_pool_service.consume_units(
+        tenant_id=current_user.tenant_id,
+        unit_type="RS",
+        units=1,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        user_name=current_user.name,
+        entity_type="resume",
+        entity_id=request.resume_id,
+        job_description_id=request.jd_id,
     )
 
-    if not quota_check.get("allowed"):
+    if not success:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Resume scoring quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "error": "INSUFFICIENT_UNITS",
+                "message": error_msg or "Insufficient Resume Scoring units",
+                "unit_type": "RS",
+                "remaining_units": remaining,
+            }
         )
 
     from app.services.job_description import JDService

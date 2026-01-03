@@ -133,6 +133,82 @@ class AuditAction(str, enum.Enum):
     COMPLIANCE_RESTORED = "compliance_restored"
     DOWNGRADE_NOTIFICATION_SENT = "downgrade_notification_sent"
 
+    # User Limit Enforcement (RBAC01)
+    USER_LIMIT_EXCEEDED = "user_limit_exceeded"
+    USER_LIMIT_APPROACHING = "user_limit_approaching"
+    USER_LIMIT_NOTIFICATION_SENT = "user_limit_notification_sent"
+    USER_COUNT_CHECK = "user_count_check"
+
+    # Tenant Admin Role Configuration (RBAC02)
+    TENANT_ADMIN_ASSIGNED = "tenant_admin_assigned"
+    TENANT_ADMIN_REVOKED = "tenant_admin_revoked"
+    TENANT_ADMIN_ROLE_CONFIGURED = "tenant_admin_role_configured"
+    LAST_ADMIN_REVOKE_BLOCKED = "last_admin_revoke_blocked"
+    FEATURE_ACCESS_GRANTED = "feature_access_granted"
+    FEATURE_ACCESS_REVOKED = "feature_access_revoked"
+    FEATURE_ACCESS_BLOCKED_PLAN = "feature_access_blocked_plan"
+    TEAM_CREATED = "team_created"
+    TEAM_UPDATED = "team_updated"
+    TEAM_DELETED = "team_deleted"
+    TEAM_CREATION_BLOCKED_PLAN = "team_creation_blocked_plan"
+    UNIT_VISIBILITY_ACCESSED = "unit_visibility_accessed"
+    BILLING_VISIBILITY_ACCESSED = "billing_visibility_accessed"
+    ROLE_ASSIGNMENT_CHANGED = "role_assignment_changed"
+
+    # Billing Manager Role (RBAC03)
+    BILLING_MANAGER_ASSIGNED = "billing_manager_assigned"
+    BILLING_MANAGER_REVOKED = "billing_manager_revoked"
+    BILLING_DATA_ACCESSED = "billing_data_accessed"
+    INVOICE_VIEWED = "invoice_viewed"
+    SUBSCRIPTION_DETAILS_VIEWED = "subscription_details_viewed"
+    USAGE_SUMMARY_VIEWED = "usage_summary_viewed"
+    BILLING_OPERATION_BLOCKED = "billing_operation_blocked"
+    OPERATIONAL_ACTION_BLOCKED = "operational_action_blocked"
+    BILLING_PERMISSION_GRANTED = "billing_permission_granted"
+
+    # Standard User Role (RBAC04)
+    STANDARD_USER_CREATED = "standard_user_created"
+    STANDARD_USER_PERMISSION_GRANTED = "standard_user_permission_granted"
+    STANDARD_USER_PERMISSION_REVOKED = "standard_user_permission_revoked"
+    STANDARD_USER_ACCESS_DENIED = "standard_user_access_denied"
+    STANDARD_USER_ROLE_ASSIGNED = "standard_user_role_assigned"
+    FEATURE_ACCESS_DENIED = "feature_access_denied"
+    EXPLICIT_PERMISSION_REQUIRED = "explicit_permission_required"
+
+    # Viewer Role - Read-Only Access (RBAC05)
+    VIEWER_ROLE_ASSIGNED = "viewer_role_assigned"
+    VIEWER_ROLE_REVOKED = "viewer_role_revoked"
+    VIEWER_DASHBOARD_ACCESSED = "viewer_dashboard_accessed"
+    VIEWER_REPORT_ACCESSED = "viewer_report_accessed"
+    VIEWER_ANALYTICS_VIEWED = "viewer_analytics_viewed"
+    VIEWER_ACTION_BLOCKED = "viewer_action_blocked"
+    VIEWER_MODIFICATION_BLOCKED = "viewer_modification_blocked"
+    VIEWER_DOWNLOAD_BLOCKED = "viewer_download_blocked"
+    VIEWER_PERMISSION_EXPANSION_BLOCKED = "viewer_permission_expansion_blocked"
+    VIEWER_EXPORT_BLOCKED = "viewer_export_blocked"
+
+    # User-Level Feature Permission Assignment (RBAC06)
+    FEATURE_FLAG_ASSIGNED = "feature_flag_assigned"
+    FEATURE_FLAG_REVOKED = "feature_flag_revoked"
+    FEATURE_FLAG_BULK_UPDATE = "feature_flag_bulk_update"
+    FEATURE_FLAG_BLOCKED_PLAN = "feature_flag_blocked_plan"
+    FEATURE_FLAG_BLOCKED_TENANT_STATUS = "feature_flag_blocked_tenant_status"
+    FEATURE_ACCESS_CHECK = "feature_access_check"
+    FEATURE_ACCESS_DENIED_FLAG = "feature_access_denied_flag"
+    FEATURE_ACCESS_DENIED_PLAN = "feature_access_denied_plan"
+    FEATURE_FLAGS_VIEWED = "feature_flags_viewed"
+    USER_FEATURE_PERMISSIONS_UPDATED = "user_feature_permissions_updated"
+
+    # Mandatory Permission Dependency Enforcement (RBAC07)
+    DEPENDENCY_AUTO_ENABLED = "dependency_auto_enabled"
+    DEPENDENCY_REVOKE_BLOCKED = "dependency_revoke_blocked"
+    DEPENDENCY_VALIDATION_FAILED = "dependency_validation_failed"
+    DEPENDENCY_PLAN_CHECK_FAILED = "dependency_plan_check_failed"
+    DEPENDENCY_MATRIX_APPLIED = "dependency_matrix_applied"
+    PARENT_PERMISSION_ENABLED = "parent_permission_enabled"
+    DEPENDENT_PERMISSIONS_ENABLED = "dependent_permissions_enabled"
+    DEPENDENCY_CHAIN_RESOLVED = "dependency_chain_resolved"
+
     # Export
     EXPORT_EXCEL = "export_excel"
     EXPORT_PDF = "export_pdf"

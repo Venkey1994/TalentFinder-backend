@@ -1796,3 +1796,208 @@ The TalentFlow Team
     except Exception as e:
         logger.error(f"Failed to send plan expired email: {e}")
         return False, f"Failed to send plan expired email: {str(e)}"
+
+
+# ============================================
+# User Limit Enforcement Emails (RBAC01)
+# ============================================
+
+def send_user_limit_reached_notification(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    current_users: int,
+    max_users: int,
+    plan_name: str,
+    upgrade_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send notification when user limit is reached (RBAC01 Requirement).
+    Notifies tenant admin that no more users can be added.
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    upgrade_link = upgrade_url or f"{base_url}/subscription/upgrade"
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"USER LIMIT REACHED EMAIL (Dev Mode) - To: {to_email}, {current_users}/{max_users}")
+        return True, "User limit reached email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'User Limit Reached - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Your organization {company_name} has reached its user limit.
+
+Current Usage: {current_users} / {max_users} users
+Plan: {plan_name}
+
+You cannot add more team members until you:
+- Deactivate existing users to free up seats
+- Upgrade to a plan with more seats
+
+Upgrade your plan here:
+{upgrade_link}
+
+If you have questions, please contact our support team.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #EF4444 0%, #DC2626 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">👥</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">User Limit Reached</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{company_name}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your organization has reached its maximum user limit.</p>
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
+                    <p style="margin: 0; font-size: 36px; font-weight: bold; color: #DC2626;">{current_users}/{max_users}</p>
+                    <p style="margin: 4px 0 0; color: #991B1B;">users active</p>
+                </div>
+                <p style="color: #6B7280;">To add more team members, you can:</p>
+                <ul style="color: #374151; margin-bottom: 24px;">
+                    <li>Deactivate existing users to free up seats</li>
+                    <li>Upgrade your plan for more seats</li>
+                </ul>
+                <div style="text-align: center;">
+                    <a href="{upgrade_link}" style="display: inline-block; background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">Upgrade Plan</a>
+                </div>
+                <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px; text-align: center;">Current Plan: {plan_name}</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "User limit reached notification sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send user limit reached email: {e}")
+        return False, f"Failed to send user limit reached email: {str(e)}"
+
+
+def send_user_limit_approaching_notification(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    current_users: int,
+    max_users: int,
+    plan_name: str,
+    percentage_used: int,
+    upgrade_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send notification when approaching user limit (RBAC01 Requirement).
+    Notifies tenant admin when usage reaches 80% of limit.
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    upgrade_link = upgrade_url or f"{base_url}/subscription/upgrade"
+    remaining = max_users - current_users
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"USER LIMIT APPROACHING EMAIL (Dev Mode) - To: {to_email}, {current_users}/{max_users} ({percentage_used}%)")
+        return True, "User limit approaching email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Approaching User Limit - {remaining} seats remaining'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Your organization {company_name} is approaching its user limit.
+
+Current Usage: {current_users} / {max_users} users ({percentage_used}% used)
+Remaining Seats: {remaining}
+Plan: {plan_name}
+
+Consider upgrading your plan to add more team members:
+{upgrade_link}
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">⚠️</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Approaching User Limit</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{remaining} seats remaining</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your organization is approaching its maximum user capacity.</p>
+                <div style="background-color: #FFFBEB; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+                        <span style="color: #92400E; font-size: 14px;">User Usage</span>
+                        <span style="color: #92400E; font-weight: 600;">{current_users} / {max_users}</span>
+                    </div>
+                    <div style="background-color: #FEF3C7; border-radius: 8px; height: 12px; overflow: hidden;">
+                        <div style="background: linear-gradient(90deg, #F59E0B, #D97706); height: 100%; width: {percentage_used}%; border-radius: 8px;"></div>
+                    </div>
+                    <p style="margin: 8px 0 0; color: #92400E; font-size: 13px; text-align: center;">{percentage_used}% of limit used</p>
+                </div>
+                <p style="color: #6B7280;">Consider upgrading your plan before you run out of seats.</p>
+                <div style="text-align: center; margin-top: 24px;">
+                    <a href="{upgrade_link}" style="display: inline-block; background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">View Upgrade Options</a>
+                </div>
+                <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px; text-align: center;">Current Plan: {plan_name}</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "User limit approaching notification sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send user limit approaching email: {e}")
+        return False, f"Failed to send user limit approaching email: {str(e)}"

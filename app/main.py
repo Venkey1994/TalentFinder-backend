@@ -35,6 +35,10 @@ from app.routers import (
     external_usage,
     plan_queue,
     tenant_lifecycle,
+    tenant_admin,
+    billing_manager,
+    viewer,
+    unit_pool,
 )
 from app.middleware import TenantMiddleware
 
@@ -138,6 +142,10 @@ app.include_router(billing.router, prefix="/api/v1/billing", tags=["Billing & In
 app.include_router(dashboard.router, prefix="/api/v1", tags=["Dashboard"])
 app.include_router(plan_queue.router, prefix="/api/v1/plan-queue", tags=["Plan Queue"])
 app.include_router(tenant_lifecycle.router, prefix="/api/v1/tenant-lifecycle", tags=["Tenant Lifecycle (PS03)"])
+app.include_router(tenant_admin.router, prefix="/api/v1/tenant-admin", tags=["Tenant Admin (RBAC02)"])
+app.include_router(billing_manager.router, prefix="/api/v1/billing-access", tags=["Billing Manager (RBAC03)"])
+app.include_router(viewer.router, prefix="/api/v1", tags=["Viewer Dashboard (RBAC05)"])
+app.include_router(unit_pool.router, prefix="/api/v1/unit-pool", tags=["Unit Pool (UN01)"])
 
 
 # ---------------------------

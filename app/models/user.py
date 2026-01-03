@@ -15,10 +15,13 @@ class UserRole(str, enum.Enum):
     TENANT_ADMIN = "tenant_admin"
     RECRUITER = "recruiter"
     VIEWER = "viewer"
+    BILLING_MANAGER = "billing_manager"  # RBAC03
+    STANDARD_USER = "standard_user"  # RBAC04 - Default role with no implicit permissions
 
 
 # PostgreSQL enum type matching database
-user_role_enum = PG_ENUM('tenant_admin', 'recruiter', 'viewer', name='user_role', create_type=False)
+# Note: billing_manager and standard_user roles are stored as string in tenant DB
+user_role_enum = PG_ENUM('tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user', name='user_role', create_type=False)
 
 
 class User(Base):
@@ -89,6 +92,29 @@ class User(Base):
             self.can_access_internal_db = True
             self.can_create_assessments = True
             self.can_view_analytics = True
+            self.can_manage_settings = False
+            self.can_manage_users = False
+        elif role_str == "billing_manager":
+            # RBAC03: Billing Manager has read-only billing access, no operational capabilities
+            self.can_create_jd = False
+            self.can_manage_jd = False
+            self.can_upload_resumes = False
+            self.can_view_resumes = False
+            self.can_access_internal_db = False
+            self.can_create_assessments = False
+            self.can_view_analytics = True  # Can view usage analytics
+            self.can_manage_settings = False
+            self.can_manage_users = False
+        elif role_str == "standard_user":
+            # RBAC04: Standard User has ZERO implicit permissions
+            # All access must be explicitly granted by Tenant Admin
+            self.can_create_jd = False
+            self.can_manage_jd = False
+            self.can_upload_resumes = False
+            self.can_view_resumes = False
+            self.can_access_internal_db = False
+            self.can_create_assessments = False
+            self.can_view_analytics = False
             self.can_manage_settings = False
             self.can_manage_users = False
         else:  # viewer
