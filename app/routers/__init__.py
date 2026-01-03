@@ -21,6 +21,7 @@ from app.routers import (
     subscription,
     support_tickets,
     addons,
+    tenant_lifecycle,
 )
 
 __all__ = [
@@ -43,4 +44,5 @@ __all__ = [
     "subscription",
     "support_tickets",
     "addons",
+    "tenant_lifecycle",
 ]

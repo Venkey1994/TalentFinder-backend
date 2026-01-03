@@ -22,7 +22,12 @@ import httpx
 from app.dependencies import get_current_user, CurrentUser
 from app.database import get_db
 from app.services.usage_tracking import UsageTrackingService, QuotaType
+from app.services.provisioning import ProvisioningService
+from app.services.email import send_subscription_activation_email, send_activation_failure_alert
 from app.config import settings
+import logging
+
+logger = logging.getLogger(__name__)
 
 # External API URL (from settings)
 ADMIN_API_URL = settings.ADMIN_API_URL
@@ -193,6 +198,45 @@ async def get_public_plans():
                 "max_seats": 50,
                 "storage_gb": 500,
                 "total_resume_storage": 50000,
+            }
+        },
+        {
+            "id": 5,
+            "plan_name": "Custom",
+            "plan_slug": "custom",
+            "plan_tier": "CUSTOM",
+            "description": "Tailored solutions with custom quotas and pricing for unique requirements",
+            "billing_period": "ANNUAL",
+            "base_price": 0,
+            "monthly_price": 0,
+            "currency": "INR",
+            "is_active": True,
+            "is_public": True,
+            "is_featured": False,
+            "display_order": 4,
+            "trial_period_days": 0,
+            "included_seats": 100,
+            "contact_sales": True,
+            "features": [
+                {"id": "1", "feature_key": "unlimited", "feature_name": "Unlimited Everything", "is_enabled": True, "feature_category": "core"},
+                {"id": "2", "feature_key": "sso", "feature_name": "SSO & SAML Integration", "is_enabled": True, "feature_category": "security"},
+                {"id": "3", "feature_key": "api_access", "feature_name": "Full API Access", "is_enabled": True, "feature_category": "integration"},
+                {"id": "4", "feature_key": "custom_integrations", "feature_name": "Custom Integrations", "is_enabled": True, "feature_category": "integration"},
+                {"id": "5", "feature_key": "dedicated_support", "feature_name": "Dedicated Account Manager", "is_enabled": True, "feature_category": "support"},
+                {"id": "6", "feature_key": "sla", "feature_name": "99.9% SLA Guarantee", "is_enabled": True, "feature_category": "support"},
+                {"id": "7", "feature_key": "custom_quotas", "feature_name": "Custom Quotas & Limits", "is_enabled": True, "feature_category": "core"},
+                {"id": "8", "feature_key": "white_label", "feature_name": "White Label Options", "is_enabled": True, "feature_category": "branding"},
+                {"id": "9", "feature_key": "on_premise", "feature_name": "On-Premise Deployment Option", "is_enabled": True, "feature_category": "deployment"},
+            ],
+            "quotas": {
+                "RU": -1,
+                "RS": -1,
+                "AS": -1,
+                "AIU": -1,
+                "max_jobs": -1,
+                "max_seats": 100,
+                "storage_gb": -1,
+                "total_resume_storage": -1,
             }
         }
     ]
@@ -772,6 +816,11 @@ async def select_plan(
                  "quotas": {"RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100}},
                 {"id": 22, "plan_name": "Enterprise", "plan_tier": "ENTERPRISE", "base_price": 24999, "currency": "INR",
                  "quotas": {"RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500}},
+                # Custom plan
+                {"id": 5, "plan_name": "Custom", "plan_tier": "CUSTOM", "base_price": 0, "currency": "INR",
+                 "quotas": {"RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1}},
+                {"id": 23, "plan_name": "Custom", "plan_tier": "CUSTOM", "base_price": 0, "currency": "INR",
+                 "quotas": {"RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1}},
             ]
 
             for plan in local_plans:
@@ -1229,6 +1278,76 @@ async def select_plan(
         except Exception as inv_err:
             print(f"[SELECT-PLAN] Warning: Could not create external invoice: {inv_err}")
 
+        # PS02: Log subscription activation audit
+        provisioned_resources = {
+            "max_seats": plan_data["quotas"]["max_seats"],
+            "max_jobs": plan_data["quotas"]["max_jobs"],
+            "max_resume_uploads": plan_data["quotas"]["RU"],
+            "max_resume_searches": plan_data["quotas"]["RS"],
+            "max_assessments": plan_data["quotas"]["AS"],
+            "max_ai_interviews": plan_data["quotas"]["AIU"],
+            "storage_limit_gb": plan_data["quotas"]["storage_gb"],
+        }
+
+        try:
+            provisioning_service = ProvisioningService(db)
+
+            # Log payment confirmation (PS02)
+            await provisioning_service.log_payment_confirmation_audit(
+                tenant_id=UUID(tenant_id),
+                plan_id=request.plan_id,
+                plan_name=plan_data["plan_name"],
+                amount=float(total_amount),
+                currency=plan_data["currency"],
+                payment_intent_id=stripe_payment_intent,
+                invoice_number=invoice_number,
+                status="confirmed",
+            )
+
+            # Log subscription activation (PS02)
+            await provisioning_service.log_subscription_activation_audit(
+                tenant_id=UUID(tenant_id),
+                plan_id=request.plan_id,
+                plan_name=plan_data["plan_name"],
+                billing_cycle=request.billing_interval,
+                resources=provisioned_resources,
+                payment_status="confirmed",
+                invoice_number=invoice_number,
+            )
+
+            # Log resource provisioning (PS02)
+            await provisioning_service.log_resource_provisioning_audit(
+                tenant_id=UUID(tenant_id),
+                plan_name=plan_data["plan_name"],
+                resources=provisioned_resources,
+            )
+
+            logger.info(f"[PS02] Logged subscription activation for tenant {tenant_id}")
+        except Exception as audit_err:
+            logger.error(f"[PS02] Failed to log audit events: {audit_err}")
+
+        # PS02: Send activation email notification
+        try:
+            # Get tenant admin details
+            admin_result = await db.execute(
+                text("SELECT admin_email, admin_name, name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
+            )
+            admin_row = admin_result.fetchone()
+            if admin_row:
+                admin_email, admin_name, company_name = admin_row
+                send_subscription_activation_email(
+                    to_email=admin_email,
+                    admin_name=admin_name or "Admin",
+                    company_name=company_name or "Your Company",
+                    plan_name=plan_data["plan_name"],
+                    billing_cycle=request.billing_interval,
+                    resources=provisioned_resources,
+                )
+                logger.info(f"[PS02] Sent activation email to {admin_email}")
+        except Exception as email_err:
+            logger.error(f"[PS02] Failed to send activation email: {email_err}")
+
         # Return Stripe-like response
         return {
             "status": "success",
@@ -1272,6 +1391,40 @@ async def select_plan(
         print(f"[SELECT-PLAN] Error: {e}")
         import traceback
         traceback.print_exc()
+
+        # PS02: Log activation failure and send alert
+        try:
+            provisioning_service = ProvisioningService(db)
+            await provisioning_service.log_activation_failure_audit(
+                tenant_id=UUID(tenant_id),
+                plan_name=plan_data.get("plan_name", "Unknown") if plan_data else "Unknown",
+                failed_step="plan_selection",
+                error_message=str(e),
+            )
+
+            # Get tenant admin email for failure alert
+            admin_result = await db.execute(
+                text("SELECT admin_email, name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
+            )
+            admin_row = admin_result.fetchone()
+            if admin_row:
+                admin_email, company_name = admin_row
+                # Send failure alert to tenant admin and system admin
+                alert_emails = [admin_email]
+                if hasattr(settings, 'SYSTEM_ADMIN_EMAIL') and settings.SYSTEM_ADMIN_EMAIL:
+                    alert_emails.append(settings.SYSTEM_ADMIN_EMAIL)
+                send_activation_failure_alert(
+                    to_emails=alert_emails,
+                    tenant_id=tenant_id,
+                    company_name=company_name or "Unknown",
+                    error_message=str(e),
+                    failed_step="Plan Selection / Payment Processing",
+                )
+                logger.error(f"[PS02] Sent failure alert for tenant {tenant_id}")
+        except Exception as alert_err:
+            logger.error(f"[PS02] Failed to send failure alert: {alert_err}")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to process plan selection: {str(e)}"
@@ -1750,3 +1903,575 @@ async def cancel_queued_upgrade(
             "local_updated": local_updated,
         }
     }
+
+
+# ============================================================
+# PLAN UPGRADE ENDPOINT (PS05)
+# ============================================================
+
+class UpgradePlanRequest(BaseModel):
+    """Request to upgrade a plan with immediate resource increase (PS05)"""
+    new_plan_id: int
+    billing_interval: str = "ANNUAL"  # MONTHLY or ANNUAL
+    external_transaction_id: Optional[str] = None
+
+
+@router.post("/{tenant_id}/upgrade")
+async def upgrade_plan(
+    tenant_id: str,
+    request: UpgradePlanRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Upgrade a tenant's plan with immediate resource allocation (PS05 Requirement).
+
+    This endpoint:
+    1. Immediately increases resume storage limits
+    2. Immediately increases seat limits
+    3. Immediately increases unit quantities (RU, RS, AS, AIU)
+    4. Updates billing & plan metadata
+    5. Sends upgrade confirmation notification
+    6. Logs audit with before/after comparison
+    7. Handles failures with alerts
+
+    No interruption to ongoing workflows - all changes are immediate.
+    """
+    import uuid as uuid_module
+    from datetime import datetime, timedelta
+    from app.services.plan_upgrade import PlanUpgradeService
+    from app.services.email import send_plan_upgrade_confirmation, send_upgrade_failure_alert
+    from app.tenant_db import TenantDatabaseManager
+
+    print(f"[PS05] Processing plan upgrade for tenant {tenant_id}")
+    print(f"[PS05] Request: {request}")
+
+    try:
+        # Verify tenant matches current user
+        if str(current_user.tenant_id) != tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot modify another tenant's subscription"
+            )
+
+        # Get plan details from local fallback or external API
+        plan_data = None
+        new_plan_id = request.new_plan_id
+
+        # Try external API first
+        if ADMIN_API_URL:
+            try:
+                async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
+                    response = await client.get(f"{ADMIN_API_URL}/public/plans")
+                    if response.status_code == 200:
+                        api_data = response.json()
+                        plans_list = api_data.get("data", api_data)
+                        for plan in plans_list:
+                            if plan.get("id") == new_plan_id:
+                                raw_quotas = plan.get("quotas", {})
+                                plan_data = {
+                                    "id": plan["id"],
+                                    "plan_name": plan.get("plan_name", "Unknown"),
+                                    "plan_tier": plan.get("plan_tier", "STANDARD"),
+                                    "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
+                                    "currency": plan.get("currency", "INR"),
+                                    "RU": raw_quotas.get("RU", 100),
+                                    "RS": raw_quotas.get("RS", 100),
+                                    "AS": raw_quotas.get("AS", 10),
+                                    "AIU": raw_quotas.get("AIU", 10),
+                                    "max_jobs": raw_quotas.get("max_jobs", 10),
+                                    "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                    "storage_gb": raw_quotas.get("storage_gb", 10),
+                                }
+                                break
+            except Exception as e:
+                print(f"[PS05] External API error: {e}")
+
+        # Local fallback
+        if not plan_data:
+            local_plans = {
+                1: {"plan_name": "Free Trial", "RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5, "base_price": 0},
+                2: {"plan_name": "Starter", "RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25, "base_price": 4999},
+                3: {"plan_name": "Professional", "RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100, "base_price": 9999},
+                4: {"plan_name": "Enterprise", "RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500, "base_price": 24999},
+                5: {"plan_name": "Custom", "RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1, "base_price": 0},
+            }
+            plan_data = local_plans.get(new_plan_id)
+
+        if not plan_data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Plan with ID {new_plan_id} not found"
+            )
+
+        # Generate transaction IDs
+        stripe_payment_intent = request.external_transaction_id or f"pi_{uuid_module.uuid4().hex[:24]}"
+        invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
+        now = datetime.utcnow()
+
+        # Get tenant DB session for updating company_settings
+        tenant_db_session = None
+        try:
+            tenant_db_session = TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            )
+        except Exception as e:
+            print(f"[PS05] Warning: Could not get tenant DB session: {e}")
+
+        # Execute upgrade with PlanUpgradeService
+        upgrade_service = PlanUpgradeService(db)
+
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            success, message, upgrade_details = await upgrade_service.upgrade_plan(
+                tenant_id=current_user.tenant_id,
+                new_plan_id=new_plan_id,
+                new_plan_quotas=plan_data,
+                billing_interval=request.billing_interval,
+                upgraded_by=current_user.user_id,
+                payment_intent_id=stripe_payment_intent,
+                invoice_number=invoice_number,
+                tenant_db_session=tenant_db,
+            )
+
+        if not success:
+            # Log failure and send alerts
+            try:
+                admin_result = await db.execute(
+                    text("SELECT admin_email, name FROM tenants WHERE id = :tenant_id"),
+                    {"tenant_id": tenant_id}
+                )
+                admin_row = admin_result.fetchone()
+                if admin_row:
+                    admin_email, company_name = admin_row
+                    alert_emails = [admin_email]
+                    if hasattr(settings, 'SYSTEM_ADMIN_EMAIL') and settings.SYSTEM_ADMIN_EMAIL:
+                        alert_emails.append(settings.SYSTEM_ADMIN_EMAIL)
+                    send_upgrade_failure_alert(
+                        to_emails=alert_emails,
+                        tenant_id=tenant_id,
+                        company_name=company_name or "Unknown",
+                        attempted_plan=plan_data.get("plan_name", "Unknown"),
+                        error_message=message,
+                    )
+                    logger.error(f"[PS05] Sent upgrade failure alert for tenant {tenant_id}")
+            except Exception as alert_err:
+                logger.error(f"[PS05] Failed to send failure alert: {alert_err}")
+
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=message
+            )
+
+        # Send upgrade confirmation email
+        try:
+            admin_result = await db.execute(
+                text("SELECT admin_email, admin_name, name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
+            )
+            admin_row = admin_result.fetchone()
+            if admin_row:
+                admin_email, admin_name, company_name = admin_row
+                previous_plan = upgrade_details.get("previous_plan", {})
+                new_plan = upgrade_details.get("new_plan", {})
+
+                send_plan_upgrade_confirmation(
+                    to_email=admin_email,
+                    admin_name=admin_name or "Admin",
+                    company_name=company_name or "Your Company",
+                    previous_plan=previous_plan.get("plan_name", "Unknown"),
+                    new_plan=new_plan.get("plan_name", plan_data.get("plan_name")),
+                    previous_limits=previous_plan.get("limits", {}),
+                    new_limits=new_plan.get("limits", {}),
+                    billing_interval=request.billing_interval,
+                )
+                logger.info(f"[PS05] Sent upgrade confirmation to {admin_email}")
+        except Exception as email_err:
+            logger.error(f"[PS05] Failed to send upgrade email: {email_err}")
+
+        # Sync to external admin API
+        if ADMIN_API_URL:
+            try:
+                async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                    external_payload = {
+                        "plan_id": new_plan_id,
+                        "billing_interval": request.billing_interval,
+                        "external_transaction_id": stripe_payment_intent,
+                        "subscription_status": "active",
+                        "upgrade_type": "immediate",
+                    }
+                    response = await client.post(
+                        f"{ADMIN_API_URL}/subscriptions/{tenant_id}/upgrade",
+                        json=external_payload,
+                    )
+                    if response.status_code in [200, 201]:
+                        print(f"[PS05] Synced upgrade to admin API for tenant {tenant_id}")
+                    else:
+                        print(f"[PS05] Admin API returned {response.status_code}: {response.text}")
+            except Exception as ext_err:
+                print(f"[PS05] Warning: Could not sync to admin API: {ext_err}")
+
+        return {
+            "status": "success",
+            "message": message,
+            "data": {
+                "tenant_id": tenant_id,
+                "upgrade_applied": True,
+                "immediate_effect": True,
+                "previous_plan": upgrade_details.get("previous_plan"),
+                "new_plan": upgrade_details.get("new_plan"),
+                "plan_start_date": upgrade_details.get("plan_start_date"),
+                "plan_end_date": upgrade_details.get("plan_end_date"),
+                "billing_interval": request.billing_interval,
+                "invoice_number": invoice_number,
+                "external_transaction_id": stripe_payment_intent,
+                "workflows_interrupted": False,
+            }
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[PS05] Error: {e}")
+        import traceback
+        traceback.print_exc()
+
+        # Send failure alert
+        try:
+            admin_result = await db.execute(
+                text("SELECT admin_email, name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
+            )
+            admin_row = admin_result.fetchone()
+            if admin_row:
+                admin_email, company_name = admin_row
+                alert_emails = [admin_email]
+                if hasattr(settings, 'SYSTEM_ADMIN_EMAIL') and settings.SYSTEM_ADMIN_EMAIL:
+                    alert_emails.append(settings.SYSTEM_ADMIN_EMAIL)
+                send_upgrade_failure_alert(
+                    to_emails=alert_emails,
+                    tenant_id=tenant_id,
+                    company_name=company_name or "Unknown",
+                    attempted_plan=str(request.new_plan_id),
+                    error_message=str(e),
+                )
+        except Exception as alert_err:
+            logger.error(f"[PS05] Failed to send failure alert: {alert_err}")
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to process plan upgrade: {str(e)}"
+        )
+
+
+# ============================================================
+# PLAN DOWNGRADE ENDPOINT (PS06)
+# ============================================================
+
+class DowngradePlanRequest(BaseModel):
+    """Request to downgrade a plan with read-only enforcement (PS06)"""
+    new_plan_id: int
+    billing_interval: str = "ANNUAL"  # MONTHLY or ANNUAL
+
+
+@router.post("/{tenant_id}/downgrade")
+async def downgrade_plan(
+    tenant_id: str,
+    request: DowngradePlanRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Downgrade a tenant's plan with read-only enforcement (PS06 Requirement).
+
+    This endpoint:
+    1. Checks current usage against new plan limits
+    2. If usage exceeds limits, enforces read-only mode immediately
+    3. Blocks uploads and new content creation until compliant
+    4. Sends notification with instructions to restore access
+    5. Logs audit with before/after comparison and violations
+    6. Auto-restores access when usage is reduced
+
+    Read-only mode is enforced immediately after the downgrade.
+    """
+    import uuid as uuid_module
+    from datetime import datetime, timedelta
+    from app.services.plan_downgrade import PlanDowngradeService
+    from app.services.email import send_downgrade_read_only_notification
+    from app.tenant_db import TenantDatabaseManager
+
+    print(f"[PS06] Processing plan downgrade for tenant {tenant_id}")
+    print(f"[PS06] Request: {request}")
+
+    try:
+        # Verify tenant matches current user
+        if str(current_user.tenant_id) != tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot modify another tenant's subscription"
+            )
+
+        # Get plan details
+        plan_data = None
+        new_plan_id = request.new_plan_id
+
+        # Try external API first
+        if ADMIN_API_URL:
+            try:
+                async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
+                    response = await client.get(f"{ADMIN_API_URL}/public/plans")
+                    if response.status_code == 200:
+                        api_data = response.json()
+                        plans_list = api_data.get("data", api_data)
+                        for plan in plans_list:
+                            if plan.get("id") == new_plan_id:
+                                raw_quotas = plan.get("quotas", {})
+                                plan_data = {
+                                    "id": plan["id"],
+                                    "plan_name": plan.get("plan_name", "Unknown"),
+                                    "RU": raw_quotas.get("RU", 100),
+                                    "RS": raw_quotas.get("RS", 100),
+                                    "AS": raw_quotas.get("AS", 10),
+                                    "AIU": raw_quotas.get("AIU", 10),
+                                    "max_jobs": raw_quotas.get("max_jobs", 10),
+                                    "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                    "storage_gb": raw_quotas.get("storage_gb", 10),
+                                }
+                                break
+            except Exception as e:
+                print(f"[PS06] External API error: {e}")
+
+        # Local fallback
+        if not plan_data:
+            local_plans = {
+                1: {"plan_name": "Free Trial", "RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5},
+                2: {"plan_name": "Starter", "RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25},
+                3: {"plan_name": "Professional", "RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100},
+                4: {"plan_name": "Enterprise", "RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500},
+                5: {"plan_name": "Custom", "RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1},
+            }
+            plan_data = local_plans.get(new_plan_id)
+
+        if not plan_data:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Plan with ID {new_plan_id} not found"
+            )
+
+        # Execute downgrade with PlanDowngradeService
+        downgrade_service = PlanDowngradeService(db)
+
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            success, message, downgrade_details = await downgrade_service.downgrade_plan(
+                tenant_id=current_user.tenant_id,
+                new_plan_id=new_plan_id,
+                new_plan_quotas=plan_data,
+                billing_interval=request.billing_interval,
+                downgraded_by=current_user.user_id,
+                tenant_db_session=tenant_db,
+            )
+
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=message
+            )
+
+        # Send notification if read-only mode was enabled
+        if downgrade_details.get("read_only_mode"):
+            try:
+                admin_result = await db.execute(
+                    text("SELECT admin_email, admin_name, name FROM tenants WHERE id = :tenant_id"),
+                    {"tenant_id": tenant_id}
+                )
+                admin_row = admin_result.fetchone()
+                if admin_row:
+                    admin_email, admin_name, company_name = admin_row
+                    previous_plan = downgrade_details.get("previous_plan", {})
+                    new_plan = downgrade_details.get("new_plan", {})
+
+                    send_downgrade_read_only_notification(
+                        to_email=admin_email,
+                        admin_name=admin_name or "Admin",
+                        company_name=company_name or "Your Company",
+                        previous_plan=previous_plan.get("plan_name", "Unknown"),
+                        new_plan=new_plan.get("plan_name", plan_data.get("plan_name")),
+                        violations=downgrade_details.get("usage_violations", {}),
+                        current_usage=downgrade_details.get("current_usage", {}),
+                        new_limits=new_plan.get("limits", {}),
+                    )
+                    logger.info(f"[PS06] Sent downgrade notification to {admin_email}")
+            except Exception as email_err:
+                logger.error(f"[PS06] Failed to send downgrade email: {email_err}")
+
+        return {
+            "status": "success",
+            "message": message,
+            "data": {
+                "tenant_id": tenant_id,
+                "downgrade_applied": True,
+                "previous_plan": downgrade_details.get("previous_plan"),
+                "new_plan": downgrade_details.get("new_plan"),
+                "plan_start_date": downgrade_details.get("plan_start_date"),
+                "plan_end_date": downgrade_details.get("plan_end_date"),
+                "billing_interval": request.billing_interval,
+                "read_only_mode": downgrade_details.get("read_only_mode", False),
+                "usage_violations": downgrade_details.get("usage_violations", {}),
+                "current_usage": downgrade_details.get("current_usage", {}),
+            }
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[PS06] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to process plan downgrade: {str(e)}"
+        )
+
+
+@router.get("/{tenant_id}/compliance-status")
+async def get_compliance_status(
+    tenant_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get current compliance status for a tenant (PS06 Requirement).
+    Returns whether tenant is in read-only mode and any usage violations.
+    """
+    from app.services.plan_downgrade import PlanDowngradeService
+    from app.tenant_db import TenantDatabaseManager
+
+    try:
+        # Verify tenant matches current user
+        if str(current_user.tenant_id) != tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot access another tenant's compliance status"
+            )
+
+        downgrade_service = PlanDowngradeService(db)
+
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            is_compliant, details = await downgrade_service.check_compliance(
+                tenant_id=current_user.tenant_id,
+                tenant_db_session=tenant_db,
+            )
+
+        return {
+            "status": "success",
+            "data": details
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to check compliance status: {str(e)}"
+        )
+
+
+@router.post("/{tenant_id}/restore-access")
+async def restore_access(
+    tenant_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Attempt to restore full access after reducing usage (PS06 Requirement).
+    Verifies compliance and disables read-only mode if successful.
+    """
+    from app.services.plan_downgrade import PlanDowngradeService
+    from app.services.email import send_access_restored_notification
+    from app.tenant_db import TenantDatabaseManager
+
+    try:
+        # Verify tenant matches current user
+        if str(current_user.tenant_id) != tenant_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot modify another tenant's access"
+            )
+
+        downgrade_service = PlanDowngradeService(db)
+
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            success, message = await downgrade_service.restore_full_access(
+                tenant_id=current_user.tenant_id,
+                tenant_db_session=tenant_db,
+                restored_by=current_user.user_id,
+            )
+
+        if not success:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=message
+            )
+
+        # Send access restored notification
+        try:
+            admin_result = await db.execute(
+                text("SELECT admin_email, admin_name, name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
+            )
+            admin_row = admin_result.fetchone()
+            if admin_row:
+                admin_email, admin_name, company_name = admin_row
+                send_access_restored_notification(
+                    to_email=admin_email,
+                    admin_name=admin_name or "Admin",
+                    company_name=company_name or "Your Company",
+                )
+                logger.info(f"[PS06] Sent access restored notification to {admin_email}")
+        except Exception as email_err:
+            logger.error(f"[PS06] Failed to send access restored email: {email_err}")
+
+        return {
+            "status": "success",
+            "message": message,
+            "data": {
+                "tenant_id": tenant_id,
+                "access_restored": True,
+                "read_only_mode": False,
+            }
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to restore access: {str(e)}"
+        )

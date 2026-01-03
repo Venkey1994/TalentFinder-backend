@@ -18,6 +18,11 @@ class AuditAction(str, enum.Enum):
     PASSWORD_CHANGE = "password_change"
     PASSWORD_RESET = "password_reset"
 
+    # Tenant Signup & Plan Selection (PS01)
+    TENANT_SIGNUP = "tenant_signup"
+    PLAN_SELECTION = "plan_selection"
+    BILLING_CYCLE_SELECTION = "billing_cycle_selection"
+
     # User Management
     USER_CREATE = "user_create"
     USER_UPDATE = "user_update"
@@ -83,6 +88,50 @@ class AuditAction(str, enum.Enum):
     SUBSCRIPTION_CANCEL = "subscription_cancel"
     PAYMENT_METHOD_ADD = "payment_method_add"
     PAYMENT_METHOD_REMOVE = "payment_method_remove"
+
+    # Subscription Activation & Resource Provisioning (PS02)
+    SUBSCRIPTION_ACTIVATION = "subscription_activation"
+    RESOURCE_PROVISIONING = "resource_provisioning"
+    PAYMENT_CONFIRMED = "payment_confirmed"
+    PAYMENT_FAILED = "payment_failed"
+    ACTIVATION_FAILED = "activation_failed"
+    ACTIVATION_ALERT_SENT = "activation_alert_sent"
+
+    # Tenant Lifecycle (PS03)
+    TENANT_CREATED = "tenant_created"
+    TENANT_ACTIVATED = "tenant_activated"
+    TENANT_SUSPENDED = "tenant_suspended"
+    TENANT_UNSUSPENDED = "tenant_unsuspended"
+    TENANT_EXPIRED = "tenant_expired"
+    TENANT_REACTIVATED = "tenant_reactivated"
+    TENANT_DELETED = "tenant_deleted"
+    PLAN_EXPIRED = "plan_expired"
+    PLAN_RENEWED = "plan_renewed"
+    EXPIRY_WARNING_SENT = "expiry_warning_sent"
+    EXPIRY_NOTIFICATION_SENT = "expiry_notification_sent"
+
+    # Tenant Status Enforcement (PS04)
+    ACCESS_BLOCKED_SUSPENDED = "access_blocked_suspended"
+    ACCESS_BLOCKED_EXPIRED = "access_blocked_expired"
+    ACCESS_BLOCKED_INACTIVE = "access_blocked_inactive"
+
+    # Plan Upgrade Handling (PS05)
+    PLAN_UPGRADE = "plan_upgrade"
+    PLAN_UPGRADE_IMMEDIATE = "plan_upgrade_immediate"
+    PLAN_UPGRADE_FAILED = "plan_upgrade_failed"
+    RESOURCE_LIMITS_INCREASED = "resource_limits_increased"
+    UPGRADE_NOTIFICATION_SENT = "upgrade_notification_sent"
+
+    # Downgrade Read-Only Enforcement (PS06)
+    PLAN_DOWNGRADE = "plan_downgrade"
+    READ_ONLY_MODE_ENABLED = "read_only_mode_enabled"
+    READ_ONLY_MODE_DISABLED = "read_only_mode_disabled"
+    ACTION_BLOCKED_READ_ONLY = "action_blocked_read_only"
+    UPLOAD_BLOCKED_READ_ONLY = "upload_blocked_read_only"
+    USAGE_COMPLIANCE_CHECK = "usage_compliance_check"
+    USAGE_VIOLATION_DETECTED = "usage_violation_detected"
+    COMPLIANCE_RESTORED = "compliance_restored"
+    DOWNGRADE_NOTIFICATION_SENT = "downgrade_notification_sent"
 
     # Export
     EXPORT_EXCEL = "export_excel"

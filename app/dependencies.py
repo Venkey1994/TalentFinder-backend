@@ -1,6 +1,6 @@
 """
 FastAPI Dependencies
-Multi-tenant database support
+Multi-tenant database support with PS04 Status Enforcement
 """
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
@@ -10,12 +10,14 @@ from sqlalchemy import select
 from typing import Callable, Optional
 from uuid import UUID
 from dataclasses import dataclass
+from datetime import datetime
 
 from app.database import get_db
 from app.config import settings
 from app.models.user import User, UserRole
 from app.models.tenant_user import TenantUser
 from app.tenant_db import TenantDatabaseManager
+from app.models.tenant import TenantStatus
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login/form")
 
@@ -77,6 +79,159 @@ class CurrentUser:
         )
 
 
+# ==========================================
+# PS04: TENANT STATUS ENFORCEMENT
+# ==========================================
+
+class TenantSuspendedException(HTTPException):
+    """Exception raised when tenant account is suspended (PS04)"""
+    def __init__(self, reason: str = None, suspended_at: datetime = None):
+        detail = {
+            "error": "TENANT_SUSPENDED",
+            "message": "Your organization's account has been suspended.",
+            "reason": reason or "Please contact your administrator or support for more information.",
+            "suspended_at": suspended_at.isoformat() if suspended_at else None,
+            "action_required": "Contact support to resolve the suspension and restore access.",
+            "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Tenant-Status": "SUSPENDED"}
+        )
+
+
+class TenantExpiredException(HTTPException):
+    """Exception raised when tenant plan has expired (PS04)"""
+    def __init__(self, expired_at: datetime = None):
+        detail = {
+            "error": "TENANT_EXPIRED",
+            "message": "Your organization's subscription plan has expired.",
+            "expired_at": expired_at.isoformat() if expired_at else None,
+            "action_required": "Please renew your subscription to restore access to platform features.",
+            "renewal_instructions": "Visit your billing settings or contact sales to renew your plan.",
+            "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Tenant-Status": "EXPIRED"}
+        )
+
+
+class TenantInactiveException(HTTPException):
+    """Exception raised when tenant is in non-active state (PS04)"""
+    def __init__(self, tenant_status: str):
+        detail = {
+            "error": "TENANT_INACTIVE",
+            "message": f"Your organization's account is currently {tenant_status.lower()}.",
+            "status": tenant_status,
+            "action_required": "Please wait for account activation or contact support.",
+            "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Tenant-Status": tenant_status}
+        )
+
+
+async def log_blocked_access_audit(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    tenant_status: str,
+    action_attempted: str = None,
+    request_path: str = None,
+    ip_address: str = None,
+    user_agent: str = None,
+):
+    """
+    Log blocked access attempt to audit log (PS04 Requirement).
+    Logs include: Tenant ID, User ID, feature/action attempted, status, timestamp.
+    """
+    try:
+        from app.models.audit import AuditLog, AuditAction
+
+        # Determine the appropriate audit action
+        if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
+            audit_action = AuditAction.ACCESS_BLOCKED_SUSPENDED
+        elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
+            audit_action = AuditAction.ACCESS_BLOCKED_EXPIRED
+        else:
+            audit_action = AuditAction.ACCESS_BLOCKED_INACTIVE
+
+        audit_log = AuditLog(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            action=audit_action,
+            entity_type="tenant",
+            entity_id=tenant_id,
+            details={
+                "tenant_status": tenant_status,
+                "action_attempted": action_attempted or request_path,
+                "request_path": request_path,
+                "blocked_at": datetime.utcnow().isoformat(),
+                "reason": f"Access denied due to tenant status: {tenant_status}",
+            },
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+        db.add(audit_log)
+        await db.commit()
+        print(f"[PS04] Blocked access logged: tenant={tenant_id}, user={user_id}, status={tenant_status}")
+    except Exception as e:
+        print(f"[PS04] Failed to log blocked access audit: {e}")
+        # Don't raise - logging failure shouldn't block the status check
+
+
+def check_tenant_status_and_raise(
+    tenant,
+    user_id: UUID = None,
+    db: AsyncSession = None,
+    request_path: str = None,
+):
+    """
+    Check tenant status and raise appropriate exception if not active (PS04).
+    This is the core enforcement function called on every authenticated request.
+    """
+    tenant_status = tenant.status if hasattr(tenant.status, 'value') else tenant.status
+    status_value = tenant_status.value if hasattr(tenant_status, 'value') else str(tenant_status)
+
+    # Active tenants have full access
+    if status_value == TenantStatus.ACTIVE.value or status_value == "ACTIVE":
+        return  # Access granted
+
+    # Suspended tenants - block with suspension reason
+    if status_value == TenantStatus.SUSPENDED.value or status_value == "SUSPENDED":
+        reason_text = None
+        if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
+            reason_map = {
+                "POLICY_VIOLATION": "Account suspended due to policy violation.",
+                "NON_PAYMENT": "Account suspended due to payment issues. Please update your payment method.",
+                "SECURITY_CONCERN": "Account suspended for security review.",
+                "ABUSE": "Account suspended due to terms of service violation.",
+                "REQUESTED_BY_TENANT": "Account suspended at your organization's request.",
+                "OTHER": "Account suspended. Please contact support for details.",
+            }
+            reason_val = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
+            reason_text = reason_map.get(reason_val, tenant.suspension_notes or "Please contact support.")
+
+        raise TenantSuspendedException(
+            reason=reason_text,
+            suspended_at=tenant.suspended_at if hasattr(tenant, 'suspended_at') else None
+        )
+
+    # Expired tenants - block with renewal instructions
+    if status_value == TenantStatus.EXPIRED.value or status_value == "EXPIRED":
+        raise TenantExpiredException(
+            expired_at=tenant.expired_at if hasattr(tenant, 'expired_at') else None
+        )
+
+    # Other inactive states (PENDING_ACTIVATION, PROVISIONING, DELETED, FAILED)
+    raise TenantInactiveException(tenant_status=status_value)
+
+
 async def get_token_payload(token: str = Depends(oauth2_scheme)) -> dict:
     """Extract and validate JWT token payload"""
     credentials_exception = HTTPException(
@@ -122,6 +277,21 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Tenant not found",
         )
+
+    # PS04: Check tenant status BEFORE allowing any access
+    # This enforces status check on every authenticated request
+    tenant_status = tenant.status.value if hasattr(tenant.status, 'value') else str(tenant.status)
+    if tenant_status != TenantStatus.ACTIVE.value and tenant_status != "ACTIVE":
+        # Log blocked access attempt
+        await log_blocked_access_audit(
+            db=db,
+            tenant_id=tenant.id,
+            user_id=UUID(user_id) if user_id else tenant.id,
+            tenant_status=tenant_status,
+            action_attempted="authenticated_request",
+        )
+        # Raise appropriate exception based on status
+        check_tenant_status_and_raise(tenant)
 
     # Use database config from tenants table (not JWT token)
     db_name = tenant.database_name
@@ -433,3 +603,142 @@ def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[str]:
         "roles:delete": "can_manage_users",
     }
     return mapping.get(permission_code)
+
+
+# ==========================================
+# PS06: READ-ONLY MODE ENFORCEMENT
+# ==========================================
+
+class ReadOnlyModeException(HTTPException):
+    """Exception raised when tenant is in read-only mode (PS06)"""
+    def __init__(self, violations: dict = None, action_attempted: str = None):
+        violation_msgs = []
+        if violations:
+            for key, val in violations.items():
+                if isinstance(val, dict):
+                    violation_msgs.append(f"{key}: {val.get('current', 0)}/{val.get('limit', 0)}")
+                else:
+                    violation_msgs.append(f"{key}: {val}")
+
+        detail = {
+            "error": "READ_ONLY_MODE",
+            "message": "Your account is in read-only mode due to usage exceeding plan limits.",
+            "action_attempted": action_attempted,
+            "violations": violations or {},
+            "action_required": "Please reduce your usage to comply with your current plan limits.",
+            "instructions": violation_msgs or ["Contact support for assistance."],
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Read-Only-Mode": "true"}
+        )
+
+
+async def check_read_only_mode(
+    current_user: CurrentUser,
+    action_type: str = "upload",
+) -> bool:
+    """
+    Check if tenant is in read-only mode and should block the action.
+    Returns True if action should be blocked.
+
+    Usage in endpoints:
+        from app.dependencies import check_read_only_mode, ReadOnlyModeException
+
+        @router.post("/upload")
+        async def upload_resume(..., current_user: CurrentUser = Depends(get_current_user)):
+            if await check_read_only_mode(current_user, "resume_upload"):
+                raise ReadOnlyModeException(action_attempted="resume_upload")
+    """
+    try:
+        from app.tenant_db import TenantDatabaseManager
+        from sqlalchemy import text
+
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            result = await tenant_db.execute(
+                text("""
+                    SELECT is_read_only, read_only_reason, read_only_violations
+                    FROM company_settings LIMIT 1
+                """)
+            )
+            row = result.fetchone()
+
+            if row and row[0] == "true":
+                return True
+
+        return False
+
+    except Exception as e:
+        print(f"[PS06] Error checking read-only mode: {e}")
+        return False
+
+
+async def enforce_read_only_check(
+    current_user: CurrentUser,
+    action_type: str,
+    landlord_db: AsyncSession = None,
+):
+    """
+    Enforce read-only check and raise exception if blocked (PS06 Requirement).
+    Logs blocked action for audit.
+
+    Usage in endpoints:
+        @router.post("/upload")
+        async def upload_resume(
+            ...,
+            current_user: CurrentUser = Depends(get_current_user),
+            db: AsyncSession = Depends(get_db)
+        ):
+            await enforce_read_only_check(current_user, "resume_upload", db)
+            # ... proceed with upload
+    """
+    try:
+        from app.tenant_db import TenantDatabaseManager
+        from sqlalchemy import text
+
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "DATABASE",
+        ) as tenant_db:
+            result = await tenant_db.execute(
+                text("""
+                    SELECT is_read_only, read_only_reason, read_only_violations
+                    FROM company_settings LIMIT 1
+                """)
+            )
+            row = result.fetchone()
+
+            if row and row[0] == "true":
+                violations = row[2] if row[2] else {}
+
+                # Log blocked action to audit
+                if landlord_db:
+                    from app.services.plan_downgrade import log_blocked_action_audit
+                    await log_blocked_action_audit(
+                        db=landlord_db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.user_id,
+                        action_attempted=action_type,
+                        violations=violations,
+                    )
+
+                raise ReadOnlyModeException(
+                    violations=violations,
+                    action_attempted=action_type
+                )
+
+    except ReadOnlyModeException:
+        raise
+    except Exception as e:
+        print(f"[PS06] Error in read-only enforcement: {e}")
+        # Don't block on check failure - log and continue

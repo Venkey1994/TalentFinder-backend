@@ -80,6 +80,18 @@ class CompanySettings(TenantBase):
     max_ai_interviews = Column(Integer, default=10)
     storage_limit_gb = Column(Integer, default=5)
 
+    # Read-Only Mode (PS06 - Downgrade Enforcement)
+    is_read_only = Column(String(10), default="false")  # "true" or "false"
+    read_only_reason = Column(Text, nullable=True)  # Explanation for read-only mode
+    read_only_since = Column(DateTime, nullable=True)  # When read-only was enforced
+    read_only_violations = Column(JSONB, nullable=True)  # Details of usage violations
+
+    # Current Usage Tracking (for compliance checks)
+    current_resume_count = Column(Integer, default=0)
+    current_seat_count = Column(Integer, default=0)
+    current_job_count = Column(Integer, default=0)
+    current_storage_used_gb = Column(Numeric(10, 2), default=0)
+
     # Trial information
     trial_start_date = Column(DateTime, default=datetime.utcnow)
     trial_end_date = Column(DateTime, nullable=True)  # 14 days from trial_start_date
