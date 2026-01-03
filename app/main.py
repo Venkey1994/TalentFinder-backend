@@ -32,6 +32,7 @@ from app.routers import (
     addons,
     billing,
     external_usage,
+    candidate,
 )
 from app.middleware import TenantMiddleware
 
@@ -132,6 +133,7 @@ app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"]
 app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=["External Usage (API Key Auth)"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
 app.include_router(billing.router, prefix="/api/v1/billing", tags=["Billing & Invoices"])
+app.include_router(candidate.router, prefix="/api/v1/candidate", tags=["Candidate Assessment (Public)"])
 
 
 # ---------------------------

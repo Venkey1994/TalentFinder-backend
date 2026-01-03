@@ -84,6 +84,100 @@ class TenantDatabaseManager:
         # CREATE TABLE statements for tables that may not exist
         CREATE_TABLE_STATEMENTS = [
             """
+            CREATE TABLE IF NOT EXISTS assessments (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID,
+                jd_id UUID,
+                created_by UUID,
+                title VARCHAR(255) NOT NULL,
+                description TEXT,
+                duration_minutes INTEGER DEFAULT 30,
+                hr_enabled BOOLEAN DEFAULT TRUE,
+                hr_percentage INTEGER DEFAULT 0,
+                hr_topics JSONB DEFAULT '[]',
+                technical_enabled BOOLEAN DEFAULT TRUE,
+                technical_percentage INTEGER DEFAULT 0,
+                technical_topics JSONB DEFAULT '[]',
+                coding_enabled BOOLEAN DEFAULT FALSE,
+                coding_percentage INTEGER DEFAULT 0,
+                coding_topics JSONB DEFAULT '[]',
+                coding_languages JSONB DEFAULT '[]',
+                status VARCHAR(20) DEFAULT 'draft',
+                published_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS assessment_invitations (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                assessment_id UUID NOT NULL,
+                tenant_id UUID,
+                invited_by UUID,
+                candidate_name VARCHAR(255) NOT NULL,
+                candidate_email VARCHAR(255) NOT NULL,
+                resume_id UUID,
+                invitation_token UUID DEFAULT uuid_generate_v4(),
+                invitation_link TEXT,
+                status VARCHAR(20) DEFAULT 'pending',
+                sent_at TIMESTAMP,
+                opened_at TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                expires_at TIMESTAMP,
+                consent_accepted BOOLEAN DEFAULT FALSE,
+                consent_accepted_at TIMESTAMP,
+                consent_ip VARCHAR(50),
+                refund_status VARCHAR(20) DEFAULT 'none',
+                refund_reason TEXT,
+                refund_requested_by UUID,
+                refund_requested_at TIMESTAMP,
+                refund_processed_by UUID,
+                refund_processed_at TIMESTAMP,
+                refund_rejection_reason TEXT,
+                unit_consumed BOOLEAN DEFAULT FALSE,
+                errors JSONB DEFAULT '[]',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS assessment_attempts (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                invitation_id UUID NOT NULL,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                time_spent_seconds INTEGER,
+                hr_score DECIMAL(5, 2),
+                technical_score DECIMAL(5, 2),
+                coding_score DECIMAL(5, 2),
+                overall_score DECIMAL(5, 2),
+                passed BOOLEAN,
+                ai_evaluation JSONB,
+                status VARCHAR(20) DEFAULT 'not_started',
+                current_round VARCHAR(20),
+                current_round_order INTEGER DEFAULT 1,
+                current_question_index INTEGER DEFAULT 0,
+                total_questions INTEGER DEFAULT 0,
+                round_start_times JSONB DEFAULT '{}',
+                round_end_times JSONB DEFAULT '{}',
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
+                camera_enabled BOOLEAN DEFAULT FALSE,
+                screen_share_enabled BOOLEAN DEFAULT FALSE,
+                proctoring_snapshots JSONB DEFAULT '[]',
+                tab_switch_count INTEGER DEFAULT 0,
+                copy_paste_count INTEGER DEFAULT 0,
+                proctoring_violations JSONB DEFAULT '[]',
+                last_heartbeat TIMESTAMP,
+                browser_info JSONB,
+                ip_address VARCHAR(50),
+                resumed_count INTEGER DEFAULT 0,
+                system_check_passed BOOLEAN DEFAULT FALSE,
+                system_check_results JSONB DEFAULT '{}',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS jd_locations (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
                 jd_id UUID NOT NULL,
@@ -161,6 +255,119 @@ class TenantDatabaseManager:
                 transaction_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS assessment_quiz_ans (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                assessment_id UUID NOT NULL,
+                attempt_id UUID NOT NULL,
+
+                -- Question Info (populated by Question Generation Agent)
+                round_type VARCHAR(20) NOT NULL,
+                round_order INTEGER NOT NULL,
+                question_order INTEGER NOT NULL,
+                question_type VARCHAR(30) NOT NULL,
+                difficulty VARCHAR(10) NOT NULL DEFAULT 'medium',
+                points INTEGER NOT NULL DEFAULT 10,
+                time_limit_seconds INTEGER,
+
+                -- Question Content
+                question_text TEXT NOT NULL,
+                options JSONB,
+                correct_answer JSONB,
+                expected_answer_points JSONB,
+                evaluation_criteria TEXT,
+                follow_up_questions JSONB,
+
+                -- Coding Specific
+                problem_title VARCHAR(255),
+                input_format TEXT,
+                output_format TEXT,
+                constraints JSONB,
+                sample_input TEXT,
+                sample_output TEXT,
+                test_cases JSONB,
+                expected_time_complexity VARCHAR(50),
+                expected_space_complexity VARCHAR(50),
+                starter_code JSONB,
+
+                tags JSONB DEFAULT '[]',
+
+                -- Answer Info (populated when candidate answers)
+                candidate_answer_text TEXT,
+                candidate_answer_video_url TEXT,
+                candidate_selected_options JSONB,
+                candidate_code_submission TEXT,
+                candidate_code_language VARCHAR(30),
+                candidate_test_results JSONB,
+                time_taken_seconds INTEGER,
+                answered_at TIMESTAMP,
+
+                -- Scoring Info (populated by Scoring Agent)
+                score DECIMAL(5, 2),
+                points_earned DECIMAL(5, 2),
+                is_correct BOOLEAN,
+                feedback TEXT,
+                strengths JSONB,
+                improvements JSONB,
+                scored_at TIMESTAMP,
+
+                -- Status & Flags
+                status VARCHAR(20) DEFAULT 'pending',
+                is_flagged BOOLEAN DEFAULT FALSE,
+                flag_reason TEXT,
+
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS assessment_results (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                attempt_id UUID NOT NULL UNIQUE,
+
+                -- Scores
+                overall_score DECIMAL(5, 2) NOT NULL,
+                pass_status VARCHAR(10) NOT NULL,
+                passing_threshold DECIMAL(5, 2),
+
+                -- Round Breakdown
+                hr_score DECIMAL(5, 2),
+                hr_weightage INTEGER,
+                hr_questions_total INTEGER,
+                hr_questions_correct INTEGER,
+
+                technical_score DECIMAL(5, 2),
+                technical_weightage INTEGER,
+                technical_questions_total INTEGER,
+                technical_questions_correct INTEGER,
+
+                coding_score DECIMAL(5, 2),
+                coding_weightage INTEGER,
+                coding_questions_total INTEGER,
+                coding_tests_passed INTEGER,
+
+                -- Detailed Analysis
+                round_scores JSONB NOT NULL,
+                candidate_insights JSONB,
+                skill_assessment JSONB,
+                hiring_recommendation VARCHAR(20),
+                recommendation_reason TEXT,
+                summary TEXT,
+
+                -- Time Analysis
+                total_time_taken_seconds INTEGER,
+                average_time_per_question INTEGER,
+                time_management_rating VARCHAR(20),
+
+                -- Proctoring Summary
+                proctoring_score DECIMAL(5, 2),
+                proctoring_flags JSONB,
+                integrity_status VARCHAR(20) DEFAULT 'clean',
+
+                evaluated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                evaluated_by VARCHAR(50) DEFAULT 'scoring_agent'
             )
             """,
         ]
@@ -253,6 +460,27 @@ class TenantDatabaseManager:
             "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_aiu INTEGER DEFAULT 0",
             "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_seats INTEGER DEFAULT 0",
             "ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS addon_credits_jobs INTEGER DEFAULT 0",
+            # assessment_attempts table - new columns for proctoring and session management
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS current_round VARCHAR(20)",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS current_round_order INTEGER DEFAULT 1",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS current_question_index INTEGER DEFAULT 0",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS total_questions INTEGER DEFAULT 0",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS round_start_times JSONB DEFAULT '{}'",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS round_end_times JSONB DEFAULT '{}'",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS camera_enabled BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS screen_share_enabled BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS proctoring_snapshots JSONB DEFAULT '[]'",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS last_heartbeat TIMESTAMP",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS browser_info JSONB",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS ip_address VARCHAR(50)",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS resumed_count INTEGER DEFAULT 0",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS system_check_passed BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS system_check_results JSONB DEFAULT '{}'",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
         ]
 
         # Fix source column type if it's enum (convert to varchar)
@@ -270,6 +498,24 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON billing_transactions(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON billing_transactions(invoice_number)",
             "CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON billing_transactions(transaction_date DESC)",
+            # assessment_quiz_ans indexes
+            "CREATE INDEX IF NOT EXISTS idx_quiz_ans_attempt_id ON assessment_quiz_ans(attempt_id)",
+            "CREATE INDEX IF NOT EXISTS idx_quiz_ans_assessment_id ON assessment_quiz_ans(assessment_id)",
+            "CREATE INDEX IF NOT EXISTS idx_quiz_ans_round_order ON assessment_quiz_ans(attempt_id, round_order, question_order)",
+            "CREATE INDEX IF NOT EXISTS idx_quiz_ans_status ON assessment_quiz_ans(attempt_id, status)",
+            # assessment_results indexes
+            "CREATE INDEX IF NOT EXISTS idx_results_attempt_id ON assessment_results(attempt_id)",
+            # assessment_invitations indexes
+            "CREATE INDEX IF NOT EXISTS idx_invitations_assessment_id ON assessment_invitations(assessment_id)",
+            "CREATE INDEX IF NOT EXISTS idx_invitations_tenant_id ON assessment_invitations(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_invitations_token ON assessment_invitations(invitation_token)",
+            "CREATE INDEX IF NOT EXISTS idx_invitations_email ON assessment_invitations(candidate_email)",
+            # assessment_attempts indexes
+            "CREATE INDEX IF NOT EXISTS idx_attempts_invitation_id ON assessment_attempts(invitation_id)",
+            # assessments indexes
+            "CREATE INDEX IF NOT EXISTS idx_assessments_tenant_id ON assessments(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_assessments_jd_id ON assessments(jd_id)",
+            "CREATE INDEX IF NOT EXISTS idx_assessments_status ON assessments(status)",
         ]
 
         try:
@@ -352,6 +598,39 @@ class TenantDatabaseManager:
         cls._session_makers.clear()
         cls._migrated_databases.clear()
 
+    @classmethod
+    def clear_migration_cache(cls, database_name: str = None, schema_name: str = None, database_host: str = None, database_port: int = None):
+        """
+        Clear migration cache for a specific database/schema or all.
+        This forces migrations to run again on next connection.
+        """
+        if database_name:
+            # Clear specific database cache
+            host = database_host or settings.DATABASE_HOST
+            port = database_port or settings.DATABASE_PORT
+
+            # Try both database-only and schema-specific cache keys
+            cache_keys_to_remove = []
+            for key in cls._migrated_databases:
+                if database_name in key:
+                    if schema_name:
+                        if schema_name in key:
+                            cache_keys_to_remove.append(key)
+                    else:
+                        cache_keys_to_remove.append(key)
+
+            for key in cache_keys_to_remove:
+                cls._migrated_databases.discard(key)
+                print(f"[MIGRATION-CACHE] Cleared cache for: {key}")
+
+            if not cache_keys_to_remove:
+                print(f"[MIGRATION-CACHE] No cache entries found for: {database_name}")
+        else:
+            # Clear all migration cache
+            count = len(cls._migrated_databases)
+            cls._migrated_databases.clear()
+            print(f"[MIGRATION-CACHE] Cleared all {count} cached migrations")
+
 
     @classmethod
     async def set_search_path(cls, session: AsyncSession, schema_name: str):
@@ -375,6 +654,186 @@ class TenantDatabaseManager:
 
         # CREATE TABLE statements for tables that may not exist
         CREATE_TABLE_STATEMENTS = [
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".assessments (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID,
+                jd_id UUID,
+                created_by UUID,
+                title VARCHAR(255) NOT NULL,
+                description TEXT,
+                duration_minutes INTEGER DEFAULT 30,
+                hr_enabled BOOLEAN DEFAULT TRUE,
+                hr_percentage INTEGER DEFAULT 0,
+                hr_topics JSONB DEFAULT '[]',
+                technical_enabled BOOLEAN DEFAULT TRUE,
+                technical_percentage INTEGER DEFAULT 0,
+                technical_topics JSONB DEFAULT '[]',
+                coding_enabled BOOLEAN DEFAULT FALSE,
+                coding_percentage INTEGER DEFAULT 0,
+                coding_topics JSONB DEFAULT '[]',
+                coding_languages JSONB DEFAULT '[]',
+                status VARCHAR(20) DEFAULT 'draft',
+                published_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_invitations (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                assessment_id UUID NOT NULL,
+                tenant_id UUID,
+                invited_by UUID,
+                candidate_name VARCHAR(255) NOT NULL,
+                candidate_email VARCHAR(255) NOT NULL,
+                resume_id UUID,
+                invitation_token UUID DEFAULT uuid_generate_v4(),
+                invitation_link TEXT,
+                status VARCHAR(20) DEFAULT 'pending',
+                sent_at TIMESTAMP,
+                opened_at TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                expires_at TIMESTAMP,
+                consent_accepted BOOLEAN DEFAULT FALSE,
+                consent_accepted_at TIMESTAMP,
+                consent_ip VARCHAR(50),
+                refund_status VARCHAR(20) DEFAULT 'none',
+                refund_reason TEXT,
+                refund_requested_by UUID,
+                refund_requested_at TIMESTAMP,
+                refund_processed_by UUID,
+                refund_processed_at TIMESTAMP,
+                refund_rejection_reason TEXT,
+                unit_consumed BOOLEAN DEFAULT FALSE,
+                errors JSONB DEFAULT '[]',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_attempts (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                invitation_id UUID NOT NULL,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP,
+                time_spent_seconds INTEGER,
+                hr_score DECIMAL(5, 2),
+                technical_score DECIMAL(5, 2),
+                coding_score DECIMAL(5, 2),
+                overall_score DECIMAL(5, 2),
+                passed BOOLEAN,
+                ai_evaluation JSONB,
+                status VARCHAR(20) DEFAULT 'not_started',
+                current_round VARCHAR(20),
+                current_round_order INTEGER DEFAULT 1,
+                current_question_index INTEGER DEFAULT 0,
+                total_questions INTEGER DEFAULT 0,
+                round_start_times JSONB DEFAULT '{{}}'::jsonb,
+                round_end_times JSONB DEFAULT '{{}}'::jsonb,
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
+                camera_enabled BOOLEAN DEFAULT FALSE,
+                screen_share_enabled BOOLEAN DEFAULT FALSE,
+                proctoring_snapshots JSONB DEFAULT '[]',
+                tab_switch_count INTEGER DEFAULT 0,
+                copy_paste_count INTEGER DEFAULT 0,
+                proctoring_violations JSONB DEFAULT '[]',
+                last_heartbeat TIMESTAMP,
+                browser_info JSONB,
+                ip_address VARCHAR(50),
+                resumed_count INTEGER DEFAULT 0,
+                system_check_passed BOOLEAN DEFAULT FALSE,
+                system_check_results JSONB DEFAULT '{{}}'::jsonb,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_quiz_ans (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                assessment_id UUID NOT NULL,
+                attempt_id UUID NOT NULL,
+                round_type VARCHAR(20) NOT NULL,
+                round_order INTEGER NOT NULL,
+                question_order INTEGER NOT NULL,
+                question_type VARCHAR(30) NOT NULL,
+                difficulty VARCHAR(10) NOT NULL DEFAULT 'medium',
+                points INTEGER NOT NULL DEFAULT 10,
+                time_limit_seconds INTEGER,
+                question_text TEXT NOT NULL,
+                options JSONB,
+                correct_answer JSONB,
+                expected_answer_points JSONB,
+                evaluation_criteria TEXT,
+                follow_up_questions JSONB,
+                problem_title VARCHAR(255),
+                input_format TEXT,
+                output_format TEXT,
+                constraints JSONB,
+                sample_input TEXT,
+                sample_output TEXT,
+                test_cases JSONB,
+                expected_time_complexity VARCHAR(50),
+                expected_space_complexity VARCHAR(50),
+                starter_code JSONB,
+                tags JSONB DEFAULT '[]',
+                candidate_answer_text TEXT,
+                candidate_answer_video_url TEXT,
+                candidate_selected_options JSONB,
+                candidate_code_submission TEXT,
+                candidate_code_language VARCHAR(30),
+                candidate_test_results JSONB,
+                time_taken_seconds INTEGER,
+                answered_at TIMESTAMP,
+                score DECIMAL(5, 2),
+                points_earned DECIMAL(5, 2),
+                is_correct BOOLEAN,
+                feedback TEXT,
+                strengths JSONB,
+                improvements JSONB,
+                scored_at TIMESTAMP,
+                status VARCHAR(20) DEFAULT 'pending',
+                is_flagged BOOLEAN DEFAULT FALSE,
+                flag_reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".assessment_results (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                attempt_id UUID NOT NULL UNIQUE,
+                overall_score DECIMAL(5, 2) NOT NULL,
+                pass_status VARCHAR(10) NOT NULL,
+                passing_threshold DECIMAL(5, 2),
+                hr_score DECIMAL(5, 2),
+                hr_weightage INTEGER,
+                hr_questions_total INTEGER,
+                hr_questions_correct INTEGER,
+                technical_score DECIMAL(5, 2),
+                technical_weightage INTEGER,
+                technical_questions_total INTEGER,
+                technical_questions_correct INTEGER,
+                coding_score DECIMAL(5, 2),
+                coding_weightage INTEGER,
+                coding_questions_total INTEGER,
+                coding_tests_passed INTEGER,
+                round_scores JSONB NOT NULL,
+                candidate_insights JSONB,
+                skill_assessment JSONB,
+                hiring_recommendation VARCHAR(20),
+                recommendation_reason TEXT,
+                summary TEXT,
+                total_time_taken_seconds INTEGER,
+                average_time_per_question INTEGER,
+                time_management_rating VARCHAR(20),
+                proctoring_score DECIMAL(5, 2),
+                proctoring_flags JSONB,
+                integrity_status VARCHAR(20) DEFAULT 'clean',
+                evaluated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                evaluated_by VARCHAR(50) DEFAULT 'scoring_agent'
+            )
+            """,
             f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".jd_locations (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
@@ -458,9 +917,29 @@ class TenantDatabaseManager:
         ]
 
         INDEX_STATEMENTS = [
+            # Assessment indexes
+            f'CREATE INDEX IF NOT EXISTS idx_assessments_tenant_id ON "{schema_name}".assessments(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_assessments_jd_id ON "{schema_name}".assessments(jd_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_assessments_status ON "{schema_name}".assessments(status)',
+            # Assessment invitations indexes
+            f'CREATE INDEX IF NOT EXISTS idx_invitations_assessment_id ON "{schema_name}".assessment_invitations(assessment_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_invitations_tenant_id ON "{schema_name}".assessment_invitations(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_invitations_token ON "{schema_name}".assessment_invitations(invitation_token)',
+            f'CREATE INDEX IF NOT EXISTS idx_invitations_email ON "{schema_name}".assessment_invitations(candidate_email)',
+            # Assessment attempts indexes
+            f'CREATE INDEX IF NOT EXISTS idx_attempts_invitation_id ON "{schema_name}".assessment_attempts(invitation_id)',
+            # Assessment quiz answers indexes
+            f'CREATE INDEX IF NOT EXISTS idx_quiz_ans_attempt_id ON "{schema_name}".assessment_quiz_ans(attempt_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_quiz_ans_assessment_id ON "{schema_name}".assessment_quiz_ans(assessment_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_quiz_ans_round_order ON "{schema_name}".assessment_quiz_ans(attempt_id, round_order, question_order)',
+            f'CREATE INDEX IF NOT EXISTS idx_quiz_ans_status ON "{schema_name}".assessment_quiz_ans(attempt_id, status)',
+            # Assessment results indexes
+            f'CREATE INDEX IF NOT EXISTS idx_results_attempt_id ON "{schema_name}".assessment_results(attempt_id)',
+            # JD indexes
             f'CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON "{schema_name}".jd_locations(jd_id)',
             f'CREATE INDEX IF NOT EXISTS idx_jd_versions_jd_id ON "{schema_name}".jd_versions(jd_id)',
             f'CREATE INDEX IF NOT EXISTS idx_jd_versions_tenant_id ON "{schema_name}".jd_versions(tenant_id)',
+            # Billing indexes
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_tenant_id ON "{schema_name}".billing_transactions(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_invoice ON "{schema_name}".billing_transactions(invoice_number)',
             f'CREATE INDEX IF NOT EXISTS idx_billing_transactions_date ON "{schema_name}".billing_transactions(transaction_date DESC)',
@@ -531,6 +1010,34 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP',
+            # assessment_attempts table
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS current_round VARCHAR(20)',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS current_round_order INTEGER DEFAULT 1',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS current_question_index INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS total_questions INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS round_start_times JSONB DEFAULT \'{{}}\'',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS round_end_times JSONB DEFAULT \'{{}}\'',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS camera_enabled BOOLEAN DEFAULT FALSE',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS screen_share_enabled BOOLEAN DEFAULT FALSE',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS proctoring_snapshots JSONB DEFAULT \'[]\'',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT \'[]\'',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS last_heartbeat TIMESTAMP',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS browser_info JSONB',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS ip_address VARCHAR(50)',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS resumed_count INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS system_check_passed BOOLEAN DEFAULT FALSE',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS system_check_results JSONB DEFAULT \'{{}}\'',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            # company_settings table - addon credits columns
+            f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_ru INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_rs INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_as INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_aiu INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_seats INTEGER DEFAULT 0',
+            f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_jobs INTEGER DEFAULT 0',
         ]
         
         try:
@@ -538,12 +1045,16 @@ class TenantDatabaseManager:
 
             async with engine.begin() as conn:
                 # Run CREATE TABLE statements
+                create_success = 0
                 for stmt in CREATE_TABLE_STATEMENTS:
                     try:
                         await conn.execute(text(stmt))
-                        print(f"[AUTO-MIGRATION] Created jd_locations table in schema {schema_name}")
+                        create_success += 1
                     except Exception as e:
                         print(f"[AUTO-MIGRATION] CREATE TABLE warning for {schema_name}: {e}")
+
+                if create_success > 0:
+                    print(f"[AUTO-MIGRATION] Executed {create_success} CREATE TABLE statements for schema {schema_name}")
 
                 # Run INDEX statements
                 for stmt in INDEX_STATEMENTS:
@@ -551,18 +1062,6 @@ class TenantDatabaseManager:
                         await conn.execute(text(stmt))
                     except Exception:
                         pass
-
-                # Run ALTER statements to add missing columns
-                alter_success = 0
-                for stmt in ALTER_STATEMENTS:
-                    try:
-                        await conn.execute(text(stmt))
-                        alter_success += 1
-                    except Exception:
-                        pass  # Column may already exist or table doesn't exist
-
-                if alter_success > 0:
-                    print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
 
                 # Run ALTER statements to add missing columns
                 alter_success = 0
@@ -611,7 +1110,16 @@ class TenantDatabaseManager:
             )
             async with session_maker() as session:
                 try:
-                    await cls.set_search_path(session, schema_name)
+                    # Set search_path and ensure it sticks by using the raw connection
+                    # This ensures all subsequent queries use the schema
+                    connection = await session.connection()
+                    await connection.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                    # Verify search_path is set
+                    result = await connection.execute(text("SHOW search_path"))
+                    current_path = result.scalar()
+                    print(f"[SCHEMA] search_path set to: {current_path}")
+
                     yield session
                 finally:
                     await session.close()

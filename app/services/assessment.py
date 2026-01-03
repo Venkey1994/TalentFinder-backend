@@ -15,7 +15,8 @@ from app.models.assessment import (
     Assessment,
     AssessmentInvitation,
     AssessmentAttempt,
-    AssessmentQuestion,
+    AssessmentQuizAns,
+    AssessmentResult,
     AssessmentStatus,
     InvitationStatus,
     RefundStatus,
@@ -139,8 +140,8 @@ class AssessmentService:
             coding_languages=data.coding_languages or [],
         )
         self.db.add(assessment)
+        await self.db.flush()
         await self.db.commit()
-        await self.db.refresh(assessment)
         return assessment
 
     async def update_assessment(
@@ -157,7 +158,6 @@ class AssessmentService:
                 setattr(assessment, key, value)
 
         await self.db.commit()
-        await self.db.refresh(assessment)
         return assessment
 
     async def publish_assessment(
@@ -170,7 +170,6 @@ class AssessmentService:
         assessment.status = "published"
         assessment.published_at = datetime.utcnow()
         await self.db.commit()
-        await self.db.refresh(assessment)
         return assessment
 
     async def delete_assessment(
@@ -198,27 +197,13 @@ class AssessmentService:
 
         token = str(uuid4())
         expires_at = datetime.utcnow() + timedelta(days=7)
+        invitation_link = f"/assessment/take/{token}"
 
-        invitation = AssessmentInvitation(
-            assessment_id=assessment_id,
-            tenant_id=tenant_id,
-            invited_by=invited_by,
-            candidate_name=candidate_name,
-            candidate_email=candidate_email,
-            resume_id=resume_id,
-            invitation_token=token,
-            expires_at=expires_at,
-        )
-        self.db.add(invitation)
-        await self.db.commit()
-        await self.db.refresh(invitation)
-
-        # Get assessment title for email
+        # Get assessment title for email first (before creating invitation)
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         assessment_title = assessment.title if assessment else "Assessment"
 
-        # Send invitation email
-        invitation_link = f"/assessment/take/{token}"
+        # Send invitation email first
         success, message = send_assessment_invitation_email(
             to_email=candidate_email,
             candidate_name=candidate_name,
@@ -227,13 +212,25 @@ class AssessmentService:
             expires_at=expires_at,
         )
 
-        # Update invitation status if email sent successfully
+        # Create invitation with all fields set at once
+        invitation = AssessmentInvitation(
+            assessment_id=assessment_id,
+            tenant_id=tenant_id,
+            invited_by=invited_by,
+            candidate_name=candidate_name,
+            candidate_email=candidate_email,
+            resume_id=resume_id,
+            invitation_token=token,
+            invitation_link=invitation_link,
+            expires_at=expires_at,
+            status=InvitationStatus.SENT if success else InvitationStatus.PENDING,
+            sent_at=datetime.utcnow() if success else None,
+        )
+        self.db.add(invitation)
+        await self.db.flush()
+        await self.db.commit()
+
         if success:
-            invitation.status = InvitationStatus.SENT
-            invitation.sent_at = datetime.utcnow()
-            invitation.invitation_link = invitation_link
-            await self.db.commit()
-            await self.db.refresh(invitation)
             print(f"[ASSESSMENT] Invitation email sent to {candidate_email}")
         else:
             print(f"[ASSESSMENT] Failed to send invitation email: {message}")
@@ -335,22 +332,24 @@ class AssessmentService:
 
         await self.db.flush()
 
-        # Generate questions using LLM
+        # Generate questions using LLM (legacy placeholder - now using Question Generation Agent)
         questions = await self._generate_questions(invitation.assessment)
-        for q in questions:
-            question = AssessmentQuestion(
+        for idx, q in enumerate(questions):
+            question = AssessmentQuizAns(
+                assessment_id=invitation.assessment_id,
                 attempt_id=attempt.id,
-                section=q["section"],
+                round_type=q["section"],
+                round_order=1 if q["section"] == "hr" else (2 if q["section"] == "technical" else 3),
+                question_order=idx + 1,
                 question_type=q["type"],
                 question_text=q["text"],
                 options=q.get("options"),
                 correct_answer=q.get("correct_answer"),
-                max_score=q.get("max_score", 10),
+                points=q.get("max_score", 10),
             )
             self.db.add(question)
 
         await self.db.commit()
-        await self.db.refresh(attempt)
         return attempt
 
     async def _generate_questions(self, assessment: Assessment) -> List[dict]:
@@ -387,24 +386,25 @@ class AssessmentService:
 
     async def submit_answer(
         self, question_id: UUID, answer: str
-    ) -> Optional[AssessmentQuestion]:
+    ) -> Optional[AssessmentQuizAns]:
         result = await self.db.execute(
-            select(AssessmentQuestion).where(AssessmentQuestion.id == question_id)
+            select(AssessmentQuizAns).where(AssessmentQuizAns.id == question_id)
         )
         question = result.scalar_one_or_none()
         if not question:
             return None
 
-        question.candidate_answer = answer
+        question.candidate_answer_text = answer
         question.answered_at = datetime.utcnow()
+        question.status = "answered"
 
         # Auto-grade MCQ
-        if question.question_type == "mcq" and question.correct_answer:
+        if question.question_type in ["mcq", "single_choice"] and question.correct_answer:
             question.is_correct = answer == question.correct_answer
-            question.score = question.max_score if question.is_correct else 0
+            question.points_earned = question.points if question.is_correct else 0
+            question.score = 100 if question.is_correct else 0
 
         await self.db.commit()
-        await self.db.refresh(question)
         return question
 
     async def complete_assessment(
@@ -441,7 +441,6 @@ class AssessmentService:
             invitation.completed_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(attempt)
         return attempt
 
     async def list_invitations(
@@ -669,8 +668,8 @@ class AssessmentService:
         )
 
         self.db.add(cloned)
+        await self.db.flush()
         await self.db.commit()
-        await self.db.refresh(cloned)
         return cloned
 
     # 3. Export Results API
@@ -914,7 +913,6 @@ class AssessmentService:
         invitation.refund_requested_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(invitation)
         return invitation
 
     # 6. Process Refund API (Approve/Reject)
@@ -954,7 +952,6 @@ class AssessmentService:
             invitation.refund_rejection_reason = rejection_reason
 
         await self.db.commit()
-        await self.db.refresh(invitation)
         return invitation, units_restored
 
     # Helper: Get invitation by ID
