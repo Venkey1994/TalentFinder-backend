@@ -6,7 +6,15 @@ No hardcoded secrets or URLs - use .env.example as reference
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 from typing import Optional
+from pathlib import Path
 import os
+
+# Get the directory where this config file is located
+CONFIG_DIR = Path(__file__).resolve().parent
+# The .env file should be in the parent directory (project root)
+ENV_FILE_PATH = CONFIG_DIR.parent / ".env"
+print(f"[CONFIG] Looking for .env at: {ENV_FILE_PATH}")
+print(f"[CONFIG] .env exists: {ENV_FILE_PATH.exists()}")
 
 
 class Settings(BaseSettings):
@@ -92,7 +100,7 @@ class Settings(BaseSettings):
     APP_URL: str = ""  # Required: Set in .env (e.g., "https://app.talentflow.com")
 
     class Config:
-        env_file = ".env"
+        env_file = str(ENV_FILE_PATH)  # Use explicit path to .env
         case_sensitive = True
 
     def validate_required(self) -> None:
@@ -110,7 +118,12 @@ class Settings(BaseSettings):
 
 @lru_cache()
 def get_settings() -> Settings:
-    return Settings()
+    s = Settings()
+    # Debug: Print loaded API keys
+    print(f"[CONFIG] Settings loaded successfully")
+    print(f"[CONFIG] OPENAI_API_KEY: {'Set (' + s.OPENAI_API_KEY[:10] + '...)' if s.OPENAI_API_KEY else 'NOT SET'}")
+    print(f"[CONFIG] GEMINI_API_KEY: {'Set' if s.GEMINI_API_KEY else 'NOT SET'}")
+    return s
 
 
 settings = get_settings()

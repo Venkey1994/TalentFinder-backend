@@ -254,11 +254,19 @@ class ScoringAgent:
 
     def __init__(self):
         """Initialize the Scoring Agent."""
+        # Get API key at initialization time (after settings are loaded)
+        from app.config import settings
+        api_key = settings.OPENAI_API_KEY
+        if not api_key:
+            api_key = os.getenv("OPENAI_API_KEY")
+
+        print(f"[SCORING_AGENT] Initializing with API key: {'Set' if api_key else 'NOT SET'}")
+
         self.agent = Agent(
             name="Assessment Scoring Agent",
             model=OpenAIChat(
                 id="gpt-4o-mini",
-                api_key=openai_key,
+                api_key=api_key,
             ),
             instructions=SCORING_AGENT_INSTRUCTIONS,
             markdown=False,
@@ -281,13 +289,27 @@ class ScoringAgent:
         """
         prompt = self._build_prompt(assessment_config, questions_with_answers)
 
+        # Debug: Log what we're sending to the agent
+        print(f"[SCORING_AGENT] Prompt length: {len(prompt)} chars")
+        print(f"[SCORING_AGENT] Questions count: {len(questions_with_answers.get('questions', []))}")
+        for i, q in enumerate(questions_with_answers.get('questions', [])):
+            ans = q.get('candidate_answer', {})
+            print(f"[SCORING_AGENT] Q{i+1}: {q.get('question_text', 'N/A')[:60]}...")
+            print(f"[SCORING_AGENT]   Text answer: {(ans.get('text_response') or 'None')[:80]}")
+
         try:
+            print(f"[SCORING_AGENT] Calling OpenAI agent...")
             response = self.agent.run(prompt)
+            print(f"[SCORING_AGENT] Got response, length: {len(response.content)} chars")
+            print(f"[SCORING_AGENT] Response preview: {response.content[:500]}...")
             result = self._parse_response(response.content)
+            print(f"[SCORING_AGENT] Parsed result keys: {list(result.keys())}")
             return result
 
         except Exception as e:
             print(f"[SCORING_AGENT] Error evaluating assessment: {e}")
+            import traceback
+            traceback.print_exc()
             raise
 
     def _build_prompt(
