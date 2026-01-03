@@ -23,6 +23,7 @@ from app.models.unit_pool import (
     UnitType,
     UnitActionType,
     ConsumptionStatus,
+    SubscriptionType,
 )
 from app.models.tenant import Tenant, TenantStatus
 
@@ -180,6 +181,776 @@ class UnitPoolService:
         return pools
 
     # =========================================================================
+    # UN05: MONTHLY vs ANNUAL ALLOCATION LOGIC
+    # =========================================================================
+
+    async def allocate_monthly_units(
+        self,
+        tenant_id: UUID,
+        plan_id: UUID,
+        plan_name: str,
+        units_config: Dict[str, int],
+        billing_cycle_start: datetime,
+        billing_cycle_end: datetime,
+        actor_id: Optional[UUID] = None,
+        actor_email: Optional[str] = None,
+        is_renewal: bool = False,
+    ) -> Dict[str, TenantUnitPool]:
+        """
+        UN05 AC2: Allocate units for MONTHLY subscription.
+
+        Monthly Plan Behavior:
+        - Units are allocated PER billing cycle
+        - Unused units do NOT roll over (reset to 0 at cycle start)
+        - Fresh allocation at each billing cycle
+
+        Args:
+            tenant_id: The tenant UUID
+            plan_id: The plan UUID
+            plan_name: Plan name for logging
+            units_config: Unit allocation {RS: x, AS: y, AIU: z}
+            billing_cycle_start: Start of current billing cycle
+            billing_cycle_end: End of current billing cycle
+            actor_id: Who initiated (system or admin)
+            actor_email: Actor email for logging
+            is_renewal: True if this is a billing cycle renewal
+
+        Returns:
+            Dict of unit type to TenantUnitPool
+        """
+        pools = {}
+        now = datetime.utcnow()
+
+        for unit_type_enum in UnitType:
+            unit_type = unit_type_enum.value
+            units = units_config.get(unit_type, 0)
+
+            # Get existing pool
+            existing = await self._get_pool(tenant_id, unit_type, for_update=True)
+
+            if existing and is_renewal:
+                # UN05 AC2: Monthly reset - discard unused units, allocate fresh
+                old_balance = existing.available_units
+                unused_units = old_balance  # Units that will be lost
+
+                # Reset counters for new cycle
+                existing.total_allocated = units
+                existing.total_consumed = 0
+                existing.total_adjusted = 0
+                existing.available_units = units
+                existing.subscription_type = SubscriptionType.MONTHLY.value
+                existing.allocation_type = UnitActionType.REPLENISH.value
+                existing.billing_cycle_start = billing_cycle_start
+                existing.billing_cycle_end = billing_cycle_end
+                existing.last_reset_at = now
+                existing.expiry_date = None  # Monthly plans don't have expiry
+                existing.rollover_allowed = False
+                existing.updated_at = now
+
+                pools[unit_type] = existing
+
+                # Log the reset (old units discarded, new units allocated)
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    action_type=UnitActionType.REPLENISH.value,
+                    units_amount=units,
+                    balance_before=old_balance,
+                    balance_after=units,
+                    actor_type="SYSTEM",
+                    actor_id=actor_id,
+                    actor_email=actor_email,
+                    reason=f"Monthly cycle reset: {plan_name}",
+                    notes=f"Unused {unused_units} units from previous cycle discarded. Fresh {units} units allocated.",
+                    reference_type="subscription",
+                    reference_id=str(plan_id),
+                )
+
+            elif existing:
+                # UN05 AC5: Upgrade/add-on (add to existing balance)
+                old_balance = existing.available_units
+                existing.total_allocated += units
+                existing.available_units += units
+                existing.subscription_type = SubscriptionType.MONTHLY.value
+                existing.billing_cycle_start = billing_cycle_start
+                existing.billing_cycle_end = billing_cycle_end
+                existing.updated_at = now
+
+                pools[unit_type] = existing
+
+                # Log the upgrade
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    action_type=UnitActionType.UPGRADE.value,
+                    units_amount=units,
+                    balance_before=old_balance,
+                    balance_after=existing.available_units,
+                    actor_type="SYSTEM",
+                    actor_id=actor_id,
+                    actor_email=actor_email,
+                    reason=f"Plan upgrade/add-on: {plan_name}",
+                    reference_type="subscription",
+                    reference_id=str(plan_id),
+                )
+
+            else:
+                # UN05 AC1 & AC2: Create new monthly pool
+                pool = TenantUnitPool(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    total_allocated=units,
+                    total_consumed=0,
+                    total_adjusted=0,
+                    available_units=units,
+                    plan_id=plan_id,
+                    subscription_type=SubscriptionType.MONTHLY.value,
+                    allocation_type=UnitActionType.INIT.value,
+                    billing_cycle_start=billing_cycle_start,
+                    billing_cycle_end=billing_cycle_end,
+                    last_reset_at=now,
+                    rollover_allowed=False,
+                    expiry_date=None,  # Monthly plans don't have expiry
+                    created_at=now,
+                    updated_at=now,
+                )
+                self.db.add(pool)
+                pools[unit_type] = pool
+
+                # Log the initialization
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    action_type=UnitActionType.INIT.value,
+                    units_amount=units,
+                    balance_before=0,
+                    balance_after=units,
+                    actor_type="SYSTEM",
+                    actor_id=actor_id,
+                    actor_email=actor_email,
+                    reason=f"Initial monthly allocation: {plan_name}",
+                    reference_type="subscription",
+                    reference_id=str(plan_id),
+                )
+
+        await self.db.commit()
+        return pools
+
+    async def allocate_annual_units(
+        self,
+        tenant_id: UUID,
+        plan_id: UUID,
+        plan_name: str,
+        units_config: Dict[str, int],
+        plan_start_date: datetime,
+        plan_end_date: datetime,
+        actor_id: Optional[UUID] = None,
+        actor_email: Optional[str] = None,
+        is_renewal: bool = False,
+    ) -> Dict[str, TenantUnitPool]:
+        """
+        UN05 AC3: Allocate units for ANNUAL subscription.
+
+        Annual Plan Behavior:
+        - Full-year unit pool allocated UPFRONT
+        - Units are valid for the entire plan duration
+        - Unused units EXPIRE at plan end (no rollover)
+        - No monthly reset
+
+        Args:
+            tenant_id: The tenant UUID
+            plan_id: The plan UUID
+            plan_name: Plan name for logging
+            units_config: FULL-YEAR unit allocation {RS: x, AS: y, AIU: z}
+            plan_start_date: Start of annual plan
+            plan_end_date: End of annual plan (expiry date)
+            actor_id: Who initiated (system or admin)
+            actor_email: Actor email for logging
+            is_renewal: True if this is a plan renewal
+
+        Returns:
+            Dict of unit type to TenantUnitPool
+        """
+        pools = {}
+        now = datetime.utcnow()
+
+        for unit_type_enum in UnitType:
+            unit_type = unit_type_enum.value
+            units = units_config.get(unit_type, 0)
+
+            # Get existing pool
+            existing = await self._get_pool(tenant_id, unit_type, for_update=True)
+
+            if existing and is_renewal:
+                # UN05 AC4: Annual renewal - expire old units, allocate fresh full-year pool
+                old_balance = existing.available_units
+                expired_units = old_balance  # Units that will expire
+
+                # Reset with new full-year allocation
+                existing.total_allocated = units
+                existing.total_consumed = 0
+                existing.total_adjusted = 0
+                existing.available_units = units
+                existing.subscription_type = SubscriptionType.ANNUAL.value
+                existing.allocation_type = UnitActionType.REPLENISH.value
+                existing.plan_id = plan_id
+                existing.billing_cycle_start = plan_start_date
+                existing.billing_cycle_end = plan_end_date
+                existing.expiry_date = plan_end_date
+                existing.last_reset_at = now
+                existing.rollover_allowed = False
+                existing.updated_at = now
+
+                pools[unit_type] = existing
+
+                # Log the renewal (old units expired, new full-year allocation)
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    action_type=UnitActionType.REPLENISH.value,
+                    units_amount=units,
+                    balance_before=old_balance,
+                    balance_after=units,
+                    actor_type="SYSTEM",
+                    actor_id=actor_id,
+                    actor_email=actor_email,
+                    reason=f"Annual renewal: {plan_name}",
+                    notes=f"Expired {expired_units} unused units from previous plan. Fresh {units} units allocated for full year.",
+                    reference_type="subscription",
+                    reference_id=str(plan_id),
+                )
+
+            elif existing:
+                # UN05 AC5: Upgrade/add-on (add to existing balance)
+                old_balance = existing.available_units
+                existing.total_allocated += units
+                existing.available_units += units
+                existing.subscription_type = SubscriptionType.ANNUAL.value
+                existing.expiry_date = plan_end_date
+                existing.updated_at = now
+
+                pools[unit_type] = existing
+
+                # Log the upgrade
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    action_type=UnitActionType.UPGRADE.value,
+                    units_amount=units,
+                    balance_before=old_balance,
+                    balance_after=existing.available_units,
+                    actor_type="SYSTEM",
+                    actor_id=actor_id,
+                    actor_email=actor_email,
+                    reason=f"Plan upgrade/add-on: {plan_name}",
+                    notes=f"Additional units valid until {plan_end_date.date()}",
+                    reference_type="subscription",
+                    reference_id=str(plan_id),
+                )
+
+            else:
+                # UN05 AC1 & AC3: Create new annual pool with full-year allocation
+                pool = TenantUnitPool(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    total_allocated=units,
+                    total_consumed=0,
+                    total_adjusted=0,
+                    available_units=units,
+                    plan_id=plan_id,
+                    subscription_type=SubscriptionType.ANNUAL.value,
+                    allocation_type=UnitActionType.INIT.value,
+                    billing_cycle_start=plan_start_date,
+                    billing_cycle_end=plan_end_date,
+                    expiry_date=plan_end_date,
+                    last_reset_at=now,
+                    rollover_allowed=False,
+                    created_at=now,
+                    updated_at=now,
+                )
+                self.db.add(pool)
+                pools[unit_type] = pool
+
+                # Log the initialization
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    action_type=UnitActionType.INIT.value,
+                    units_amount=units,
+                    balance_before=0,
+                    balance_after=units,
+                    actor_type="SYSTEM",
+                    actor_id=actor_id,
+                    actor_email=actor_email,
+                    reason=f"Initial annual allocation: {plan_name}",
+                    notes=f"Full-year {units} units allocated. Valid until {plan_end_date.date()}",
+                    reference_type="subscription",
+                    reference_id=str(plan_id),
+                )
+
+        await self.db.commit()
+        return pools
+
+    async def expire_annual_units(
+        self,
+        tenant_id: UUID,
+        plan_end_date: datetime,
+    ) -> Dict[str, int]:
+        """
+        UN05 AC3: Expire unused units at annual plan end.
+
+        This should be called when an annual plan reaches its end date.
+        All remaining units are expired (set to 0) with audit logging.
+
+        Args:
+            tenant_id: The tenant UUID
+            plan_end_date: The plan end date for verification
+
+        Returns:
+            Dict of unit type to expired units count
+        """
+        expired_counts = {}
+        now = datetime.utcnow()
+
+        # Get all annual pools for this tenant
+        result = await self.db.execute(
+            select(TenantUnitPool).where(
+                and_(
+                    TenantUnitPool.tenant_id == tenant_id,
+                    TenantUnitPool.subscription_type == SubscriptionType.ANNUAL.value,
+                    TenantUnitPool.expiry_date <= now,
+                )
+            ).with_for_update()
+        )
+        pools = result.scalars().all()
+
+        for pool in pools:
+            if pool.available_units > 0:
+                expired_units = pool.available_units
+                balance_before = pool.available_units
+
+                # Expire the units
+                pool.available_units = 0
+                pool.updated_at = now
+
+                expired_counts[pool.unit_type] = int(expired_units)
+
+                # Log the expiry
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=pool.unit_type,
+                    action_type=UnitActionType.EXPIRE.value,
+                    units_amount=-expired_units,
+                    balance_before=balance_before,
+                    balance_after=0,
+                    actor_type="SYSTEM",
+                    reason="Annual plan expiry",
+                    notes=f"Plan ended on {plan_end_date.date()}. {expired_units} unused units expired.",
+                    reference_type="subscription",
+                    reference_id=str(pool.plan_id) if pool.plan_id else None,
+                )
+
+        await self.db.commit()
+        return expired_counts
+
+    # =========================================================================
+    # UN07: MANUAL UNIT ADD-ON PURCHASE FLOW
+    # =========================================================================
+
+    async def request_addon_units(
+        self,
+        tenant_id: UUID,
+        unit_type: str,
+        requested_units: float,
+        requested_by: UUID,
+        requested_by_email: str,
+        requested_by_name: Optional[str] = None,
+        request_reason: Optional[str] = None,
+        unit_price: Optional[float] = None,
+    ) -> 'UnitAddon':
+        """
+        UN07 AC1: Request manual add-on purchase of additional units.
+
+        Creates a pending add-on purchase request that requires Super Admin approval.
+
+        Args:
+            tenant_id: Tenant UUID
+            unit_type: RS, AS, or AIU
+            requested_units: Number of units requested
+            requested_by: Tenant Admin user ID making the request
+            requested_by_email: Requester's email
+            requested_by_name: Requester's name
+            request_reason: Why additional units are needed
+            unit_price: Optional price per unit for billing reference
+
+        Returns:
+            UnitAddon request object
+        """
+        from app.models.unit_pool import UnitAddon, AddonStatus
+        from app.models.tenant import Tenant
+
+        # UN07 AC8: Check tenant status
+        tenant_result = await self.db.execute(
+            select(Tenant.status, Tenant.subscription_end_date).where(Tenant.id == tenant_id)
+        )
+        tenant_data = tenant_result.first()
+
+        if not tenant_data:
+            raise UnitPoolError(f"Tenant {tenant_id} not found")
+
+        tenant_status = tenant_data.status
+        if tenant_status in ["SUSPENDED", "EXPIRED"]:
+            raise TenantStatusError(tenant_id, tenant_status)
+
+        # Get plan expiry date for add-on validity
+        plan_expiry = tenant_data.subscription_end_date
+        if not plan_expiry:
+            # Default to 30 days from now if no plan end date
+            plan_expiry = datetime.utcnow() + timedelta(days=30)
+
+        # Calculate total amount if unit price provided
+        total_amount = None
+        if unit_price:
+            total_amount = requested_units * unit_price
+
+        # Create add-on request
+        addon_request = UnitAddon(
+            tenant_id=tenant_id,
+            unit_type=unit_type,
+            requested_units=requested_units,
+            status=AddonStatus.PENDING.value,
+            unit_price=unit_price,
+            total_amount=total_amount,
+            valid_from=datetime.utcnow(),
+            valid_until=plan_expiry,  # UN07 AC4: Valid until plan expiry
+            requested_by=requested_by,
+            requested_by_email=requested_by_email,
+            requested_by_name=requested_by_name,
+            request_reason=request_reason,
+        )
+
+        self.db.add(addon_request)
+        await self.db.commit()
+        await self.db.refresh(addon_request)
+
+        return addon_request
+
+    async def approve_addon_request(
+        self,
+        addon_id: UUID,
+        approved_by: UUID,
+        approved_by_email: str,
+        approved_by_name: Optional[str] = None,
+        approved_units: Optional[float] = None,  # Can modify quantity
+        approval_notes: Optional[str] = None,
+    ) -> 'UnitAddon':
+        """
+        UN07 AC2 & AC3: Approve add-on purchase request and add units to shared pool.
+
+        Super Admin can approve and optionally modify the requested quantity.
+        Approved units are added directly to the tenant's shared pool.
+
+        Args:
+            addon_id: Add-on request UUID
+            approved_by: Super Admin user ID
+            approved_by_email: Approver's email
+            approved_by_name: Approver's name
+            approved_units: Approved quantity (defaults to requested if not provided)
+            approval_notes: Super Admin's approval notes
+
+        Returns:
+            Updated UnitAddon object
+        """
+        from app.models.unit_pool import UnitAddon, AddonStatus
+
+        # Get add-on request
+        result = await self.db.execute(
+            select(UnitAddon).where(UnitAddon.id == addon_id).with_for_update()
+        )
+        addon = result.scalar_one_or_none()
+
+        if not addon:
+            raise UnitPoolError(f"Add-on request {addon_id} not found")
+
+        if addon.status != AddonStatus.PENDING.value:
+            raise UnitPoolError(f"Add-on request {addon_id} is not pending (status: {addon.status})")
+
+        # UN07 AC8: Check tenant status
+        from app.models.tenant import Tenant
+        tenant_result = await self.db.execute(
+            select(Tenant.status).where(Tenant.id == addon.tenant_id)
+        )
+        tenant_status = tenant_result.scalar_one_or_none()
+
+        if tenant_status in ["SUSPENDED", "EXPIRED"]:
+            raise TenantStatusError(addon.tenant_id, tenant_status)
+
+        # Use requested units if not modified
+        final_units = approved_units if approved_units is not None else addon.requested_units
+
+        # Update add-on request
+        addon.status = AddonStatus.APPROVED.value
+        addon.approved_units = final_units
+        addon.approved_by = approved_by
+        addon.approved_by_email = approved_by_email
+        addon.approved_by_name = approved_by_name
+        addon.approval_notes = approval_notes
+        addon.approved_at = datetime.utcnow()
+
+        # UN07 AC3: Add units directly to shared pool
+        pool = await self._get_pool(addon.tenant_id, addon.unit_type, for_update=True)
+
+        if not pool:
+            raise UnitPoolError(f"No pool found for tenant {addon.tenant_id}, type {addon.unit_type}")
+
+        balance_before = pool.available_units
+
+        # UN07 AC5: Track add-on units separately
+        pool.addon_units_allocated += final_units
+        pool.available_units += final_units
+        pool.last_adjustment_at = datetime.utcnow()
+        pool.updated_at = datetime.utcnow()
+
+        # Log the add-on adjustment
+        await self._log_adjustment(
+            tenant_id=addon.tenant_id,
+            unit_type=addon.unit_type,
+            action_type="ADD_ON",  # New action type for add-ons
+            units_amount=final_units,
+            balance_before=balance_before,
+            balance_after=pool.available_units,
+            actor_type="SUPER_ADMIN",
+            actor_id=approved_by,
+            actor_email=approved_by_email,
+            actor_name=approved_by_name,
+            reason=f"Manual add-on purchase approved",
+            notes=f"Add-on ID: {addon_id}, Valid until: {addon.valid_until.date()}, Approval notes: {approval_notes or 'None'}",
+            reference_type="addon",
+            reference_id=str(addon_id),
+        )
+
+        # Get the adjustment log ID for tracking
+        adjustment_result = await self.db.execute(
+            select(UnitAdjustmentLog.id)
+            .where(
+                and_(
+                    UnitAdjustmentLog.reference_type == "addon",
+                    UnitAdjustmentLog.reference_id == str(addon_id),
+                )
+            )
+            .order_by(UnitAdjustmentLog.created_at.desc())
+            .limit(1)
+        )
+        adjustment_log_id = adjustment_result.scalar_one_or_none()
+
+        addon.applied_to_pool = True
+        addon.applied_at = datetime.utcnow()
+        addon.adjustment_log_id = adjustment_log_id
+
+        await self.db.commit()
+        await self.db.refresh(addon)
+
+        return addon
+
+    async def reject_addon_request(
+        self,
+        addon_id: UUID,
+        rejected_by: UUID,
+        rejected_by_email: str,
+        rejected_by_name: Optional[str] = None,
+        rejection_notes: Optional[str] = None,
+    ) -> 'UnitAddon':
+        """
+        UN07 AC2: Reject add-on purchase request.
+
+        Super Admin can reject an add-on request with notes.
+
+        Args:
+            addon_id: Add-on request UUID
+            rejected_by: Super Admin user ID
+            rejected_by_email: Rejector's email
+            rejected_by_name: Rejector's name
+            rejection_notes: Reason for rejection
+
+        Returns:
+            Updated UnitAddon object
+        """
+        from app.models.unit_pool import UnitAddon, AddonStatus
+
+        # Get add-on request
+        result = await self.db.execute(
+            select(UnitAddon).where(UnitAddon.id == addon_id).with_for_update()
+        )
+        addon = result.scalar_one_or_none()
+
+        if not addon:
+            raise UnitPoolError(f"Add-on request {addon_id} not found")
+
+        if addon.status != AddonStatus.PENDING.value:
+            raise UnitPoolError(f"Add-on request {addon_id} is not pending (status: {addon.status})")
+
+        # Update add-on request
+        addon.status = AddonStatus.REJECTED.value
+        addon.approved_by = rejected_by  # Reuse field for rejector
+        addon.approved_by_email = rejected_by_email
+        addon.approved_by_name = rejected_by_name
+        addon.approval_notes = rejection_notes  # Reuse field for rejection notes
+        addon.rejected_at = datetime.utcnow()
+
+        await self.db.commit()
+        await self.db.refresh(addon)
+
+        return addon
+
+    async def expire_addon_units(
+        self,
+        tenant_id: UUID,
+        plan_end_date: datetime,
+    ) -> Dict[str, float]:
+        """
+        UN07 AC4: Expire add-on units at plan end.
+
+        When a plan expires or renews, all add-on units are expired.
+        This should be called by the plan expiry/renewal process.
+
+        Args:
+            tenant_id: Tenant UUID
+            plan_end_date: Plan end date for verification
+
+        Returns:
+            Dict of unit type to expired add-on units count
+        """
+        from app.models.unit_pool import UnitAddon, AddonStatus
+
+        expired_counts = {}
+        now = datetime.utcnow()
+
+        # Find all approved add-ons that have expired
+        result = await self.db.execute(
+            select(UnitAddon).where(
+                and_(
+                    UnitAddon.tenant_id == tenant_id,
+                    UnitAddon.status == AddonStatus.APPROVED.value,
+                    UnitAddon.valid_until <= now,
+                    UnitAddon.expired_at.is_(None),  # Not yet expired
+                )
+            ).with_for_update()
+        )
+        expired_addons = result.scalars().all()
+
+        # Track expiry by unit type
+        addons_by_type = {}
+        for addon in expired_addons:
+            if addon.unit_type not in addons_by_type:
+                addons_by_type[addon.unit_type] = []
+            addons_by_type[addon.unit_type].append(addon)
+
+        # Process expiry for each unit type
+        for unit_type, addons in addons_by_type.items():
+            # Calculate total expired units for this type
+            total_expired = sum(addon.approved_units or 0 for addon in addons)
+
+            # Update pool
+            pool = await self._get_pool(tenant_id, unit_type, for_update=True)
+            if pool and total_expired > 0:
+                balance_before = pool.available_units
+
+                # Calculate remaining addon units (not consumed)
+                remaining_addon = pool.addon_units_allocated - pool.addon_units_consumed
+                expired_amount = min(remaining_addon, total_expired)
+
+                # Update pool
+                pool.addon_units_expired += expired_amount
+                pool.available_units -= expired_amount
+                pool.updated_at = now
+
+                expired_counts[unit_type] = float(expired_amount)
+
+                # Log the expiry
+                await self._log_adjustment(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    action_type="EXPIRE",
+                    units_amount=-expired_amount,
+                    balance_before=balance_before,
+                    balance_after=pool.available_units,
+                    actor_type="SYSTEM",
+                    reason="Add-on units expired at plan end",
+                    notes=f"Plan ended on {plan_end_date.date()}. {expired_amount} add-on units expired from {len(addons)} purchases.",
+                    reference_type="addon_expiry",
+                )
+
+            # Mark add-ons as expired
+            for addon in addons:
+                addon.status = AddonStatus.EXPIRED.value
+                addon.expired_at = now
+
+        await self.db.commit()
+        return expired_counts
+
+    async def get_addon_history(
+        self,
+        tenant_id: UUID,
+        unit_type: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> List[Dict]:
+        """
+        UN07 AC7: Get add-on purchase history for a tenant.
+
+        Returns:
+            List of add-on purchase records
+        """
+        from app.models.unit_pool import UnitAddon
+
+        query = select(UnitAddon).where(UnitAddon.tenant_id == tenant_id)
+
+        if unit_type:
+            query = query.where(UnitAddon.unit_type == unit_type)
+        if status:
+            query = query.where(UnitAddon.status == status)
+
+        query = query.order_by(UnitAddon.created_at.desc())
+        query = query.limit(limit).offset(offset)
+
+        result = await self.db.execute(query)
+        addons = result.scalars().all()
+
+        return [self._addon_to_dict(addon) for addon in addons]
+
+    def _addon_to_dict(self, addon: 'UnitAddon') -> Dict:
+        """Convert UnitAddon to dictionary"""
+        return {
+            "id": str(addon.id),
+            "tenant_id": str(addon.tenant_id),
+            "unit_type": addon.unit_type,
+            "requested_units": float(addon.requested_units) if addon.requested_units else 0,
+            "approved_units": float(addon.approved_units) if addon.approved_units else None,
+            "status": addon.status,
+            "unit_price": float(addon.unit_price) if addon.unit_price else None,
+            "total_amount": float(addon.total_amount) if addon.total_amount else None,
+            "valid_from": addon.valid_from.isoformat() if addon.valid_from else None,
+            "valid_until": addon.valid_until.isoformat() if addon.valid_until else None,
+            "expired_at": addon.expired_at.isoformat() if addon.expired_at else None,
+            "requested_by": str(addon.requested_by),
+            "requested_by_email": addon.requested_by_email,
+            "requested_by_name": addon.requested_by_name,
+            "request_reason": addon.request_reason,
+            "approved_by": str(addon.approved_by) if addon.approved_by else None,
+            "approved_by_email": addon.approved_by_email,
+            "approved_by_name": addon.approved_by_name,
+            "approval_notes": addon.approval_notes,
+            "approved_at": addon.approved_at.isoformat() if addon.approved_at else None,
+            "rejected_at": addon.rejected_at.isoformat() if addon.rejected_at else None,
+            "applied_to_pool": addon.applied_to_pool,
+            "applied_at": addon.applied_at.isoformat() if addon.applied_at else None,
+            "payment_reference": addon.payment_reference,
+            "invoice_id": addon.invoice_id,
+            "created_at": addon.created_at.isoformat() if addon.created_at else None,
+        }
+
+    # =========================================================================
     # UNIT CONSUMPTION
     # =========================================================================
 
@@ -187,7 +958,7 @@ class UnitPoolService:
         self,
         tenant_id: UUID,
         unit_type: str,
-        units: int,
+        units: float,  # UN04: Changed to float to support fractional units (0.5)
         user_id: UUID,
         user_email: Optional[str] = None,
         user_name: Optional[str] = None,
@@ -199,7 +970,7 @@ class UnitPoolService:
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
         request_id: Optional[str] = None,
-    ) -> Tuple[bool, int, Optional[str]]:
+    ) -> Tuple[bool, float, Optional[str]]:
         """
         Consume units from tenant's shared pool.
         Enforces tenant status and unit availability.
@@ -207,12 +978,13 @@ class UnitPoolService:
         Args:
             tenant_id: The tenant UUID
             unit_type: RS, AS, or AIU
-            units: Number of units to consume
+            units: Number of units to consume (supports fractional units like 0.5)
             user_id: The consuming user's UUID
             ... (additional context for logging)
 
         Returns:
             Tuple of (success, remaining_units, error_message)
+            remaining_units is a float to support fractional units
         """
         # Step 1: Check tenant status
         tenant_status = await self._get_tenant_status(tenant_id)
@@ -340,12 +1112,12 @@ class UnitPoolService:
         self,
         tenant_id: UUID,
         unit_type: str,
-        units: int,
+        units: float,  # UN04: Changed to float to support fractional units
         user_id: UUID,
         reason: str,
         entity_type: Optional[str] = None,
         entity_id: Optional[UUID] = None,
-    ) -> int:
+    ) -> float:
         """
         Refund units back to the pool (e.g., for failed operations).
 
@@ -388,7 +1160,7 @@ class UnitPoolService:
         self,
         tenant_id: UUID,
         unit_type: str,
-        adjustment: int,
+        adjustment: float,  # UN04: Changed to float to support fractional adjustments
         actor_id: UUID,
         actor_email: str,
         actor_name: Optional[str] = None,
@@ -397,7 +1169,7 @@ class UnitPoolService:
         reference_type: Optional[str] = None,
         reference_id: Optional[str] = None,
         ip_address: Optional[str] = None,
-    ) -> Tuple[int, int]:
+    ) -> Tuple[float, float]:
         """
         Adjust units for a tenant (Super Admin only).
 
@@ -470,14 +1242,14 @@ class UnitPoolService:
         self,
         tenant_id: UUID,
         unit_type: str,
-        new_balance: int,
+        new_balance: float,  # UN04: Changed to float to support fractional balances
         actor_id: UUID,
         actor_email: str,
         actor_name: Optional[str] = None,
         reason: str = "Balance reset",
         notes: Optional[str] = None,
         ip_address: Optional[str] = None,
-    ) -> Tuple[int, int]:
+    ) -> Tuple[float, float]:
         """
         Set absolute unit balance for a tenant (Super Admin only).
 
@@ -574,8 +1346,8 @@ class UnitPoolService:
         self,
         tenant_id: UUID,
         unit_type: str,
-        units_required: int = 1,
-    ) -> Tuple[bool, int, Optional[str]]:
+        units_required: float = 1,  # UN04: Changed to float to support fractional units
+    ) -> Tuple[bool, float, Optional[str]]:
         """
         Check if tenant has enough units without consuming.
 
@@ -750,7 +1522,7 @@ class UnitPoolService:
         self,
         tenant_id: UUID,
         unit_type: str,
-        units_consumed: int,
+        units_consumed: float,  # UN04: Changed to float to support fractional units
         status: str,
         user_id: UUID,
         user_email: Optional[str] = None,
@@ -760,8 +1532,8 @@ class UnitPoolService:
         entity_name: Optional[str] = None,
         job_description_id: Optional[UUID] = None,
         candidate_id: Optional[UUID] = None,
-        balance_before: Optional[int] = None,
-        balance_after: Optional[int] = None,
+        balance_before: Optional[float] = None,  # UN04: Changed to float
+        balance_after: Optional[float] = None,    # UN04: Changed to float
         ip_address: Optional[str] = None,
         user_agent: Optional[str] = None,
         request_id: Optional[str] = None,
@@ -796,9 +1568,9 @@ class UnitPoolService:
         tenant_id: UUID,
         unit_type: str,
         action_type: str,
-        units_amount: int,
-        balance_before: int,
-        balance_after: int,
+        units_amount: float,      # UN04: Changed to float to support fractional adjustments
+        balance_before: float,     # UN04: Changed to float
+        balance_after: float,      # UN04: Changed to float
         actor_type: str,
         actor_id: Optional[UUID] = None,
         actor_email: Optional[str] = None,
@@ -837,17 +1609,39 @@ class UnitPoolService:
             "AS": "Assessment",
             "AIU": "AI Interview",
         }
+
+        # UN07 AC5: Calculate base plan vs add-on breakdown
+        base_allocated = float(pool.total_allocated) if pool.total_allocated else 0
+        addon_allocated = float(pool.addon_units_allocated) if pool.addon_units_allocated else 0
+        addon_consumed = float(pool.addon_units_consumed) if pool.addon_units_consumed else 0
+        addon_expired = float(pool.addon_units_expired) if pool.addon_units_expired else 0
+        addon_available = addon_allocated - addon_consumed - addon_expired
+
         return {
             "id": str(pool.id),
             "unit_type": pool.unit_type,
             "unit_name": unit_names.get(pool.unit_type, pool.unit_type),
-            "total_allocated": pool.total_allocated,
-            "total_consumed": pool.total_consumed,
-            "total_adjusted": pool.total_adjusted,
-            "available_units": pool.available_units,
-            "usage_percentage": round((pool.total_consumed / pool.total_allocated * 100) if pool.total_allocated > 0 else 0, 1),
+            "total_allocated": base_allocated,  # Base plan units only
+            "total_consumed": float(pool.total_consumed) if pool.total_consumed else 0,
+            "total_adjusted": float(pool.total_adjusted) if pool.total_adjusted else 0,
+            "available_units": float(pool.available_units) if pool.available_units else 0,
+            "usage_percentage": round((float(pool.total_consumed) / (base_allocated + addon_allocated) * 100) if (base_allocated + addon_allocated) > 0 else 0, 1),
             "billing_cycle_start": pool.billing_cycle_start.isoformat() if pool.billing_cycle_start else None,
             "billing_cycle_end": pool.billing_cycle_end.isoformat() if pool.billing_cycle_end else None,
+            # UN05: Subscription-type-based allocation fields
+            "subscription_type": pool.subscription_type,
+            "allocation_type": pool.allocation_type,
+            "expiry_date": pool.expiry_date.isoformat() if pool.expiry_date else None,
+            "last_reset_at": pool.last_reset_at.isoformat() if pool.last_reset_at else None,
+            "rollover_allowed": pool.rollover_allowed,
+            # UN07 AC5 & AC7: Add-on unit segregation and tracking
+            "addon_units": {
+                "allocated": addon_allocated,
+                "consumed": addon_consumed,
+                "expired": addon_expired,
+                "available": addon_available,
+            },
+            # Timestamps
             "last_consumption_at": pool.last_consumption_at.isoformat() if pool.last_consumption_at else None,
             "last_adjustment_at": pool.last_adjustment_at.isoformat() if pool.last_adjustment_at else None,
         }
@@ -879,7 +1673,7 @@ class UnitPoolService:
         return {
             "id": str(log.id),
             "unit_type": log.unit_type,
-            "units_consumed": log.units_consumed,
+            "units_consumed": float(log.units_consumed) if log.units_consumed else 0,
             "status": log.status,
             "user_id": str(log.user_id),
             "user_email": log.user_email,
@@ -887,8 +1681,8 @@ class UnitPoolService:
             "entity_type": log.entity_type,
             "entity_id": str(log.entity_id) if log.entity_id else None,
             "entity_name": log.entity_name,
-            "balance_before": log.balance_before,
-            "balance_after": log.balance_after,
+            "balance_before": float(log.balance_before) if log.balance_before else 0,
+            "balance_after": float(log.balance_after) if log.balance_after else 0,
             "failure_reason": log.failure_reason,
             "created_at": log.created_at.isoformat() if log.created_at else None,
         }
@@ -899,9 +1693,9 @@ class UnitPoolService:
             "id": str(log.id),
             "unit_type": log.unit_type,
             "action_type": log.action_type,
-            "units_amount": log.units_amount,
-            "balance_before": log.balance_before,
-            "balance_after": log.balance_after,
+            "units_amount": float(log.units_amount) if log.units_amount else 0,
+            "balance_before": float(log.balance_before) if log.balance_before else 0,
+            "balance_after": float(log.balance_after) if log.balance_after else 0,
             "actor_type": log.actor_type,
             "actor_id": str(log.actor_id) if log.actor_id else None,
             "actor_email": log.actor_email,

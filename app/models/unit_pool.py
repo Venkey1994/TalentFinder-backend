@@ -2,7 +2,7 @@
 UN01: Tenant-Level Shared Unit Pool Models
 Centralized unit tracking for Resume Scoring, Assessment, and AI Interview
 """
-from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, Text, Boolean, Index, CheckConstraint
+from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, Text, Boolean, Index, CheckConstraint, Numeric
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -17,6 +17,12 @@ class UnitType(str, enum.Enum):
     RESUME_SCORING = "RS"        # Resume Scoring units
     ASSESSMENT = "AS"            # Assessment units
     AI_INTERVIEW = "AIU"         # AI Interview units
+
+
+class SubscriptionType(str, enum.Enum):
+    """UN05: Subscription types for unit allocation behavior"""
+    MONTHLY = "MONTHLY"          # Units allocated per billing cycle with reset
+    ANNUAL = "ANNUAL"            # Full-year allocation upfront with expiry
 
 
 class UnitActionType(str, enum.Enum):
@@ -52,18 +58,31 @@ class TenantUnitPool(Base):
     unit_type = Column(String(10), nullable=False)  # RS, AS, AIU
 
     # Unit quantities
-    total_allocated = Column(Integer, nullable=False, default=0)  # Total units allocated
-    total_consumed = Column(Integer, nullable=False, default=0)   # Total units consumed
-    total_adjusted = Column(Integer, nullable=False, default=0)   # Net adjustments (+/-)
+    # UN04/UN05: Changed to Numeric to support fractional units (0.5 for partial assessments)
+    total_allocated = Column(Numeric(10, 2), nullable=False, default=0)  # Total units allocated (base plan)
+    total_consumed = Column(Numeric(10, 2), nullable=False, default=0)   # Total units consumed
+    total_adjusted = Column(Numeric(10, 2), nullable=False, default=0)   # Net adjustments (+/-)
 
-    # Computed: available = total_allocated + total_adjusted - total_consumed
+    # UN07 AC5: Add-on unit segregation and tracking
+    addon_units_allocated = Column(Numeric(10, 2), nullable=False, default=0)  # Total add-on units purchased
+    addon_units_consumed = Column(Numeric(10, 2), nullable=False, default=0)   # Add-on units consumed
+    addon_units_expired = Column(Numeric(10, 2), nullable=False, default=0)    # Add-on units expired at plan end
+
+    # Computed: available = total_allocated + addon_units_allocated + total_adjusted - total_consumed
     # But we store it for query performance
-    available_units = Column(Integer, nullable=False, default=0)
+    available_units = Column(Numeric(10, 2), nullable=False, default=0)
 
     # Plan info for audit
     plan_id = Column(UUID(as_uuid=True))
     billing_cycle_start = Column(DateTime)
     billing_cycle_end = Column(DateTime)
+
+    # UN05: Subscription-type-based allocation
+    subscription_type = Column(String(20), default="MONTHLY")  # MONTHLY or ANNUAL
+    allocation_type = Column(String(20))                       # INITIAL, RESET, RENEWAL, UPGRADE
+    expiry_date = Column(DateTime)                             # For annual plans, units expire at plan end
+    rollover_allowed = Column(Boolean, default=False)          # Future feature - always False for now
+    last_reset_at = Column(DateTime)                           # Track last reset for monthly plans
 
     # Timestamps
     last_consumption_at = Column(DateTime)
@@ -91,7 +110,8 @@ class UnitConsumptionLog(Base):
     unit_type = Column(String(10), nullable=False)  # RS, AS, AIU
 
     # Consumption details
-    units_consumed = Column(Integer, nullable=False, default=1)
+    # UN04: Changed to Numeric to support fractional units (0.5 for partial assessments)
+    units_consumed = Column(Numeric(10, 2), nullable=False, default=1.0)
     status = Column(String(30), nullable=False)  # SUCCESS, INSUFFICIENT_UNITS, etc.
 
     # Actor info
@@ -109,8 +129,9 @@ class UnitConsumptionLog(Base):
     candidate_id = Column(UUID(as_uuid=True))        # If applicable (interview)
 
     # Balances at time of consumption (for audit trail)
-    balance_before = Column(Integer)
-    balance_after = Column(Integer)
+    # UN04: Changed to Numeric to support fractional units
+    balance_before = Column(Numeric(10, 2))
+    balance_after = Column(Numeric(10, 2))
 
     # Request metadata
     ip_address = Column(String(50))
@@ -142,11 +163,13 @@ class UnitAdjustmentLog(Base):
 
     # Adjustment details
     action_type = Column(String(20), nullable=False)  # INIT, ADJUST_ADD, ADJUST_DEDUCT, etc.
-    units_amount = Column(Integer, nullable=False)    # Positive for add, negative for deduct
+    # UN04/UN05: Changed to Numeric to support fractional units and adjustments
+    units_amount = Column(Numeric(10, 2), nullable=False)    # Positive for add, negative for deduct
 
     # Balances
-    balance_before = Column(Integer, nullable=False)
-    balance_after = Column(Integer, nullable=False)
+    # UN04/UN05: Changed to Numeric to support fractional units
+    balance_before = Column(Numeric(10, 2), nullable=False)
+    balance_after = Column(Numeric(10, 2), nullable=False)
 
     # Actor info (Super Admin or System)
     actor_type = Column(String(20), nullable=False)  # SYSTEM, SUPER_ADMIN, TENANT_ADMIN
@@ -203,4 +226,75 @@ class UnitPoolSummary(Base):
     __table_args__ = (
         Index('ix_summary_tenant_date', 'tenant_id', 'summary_date', unique=True),
         Index('ix_summary_type_date', 'unit_type', 'summary_date'),
+    )
+
+
+class AddonStatus(str, enum.Enum):
+    """UN07: Status of add-on purchase requests"""
+    PENDING = "PENDING"          # Awaiting Super Admin approval
+    APPROVED = "APPROVED"        # Approved and applied to pool
+    REJECTED = "REJECTED"        # Rejected by Super Admin
+    EXPIRED = "EXPIRED"          # Add-on units expired at plan end
+
+
+class UnitAddon(Base):
+    """
+    UN07: Manual unit add-on purchase requests and tracking
+
+    Tracks:
+    - Purchase requests from tenants
+    - Super Admin approval/rejection
+    - Add-on units added to shared pool
+    - Expiry tracking (valid until plan end only)
+    """
+    __tablename__ = "unit_addons"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    unit_type = Column(String(10), nullable=False)  # RS, AS, AIU
+
+    # Purchase details
+    requested_units = Column(Numeric(10, 2), nullable=False)  # Original request quantity
+    approved_units = Column(Numeric(10, 2))                   # Approved quantity (can be modified)
+    status = Column(String(20), nullable=False, default=AddonStatus.PENDING.value)
+
+    # Pricing (optional, for billing reference)
+    unit_price = Column(Numeric(10, 2))  # Price per unit
+    total_amount = Column(Numeric(10, 2))  # Total purchase amount
+
+    # Validity period (UN07 AC4: Valid until plan expiry only)
+    valid_from = Column(DateTime, nullable=False, default=datetime.utcnow)
+    valid_until = Column(DateTime, nullable=False)  # Plan expiry date
+    expired_at = Column(DateTime)  # When units actually expired
+
+    # Request info
+    requested_by = Column(UUID(as_uuid=True), nullable=False)  # Tenant Admin who requested
+    requested_by_email = Column(String(255))
+    requested_by_name = Column(String(255))
+    request_reason = Column(Text)  # Why additional units are needed
+
+    # Approval info
+    approved_by = Column(UUID(as_uuid=True))  # Super Admin who approved/rejected
+    approved_by_email = Column(String(255))
+    approved_by_name = Column(String(255))
+    approval_notes = Column(Text)  # Super Admin's notes
+    approved_at = Column(DateTime)
+    rejected_at = Column(DateTime)
+
+    # Application tracking
+    applied_to_pool = Column(Boolean, default=False)  # Whether units were added to pool
+    applied_at = Column(DateTime)  # When units were added
+    adjustment_log_id = Column(UUID(as_uuid=True))  # Reference to UnitAdjustmentLog entry
+
+    # Payment reference (optional, for billing system integration)
+    payment_reference = Column(String(100))
+    invoice_id = Column(String(100))
+
+    # Timestamps
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        Index('ix_addons_tenant_status', 'tenant_id', 'status'),
+        Index('ix_addons_status_created', 'status', 'created_at'),
     )
