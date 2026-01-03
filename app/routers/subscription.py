@@ -812,6 +812,28 @@ async def select_plan(
         if has_active_paid_plan and not request.force_immediate:
             print(f"[SELECT-PLAN] Queueing upgrade for tenant {tenant_id} (has active plan)")
 
+            # CHECK: Verify no existing pending upgrade in queue
+            if ADMIN_API_URL:
+                try:
+                    async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                        pending_response = await client.get(
+                            f"{ADMIN_API_URL}/plan-queue/pending/{tenant_id}"
+                        )
+                        if pending_response.status_code == 200:
+                            pending_data = pending_response.json()
+                            existing_upgrade = pending_data.get("data")
+                            if existing_upgrade and existing_upgrade.get("status") in ["SCHEDULED", "PENDING"]:
+                                existing_plan = existing_upgrade.get("to_plan_name", "another plan")
+                                raise HTTPException(
+                                    status_code=status.HTTP_409_CONFLICT,
+                                    detail=f"You already have a pending upgrade to {existing_plan}. Please cancel it first before selecting a different plan."
+                                )
+                except HTTPException:
+                    raise
+                except Exception as check_err:
+                    print(f"[SELECT-PLAN] Warning: Could not check existing queue: {check_err}")
+                    # Continue anyway - admin API will reject if duplicate
+
             # Store queued upgrade in tenant database
             try:
                 from app.tenant_db import TenantDatabaseManager
@@ -1361,9 +1383,9 @@ async def apply_queued_upgrade(
 ):
     """
     Apply a queued upgrade immediately.
+    Fetches upgrade from admin API (source of truth), applies locally, then syncs back.
     Requires terms acceptance to forfeit remaining credits on current plan.
     """
-    import uuid
     from datetime import datetime, timedelta
     from app.tenant_db import TenantDatabaseManager
 
@@ -1374,7 +1396,95 @@ async def apply_queued_upgrade(
         )
 
     now = datetime.utcnow()
+    tenant_id = str(current_user.tenant_id)
 
+    # STEP 1: Get pending upgrade from admin API (source of truth)
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin API not configured"
+        )
+
+    pending_upgrade = None
+    try:
+        async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+            response = await client.get(
+                f"{ADMIN_API_URL}/plan-queue/pending/{tenant_id}"
+            )
+
+            if response.status_code == 404:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="No pending upgrade found"
+                )
+
+            if response.status_code != 200:
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=f"Admin API error: {response.text}"
+                )
+
+            api_data = response.json()
+            pending_upgrade = api_data.get("data")
+
+            if not pending_upgrade:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="No pending upgrade found"
+                )
+
+            # Verify the upgrade_id matches
+            if pending_upgrade.get("id") != upgrade_id:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Upgrade {upgrade_id} not found. Current pending upgrade is {pending_upgrade.get('id')}"
+                )
+
+            if pending_upgrade.get("status") not in ["SCHEDULED", "PENDING"]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Upgrade cannot be applied - status is {pending_upgrade.get('status')}"
+                )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[APPLY-UPGRADE] Error fetching from admin API: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Admin API unavailable: {str(e)}"
+        )
+
+    # Extract upgrade details from admin API response
+    new_plan_id = pending_upgrade.get("to_plan_id")
+    new_plan_name = pending_upgrade.get("to_plan_name", "Unknown Plan")
+    from_plan_id = pending_upgrade.get("from_plan_id")
+
+    # STEP 2: Get plan quotas from plans API
+    plan_quotas = {}
+    billing_interval = "ANNUAL"  # Default
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            plans_response = await client.get(f"{ADMIN_API_URL}/public/plans")
+            if plans_response.status_code == 200:
+                plans_data = plans_response.json()
+                plans_list = plans_data.get("data", plans_data) if isinstance(plans_data, dict) else plans_data
+                for plan in plans_list:
+                    if plan.get("id") == new_plan_id:
+                        plan_quotas = plan.get("quotas", {})
+                        billing_interval = plan.get("billing_period", "ANNUAL")
+                        break
+    except Exception as e:
+        print(f"[APPLY-UPGRADE] Warning: Could not fetch plan quotas: {e}")
+
+    # Calculate plan end date
+    if billing_interval == "ANNUAL":
+        plan_end = now + timedelta(days=365)
+    else:
+        plan_end = now + timedelta(days=30)
+
+    # STEP 3: Update local databases FIRST (per admin team flow)
+    # Data-plane updates tenant.plan_id first, then tells admin API to mark as COMPLETED
     try:
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             current_user.database_name,
@@ -1383,59 +1493,6 @@ async def apply_queued_upgrade(
             current_user.database_port,
             current_user.isolation_type or "DATABASE",
         ) as tenant_db:
-            # Get the queued upgrade
-            result = await tenant_db.execute(
-                text("""
-                    SELECT id, new_plan_id, new_plan_name, payment_amount, payment_currency,
-                           billing_interval, isolation_type, plan_quotas, extra_data, status
-                    FROM queued_plan_upgrades
-                    WHERE id = :upgrade_id AND tenant_id = :tenant_id
-                """),
-                {"upgrade_id": upgrade_id, "tenant_id": current_user.tenant_id}
-            )
-            row = result.fetchone()
-
-            if not row:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Queued upgrade not found"
-                )
-
-            if row[9] != "PENDING":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Upgrade cannot be applied - status is {row[9]}"
-                )
-
-            new_plan_id = row[1]
-            new_plan_name = row[2]
-            payment_amount = float(row[3]) if row[3] else 0
-            currency = row[4] or "INR"
-            billing_interval = row[5]
-            isolation_type = row[6]
-            plan_quotas = row[7] or {}
-            extra_data = row[8] or {}
-
-            # Calculate plan end date
-            if billing_interval == "ANNUAL":
-                plan_end = now + timedelta(days=365)
-            else:
-                plan_end = now + timedelta(days=30)
-
-            # Update queued upgrade status
-            await tenant_db.execute(
-                text("""
-                    UPDATE queued_plan_upgrades SET
-                        status = 'APPLIED',
-                        terms_accepted = TRUE,
-                        terms_accepted_at = :now,
-                        applied_at = :now,
-                        updated_at = :now
-                    WHERE id = :upgrade_id
-                """),
-                {"upgrade_id": upgrade_id, "now": now}
-            )
-
             # Update company_settings with new plan
             await tenant_db.execute(
                 text("""
@@ -1470,6 +1527,24 @@ async def apply_queued_upgrade(
                     "now": now,
                 }
             )
+
+            # Try to update local queued_plan_upgrades if exists
+            try:
+                await tenant_db.execute(
+                    text("""
+                        UPDATE queued_plan_upgrades SET
+                            status = 'APPLIED',
+                            terms_accepted = TRUE,
+                            terms_accepted_at = :now,
+                            applied_at = :now,
+                            updated_at = :now
+                        WHERE id = :upgrade_id
+                    """),
+                    {"upgrade_id": upgrade_id, "now": now}
+                )
+            except Exception:
+                pass  # Local record may not exist
+
             await tenant_db.commit()
 
         # Update tenant in landlord database
@@ -1493,77 +1568,61 @@ async def apply_queued_upgrade(
         )
         await db.commit()
 
-        print(f"[APPLY-UPGRADE] Applied queued upgrade {upgrade_id} for tenant {current_user.tenant_id}")
+        print(f"[APPLY-UPGRADE] Updated local databases for tenant {tenant_id}")
 
-        # POST billing invoice to external invoices API for the applied upgrade (INR)
-        # Prices are tax-inclusive, so we reverse-calculate the base amount
-        if ADMIN_API_URL:
-            try:
-                async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-                    # Tax is inclusive in the total amount (18% GST)
-                    base_amount = round(float(payment_amount) / 1.18, 2)
-                    tax_amount = round(float(payment_amount) - base_amount, 2)
-                    # Get current plan id from extra_data if available
-                    previous_plan = extra_data.get("previous_plan_id", 1) if isinstance(extra_data, dict) else 1
-                    invoice_payload = {
-                        "tenant_id": str(current_user.tenant_id),
-                        "reason": "PLAN_UPGRADE",
-                        "amount_inr": base_amount,
-                        "tax_amount_inr": tax_amount,
-                        "discount_amount_inr": 0.0,
-                        "due_date": (now + timedelta(days=30)).strftime("%Y-%m-%d"),
-                        "line_items": [
-                            {
-                                "description": f"Upgrade to {new_plan_name} ({billing_interval})",
-                                "quantity": 1,
-                                "unit_price": base_amount
-                            }
-                        ],
-                        "previous_plan_id": previous_plan,
-                        "new_plan_id": new_plan_id,
-                        "subscription_id": extra_data.get("stripe_subscription_id", "") if isinstance(extra_data, dict) else "",
-                        "metadata": {
-                            "billing_interval": billing_interval,
-                            "plan_name": new_plan_name,
-                            "queued_upgrade_id": upgrade_id,
-                            "upgraded_by": current_user.email if hasattr(current_user, 'email') else "system",
-                            "upgrade_source": "data_plane"
-                        }
-                    }
-                    invoice_response = await client.post(
-                        f"{ADMIN_API_URL}/external/invoices/billing",
-                        json=invoice_payload,
-                    )
-                    if invoice_response.status_code in [200, 201]:
-                        print(f"[APPLY-UPGRADE] Successfully created billing invoice for tenant {current_user.tenant_id}")
-                    else:
-                        print(f"[APPLY-UPGRADE] Invoice API returned {invoice_response.status_code}: {invoice_response.text}")
-            except Exception as inv_err:
-                print(f"[APPLY-UPGRADE] Warning: Could not create external invoice: {inv_err}")
-
-        return {
-            "status": "success",
-            "data": {
-                "applied": True,
-                "upgrade_id": upgrade_id,
-                "new_plan_id": new_plan_id,
-                "new_plan_name": new_plan_name,
-                "plan_start_date": now.isoformat() + "Z",
-                "plan_end_date": plan_end.isoformat() + "Z",
-                "message": f"Successfully upgraded to {new_plan_name}. Your new plan is now active.",
-            }
-        }
-
-    except HTTPException:
-        raise
     except Exception as e:
-        print(f"[APPLY-UPGRADE] Error: {e}")
-        import traceback
-        traceback.print_exc()
+        print(f"[APPLY-UPGRADE] Error updating local DB: {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to apply upgrade: {str(e)}"
+            detail=f"Failed to update local database: {str(e)}"
         )
+
+    # STEP 4: Now tell admin API to mark the upgrade as COMPLETED
+    # We send skip_activation=true since we already activated locally
+    try:
+        async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+            apply_payload = {
+                "tenant_id": tenant_id,
+                "applied_by": current_user.email if hasattr(current_user, 'email') else "system",
+                "notes": "Applied immediately via data-plane UI",
+                "skip_activation": True  # We already handled activation locally
+            }
+            apply_response = await client.post(
+                f"{ADMIN_API_URL}/plan-queue/{upgrade_id}/apply",
+                json=apply_payload,
+            )
+
+            if apply_response.status_code == 404:
+                # Upgrade not found in admin API - but we already updated locally
+                print(f"[APPLY-UPGRADE] Warning: Upgrade {upgrade_id} not found in admin API (may have been applied already)")
+            elif apply_response.status_code >= 400:
+                error_detail = "Admin API sync failed"
+                try:
+                    error_data = apply_response.json()
+                    error_detail = error_data.get("detail", str(error_data))
+                except:
+                    error_detail = apply_response.text or "Admin API error"
+                print(f"[APPLY-UPGRADE] Warning: Admin API returned error: {error_detail}")
+                # Don't fail - local update succeeded
+            else:
+                print(f"[APPLY-UPGRADE] Admin API marked upgrade as COMPLETED")
+
+    except Exception as e:
+        print(f"[APPLY-UPGRADE] Warning: Could not sync to admin API: {e}")
+        # Don't fail - local update succeeded
+
+    return {
+        "status": "success",
+        "data": {
+            "applied": True,
+            "upgrade_id": upgrade_id,
+            "new_plan_id": new_plan_id,
+            "new_plan_name": new_plan_name,
+            "plan_start_date": now.isoformat() + "Z",
+            "plan_end_date": plan_end.isoformat() + "Z",
+            "message": f"Successfully upgraded to {new_plan_name}. Your new plan is now active.",
+        }
+    }
 
 
 @router.delete("/queued-upgrades/{upgrade_id}")
@@ -1574,13 +1633,69 @@ async def cancel_queued_upgrade(
 ):
     """
     Cancel a queued upgrade.
+    Cancels in admin API first (source of truth), then updates local DB if exists.
     Note: Refunds should be handled separately through the billing system.
     """
     from datetime import datetime
     from app.tenant_db import TenantDatabaseManager
 
     now = datetime.utcnow()
+    cancellation_reason = reason or "Cancelled by user"
 
+    # FIRST: Cancel in admin API (source of truth)
+    admin_result = None
+    if ADMIN_API_URL:
+        try:
+            import json as json_lib
+            async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+                cancel_payload = {
+                    "cancellation_reason": cancellation_reason
+                }
+                # httpx delete() doesn't support json param, use content instead
+                admin_response = await client.request(
+                    method="DELETE",
+                    url=f"{ADMIN_API_URL}/plan-queue/{upgrade_id}",
+                    content=json_lib.dumps(cancel_payload),
+                    headers={"Content-Type": "application/json"},
+                )
+
+                if admin_response.status_code == 404:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Queued upgrade not found"
+                    )
+
+                if admin_response.status_code >= 400:
+                    error_detail = "Failed to cancel upgrade"
+                    try:
+                        error_data = admin_response.json()
+                        error_detail = error_data.get("detail", str(error_data))
+                    except:
+                        error_detail = admin_response.text or "Admin API error"
+                    raise HTTPException(
+                        status_code=admin_response.status_code,
+                        detail=error_detail
+                    )
+
+                admin_result = admin_response.json()
+                print(f"[CANCEL-UPGRADE] Cancelled in admin API: {admin_result}")
+
+        except HTTPException:
+            raise
+        except Exception as admin_err:
+            print(f"[CANCEL-UPGRADE] Admin API error: {admin_err}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Admin API unavailable: {str(admin_err)}"
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin API not configured"
+        )
+
+    # SECOND: Update local DB if record exists (for backup)
+    local_updated = False
     try:
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             current_user.database_name,
@@ -1589,84 +1704,49 @@ async def cancel_queued_upgrade(
             current_user.database_port,
             current_user.isolation_type or "DATABASE",
         ) as tenant_db:
-            # Check if upgrade exists and is pending
+            # Try to update local record if it exists
             result = await tenant_db.execute(
-                text("""
-                    SELECT id, status, new_plan_name, payment_amount, payment_currency
-                    FROM queued_plan_upgrades
-                    WHERE id = :upgrade_id AND tenant_id = :tenant_id
-                """),
-                {"upgrade_id": upgrade_id, "tenant_id": current_user.tenant_id}
-            )
-            row = result.fetchone()
-
-            if not row:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Queued upgrade not found"
-                )
-
-            if row[1] != "PENDING":
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Upgrade cannot be cancelled - status is {row[1]}"
-                )
-
-            # Update status to cancelled
-            await tenant_db.execute(
                 text("""
                     UPDATE queued_plan_upgrades SET
                         status = 'CANCELLED',
                         cancelled_at = :now,
                         cancelled_reason = :reason,
                         updated_at = :now
-                    WHERE id = :upgrade_id
+                    WHERE id = :upgrade_id AND tenant_id = :tenant_id
+                    RETURNING id
                 """),
-                {"upgrade_id": upgrade_id, "now": now, "reason": reason or "Cancelled by user"}
-            )
-            await tenant_db.commit()
-
-            print(f"[CANCEL-UPGRADE] Cancelled queued upgrade {upgrade_id}")
-
-            # Sync cancellation to external admin API
-            admin_sync_result = None
-            if ADMIN_API_URL:
-                try:
-                    async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
-                        cancel_payload = {
-                            "cancellation_reason": reason or "Cancelled by user"
-                        }
-                        admin_response = await client.delete(
-                            f"{ADMIN_API_URL}/plan-queue/{upgrade_id}",
-                            json=cancel_payload,
-                        )
-                        if admin_response.status_code < 400:
-                            admin_sync_result = admin_response.json()
-                            print(f"[CANCEL-UPGRADE] Synced cancellation to admin API: {admin_sync_result}")
-                        else:
-                            print(f"[CANCEL-UPGRADE] Warning: Admin API cancel sync failed: {admin_response.text}")
-                except Exception as admin_err:
-                    print(f"[CANCEL-UPGRADE] Warning: Could not sync cancellation to admin API: {admin_err}")
-                    # Don't fail the request if admin sync fails - local cancellation is enough
-
-            return {
-                "status": "success",
-                "data": {
-                    "cancelled": True,
+                {
                     "upgrade_id": upgrade_id,
-                    "plan_name": row[2],
-                    "refund_amount": float(row[3]) if row[3] else 0,
-                    "refund_currency": row[4] or "INR",
-                    "message": f"Queued upgrade to {row[2]} has been cancelled. A refund of {row[4] or 'INR'} {float(row[3]) if row[3] else 0} will be processed.",
-                    "admin_sync": admin_sync_result is not None,
+                    "tenant_id": current_user.tenant_id,
+                    "now": now,
+                    "reason": cancellation_reason
                 }
-            }
+            )
+            updated_row = result.fetchone()
+            if updated_row:
+                local_updated = True
+                print(f"[CANCEL-UPGRADE] Also updated local DB record")
+            await tenant_db.commit()
+    except Exception as local_err:
+        print(f"[CANCEL-UPGRADE] Local DB update skipped (may not exist): {local_err}")
+        # Don't fail - admin API cancellation succeeded
 
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"[CANCEL-UPGRADE] Error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to cancel upgrade: {str(e)}"
-        )
+    # Extract details from admin response
+    admin_data = admin_result.get("data", {}) if admin_result else {}
+    plan_name = admin_data.get("to_plan_name", "Unknown Plan")
+    refund_invoice_number = admin_data.get("refund_invoice_number")
+
+    return {
+        "status": "success",
+        "data": {
+            "cancelled": True,
+            "upgrade_id": upgrade_id,
+            "plan_name": plan_name,
+            "refund_invoice_number": refund_invoice_number,
+            "message": f"Queued upgrade to {plan_name} has been cancelled." + (
+                f" Refund invoice: {refund_invoice_number}" if refund_invoice_number else ""
+            ),
+            "admin_sync": True,
+            "local_updated": local_updated,
+        }
+    }
