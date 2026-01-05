@@ -36,50 +36,173 @@ async def score_resume(
 ):
     """
     Score a single resume against a JD.
-    **Consumes 1 Resume Scoring Unit (RS)**
-    """
-    # Check quota before scoring
-    from app.services.usage_tracking import check_quota_external
+    **Consumes 1 Resume Scoring Unit (RS)** - UN03
 
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="RS",
+    UN03 Pattern: Validate → Execute → Consume only on success
+    - Units are deducted ONLY after successful scoring
+    - No consumption on failure (no refund needed)
+    - All attempts are logged for audit
+    """
+    # UN03 AC7: Validate unit availability BEFORE starting scoring
+    from app.middleware.unit_validation import (
+        validate_unit_availability,
+        consume_unit_on_success,
+        log_scoring_attempt
     )
 
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Resume scoring quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+    # Pre-validate availability without consuming
+    try:
+        is_available, available_units, error_msg = await validate_unit_availability(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            unit_type="RS",
+            units_required=1,
+            user_id=current_user.id,
+            action_description="resume scoring",
         )
+    except Exception as validation_error:
+        # UN03 AC8: Tenant status enforcement (SUSPENDED/EXPIRED)
+        # UN03 AC6: Log failed validation attempt
+        await log_scoring_attempt(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            resume_id=request.resume_id,
+            jd_id=request.jd_id,
+            scoring_status="BLOCKED",
+            unit_consumed=False,
+            error_message=str(validation_error),
+        )
+        raise
 
     from app.services.job_description import JDService
     from app.models.resume import Resume
+    from sqlalchemy import select
+    from app.models.resume_score import ResumeScore
 
-    # Get JD data for response
+    # UN03 AC5: Retry safety and idempotency check
+    # Check if a successful score already exists for this resume+JD combination
+    existing_score_query = select(ResumeScore).where(
+        ResumeScore.job_description_id == request.jd_id,
+        ResumeScore.resume_id == request.resume_id,
+    )
+    existing_score_result = await db.execute(existing_score_query)
+    existing_score = existing_score_result.scalar_one_or_none()
+
+    unit_consumed = False
+    remaining_units = available_units
+
+    if existing_score:
+        # UN03 AC5: Idempotent - return existing score without consuming another unit
+        print(f"[UN03] Existing score found for resume {request.resume_id} + JD {request.jd_id}")
+        print(f"[UN03] Returning existing score (idempotent) - no additional unit consumed")
+        score = existing_score
+
+    else:
+        # No existing score, proceed with new scoring
+        print(f"[UN03] No existing score found - proceeding with new scoring")
+
+        # Get JD data
+        jd_service = JDService(db, isolation_type=current_user.isolation_type)
+        jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
+
+        if not jd:
+            # UN03 AC3: No consumption on failure
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message="Job description not found",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Job description not found"
+            )
+
+        # Use ResumeScoringService which saves to database
+        scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
+
+        try:
+            # UN03 AC2: Execute scoring operation
+            score = await scoring_service.score_resume(
+                tenant_id=current_user.tenant_id,
+                jd_id=request.jd_id,
+                resume_id=request.resume_id,
+                user_id=current_user.id,
+            )
+
+            # UN03 AC1 & AC4: Consume unit ONLY after successful scoring (atomic)
+            unit_consumed, remaining_units = await consume_unit_on_success(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                unit_type="RS",
+                user_id=current_user.id,
+                user_email=current_user.email,
+                user_name=current_user.name,
+                entity_type="resume_score",
+                entity_id=score.id,
+                entity_name=f"Resume {request.resume_id}",
+                job_description_id=request.jd_id,
+                scoring_status="SUCCESS",
+                score_id=score.id,
+                overall_score=float(score.overall_score) if score.overall_score else None,
+            )
+
+            # UN03 AC6: Log successful scoring attempt
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="SUCCESS",
+                unit_consumed=unit_consumed,
+                score_id=score.id,
+                overall_score=float(score.overall_score) if score.overall_score else None,
+            )
+
+        except ValueError as e:
+            # UN03 AC3: No consumption on failure (validation/parsing error)
+            # UN03 AC5: Retry is allowed - no unit consumed, can try again
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message=f"Validation error: {str(e)}",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=str(e)
+            )
+        except Exception as e:
+            # UN03 AC3: No consumption on failure (LLM timeout, system error, etc.)
+            # UN03 AC5: Retry is allowed - no unit consumed, can try again
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message=f"System error: {str(e)}",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to score resume: {str(e)}"
+            )
+
+    # Get JD and resume for response (common for both paths)
     jd_service = JDService(db, isolation_type=current_user.isolation_type)
     jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
-
-    if not jd:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Job description not found"
-        )
-
-    # Use ResumeScoringService which saves to database
-    scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
-
-    try:
-        score = await scoring_service.score_resume(
-            tenant_id=current_user.tenant_id,
-            jd_id=request.jd_id,
-            resume_id=request.resume_id,
-            user_id=current_user.id,
-        )
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(e)
-        )
 
     # Get resume details for response
     from sqlalchemy import select
@@ -141,6 +264,7 @@ async def score_resume(
         print(f"[SCORING-API] skills: {resume.skills}")
     print(f"[SCORING-API] ==========================================")
 
+    # UN03 AC1: Return unit consumption info
     return {
         "id": str(score.id),
         "jd_id": str(score.job_description_id),
@@ -177,7 +301,9 @@ async def score_resume(
         "gaps": score.weaknesses or [],
         "score_breakdown": breakdown,
         "criteria_scores": score.scoring_details,
-        "unit_consumed": True,
+        # UN03: Unit consumption tracking
+        "unit_consumed": unit_consumed,
+        "remaining_units": remaining_units if unit_consumed else available_units,
         "created_at": score.created_at.isoformat() if score.created_at else None,
     }
 

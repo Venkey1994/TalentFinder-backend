@@ -91,9 +91,10 @@ async def get_job_description(
             detail="Job description not found",
         )
 
-    # Get locations and convert to dict
+    # Get locations and user name, then convert to dict
     locations = await jd_service._get_jd_locations(jd.id)
-    return jd_service._jd_to_dict(jd, locations)
+    created_by_name = await jd_service._get_user_name(jd.created_by) if jd.created_by else None
+    return jd_service._jd_to_dict(jd, locations, created_by_name=created_by_name)
 
 
 @router.post("", response_model=JDResponse, status_code=status.HTTP_201_CREATED)

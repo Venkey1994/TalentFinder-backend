@@ -141,3 +141,64 @@ class ResumeUploadItem(Base):
     version_info = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)
     processed_at = Column(DateTime)
+
+
+class UploadValidationStatus(str, enum.Enum):
+    """Resume upload validation status"""
+    ACCEPTED = "ACCEPTED"
+    REJECTED_SIZE = "REJECTED_SIZE"
+    REJECTED_FORMAT = "REJECTED_FORMAT"
+    REJECTED_TENANT = "REJECTED_TENANT"
+    REJECTED_PERMISSION = "REJECTED_PERMISSION"
+
+
+class ResumeUploadAttempt(Base):
+    """
+    Resume Upload File Rule Enforcement - Audit Logging (AC7)
+
+    Logs all resume upload attempts for compliance and security.
+
+    Tracks:
+    - Tenant ID
+    - User ID
+    - Upload type (Single / Bulk)
+    - File name
+    - File size
+    - File format
+    - Validation result (Accepted / Rejected)
+    - Rejection reason (if rejected)
+    - IP address
+    - Timestamp
+    """
+    __tablename__ = "resume_upload_attempts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    user_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    user_email = Column(String(255))  # Denormalized for quick lookup
+    user_name = Column(String(255))   # Denormalized for quick lookup
+
+    # Upload details
+    upload_type = Column(String(20), nullable=False)  # SINGLE or BULK
+    batch_id = Column(UUID(as_uuid=True))  # If bulk upload
+    file_name = Column(String(255), nullable=False)
+    file_size = Column(Integer, nullable=False)  # In bytes
+    file_type = Column(String(20))  # Extension: .pdf, .doc, etc.
+    content_type = Column(String(100))  # MIME type
+
+    # Validation result
+    validation_status = Column(String(30), nullable=False)  # ACCEPTED, REJECTED_SIZE, etc.
+    rejection_reason = Column(Text)  # Detailed reason if rejected
+    validation_details = Column(JSONB)  # Additional validation metadata
+
+    # Resume ID (if successfully uploaded)
+    resume_id = Column(UUID(as_uuid=True))
+
+    # Request metadata
+    ip_address = Column(String(50))
+    user_agent = Column(String(500))
+
+    # Tenant status at time of upload (AC8)
+    tenant_status = Column(String(20))  # ACTIVE, SUSPENDED, EXPIRED
+
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)

@@ -9,10 +9,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy import text
 import bcrypt
 import json
+import logging
 
 from app.config import settings
 from app.models.tenant import Tenant, TenantStatus, IsolationType
 from app.schemas.tenant import TenantRegisterRequest
+
+logger = logging.getLogger(__name__)
 
 
 class ProvisioningService:
@@ -39,6 +42,326 @@ class ProvisioningService:
         """Generate schema name from subdomain"""
         clean_name = subdomain.replace('-', '_').lower()
         return f"tenant_{clean_name}"
+
+    async def log_tenant_signup_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        billing_cycle: str = "MONTHLY",
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log tenant signup event to audit_logs table (PS01 Audit Requirement).
+        Logs: Tenant ID, Selected plan, Billing cycle, Timestamp
+        """
+        try:
+            audit_details = {
+                "event": "tenant_signup",
+                "selected_plan": plan_name,
+                "plan_id": plan_id,
+                "billing_cycle": billing_cycle,
+                "signup_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'tenant_signup',
+                        'tenant', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged tenant signup: tenant_id={tenant_id}, plan={plan_name}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log tenant signup: {e}")
+            # Don't fail the signup if audit logging fails
+
+    async def log_plan_selection_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        billing_cycle: str = "MONTHLY",
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log plan selection event to audit_logs table (PS01 Audit Requirement).
+        """
+        try:
+            audit_details = {
+                "event": "plan_selection",
+                "selected_plan": plan_name,
+                "plan_id": plan_id,
+                "billing_cycle": billing_cycle,
+                "selection_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'plan_selection',
+                        'subscription', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged plan selection: tenant_id={tenant_id}, plan={plan_name}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log plan selection: {e}")
+
+    async def log_subscription_activation_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        billing_cycle: str,
+        resources: dict,
+        payment_status: str = "confirmed",
+        invoice_number: str = None,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log subscription activation event to audit_logs table (PS02 Audit Requirement).
+        Logs: Tenant ID, Plan details, Timestamp, Provisioned resources
+        """
+        try:
+            audit_details = {
+                "event": "subscription_activation",
+                "plan_id": plan_id,
+                "plan_name": plan_name,
+                "billing_cycle": billing_cycle,
+                "payment_status": payment_status,
+                "invoice_number": invoice_number,
+                "provisioned_resources": resources,
+                "activation_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'subscription_activation',
+                        'subscription', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged subscription activation: tenant_id={tenant_id}, plan={plan_name}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log subscription activation: {e}")
+
+    async def log_resource_provisioning_audit(
+        self,
+        tenant_id: UUID,
+        plan_name: str,
+        resources: dict,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log resource provisioning event to audit_logs table (PS02 Audit Requirement).
+        Logs detailed resource allocation: seats, storage, unit pools
+        """
+        try:
+            audit_details = {
+                "event": "resource_provisioning",
+                "plan_name": plan_name,
+                "resources": {
+                    "max_seats": resources.get("max_seats"),
+                    "storage_limit_gb": resources.get("storage_limit_gb"),
+                    "max_resume_uploads": resources.get("max_resume_uploads"),
+                    "max_resume_searches": resources.get("max_resume_searches"),
+                    "max_assessments": resources.get("max_assessments"),
+                    "max_ai_interviews": resources.get("max_ai_interviews"),
+                    "max_jobs": resources.get("max_jobs"),
+                },
+                "provisioning_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'resource_provisioning',
+                        'tenant', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged resource provisioning: tenant_id={tenant_id}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log resource provisioning: {e}")
+
+    async def log_payment_confirmation_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        amount: float,
+        currency: str,
+        payment_intent_id: str = None,
+        invoice_number: str = None,
+        status: str = "confirmed",
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log payment confirmation event to audit_logs table (PS02 Audit Requirement).
+        """
+        try:
+            action = "payment_confirmed" if status == "confirmed" else "payment_failed"
+            audit_details = {
+                "event": action,
+                "plan_id": plan_id,
+                "plan_name": plan_name,
+                "amount": amount,
+                "currency": currency,
+                "payment_intent_id": payment_intent_id,
+                "invoice_number": invoice_number,
+                "status": status,
+                "timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, :action,
+                        'payment', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "action": action,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged payment {status}: tenant_id={tenant_id}, amount={amount} {currency}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log payment confirmation: {e}")
+
+    async def log_activation_failure_audit(
+        self,
+        tenant_id: UUID,
+        plan_name: str,
+        failed_step: str,
+        error_message: str,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log activation failure event to audit_logs table (PS02 Audit Requirement).
+        """
+        try:
+            audit_details = {
+                "event": "activation_failed",
+                "plan_name": plan_name,
+                "failed_step": failed_step,
+                "error_message": error_message,
+                "failure_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'activation_failed',
+                        'subscription', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.error(f"[AUDIT] Logged activation failure: tenant_id={tenant_id}, step={failed_step}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log activation failure: {e}")
 
     async def check_subdomain_available(self, subdomain: str) -> Tuple[bool, str]:
         """
@@ -761,22 +1084,22 @@ class ProvisioningService:
                 # Seed Default Roles
                 # ============================================
 
-                # Create Viewer role first (lowest priority, no parent)
+                # Create Viewer role first (lowest priority, no parent) - NOT system, can be edited
                 await conn.execute(text("""
                     INSERT INTO roles (code, name, description, is_system, is_default, priority)
-                    VALUES ('viewer', 'Viewer', 'Read-only access to view data', TRUE, FALSE, 10)
+                    VALUES ('viewer', 'Viewer', 'Read-only access to view data', FALSE, FALSE, 10)
                     ON CONFLICT (code) DO NOTHING
                 """))
 
-                # Create Recruiter role (medium priority, inherits from Viewer)
+                # Create Recruiter role (medium priority, inherits from Viewer) - NOT system, can be edited
                 await conn.execute(text("""
                     INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-                    SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', TRUE, TRUE, 50, id
+                    SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
                     FROM roles WHERE code = 'viewer'
                     ON CONFLICT (code) DO NOTHING
                 """))
 
-                # Create Admin role (highest priority, inherits from Recruiter)
+                # Create Admin role (highest priority, inherits from Recruiter) - IS system, cannot be edited
                 await conn.execute(text("""
                     INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
                     SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
@@ -970,6 +1293,18 @@ class ProvisioningService:
             # 8. Mark as ACTIVE
             await self.update_tenant_status(tenant.id, TenantStatus.ACTIVE)
             tenant.status = TenantStatus.ACTIVE.value
+
+            # 9. Log tenant signup audit event (PS01 Requirement)
+            plan_names = {1: "Free Trial", 2: "Starter", 3: "Professional", 4: "Enterprise", 5: "Custom"}
+            plan_name = plan_names.get(data.plan_id or 1, "Free Trial")
+            await self.log_tenant_signup_audit(
+                tenant_id=tenant.id,
+                plan_id=data.plan_id or 1,
+                plan_name=plan_name,
+                billing_cycle="MONTHLY",  # Default for initial signup
+                ip_address=None,  # Will be passed from request context
+                user_agent=None,
+            )
 
             return tenant, True, "Tenant provisioned successfully"
 

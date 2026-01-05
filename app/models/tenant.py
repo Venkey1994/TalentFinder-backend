@@ -12,12 +12,24 @@ from app.database import Base
 
 
 class TenantStatus(str, enum.Enum):
-    """Tenant lifecycle status"""
-    PROVISIONING = "PROVISIONING"
-    ACTIVE = "ACTIVE"
-    SUSPENDED = "SUSPENDED"
-    DELETED = "DELETED"
-    FAILED = "FAILED"
+    """Tenant lifecycle status (PS03)"""
+    PENDING_ACTIVATION = "PENDING_ACTIVATION"  # Created but not yet activated
+    PROVISIONING = "PROVISIONING"              # Database/schema being set up
+    ACTIVE = "ACTIVE"                          # Fully operational
+    SUSPENDED = "SUSPENDED"                    # Suspended by admin (policy/payment/security)
+    EXPIRED = "EXPIRED"                        # Plan expired, awaiting renewal
+    DELETED = "DELETED"                        # Marked for deletion
+    FAILED = "FAILED"                          # Provisioning failed
+
+
+class SuspensionReason(str, enum.Enum):
+    """Reasons for tenant suspension (PS03)"""
+    POLICY_VIOLATION = "POLICY_VIOLATION"
+    NON_PAYMENT = "NON_PAYMENT"
+    SECURITY_CONCERN = "SECURITY_CONCERN"
+    ABUSE = "ABUSE"
+    REQUESTED_BY_TENANT = "REQUESTED_BY_TENANT"
+    OTHER = "OTHER"
 
 
 class IsolationType(str, enum.Enum):
@@ -92,7 +104,21 @@ class Tenant(Base):
 
     activated_at = Column(DateTime)
     onboarding_data = Column(JSONB)
+
+    # Suspension fields (PS03)
     suspended_at = Column(DateTime)
+    suspended_by = Column(UUID(as_uuid=True))  # Admin who suspended
+    suspension_reason = Column(String(50))     # SuspensionReason enum value
+    suspension_notes = Column(Text)            # Additional details
+    unsuspended_at = Column(DateTime)
+    unsuspended_by = Column(UUID(as_uuid=True))
+
+    # Expiry fields (PS03)
+    expired_at = Column(DateTime)
+    expiry_notification_sent = Column(Boolean, default=False)
+    expiry_warning_sent_at = Column(DateTime)  # Warning sent before expiry
+    reactivated_at = Column(DateTime)
+    reactivated_by = Column(UUID(as_uuid=True))
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

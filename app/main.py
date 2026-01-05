@@ -30,8 +30,15 @@ from app.routers import (
     support_tickets,
     usage,
     addons,
+    dashboard,
     billing,
     external_usage,
+    plan_queue,
+    tenant_lifecycle,
+    tenant_admin,
+    billing_manager,
+    viewer,
+    unit_pool,
     candidate,
     proctoring,
 )
@@ -135,6 +142,13 @@ app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"]
 app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=["External Usage (API Key Auth)"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
 app.include_router(billing.router, prefix="/api/v1/billing", tags=["Billing & Invoices"])
+app.include_router(dashboard.router, prefix="/api/v1", tags=["Dashboard"])
+app.include_router(plan_queue.router, prefix="/api/v1/plan-queue", tags=["Plan Queue"])
+app.include_router(tenant_lifecycle.router, prefix="/api/v1/tenant-lifecycle", tags=["Tenant Lifecycle (PS03)"])
+app.include_router(tenant_admin.router, prefix="/api/v1/tenant-admin", tags=["Tenant Admin (RBAC02)"])
+app.include_router(billing_manager.router, prefix="/api/v1/billing-access", tags=["Billing Manager (RBAC03)"])
+app.include_router(viewer.router, prefix="/api/v1", tags=["Viewer Dashboard (RBAC05)"])
+app.include_router(unit_pool.router, prefix="/api/v1/unit-pool", tags=["Unit Pool (UN01)"])
 app.include_router(candidate.router, prefix="/api/v1/candidate", tags=["Candidate Assessment (Public)"])
 
 

@@ -130,6 +130,7 @@ async def get_plan_settings():
         "data": {
             "yearlyDiscountPercentage": 20,
             "databasePerTenantMonthlyPrice": 500,
+            "trialDays": 14,
             "updatedAt": None,
             "updatedBy": None
         }
@@ -211,16 +212,16 @@ async def purchase_addon(
 ):
     """
     Purchase an addon and add credits to tenant's quota.
-    This is a dummy payment simulation (like select-plan).
+    Proxies to Admin API: POST /external/usage/addon-credits/purchase-batch
     """
-    from app.tenant_db import TenantDatabaseManager
-    import uuid
     import httpx
 
-    # Fetch addon details from external API only - no hardcoded values
+    tenant_id = str(current_user.tenant_id)
+
     if not EXTERNAL_API_URL:
         raise HTTPException(status_code=503, detail="Addon service not configured")
 
+    # First, get addon details to determine credit_type and amount
     addon = None
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
@@ -228,213 +229,124 @@ async def purchase_addon(
             if response.status_code == 200:
                 result = response.json()
                 addons_list = result.get("data", result) if isinstance(result, dict) else result
-                # Find addon by ID
                 for a in addons_list:
                     if a.get("id") == request.addon_id:
-                        # Map addon to our format with quota_type based on name
                         addon_name = a.get("name", "").lower()
-                        quota_type = "RU"  # default
+                        # Map addon name to credit_type
+                        credit_type = "RU"  # default
                         if "resume upload" in addon_name:
-                            quota_type = "RU"
+                            credit_type = "RU"
                         elif "resume scoring" in addon_name:
-                            quota_type = "RS"
+                            credit_type = "RS"
                         elif "assessment" in addon_name:
-                            quota_type = "AS"
+                            credit_type = "AS"
                         elif "ai interview" in addon_name:
-                            quota_type = "AIU"
-                        elif "max jobs" in addon_name or "jobs" in addon_name:
-                            quota_type = "max_jobs"
-                        elif "max seats" in addon_name or "seats" in addon_name or "user" in addon_name:
-                            quota_type = "max_seats"
+                            credit_type = "AIU"
+                        elif "job" in addon_name:
+                            credit_type = "max_jobs"
+                        elif "seat" in addon_name or "user" in addon_name:
+                            credit_type = "max_seats"
 
                         addon = {
+                            "id": a.get("id"),
                             "name": a.get("name"),
                             "credit_amount": a.get("credit_amount", 1),
                             "price": a.get("price", a.get("unit_price", 0)),
-                            "quota_type": quota_type,
+                            "credit_type": credit_type,
                         }
-                        print(f"[ADDON-PURCHASE] Found addon from API: {addon}")
                         break
-            else:
-                raise HTTPException(status_code=503, detail=f"Failed to fetch addons: API returned {response.status_code}")
-    except httpx.RequestError as e:
-        print(f"[ADDON-PURCHASE] External API failed: {e}")
-        raise HTTPException(status_code=503, detail=f"Failed to fetch addons: {str(e)}")
+    except Exception as e:
+        print(f"[ADDON-PURCHASE] Error fetching addon details: {e}")
+        raise HTTPException(status_code=503, detail=f"Failed to fetch addon details: {str(e)}")
 
     if not addon:
         raise HTTPException(status_code=404, detail=f"Addon {request.addon_id} not found")
 
-    # quantity multiplies the base unit (credit_amount and price from API)
+    # Calculate total credits
     total_credits = addon["credit_amount"] * request.quantity
     total_price = addon["price"] * request.quantity
-    quota_type = addon["quota_type"]
 
-    print(f"[ADDON-PURCHASE] Addon: {addon['name']}, base={addon['credit_amount']} credits for ₹{addon['price']}, quantity={request.quantity}, total_credits={total_credits}, total_price={total_price}")
+    print(f"[ADDON-PURCHASE] Purchasing: {addon['name']} x {request.quantity} = {total_credits} {addon['credit_type']} credits")
 
-    # Generate transaction IDs
-    transaction_id = f"txn_addon_{uuid.uuid4().hex[:16]}"
-    purchase_id = f"pur_{uuid.uuid4().hex[:12]}"
-
-    print(f"[ADDON-PURCHASE] ========== ADDON PURCHASE ==========")
-    print(f"[ADDON-PURCHASE] Addon: {addon['name']} (ID: {request.addon_id})")
-    print(f"[ADDON-PURCHASE] Quantity: {request.quantity}")
-    print(f"[ADDON-PURCHASE] Total Credits: {total_credits}")
-    print(f"[ADDON-PURCHASE] Total Price: ₹{total_price}")
-    print(f"[ADDON-PURCHASE] Quota Type: {quota_type}")
-    print(f"[ADDON-PURCHASE] Tenant ID: {current_user.tenant_id}")
-
-    # Update tenant's quota in company_settings
+    # Call Admin API batch purchase endpoint
     try:
-        print(f"[ADDON-PURCHASE] Connecting to tenant DB: db={current_user.database_name}, schema={current_user.schema_name}, isolation={current_user.isolation_type}")
-        async with TenantDatabaseManager.get_tenant_session_with_schema(
-            current_user.database_name,
-            current_user.schema_name,
-            current_user.database_host,
-            current_user.database_port,
-            current_user.isolation_type or "DATABASE",
-        ) as tenant_db:
-            # Map quota type to column name
-            quota_column_map = {
-                "RU": "max_resume_uploads",
-                "RS": "max_resume_searches",
-                "AS": "max_assessments",
-                "AIU": "max_ai_interviews",
-                "max_seats": "max_seats",
-                "max_jobs": "max_jobs",
+        async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+            # Generate payment reference
+            import uuid
+            payment_ref = f"pay_{uuid.uuid4().hex[:12]}"
+
+            purchase_payload = {
+                "purchases": [
+                    {
+                        "credit_type": addon["credit_type"],
+                        "amount": total_credits
+                    }
+                ],
+                "payment_reference": payment_ref,
+                "source": "PURCHASE"
             }
-            column_name = quota_column_map.get(quota_type)
 
-            if column_name:
-                # Map quota type to addon credits column (separate from plan limits)
-                addon_column_map = {
-                    "RU": "addon_credits_ru",
-                    "RS": "addon_credits_rs",
-                    "AS": "addon_credits_as",
-                    "AIU": "addon_credits_aiu",
-                    "max_seats": "addon_credits_seats",
-                    "max_jobs": "addon_credits_jobs",
+            print(f"[ADDON-PURCHASE] Calling Admin API: POST /external/usage/{tenant_id}/addon-credits/purchase-batch")
+            print(f"[ADDON-PURCHASE] Payload: {purchase_payload}")
+
+            response = await client.post(
+                f"{EXTERNAL_API_URL}/external/usage/{tenant_id}/addon-credits/purchase-batch",
+                json=purchase_payload,
+            )
+
+            print(f"[ADDON-PURCHASE] Admin API response status: {response.status_code}")
+
+            if response.status_code == 200:
+                result = response.json()
+                print(f"[ADDON-PURCHASE] Admin API success: {result}")
+
+                # Extract purchase details from response
+                purchases = result.get("purchases", [])
+                purchase_info = purchases[0] if purchases else {}
+
+                return {
+                    "status": "success",
+                    "message": f"Successfully purchased {total_credits} {addon['name']} credits",
+                    "data": {
+                        "addon_id": request.addon_id,
+                        "addon_name": addon["name"],
+                        "quantity": request.quantity,
+                        "credits_added": total_credits,
+                        "credit_type": addon["credit_type"],
+                        "total_amount": total_price,
+                        "currency": "INR",
+                        "payment_reference": result.get("payment_reference", payment_ref),
+                        "expires_on": purchase_info.get("expires_on"),
+                        "days_until_expiry": purchase_info.get("days_until_expiry"),
+                        "remaining": purchase_info.get("remaining"),
+                        "purchased_at": datetime.utcnow().isoformat() + "Z",
+                    }
                 }
-                addon_column = addon_column_map.get(quota_type)
-
-                # First, ensure the addon columns exist (for existing databases)
-                # PostgreSQL requires separate ALTER TABLE statements for each column
-                try:
-                    for col in ["addon_credits_ru", "addon_credits_rs", "addon_credits_as", "addon_credits_aiu", "addon_credits_seats", "addon_credits_jobs"]:
-                        try:
-                            await tenant_db.execute(text(f"ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
-                        except Exception:
-                            pass  # Column may already exist
-                    await tenant_db.commit()
-                except Exception as alter_err:
-                    print(f"[ADDON-PURCHASE] Column check (may already exist): {alter_err}")
-                    await tenant_db.rollback()
-
-                # Check if company_settings has any rows
-                count_result = await tenant_db.execute(text("SELECT COUNT(*) FROM company_settings"))
-                count = count_result.scalar() or 0
-
-                if count == 0:
-                    # Insert a default row if none exists
-                    print(f"[ADDON-PURCHASE] No company_settings row found, creating one...")
-                    await tenant_db.execute(text("""
-                        INSERT INTO company_settings (company_name, addon_credits_ru, addon_credits_rs, addon_credits_as, addon_credits_aiu, addon_credits_seats, addon_credits_jobs)
-                        VALUES ('Default', 0, 0, 0, 0, 0, 0)
-                    """))
-                    await tenant_db.commit()
-
-                # Get current addon credits value
-                print(f"[ADDON-PURCHASE] Reading column: {addon_column}")
-                result = await tenant_db.execute(
-                    text(f"SELECT COALESCE({addon_column}, 0) FROM company_settings LIMIT 1")
+            elif response.status_code == 403:
+                # Trial users cannot purchase addons
+                print(f"[ADDON-PURCHASE] 403 Forbidden - likely trial user")
+                raise HTTPException(
+                    status_code=403,
+                    detail="Addon purchases are only available for paid plans. Please upgrade from your free trial to purchase additional credits."
                 )
-                row = result.fetchone()
-                current_value = row[0] if row else 0
-                print(f"[ADDON-PURCHASE] Current value of {addon_column}: {current_value}")
-
-                # Add the purchased credits
-                new_value = (current_value or 0) + total_credits
-                print(f"[ADDON-PURCHASE] New value calculation: {current_value} + {total_credits} = {new_value}")
-
-                # Update addon credits column
-                print(f"[ADDON-PURCHASE] Executing: UPDATE company_settings SET {addon_column} = {new_value}")
-                update_result = await tenant_db.execute(
-                    text(f"UPDATE company_settings SET {addon_column} = :new_value"),
-                    {"new_value": new_value}
-                )
-                rows_updated = update_result.rowcount
-                await tenant_db.commit()
-                print(f"[ADDON-PURCHASE] Update affected {rows_updated} row(s)")
-
-                print(f"[ADDON-PURCHASE] Updated {addon_column}: {current_value} -> {new_value}")
-
-                # Verify the update was successful
-                verify_result = await tenant_db.execute(
-                    text(f"SELECT COALESCE({addon_column}, 0) FROM company_settings LIMIT 1")
-                )
-                verify_row = verify_result.fetchone()
-                verified_value = verify_row[0] if verify_row else 0
-                print(f"[ADDON-PURCHASE] Verified {addon_column} = {verified_value}")
-
-                # Store billing transaction record for addon purchase
-                try:
-                    invoice_number = f"INV-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
-                    await tenant_db.execute(
-                        text("""
-                            INSERT INTO billing_transactions (
-                                id, tenant_id, invoice_number, transaction_id, external_transaction_id,
-                                transaction_type, status, amount, currency, tax_amount, discount_amount,
-                                total_amount, addon_id, addon_name, payment_method,
-                                description, extra_data, transaction_date, created_at, updated_at
-                            ) VALUES (
-                                uuid_generate_v4(), :tenant_id, :invoice_number, :transaction_id, :purchase_id,
-                                'addon', 'paid', :amount, 'INR', 0, 0,
-                                :total_amount, :addon_id, :addon_name, 'card',
-                                :description, :extra_data, :transaction_date, :now, :now
-                            )
-                        """),
-                        {
-                            "tenant_id": current_user.tenant_id,
-                            "invoice_number": invoice_number,
-                            "transaction_id": transaction_id,
-                            "purchase_id": purchase_id,
-                            "amount": total_price,
-                            "total_amount": total_price,
-                            "addon_id": request.addon_id,
-                            "addon_name": addon["name"],
-                            "description": f"Addon purchase: {total_credits} x {addon['name']}",
-                            "extra_data": {},
-                            "transaction_date": datetime.utcnow(),
-                            "now": datetime.utcnow(),
-                        }
-                    )
-                    await tenant_db.commit()
-                    print(f"[ADDON-PURCHASE] Stored billing transaction: {invoice_number}")
-                except Exception as billing_err:
-                    print(f"[ADDON-PURCHASE] Could not store billing record: {billing_err}")
-
             else:
-                print(f"[ADDON-PURCHASE] Unknown quota type: {quota_type}")
+                error_detail = response.text
+                try:
+                    error_data = response.json()
+                    error_detail = error_data.get("detail", error_data.get("message", str(error_data)))
+                except:
+                    pass
+                print(f"[ADDON-PURCHASE] Admin API error {response.status_code}: {error_detail}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=error_detail
+                )
 
+    except httpx.RequestError as e:
+        print(f"[ADDON-PURCHASE] Admin API request error: {e}")
+        raise HTTPException(status_code=503, detail=f"Admin API unavailable: {str(e)}")
+    except HTTPException:
+        raise
     except Exception as e:
-        print(f"[ADDON-PURCHASE] Error updating quota: {e}")
-        # Don't fail the purchase, just log the error
-
-    print(f"[ADDON-PURCHASE] Purchase completed: {transaction_id}")
-    print(f"[ADDON-PURCHASE] ==========================================")
-
-    return {
-        "status": "success",
-        "message": f"Successfully purchased {total_credits} {addon['name']}",
-        "data": {
-            "transaction_id": transaction_id,
-            "purchase_id": purchase_id,
-            "addon_id": request.addon_id,
-            "addon_name": addon["name"],
-            "quantity": request.quantity,
-            "credits_added": total_credits,
-            "quota_type": quota_type,
-            "total_amount": total_price,
-            "currency": "INR",
-            "purchased_at": datetime.utcnow().isoformat() + "Z",
-        }
-    }
+        print(f"[ADDON-PURCHASE] Unexpected error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))

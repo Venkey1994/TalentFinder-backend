@@ -17,6 +17,8 @@ class TenantUserRole(str, enum.Enum):
     ADMIN = "admin"
     RECRUITER = "recruiter"
     VIEWER = "viewer"
+    BILLING_MANAGER = "billing_manager"  # RBAC03
+    STANDARD_USER = "standard_user"  # RBAC04 - Default role with no implicit permissions
 
 
 class TenantUser(TenantBase):
@@ -80,6 +82,7 @@ class TenantUser(TenantBase):
                 'can_view_analytics': True,
                 'can_manage_settings': True,
                 'can_manage_users': True,
+                'can_view_billing': True,
             }
         elif role_str == "recruiter":
             return {
@@ -92,6 +95,42 @@ class TenantUser(TenantBase):
                 'can_view_analytics': True,
                 'can_manage_settings': False,
                 'can_manage_users': False,
+                'can_view_billing': False,
+            }
+        elif role_str == "billing_manager":
+            # RBAC03: Billing Manager - read-only billing access, no operational capabilities
+            return {
+                'can_create_jd': False,
+                'can_manage_jd': False,
+                'can_upload_resumes': False,
+                'can_view_resumes': False,
+                'can_access_internal_db': False,
+                'can_create_assessments': False,
+                'can_view_analytics': True,  # Can view usage analytics
+                'can_manage_settings': False,
+                'can_manage_users': False,
+                'can_view_billing': True,  # Core permission for Billing Manager
+                'can_view_invoices': True,
+                'can_view_usage': True,
+            }
+        elif role_str == "standard_user":
+            # RBAC04: Standard User - ZERO implicit permissions
+            # All access must be explicitly granted by Tenant Admin
+            return {
+                'can_create_jd': False,
+                'can_manage_jd': False,
+                'can_upload_resumes': False,
+                'can_view_resumes': False,
+                'can_access_internal_db': False,
+                'can_create_assessments': False,
+                'can_view_analytics': False,
+                'can_manage_settings': False,
+                'can_manage_users': False,
+                'can_view_billing': False,
+                'can_view_invoices': False,
+                'can_view_usage': False,
+                'can_run_ai_interviews': False,
+                'can_run_scoring': False,
             }
         else:  # viewer
             return {
@@ -104,4 +143,5 @@ class TenantUser(TenantBase):
                 'can_view_analytics': True,
                 'can_manage_settings': False,
                 'can_manage_users': False,
+                'can_view_billing': False,
             }

@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse
 from fastapi import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime, timedelta
-from typing import Optional, Union
+from typing import Optional, Union, Tuple
 from pydantic import BaseModel, EmailStr, model_validator
 import httpx
 import logging
@@ -32,6 +32,32 @@ logger = logging.getLogger(__name__)
 
 # Temporary storage for pending registrations (use Redis in production)
 pending_registrations: dict[str, dict] = {}
+
+# Valid plan IDs for PS01 compliance
+# Plans: Free Trial (1), Starter (2), Professional (3), Enterprise (4), Custom (5)
+VALID_PLAN_IDS = {1, 2, 3, 4, 5}
+PLAN_NAMES = {
+    1: "Free Trial",
+    2: "Starter",
+    3: "Professional",
+    4: "Enterprise",
+    5: "Custom"
+}
+
+
+def validate_plan_id(plan_id: Optional[int]) -> Tuple[bool, str, int]:
+    """
+    Validate plan ID selection (PS01 Requirement).
+    Returns (is_valid, message, validated_plan_id)
+    """
+    if plan_id is None:
+        # Default to Free Trial if no plan selected
+        return True, "Defaulting to Free Trial plan", 1
+
+    if plan_id not in VALID_PLAN_IDS:
+        return False, f"Invalid plan ID: {plan_id}. Valid plans are: {', '.join(PLAN_NAMES.values())}", 0
+
+    return True, f"Selected plan: {PLAN_NAMES.get(plan_id)}", plan_id
 
 
 class SignupPayload(BaseModel):
@@ -343,17 +369,6 @@ async def complete_registration(
         registration_ip = registration_data.get("ip_address", client_ip)
         registration_user_agent = registration_data.get("user_agent", user_agent)
 
-        # Generate subdomain from company name (lowercase, alphanumeric only, min 3 chars)
-        import re
-        company_name = registration_data["company_name"]
-        subdomain = re.sub(r'[^a-z0-9]', '', company_name.lower())[:20]
-        if len(subdomain) < 3:
-            # Fallback: use email domain
-            email_domain = registration_data["email"].split('@')[1].split('.')[0]
-            subdomain = re.sub(r'[^a-z0-9]', '', email_domain.lower())[:20]
-        if len(subdomain) < 3:
-            subdomain = "tenant"  # Final fallback
-
         # Prepare payload for upstream TalentFlow API with IP address
         # Use password from request_body if provided (frontend sends actual password)
         # Otherwise fallback to registration_data (for backwards compatibility)
@@ -362,15 +377,33 @@ async def complete_registration(
         actual_company_name = request_body.company_name if request_body.company_name else registration_data["company_name"]
         actual_phone = request_body.phone_number if request_body.phone_number else registration_data.get("phone_number")
 
+        # Generate subdomain from ACTUAL company name (the current value, not stored value)
+        import re
+        subdomain = re.sub(r'[^a-z0-9]', '', actual_company_name.lower())[:20]
+        if len(subdomain) < 3:
+            # Fallback: use email domain
+            email_domain = registration_data["email"].split('@')[1].split('.')[0]
+            subdomain = re.sub(r'[^a-z0-9]', '', email_domain.lower())[:20]
+        if len(subdomain) < 3:
+            subdomain = "tenant"  # Final fallback
+
         # Use selected plan_id from registration, default to 1 (free trial)
+        # Validate plan ID (PS01 Requirement - Access Restriction Before Plan Selection)
         selected_plan_id = registration_data.get("plan_id")
         if selected_plan_id:
             try:
                 selected_plan_id = int(selected_plan_id)
             except (ValueError, TypeError):
                 selected_plan_id = 1
-        else:
-            selected_plan_id = 1
+
+        # Validate the plan ID
+        is_valid, validation_msg, selected_plan_id = validate_plan_id(selected_plan_id)
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=validation_msg
+            )
+        logger.info(f"Plan validation: {validation_msg}")
 
         payload_dict = {
             "company_name": actual_company_name,
@@ -404,9 +437,6 @@ async def complete_registration(
             print(f"[DEBUG] Response status: {response.status_code}")
             print(f"[DEBUG] Response body: {response.text}")
             logger.info(f"External API response: status={response.status_code}, body={response.text[:500]}")
-
-        # Clean up pending registration
-        pending_registrations.pop(email_lower, None)
 
         if response.status_code >= 400:
             error_detail = "Registration failed"
@@ -475,6 +505,9 @@ async def complete_registration(
             print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
             # Don't fail the registration if admin copy fails
 
+        # Clean up pending registration ONLY after successful registration
+        pending_registrations.pop(email_lower, None)
+
         # Return success with tokens if available
         try:
             data = response.json()
@@ -521,16 +554,32 @@ class PublicRegisterPayload(BaseModel):
 @router.post("/public-register")
 async def public_register_tenant(
     payload: PublicRegisterPayload,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
     Public endpoint to register and provision a new tenant.
     Called after email verification is complete.
+    Logs tenant signup and plan selection events for audit (PS01 Requirement).
     """
     from app.schemas.tenant import TenantRegisterRequest, IsolationType
     from app.services.auth import AuthService
 
-    logger.info(f"Public registration for {payload.email}")
+    # Get client IP and user agent for audit logging
+    client_ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent", "")
+
+    logger.info(f"Public registration for {payload.email} from IP: {client_ip}")
+
+    # Validate plan ID (PS01 Requirement - Access Restriction Before Plan Selection)
+    is_valid, validation_message, validated_plan_id = validate_plan_id(payload.plan_id)
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=validation_message
+        )
+
+    logger.info(f"Plan validation: {validation_message}")
 
     # Create tenant registration request
     register_request = TenantRegisterRequest(
@@ -539,7 +588,7 @@ async def public_register_tenant(
         admin_email=payload.email,
         admin_name=payload.full_name,
         admin_password=payload.password,
-        plan_id=payload.plan_id or 1,
+        plan_id=validated_plan_id,
     )
 
     # Provision tenant
@@ -554,6 +603,27 @@ async def public_register_tenant(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=message
         )
+
+    # Log tenant signup audit event with IP/user agent (PS01 Audit Requirement)
+    plan_name = PLAN_NAMES.get(validated_plan_id, "Free Trial")
+    await provisioning_service.log_tenant_signup_audit(
+        tenant_id=tenant.id,
+        plan_id=validated_plan_id,
+        plan_name=plan_name,
+        billing_cycle="MONTHLY",
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+
+    # Log plan selection event separately (PS01 Audit Requirement)
+    await provisioning_service.log_plan_selection_audit(
+        tenant_id=tenant.id,
+        plan_id=validated_plan_id,
+        plan_name=plan_name,
+        billing_cycle="MONTHLY",
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
 
     # Generate tokens for the new user
     auth_service = AuthService(db)
@@ -627,6 +697,22 @@ async def get_available_plans(
                     "storage_gb": -1,
                     "resume_uploads": -1,
                     "ai_interviews": -1,
+                }
+            },
+            {
+                "id": 5,
+                "name": "Custom",
+                "description": "Tailored solutions with custom quotas and pricing",
+                "price_monthly": None,  # Contact sales
+                "contact_sales": True,
+                "features": {
+                    "user_limit": -1,  # Unlimited
+                    "storage_gb": -1,
+                    "resume_uploads": -1,
+                    "ai_interviews": -1,
+                    "custom_quotas": True,
+                    "white_label": True,
+                    "on_premise": True,
                 }
             },
         ]

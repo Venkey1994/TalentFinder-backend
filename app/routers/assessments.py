@@ -977,39 +977,199 @@ async def complete_candidate_assessment(
 ):
     """
     Complete the assessment (manual submit or auto-submit at 30 min).
-    **Consumes 1 Assessment Unit**
+    **Consumes 0, 0.5, or 1 Assessment Unit (AS) based on completion** - UN04
+
+    UN04 Pattern: Complete → Evaluate completion → Consume based on completion %
+    - 0% completion → 0 units
+    - 1-99% completion → 0.5 units (partial)
+    - 100% completion → 1 unit (full)
     """
-    assessment_service = AssessmentService(db)
-    result = await assessment_service.complete_assessment(attempt_id)
-
-    if not result:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not complete assessment",
-        )
-
-    # Track assessment usage
-    # Get attempt with assessment to find tenant_id
+    # Get attempt and assessment
     attempt_result = await db.execute(
         select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
     )
     attempt = attempt_result.scalar_one_or_none()
 
-    if attempt:
-        # Get the assessment to find tenant_id
-        assessment_result = await db.execute(
-            select(Assessment).where(Assessment.id == attempt.assessment_id)
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment attempt not found",
         )
-        assessment = assessment_result.scalar_one_or_none()
 
-        if assessment:
-            # Track assessment usage (based on plan)
-            await track_assessment(
-                db=db,
-                tenant_id=assessment.tenant_id,
-                assessment_id=str(attempt_id),
-                assessment_type="online_assessment",
-                candidate_id=str(attempt.candidate_email) if hasattr(attempt, 'candidate_email') else None,
-            )
+    assessment_result = await db.execute(
+        select(Assessment).where(Assessment.id == attempt.assessment_id)
+    )
+    assessment = assessment_result.scalar_one_or_none()
 
-    return result
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # UN04 AC8: Validate unit availability before finalizing
+    # Pre-validate that tenant has units available (don't consume yet)
+    from app.middleware.unit_validation import (
+        validate_unit_availability,
+        calculate_completion_percentage,
+        determine_unit_deduction,
+        consume_assessment_units,
+        log_assessment_attempt,
+    )
+
+    try:
+        # Quick pre-check for at least 1 unit (we'll consume actual amount later)
+        is_available, available_units, error_msg = await validate_unit_availability(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            unit_type="AS",
+            units_required=1,  # Pre-check for max possible consumption
+            user_id=assessment.created_by,
+            action_description="assessment completion",
+        )
+    except Exception as validation_error:
+        # UN04 AC9: Tenant status enforcement (SUSPENDED/EXPIRED blocks)
+        # Log blocked attempt
+        await log_assessment_attempt(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            assessment_id=assessment.id,
+            attempt_id=attempt_id,
+            candidate_id=None,
+            candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+            assessment_status="BLOCKED",
+            completion_percentage=0.0,
+            units_consumed=0.0,
+            error_message=str(validation_error),
+        )
+        raise
+
+    # UN04 AC6: Idempotency check - if already completed, return existing result
+    if attempt.completed_at is not None:
+        print(f"[UN04] Assessment already completed (idempotent request)")
+        print(f"[UN04] Returning existing result without additional unit consumption")
+
+        # Calculate completion info from existing attempt
+        total_questions = len(attempt.questions) if attempt.questions else 0
+        answered_questions = len(attempt.answers) if attempt.answers else 0
+        completion_percentage = calculate_completion_percentage(total_questions, answered_questions)
+        units_deducted = determine_unit_deduction(completion_percentage)
+
+        return {
+            "id": str(attempt.id),
+            "assessment_id": str(attempt.assessment_id),
+            "overall_score": float(attempt.overall_score) if attempt.overall_score else None,
+            "passed": attempt.passed,
+            "completed_at": attempt.completed_at.isoformat(),
+            # UN04: Unit consumption tracking (from previous completion)
+            "completion_percentage": completion_percentage,
+            "units_consumed": units_deducted,
+            "remaining_units": available_units,
+            "answered_questions": answered_questions,
+            "total_questions": total_questions,
+            "idempotent": True,
+        }
+
+    # UN04 AC3: Complete the assessment FIRST
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.complete_assessment(attempt_id)
+
+    if not result:
+        # Assessment completion failed
+        await log_assessment_attempt(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            assessment_id=assessment.id,
+            attempt_id=attempt_id,
+            candidate_id=None,
+            candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+            assessment_status="FAILED",
+            completion_percentage=0.0,
+            units_consumed=0.0,
+            error_message="Assessment completion failed",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not complete assessment",
+        )
+
+    # UN04 AC2: Calculate completion percentage
+    # Count answered questions vs total questions
+    total_questions = len(attempt.questions) if attempt.questions else 0
+    answered_questions = len(attempt.answers) if attempt.answers else 0
+
+    completion_percentage = calculate_completion_percentage(
+        total_questions=total_questions,
+        answered_questions=answered_questions,
+    )
+
+    # UN04 AC1 & AC2: Determine unit deduction based on completion
+    units_to_deduct = determine_unit_deduction(completion_percentage)
+
+    print(f"[UN04] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
+    print(f"[UN04] Units to deduct: {units_to_deduct} AS")
+
+    # UN04 AC3 & AC5: Consume units AFTER completion evaluation (atomic)
+    if units_to_deduct > 0:
+        unit_consumed, remaining_units = await consume_assessment_units(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            assessment_id=assessment.id,
+            attempt_id=attempt_id,
+            candidate_id=None,
+            candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+            completion_percentage=completion_percentage,
+            units_to_deduct=units_to_deduct,
+            overall_score=float(result.overall_score) if result.overall_score else None,
+            passed=result.passed,
+        )
+    else:
+        # UN04 AC4: No deduction on zero completion
+        print(f"[UN04] Zero completion - no units consumed")
+        unit_consumed = True  # Consider it successful (just 0 units)
+        remaining_units = available_units
+
+    # UN04 AC7: Log assessment attempt
+    await log_assessment_attempt(
+        db=db,
+        tenant_id=assessment.tenant_id,
+        user_id=assessment.created_by,
+        assessment_id=assessment.id,
+        attempt_id=attempt_id,
+        candidate_id=None,
+        candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+        assessment_status="COMPLETED",
+        completion_percentage=completion_percentage,
+        units_consumed=units_to_deduct,
+        overall_score=float(result.overall_score) if result.overall_score else None,
+        passed=result.passed,
+    )
+
+    # Track assessment usage (legacy tracking)
+    await track_assessment(
+        db=db,
+        tenant_id=assessment.tenant_id,
+        assessment_id=str(attempt_id),
+        assessment_type="online_assessment",
+        candidate_id=str(getattr(attempt, 'candidate_email', 'unknown')),
+    )
+
+    # Add completion info to response
+    result_dict = {
+        "id": str(result.id),
+        "assessment_id": str(result.assessment_id),
+        "overall_score": float(result.overall_score) if result.overall_score else None,
+        "passed": result.passed,
+        "completed_at": result.completed_at.isoformat() if result.completed_at else None,
+        # UN04: Unit consumption tracking
+        "completion_percentage": completion_percentage,
+        "units_consumed": units_to_deduct,
+        "remaining_units": remaining_units,
+        "answered_questions": answered_questions,
+        "total_questions": total_questions,
+    }
+
+    return result_dict
