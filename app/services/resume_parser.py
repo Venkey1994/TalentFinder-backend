@@ -206,12 +206,38 @@ class ResumeParserService:
                             text = f.read()
                         os.remove(txt_path)
                 else:
-                    # LibreOffice not available, try basic extraction
-                    text = file_content.decode('utf-8', errors='ignore')
+                    # LibreOffice not available, try antiword as fallback
+                    try:
+                        result = subprocess.run(
+                            ['antiword', tmp_path],
+                            capture_output=True,
+                            timeout=30
+                        )
+                        if result.returncode == 0:
+                            text = result.stdout.decode('utf-8', errors='ignore')
+                        else:
+                            print(f"[DOC] antiword failed, cannot extract text from .doc file")
+                            text = ""
+                    except (FileNotFoundError, subprocess.TimeoutExpired):
+                        print(f"[DOC] No DOC converter available (LibreOffice/antiword), cannot extract text")
+                        text = ""
 
             except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
-                # LibreOffice not available, try basic extraction
-                text = file_content.decode('utf-8', errors='ignore')
+                # LibreOffice not available, try antiword as fallback
+                try:
+                    result = subprocess.run(
+                        ['antiword', tmp_path],
+                        capture_output=True,
+                        timeout=30
+                    )
+                    if result.returncode == 0:
+                        text = result.stdout.decode('utf-8', errors='ignore')
+                    else:
+                        print(f"[DOC] antiword failed, cannot extract text from .doc file")
+                        text = ""
+                except (FileNotFoundError, subprocess.TimeoutExpired):
+                    print(f"[DOC] No DOC converter available, cannot extract text")
+                    text = ""
 
             # Cleanup
             if os.path.exists(tmp_path):
@@ -222,18 +248,30 @@ class ResumeParserService:
 
         return text.strip()
 
+    def _sanitize_text(self, text: str) -> str:
+        """Remove null bytes and other invalid characters for PostgreSQL"""
+        if not text:
+            return ""
+        # Remove null bytes (PostgreSQL doesn't allow \x00 in text fields)
+        text = text.replace('\x00', '')
+        # Remove other control characters except newline, tab, carriage return
+        text = ''.join(c for c in text if c >= ' ' or c in '\n\t\r')
+        return text
+
     def extract_text(self, file_content: bytes, filename: str) -> str:
         """Extract text from file based on extension"""
         filename_lower = filename.lower()
+        text = ""
 
         if filename_lower.endswith('.pdf'):
-            return self.extract_text_from_pdf(file_content)
+            text = self.extract_text_from_pdf(file_content)
         elif filename_lower.endswith('.docx'):
-            return self.extract_text_from_docx(file_content)
+            text = self.extract_text_from_docx(file_content)
         elif filename_lower.endswith('.doc'):
-            return self.extract_text_from_doc(file_content, filename)
+            text = self.extract_text_from_doc(file_content, filename)
 
-        return ""
+        # Sanitize to remove null bytes and invalid characters
+        return self._sanitize_text(text)
 
     async def parse_resume_with_ai(self, text: str) -> ParsedResume:
         """

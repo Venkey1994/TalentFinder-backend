@@ -280,9 +280,9 @@ async def upload_single_resume(
         else:
             print(f"[USAGE-RESUME] FAILED - {result.get('error', 'Unknown error')}")
 
-        # Also record locally for Recent Activity display
+        # Also record locally for Recent Activity display (use main_db to avoid tenant db transaction issues)
         try:
-            service = UsageTrackingService(db)
+            service = UsageTrackingService(main_db)
             await service.record_usage(
                 tenant_id=current_user.tenant_id,
                 quota_type=QuotaType.RESUME_UPLOAD,

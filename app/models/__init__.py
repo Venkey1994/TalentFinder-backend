@@ -6,14 +6,24 @@ from app.models.user import User, UserSession
 from app.models.tenant_user import TenantUser, TenantUserRole, TenantBase
 from app.models.company_settings import CompanySettings, SubscriptionStatus, PaymentStatus, BillingTransaction
 from app.models.job_description import JobDescription, JDLocation
-from app.models.resume import Resume, Folder, ResumeUploadBatch, ResumeUploadItem
+from app.models.resume import Resume, Folder, ResumeUploadBatch, ResumeUploadItem, ResumeUploadAttempt
 from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
 from app.models.resume_score import ResumeScore, BulkScoringJob, BulkScoringItem
 from app.models.assessment import (
     Assessment,
     AssessmentInvitation,
     AssessmentAttempt,
-    AssessmentQuestion,
+    AssessmentQuizAns,
+    AssessmentResult,
+    # Enums
+    AssessmentStatus,
+    InvitationStatus,
+    RefundStatus,
+    QuestionType,
+    QuestionDifficulty,
+    QuizStatus,
+    RoundType,
+    HiringRecommendation,
 )
 from app.models.audit import AuditLog
 from app.models.email_verification import EmailVerification
@@ -50,6 +60,7 @@ __all__ = [
     "Folder",
     "ResumeUploadBatch",
     "ResumeUploadItem",
+    "ResumeUploadAttempt",
     # AI Match
     "AITalentMatchSession",
     "AITalentMatchResult",
@@ -61,7 +72,17 @@ __all__ = [
     "Assessment",
     "AssessmentInvitation",
     "AssessmentAttempt",
-    "AssessmentQuestion",
+    "AssessmentQuizAns",
+    "AssessmentResult",
+    # Assessment Enums
+    "AssessmentStatus",
+    "InvitationStatus",
+    "RefundStatus",
+    "QuestionType",
+    "QuestionDifficulty",
+    "QuizStatus",
+    "RoundType",
+    "HiringRecommendation",
     # Audit
     "AuditLog",
     # Email Verification
