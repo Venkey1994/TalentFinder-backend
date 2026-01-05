@@ -377,19 +377,32 @@ async def upload_single_resume(
     file_content = await file.read()
     file_size_kb = len(file_content) // 1024
 
-    # Duplicate check disabled - allow uploading same file multiple times
-    # Users can upload the same resume for different positions or track different versions
-    file_hash = hashlib.sha256(file_content).hexdigest()
     resume_service = ResumeService(db)
 
-    # Skip duplicate check - always allow upload
-    # existing = await resume_service.check_duplicate(
-    #     tenant_id=current_user.tenant_id,
-    #     file_hash=file_hash,
-    # )
-    #
-    # if existing:
-    #     raise HTTPException(status_code=status.HTTP_409_CONFLICT, ...)
+    # Parse resume to extract email for duplicate check
+    from app.services.resume_parser import get_resume_parser
+    parser = get_resume_parser()
+    parsed_resume = await parser.parse_resume(file_content, file.filename)
+    candidate_email = (parsed_resume.email or "").strip().lower() if parsed_resume else ""
+
+    # Check for duplicate based on email only
+    if candidate_email:
+        existing = await resume_service.check_duplicate_by_email(
+            tenant_id=current_user.tenant_id,
+            email=candidate_email,
+        )
+
+        if existing:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "DUPLICATE_EMAIL",
+                    "message": f"A resume with email '{candidate_email}' already exists in your database",
+                    "existing_resume_id": str(existing.id),
+                    "existing_candidate_name": existing.candidate_name,
+                    "uploaded_on": existing.created_at.isoformat() if existing.created_at else None,
+                }
+            )
 
     resume_data, resume_id = await resume_service.upload_resume(
         tenant_id=current_user.tenant_id,
@@ -613,23 +626,44 @@ async def upload_bulk_resumes(
     upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
     os.makedirs(upload_dir, exist_ok=True)
 
-    # Duplicate check disabled - allow uploading same file multiple times
-    # Process all files without checking for duplicates
+    # Check for duplicates based on email only
+    from app.services.resume_parser import get_resume_parser
+    parser = get_resume_parser()
     files_to_process = []
+    duplicate_files = []
 
     for file in valid_files:
         # Read file content
         file_content = await file.read()
 
-        # Compute file hash (for tracking, not for duplicate prevention)
-        file_hash = hashlib.sha256(file_content).hexdigest()
+        # Parse resume to extract email for duplicate check
+        parsed_resume = await parser.parse_resume(file_content, file.filename)
+        candidate_email = (parsed_resume.email or "").strip().lower() if parsed_resume else ""
 
-        # Always add to processing queue (no duplicate check)
-        files_to_process.append({
-            "file": file,
-            "content": file_content,
-            "hash": file_hash,
-        })
+        # Check for duplicate based on email only
+        is_duplicate = False
+        if candidate_email:
+            existing = await resume_service.check_duplicate_by_email(
+                tenant_id=current_user.tenant_id,
+                email=candidate_email,
+            )
+            if existing:
+                is_duplicate = True
+                duplicate_files.append({
+                    "file_name": file.filename,
+                    "email": candidate_email,
+                    "existing_candidate": existing.candidate_name,
+                    "existing_id": str(existing.id),
+                })
+
+        # Only add to processing queue if not duplicate
+        if not is_duplicate:
+            file_hash = hashlib.sha256(file_content).hexdigest()
+            files_to_process.append({
+                "file": file,
+                "content": file_content,
+                "hash": file_hash,
+            })
 
     # Save files and queue Celery tasks for all files
     for file_data in files_to_process:

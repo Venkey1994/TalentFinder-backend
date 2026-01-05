@@ -619,6 +619,21 @@ class ResumeService:
         )
         return result.scalars().first()
 
+    async def check_duplicate_by_email(
+        self, tenant_id: UUID, email: str
+    ) -> Optional[Resume]:
+        """Check for duplicate resume by email address"""
+        if not email:
+            return None
+        result = await self.db.execute(
+            select(Resume).where(
+                Resume.tenant_id == tenant_id,
+                Resume.candidate_email == email.lower(),
+                Resume.is_active == True,
+            ).limit(1)
+        )
+        return result.scalars().first()
+
     async def resolve_duplicate(
         self, batch_item_id: UUID, action: str, tenant_id: UUID
     ) -> Optional[Resume]:
