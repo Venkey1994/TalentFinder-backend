@@ -773,21 +773,26 @@ ON CONFLICT (code) DO NOTHING
 """
 
 RBAC_SEED_ROLES = [
-    # Viewer role first (lowest priority, no parent)
+    # Viewer role first (lowest priority, no parent) - NOT system, can be edited
     """INSERT INTO roles (code, name, description, is_system, is_default, priority)
-       VALUES ('viewer', 'Viewer', 'Read-only access to view data', TRUE, FALSE, 10)
+       VALUES ('viewer', 'Viewer', 'Read-only access to view data', FALSE, FALSE, 10)
        ON CONFLICT (code) DO NOTHING""",
-    # Recruiter role (medium priority, inherits from Viewer)
+    # Recruiter role (medium priority, inherits from Viewer) - NOT system, can be edited
     """INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-       SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', TRUE, TRUE, 50, id
+       SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
        FROM roles WHERE code = 'viewer'
        ON CONFLICT (code) DO NOTHING""",
-    # Admin role (highest priority, inherits from Recruiter)
+    # Admin role (highest priority, inherits from Recruiter) - IS system, cannot be edited
     """INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
        SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
        FROM roles WHERE code = 'recruiter'
        ON CONFLICT (code) DO NOTHING""",
 ]
+
+# Update existing databases to make recruiter and viewer editable
+RBAC_FIX_SYSTEM_ROLES = """
+UPDATE roles SET is_system = FALSE WHERE code IN ('recruiter', 'viewer');
+"""
 
 RBAC_SEED_ROLE_PERMISSIONS = [
     # Admin gets all permissions
@@ -1853,6 +1858,21 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
                 status="created",
                 message="3 default roles seeded (Admin, Recruiter, Viewer)"
             ))
+
+            # Fix: Make recruiter and viewer roles editable (not system roles)
+            try:
+                await conn.execute(text(RBAC_FIX_SYSTEM_ROLES))
+                results.append(TableInfo(
+                    name="rbac_fix_system_roles",
+                    status="updated",
+                    message="Made recruiter and viewer roles editable"
+                ))
+            except Exception as e:
+                results.append(TableInfo(
+                    name="rbac_fix_system_roles",
+                    status="error",
+                    message=str(e)
+                ))
 
             # Seed role permissions
             for i, perm_sql in enumerate(RBAC_SEED_ROLE_PERMISSIONS):
