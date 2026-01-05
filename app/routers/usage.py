@@ -411,7 +411,7 @@ async def get_quota_status(
     Get quota status for the current tenant.
 
     Calls external admin API (talentflowapi.mo.vc/api/v1/external/usage/{tenant_id}/quota-status)
-    which automatically detects whether tenant is on Free Trial or Subscription Plan.
+    which is the SINGLE SOURCE OF TRUTH for all quota data including addons.
 
     Returns (from external API):
     - is_trial: true/false
@@ -419,7 +419,8 @@ async def get_quota_status(
     - plan_name: "Free Trial (STANDARD)" or "Professional" etc.
     - trial_info: Trial details + credits (if trial)
     - plan_info: Plan ID, name, tier (if subscription)
-    - quotas: RU, RS, AS, AIU with used/remaining/percentage
+    - quotas: RU, RS, AS, AIU, max_jobs, max_seats with subscription + addon details
+    - billing_period: start/end dates
     """
     tenant_id = str(current_user.tenant_id)
 
@@ -427,9 +428,9 @@ async def get_quota_status(
     from sqlalchemy import text
     from app.database import AsyncSessionLocal
 
-    # FIRST: Always try external admin API (handles both trial and subscription)
+    # Call external admin API - SINGLE SOURCE OF TRUTH for all quota/addon data
     try:
-        print(f"[USAGE] Calling external API for tenant {tenant_id}")
+        print(f"[USAGE] Calling admin API for tenant {tenant_id}")
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             response = await client.get(
                 f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status",
@@ -444,122 +445,9 @@ async def get_quota_status(
                 plan_name = api_data.get("plan_name", "")
 
                 if quota_source and plan_name:
-                    print(f"[USAGE] External API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
+                    print(f"[USAGE] Admin API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
 
-                    # Override with local plan dates AND addon credits from company_settings
-                    try:
-                        from app.tenant_db import TenantDatabaseManager
-                        async with TenantDatabaseManager.get_tenant_session_with_schema(
-                            current_user.database_name,
-                            current_user.schema_name,
-                            current_user.database_host,
-                            current_user.database_port,
-                            current_user.isolation_type or "DATABASE",
-                        ) as tenant_db:
-                            # First, ensure addon columns exist (for existing databases)
-                            # PostgreSQL requires separate ALTER TABLE statements for each column
-                            try:
-                                for col in ["addon_credits_ru", "addon_credits_rs", "addon_credits_as", "addon_credits_aiu", "addon_credits_seats", "addon_credits_jobs"]:
-                                    try:
-                                        await tenant_db.execute(text(f"ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS {col} INTEGER DEFAULT 0"))
-                                    except Exception:
-                                        pass  # Column may already exist
-                                await tenant_db.commit()
-                            except Exception as alter_err:
-                                print(f"[USAGE] Addon columns check: {alter_err}")
-                                await tenant_db.rollback()
-
-                            # Query plan dates AND addon credits (separate from plan limits)
-                            cs_result = await tenant_db.execute(
-                                text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name,
-                                        COALESCE(addon_credits_ru, 0), COALESCE(addon_credits_rs, 0),
-                                        COALESCE(addon_credits_as, 0), COALESCE(addon_credits_aiu, 0),
-                                        COALESCE(addon_credits_seats, 0), COALESCE(addon_credits_jobs, 0)
-                                        FROM company_settings LIMIT 1""")
-                            )
-                            cs_row = cs_result.fetchone()
-                            if cs_row:
-                                local_plan_start = cs_row[0]
-                                local_plan_end = cs_row[1]
-                                local_status = cs_row[2]
-                                local_plan_name = cs_row[3]
-                                # These are now ADDON credits only, not plan limits
-                                local_max_ru = cs_row[4]
-                                local_max_rs = cs_row[5]
-                                local_max_as = cs_row[6]
-                                local_max_aiu = cs_row[7]
-                                local_max_seats = cs_row[8]
-                                local_max_jobs = cs_row[9]
-                                print(f"[USAGE] Addon credits from company_settings: RU={local_max_ru}, RS={local_max_rs}, AS={local_max_as}, AIU={local_max_aiu}, seats={local_max_seats}, jobs={local_max_jobs}")
-
-                                # Override plan dates
-                                if local_plan_start and local_plan_end:
-                                    print(f"[USAGE] Overriding with local plan dates: start={local_plan_start}, end={local_plan_end}")
-                                    api_data["plan_start_date"] = local_plan_start.isoformat() + "Z" if hasattr(local_plan_start, 'isoformat') else str(local_plan_start)
-                                    api_data["plan_expiry_date"] = local_plan_end.isoformat() + "Z" if hasattr(local_plan_end, 'isoformat') else str(local_plan_end)
-                                    api_data["billing_period"] = {
-                                        "start": api_data["plan_start_date"],
-                                        "end": api_data["plan_expiry_date"],
-                                    }
-                                if local_status:
-                                    api_data["subscription_status"] = local_status
-                                if local_plan_name:
-                                    api_data["plan_name"] = local_plan_name
-
-                                # Add addon credits to quotas (merge with external API limits)
-                                quotas = api_data.get("quotas", {})
-
-                                # Helper function to safely add addon credits to a quota
-                                def add_addon_credits(quota_dict, addon_amount, quota_name):
-                                    if not addon_amount or addon_amount <= 0:
-                                        return
-
-                                    # Ensure subscription dict exists
-                                    if "subscription" not in quota_dict:
-                                        quota_dict["subscription"] = {
-                                            "limit": quota_dict.get("limit", 0),
-                                            "used": quota_dict.get("used", 0),
-                                            "remaining": quota_dict.get("remaining", 0),
-                                            "percentage": quota_dict.get("percentage", 0)
-                                        }
-
-                                    # Ensure addon dict exists
-                                    if "addon" not in quota_dict:
-                                        quota_dict["addon"] = {"remaining": 0, "total_purchased": 0, "total_consumed": 0}
-
-                                    # Add credits to addon section
-                                    quota_dict["addon"]["remaining"] = quota_dict["addon"].get("remaining", 0) + addon_amount
-                                    quota_dict["addon"]["total_purchased"] = quota_dict["addon"].get("total_purchased", 0) + addon_amount
-
-                                    # Update total remaining
-                                    quota_dict["total_remaining"] = quota_dict.get("total_remaining", 0) + addon_amount
-
-                                    print(f"[USAGE] Added {addon_amount} addon credits to {quota_name} quota (addon remaining: {quota_dict['addon']['remaining']}, total_remaining: {quota_dict['total_remaining']})")
-
-                                # Add addon credits for each quota type
-                                # Create quota entry if it doesn't exist (in case external API doesn't return it)
-                                for qt in ["RU", "RS", "AS", "AIU", "max_seats", "max_jobs"]:
-                                    if qt not in quotas:
-                                        quotas[qt] = {
-                                            "subscription": {"limit": 0, "used": 0, "remaining": 0, "percentage": 0},
-                                            "addon": {"remaining": 0, "total_purchased": 0, "total_consumed": 0},
-                                            "total_remaining": 0,
-                                            "status": "OK"
-                                        }
-
-                                add_addon_credits(quotas["RU"], local_max_ru, "RU")
-                                add_addon_credits(quotas["RS"], local_max_rs, "RS")
-                                add_addon_credits(quotas["AS"], local_max_as, "AS")
-                                add_addon_credits(quotas["AIU"], local_max_aiu, "AIU")
-                                add_addon_credits(quotas["max_seats"], local_max_seats, "max_seats")
-                                add_addon_credits(quotas["max_jobs"], local_max_jobs, "max_jobs")
-
-                                api_data["quotas"] = quotas
-                    except Exception as local_err:
-                        import traceback
-                        print(f"[USAGE] Could not fetch local data: {local_err}")
-                        traceback.print_exc()
-
+                    # Return admin API data directly - NO local data merging
                     return {
                         "status": "success",
                         "data": api_data,
@@ -569,12 +457,12 @@ async def get_quota_status(
                         }
                     }
                 else:
-                    print(f"[USAGE] External API returned incomplete data, trying local fallback")
+                    print(f"[USAGE] Admin API returned incomplete data, trying local fallback")
             else:
-                print(f"[USAGE] External API returned {response.status_code}, trying local fallback")
+                print(f"[USAGE] Admin API returned {response.status_code}, trying local fallback")
 
     except httpx.RequestError as e:
-        print(f"[USAGE] External API error: {e}, trying local fallback")
+        print(f"[USAGE] Admin API error: {e}, trying local fallback")
     except Exception as e:
         print(f"[USAGE] Unexpected error: {e}, trying local fallback")
 

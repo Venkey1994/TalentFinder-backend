@@ -1084,22 +1084,22 @@ class ProvisioningService:
                 # Seed Default Roles
                 # ============================================
 
-                # Create Viewer role first (lowest priority, no parent)
+                # Create Viewer role first (lowest priority, no parent) - NOT system, can be edited
                 await conn.execute(text("""
                     INSERT INTO roles (code, name, description, is_system, is_default, priority)
-                    VALUES ('viewer', 'Viewer', 'Read-only access to view data', TRUE, FALSE, 10)
+                    VALUES ('viewer', 'Viewer', 'Read-only access to view data', FALSE, FALSE, 10)
                     ON CONFLICT (code) DO NOTHING
                 """))
 
-                # Create Recruiter role (medium priority, inherits from Viewer)
+                # Create Recruiter role (medium priority, inherits from Viewer) - NOT system, can be edited
                 await conn.execute(text("""
                     INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-                    SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', TRUE, TRUE, 50, id
+                    SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
                     FROM roles WHERE code = 'viewer'
                     ON CONFLICT (code) DO NOTHING
                 """))
 
-                # Create Admin role (highest priority, inherits from Recruiter)
+                # Create Admin role (highest priority, inherits from Recruiter) - IS system, cannot be edited
                 await conn.execute(text("""
                     INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
                     SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
