@@ -6,7 +6,7 @@ from app.models.user import User, UserSession
 from app.models.tenant_user import TenantUser, TenantUserRole, TenantBase
 from app.models.company_settings import CompanySettings, SubscriptionStatus, PaymentStatus, BillingTransaction
 from app.models.job_description import JobDescription, JDLocation
-from app.models.resume import Resume, Folder, ResumeUploadBatch, ResumeUploadItem
+from app.models.resume import Resume, Folder, ResumeUploadBatch, ResumeUploadItem, ResumeUploadAttempt
 from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
 from app.models.resume_score import ResumeScore, BulkScoringJob, BulkScoringItem
 from app.models.assessment import (
@@ -50,6 +50,7 @@ __all__ = [
     "Folder",
     "ResumeUploadBatch",
     "ResumeUploadItem",
+    "ResumeUploadAttempt",
     # AI Match
     "AITalentMatchSession",
     "AITalentMatchResult",
