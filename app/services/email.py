@@ -587,3 +587,1417 @@ Best regards,
     except Exception as e:
         logger.error(f"Email send error: {e}")
         return False, f"Failed to send invitation email: {str(e)}"
+
+
+# ============================================
+# Subscription Activation Email (PS02)
+# ============================================
+
+def send_subscription_activation_email(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    plan_name: str,
+    billing_cycle: str,
+    resources: dict,
+    dashboard_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send subscription activation confirmation email to tenant admin (PS02 Requirement).
+    Returns (success, message)
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    dashboard_link = dashboard_url or f"{base_url}/dashboard"
+
+    # Format resources
+    seats = resources.get('max_seats', 'Unlimited')
+    storage = resources.get('storage_limit_gb', 'Unlimited')
+    resume_uploads = resources.get('max_resume_uploads', 'Unlimited')
+    resume_scoring = resources.get('max_resume_searches', 'Unlimited')
+    assessments = resources.get('max_assessments', 'Unlimited')
+    ai_interviews = resources.get('max_ai_interviews', 'Unlimited')
+
+    # Handle unlimited (-1) values
+    if seats == -1: seats = 'Unlimited'
+    if storage == -1: storage = 'Unlimited'
+    if resume_uploads == -1: resume_uploads = 'Unlimited'
+    if resume_scoring == -1: resume_scoring = 'Unlimited'
+    if assessments == -1: assessments = 'Unlimited'
+    if ai_interviews == -1: ai_interviews = 'Unlimited'
+
+    # Development mode
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning("=" * 60)
+        logger.warning("SUBSCRIPTION ACTIVATION EMAIL (Dev Mode)")
+        logger.warning(f"To: {to_email}")
+        logger.warning(f"Admin: {admin_name}")
+        logger.warning(f"Company: {company_name}")
+        logger.warning(f"Plan: {plan_name} ({billing_cycle})")
+        logger.warning(f"Resources: Seats={seats}, Storage={storage}GB, RU={resume_uploads}, RS={resume_scoring}, AS={assessments}, AIU={ai_interviews}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("SUBSCRIPTION ACTIVATION EMAIL (Dev Mode)")
+        print(f"To: {to_email}")
+        print(f"Plan: {plan_name} ({billing_cycle})")
+        print(f"Resources: Seats={seats}, Storage={storage}GB")
+        print("=" * 60 + "\n")
+        return True, "Activation email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Your {plan_name} Subscription is Now Active - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        # Plain text version
+        text_content = f"""
+Hi {admin_name},
+
+Great news! Your {plan_name} subscription for {company_name} is now active.
+
+Subscription Details:
+- Plan: {plan_name}
+- Billing Cycle: {billing_cycle}
+
+Your Allocated Resources:
+- Team Seats: {seats}
+- Storage: {storage} GB
+- Resume Uploads: {resume_uploads}
+- Resume Scoring: {resume_scoring}
+- Assessments: {assessments}
+- AI Interviews: {ai_interviews}
+
+You can start using all features immediately. Access your dashboard here:
+{dashboard_link}
+
+If you have any questions, our support team is here to help.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        # HTML version
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <!-- Header -->
+            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">🎉</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">Subscription Activated!</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9); font-size: 14px;">{company_name}</p>
+            </div>
+
+            <!-- Content -->
+            <div style="padding: 40px 32px;">
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    Hi <strong>{admin_name}</strong>,
+                </p>
+
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    Great news! Your <strong>{plan_name}</strong> subscription is now active and ready to use.
+                </p>
+
+                <!-- Plan Details Box -->
+                <div style="background: linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%); border: 2px solid #10B981; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
+                    <div style="font-size: 18px; font-weight: 700; color: #065F46; margin-bottom: 8px;">
+                        {plan_name} Plan
+                    </div>
+                    <div style="font-size: 14px; color: #047857;">
+                        Billing: {billing_cycle}
+                    </div>
+                </div>
+
+                <!-- Resources Table -->
+                <div style="background-color: #F9FAFB; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
+                    <p style="margin: 0 0 16px; color: #374151; font-size: 14px; font-weight: 600;">Your Allocated Resources:</p>
+                    <table style="width: 100%; border-collapse: collapse;">
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Team Seats</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 600; text-align: right;">{seats}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Storage</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 600; text-align: right;">{storage} GB</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Resume Uploads</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 600; text-align: right;">{resume_uploads}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Resume Scoring</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 600; text-align: right;">{resume_scoring}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Assessments</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 600; text-align: right;">{assessments}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">AI Interviews</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 600; text-align: right;">{ai_interviews}</td>
+                        </tr>
+                    </table>
+                </div>
+
+                <!-- CTA Button -->
+                <div style="text-align: center; margin-bottom: 24px;">
+                    <a href="{dashboard_link}" style="display: inline-block; background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600; font-size: 16px;">
+                        Go to Dashboard
+                    </a>
+                </div>
+
+                <p style="margin: 0; color: #9CA3AF; font-size: 13px; text-align: center;">
+                    Start exploring your new features and grow your recruitment!
+                </p>
+            </div>
+
+            <!-- Footer -->
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
+                    &copy; 2025 TalentFlow. All rights reserved.
+                </p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        # Connect and send
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        logger.info(f"Subscription activation email sent to {to_email}")
+        return True, "Activation email sent successfully"
+
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(f"SMTP authentication failed: {e}")
+        print(f"\n[DEV] Activation email for {to_email} - Plan: {plan_name}\n")
+        return True, "Activation email logged (SMTP auth failed)"
+    except Exception as e:
+        logger.error(f"Email send error: {e}")
+        return False, f"Failed to send activation email: {str(e)}"
+
+
+def send_activation_failure_alert(
+    to_emails: list,
+    tenant_id: str,
+    company_name: str,
+    error_message: str,
+    failed_step: str,
+    timestamp: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send activation failure alert to tenant admin and system admins (PS02 Requirement).
+    Returns (success, message)
+    """
+    if not timestamp:
+        timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    # Development mode
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.error("=" * 60)
+        logger.error("ACTIVATION FAILURE ALERT (Dev Mode)")
+        logger.error(f"To: {to_emails}")
+        logger.error(f"Tenant ID: {tenant_id}")
+        logger.error(f"Company: {company_name}")
+        logger.error(f"Failed Step: {failed_step}")
+        logger.error(f"Error: {error_message}")
+        logger.error(f"Timestamp: {timestamp}")
+        logger.error("=" * 60)
+        print("\n" + "=" * 60)
+        print("⚠️ ACTIVATION FAILURE ALERT")
+        print(f"Tenant: {tenant_id} ({company_name})")
+        print(f"Failed Step: {failed_step}")
+        print(f"Error: {error_message}")
+        print("=" * 60 + "\n")
+        return True, "Failure alert logged (SMTP not configured)"
+
+    try:
+        for to_email in to_emails:
+            msg = MIMEMultipart('alternative')
+            msg['Subject'] = f'⚠️ Subscription Activation Failed - {company_name}'
+            msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+            msg['To'] = to_email
+
+            # Plain text version
+            text_content = f"""
+SUBSCRIPTION ACTIVATION FAILURE ALERT
+
+Tenant ID: {tenant_id}
+Company: {company_name}
+Failed Step: {failed_step}
+Error: {error_message}
+Timestamp: {timestamp}
+
+Please investigate and resolve this issue.
+
+- TalentFlow System
+"""
+
+            # HTML version
+            html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <!-- Header -->
+            <div style="background: linear-gradient(135deg, #DC2626 0%, #B91C1C 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">⚠️</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">Activation Failed</h1>
+            </div>
+
+            <!-- Content -->
+            <div style="padding: 40px 32px;">
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
+                    <table style="width: 100%; border-collapse: collapse;">
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px; width: 120px;">Tenant ID</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 500;">{tenant_id}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Company</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px; font-weight: 500;">{company_name}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Failed Step</td>
+                            <td style="padding: 8px 0; color: #DC2626; font-size: 14px; font-weight: 600;">{failed_step}</td>
+                        </tr>
+                        <tr>
+                            <td style="padding: 8px 0; color: #6B7280; font-size: 14px;">Timestamp</td>
+                            <td style="padding: 8px 0; color: #111827; font-size: 14px;">{timestamp}</td>
+                        </tr>
+                    </table>
+                </div>
+
+                <div style="background-color: #FEF2F2; border-radius: 8px; padding: 16px; margin-bottom: 24px;">
+                    <p style="margin: 0 0 8px; color: #991B1B; font-size: 14px; font-weight: 600;">Error Details:</p>
+                    <p style="margin: 0; color: #7F1D1D; font-size: 13px; font-family: monospace; word-break: break-all;">{error_message}</p>
+                </div>
+
+                <p style="margin: 0; color: #6B7280; font-size: 14px; text-align: center;">
+                    Please investigate and resolve this issue promptly.
+                </p>
+            </div>
+
+            <!-- Footer -->
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
+                    TalentFlow System Alert
+                </p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+            part1 = MIMEText(text_content, 'plain')
+            part2 = MIMEText(html_content, 'html')
+            msg.attach(part1)
+            msg.attach(part2)
+
+            with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+                server.starttls()
+                server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+                server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        logger.info(f"Activation failure alert sent to {to_emails}")
+        return True, "Failure alert sent successfully"
+
+    except Exception as e:
+        logger.error(f"Failed to send failure alert: {e}")
+        return False, f"Failed to send failure alert: {str(e)}"
+
+
+# ============================================
+# Tenant Lifecycle Emails (PS03)
+# ============================================
+
+def send_tenant_suspension_email(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    suspension_reason: str,
+    suspension_notes: str = None,
+    support_email: str = "support@talentflow.com",
+) -> Tuple[bool, str]:
+    """
+    Send tenant suspension notification email (PS03 Requirement).
+    """
+    reason_display = {
+        "POLICY_VIOLATION": "Policy Violation",
+        "NON_PAYMENT": "Non-Payment",
+        "SECURITY_CONCERN": "Security Concern",
+        "ABUSE": "Platform Abuse",
+        "REQUESTED_BY_TENANT": "Requested by Tenant",
+        "OTHER": "Administrative Action",
+    }.get(suspension_reason, suspension_reason)
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning("=" * 60)
+        logger.warning("TENANT SUSPENSION EMAIL (Dev Mode)")
+        logger.warning(f"To: {to_email}")
+        logger.warning(f"Company: {company_name}")
+        logger.warning(f"Reason: {reason_display}")
+        logger.warning("=" * 60)
+        return True, "Suspension email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Account Suspended - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        notes_section = f"\n\nAdditional Details:\n{suspension_notes}" if suspension_notes else ""
+
+        text_content = f"""
+Hi {admin_name},
+
+Your TalentFlow account for {company_name} has been suspended.
+
+Reason: {reason_display}
+{notes_section}
+
+What this means:
+- Your team cannot access the platform
+- All scheduled operations are paused
+- Your data remains secure and will not be deleted
+
+To resolve this issue, please contact our support team at {support_email}.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #DC2626 0%, #B91C1C 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">⚠️</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Account Suspended</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{company_name}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your TalentFlow account has been suspended.</p>
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <p style="margin: 0; color: #991B1B;"><strong>Reason:</strong> {reason_display}</p>
+                    {f'<p style="margin: 12px 0 0; color: #7F1D1D;">{suspension_notes}</p>' if suspension_notes else ''}
+                </div>
+                <p style="color: #6B7280;">To resolve this issue, please contact us at <a href="mailto:{support_email}">{support_email}</a></p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Suspension email sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send suspension email: {e}")
+        return False, f"Failed to send suspension email: {str(e)}"
+
+
+def send_tenant_unsuspension_email(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    dashboard_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send tenant unsuspension/reactivation notification email (PS03 Requirement).
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    dashboard_link = dashboard_url or f"{base_url}/dashboard"
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"TENANT UNSUSPENSION EMAIL (Dev Mode) - To: {to_email}")
+        return True, "Unsuspension email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Account Restored - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Great news! Your TalentFlow account for {company_name} has been restored.
+
+You and your team can now access all platform features. Log in here:
+{dashboard_link}
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">✅</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Account Restored!</h1>
+            </div>
+            <div style="padding: 40px 32px; text-align: center;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your TalentFlow account has been restored and is fully operational.</p>
+                <a href="{dashboard_link}" style="display: inline-block; background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600; margin-top: 24px;">Go to Dashboard</a>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Unsuspension email sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send unsuspension email: {e}")
+        return False, f"Failed to send unsuspension email: {str(e)}"
+
+
+def send_expiry_warning_email(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    plan_name: str,
+    expiry_date: datetime,
+    days_remaining: int,
+    renewal_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send plan expiry warning email before expiration (PS03 Requirement).
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    renew_link = renewal_url or f"{base_url}/subscription/renew"
+    expiry_str = expiry_date.strftime("%B %d, %Y") if expiry_date else "soon"
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"EXPIRY WARNING EMAIL (Dev Mode) - To: {to_email}, Days: {days_remaining}")
+        return True, "Expiry warning email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Your {plan_name} Plan Expires in {days_remaining} Days - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Your {plan_name} subscription for {company_name} will expire on {expiry_str}.
+
+Days remaining: {days_remaining}
+
+To avoid any interruption to your service, please renew your subscription:
+{renew_link}
+
+What happens when your plan expires:
+- Access to platform features will be restricted
+- Your data will be retained for 30 days
+- You can renew anytime to restore full access
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">⏰</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Plan Expiring Soon</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{days_remaining} days remaining</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your <strong>{plan_name}</strong> subscription will expire on <strong>{expiry_str}</strong>.</p>
+                <div style="background-color: #FFFBEB; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
+                    <p style="margin: 0; font-size: 32px; font-weight: bold; color: #92400E;">{days_remaining}</p>
+                    <p style="margin: 4px 0 0; color: #B45309;">days remaining</p>
+                </div>
+                <div style="text-align: center;">
+                    <a href="{renew_link}" style="display: inline-block; background: linear-gradient(135deg, #10B981 0%, #059669 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">Renew Now</a>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Expiry warning email sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send expiry warning email: {e}")
+        return False, f"Failed to send expiry warning email: {str(e)}"
+
+
+def send_plan_upgrade_confirmation(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    previous_plan: str,
+    new_plan: str,
+    previous_limits: dict,
+    new_limits: dict,
+    billing_interval: str = "ANNUAL",
+) -> Tuple[bool, str]:
+    """
+    Send plan upgrade confirmation email (PS05 Requirement).
+    Notifies tenant admin about successful upgrade and new resource allocations.
+    """
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"PLAN UPGRADE EMAIL (Dev Mode) - To: {to_email}, {previous_plan} -> {new_plan}")
+        return True, "Plan upgrade email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Plan Upgraded - Welcome to {new_plan}!'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        # Build limits comparison
+        limit_keys = {
+            'max_seats': 'Team Seats',
+            'storage_gb': 'Storage (GB)',
+            'max_resume_uploads': 'Resume Uploads',
+            'max_resume_searches': 'Resume Searches',
+            'max_assessments': 'Assessments',
+            'max_ai_interviews': 'AI Interviews',
+            'max_jobs': 'Job Postings',
+        }
+
+        limit_changes = []
+        for key, label in limit_keys.items():
+            old_val = previous_limits.get(key, 0)
+            new_val = new_limits.get(key, 0)
+            if new_val != old_val:
+                old_display = "Unlimited" if old_val == -1 else str(old_val)
+                new_display = "Unlimited" if new_val == -1 else str(new_val)
+                limit_changes.append(f"- {label}: {old_display} -> {new_display}")
+
+        text_content = f"""
+Hi {admin_name},
+
+Great news! Your plan has been upgraded from {previous_plan} to {new_plan}.
+
+Your new resources are now active:
+{chr(10).join(limit_changes) if limit_changes else '- All limits increased'}
+
+Billing: {billing_interval}
+
+Your team can immediately start using the increased limits - no interruption to your workflows!
+
+Best regards,
+The TalentFlow Team
+"""
+
+        limit_rows = ""
+        for key, label in limit_keys.items():
+            old_val = previous_limits.get(key, 0)
+            new_val = new_limits.get(key, 0)
+            old_display = "Unlimited" if old_val == -1 else str(old_val)
+            new_display = "Unlimited" if new_val == -1 else str(new_val)
+            change_class = "color: #059669;" if new_val > old_val else ""
+            limit_rows += f"""
+            <tr>
+                <td style="padding: 12px; border-bottom: 1px solid #E5E7EB;">{label}</td>
+                <td style="padding: 12px; border-bottom: 1px solid #E5E7EB; text-decoration: line-through; color: #9CA3AF;">{old_display}</td>
+                <td style="padding: 12px; border-bottom: 1px solid #E5E7EB; font-weight: 600; {change_class}">{new_display}</td>
+            </tr>
+            """
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #059669 0%, #047857 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Plan Upgraded!</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{previous_plan} to {new_plan}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Congratulations! Your organization <strong>{company_name}</strong> has been upgraded to the <strong>{new_plan}</strong> plan.</p>
+                <div style="background-color: #F0FDF4; border: 1px solid #BBF7D0; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <p style="margin: 0 0 12px; color: #166534; font-weight: 600;">Your new resources are now active:</p>
+                    <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
+                        <thead>
+                            <tr style="background-color: #DCFCE7;">
+                                <th style="padding: 12px; text-align: left;">Resource</th>
+                                <th style="padding: 12px; text-align: left;">Previous</th>
+                                <th style="padding: 12px; text-align: left;">New</th>
+                            </tr>
+                        </thead>
+                        <tbody>{limit_rows}</tbody>
+                    </table>
+                </div>
+                <p style="color: #6B7280;">Your team can immediately start using the increased limits!</p>
+                <p style="color: #9CA3AF; font-size: 13px;">Billing: {billing_interval}</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Plan upgrade confirmation sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send plan upgrade email: {e}")
+        return False, f"Failed to send plan upgrade email: {str(e)}"
+
+
+def send_upgrade_failure_alert(
+    to_emails: list,
+    tenant_id: str,
+    company_name: str,
+    attempted_plan: str,
+    error_message: str,
+) -> Tuple[bool, str]:
+    """
+    Send upgrade failure alert email (PS05 Requirement).
+    Alerts tenant and system admins about failed upgrade attempts.
+    """
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"UPGRADE FAILURE ALERT (Dev Mode) - To: {to_emails}, Tenant: {tenant_id}")
+        return True, "Upgrade failure alert logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'[ALERT] Plan Upgrade Failed - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = ', '.join(to_emails)
+
+        text_content = f"""
+PLAN UPGRADE FAILURE ALERT
+
+Tenant: {company_name}
+Tenant ID: {tenant_id}
+Attempted Plan: {attempted_plan}
+Timestamp: {datetime.now().isoformat()}
+
+Error: {error_message}
+
+Please investigate this upgrade failure and contact the tenant if necessary.
+
+This is an automated alert from TalentFlow.
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #DC2626 0%, #B91C1C 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Upgrade Failed</h1>
+            </div>
+            <div style="padding: 40px 32px;">
+                <table style="width: 100%; font-size: 14px; margin-bottom: 24px;">
+                    <tr><td style="padding: 8px 0; color: #6B7280;">Tenant:</td><td style="padding: 8px 0; font-weight: 600;">{company_name}</td></tr>
+                    <tr><td style="padding: 8px 0; color: #6B7280;">Tenant ID:</td><td style="padding: 8px 0; font-family: monospace;">{tenant_id}</td></tr>
+                    <tr><td style="padding: 8px 0; color: #6B7280;">Attempted Plan:</td><td style="padding: 8px 0;">{attempted_plan}</td></tr>
+                    <tr><td style="padding: 8px 0; color: #6B7280;">Timestamp:</td><td style="padding: 8px 0;">{datetime.now().strftime('%Y-%m-%d %H:%M:%S UTC')}</td></tr>
+                </table>
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px;">
+                    <p style="margin: 0 0 8px; color: #991B1B; font-weight: 600;">Error Details:</p>
+                    <p style="margin: 0; color: #7F1D1D; font-family: monospace; font-size: 13px;">{error_message}</p>
+                </div>
+                <p style="color: #6B7280; margin-top: 24px;">Please investigate and contact the tenant if necessary.</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_emails, msg.as_string())
+
+        return True, "Upgrade failure alert sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send upgrade failure alert: {e}")
+        return False, f"Failed to send upgrade failure alert: {str(e)}"
+
+
+def send_downgrade_read_only_notification(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    previous_plan: str,
+    new_plan: str,
+    violations: dict,
+    current_usage: dict,
+    new_limits: dict,
+) -> Tuple[bool, str]:
+    """
+    Send downgrade with read-only mode notification (PS06 Requirement).
+    Notifies tenant admin about downgrade and required actions to restore access.
+    """
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"DOWNGRADE READ-ONLY EMAIL (Dev Mode) - To: {to_email}, {previous_plan} -> {new_plan}")
+        return True, "Downgrade notification logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Action Required: Your account is now in read-only mode'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        # Build violation details
+        violation_list = []
+        for key, val in violations.items():
+            if isinstance(val, dict):
+                violation_list.append(f"- {key.title()}: {val.get('current', 0)} used / {val.get('limit', 0)} allowed. {val.get('action_required', '')}")
+            else:
+                violation_list.append(f"- {key}: {val}")
+
+        text_content = f"""
+Hi {admin_name},
+
+Your subscription has been downgraded from {previous_plan} to {new_plan}.
+
+IMPORTANT: Your account is now in READ-ONLY MODE because your current usage exceeds the new plan limits.
+
+Current Violations:
+{chr(10).join(violation_list)}
+
+What this means:
+- You cannot upload new resumes or create new content
+- Existing data remains accessible (read-only)
+- All other features requiring new data are restricted
+
+To restore full access:
+Please reduce your usage to comply with the new plan limits, then full access will be automatically restored.
+
+If you need help or believe this is an error, please contact support.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        violation_rows = ""
+        for key, val in violations.items():
+            if isinstance(val, dict):
+                violation_rows += f"""
+                <tr>
+                    <td style="padding: 12px; border-bottom: 1px solid #FECACA;">{key.title()}</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #FECACA; color: #DC2626; font-weight: 600;">{val.get('current', 0)}</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #FECACA;">{val.get('limit', 0)}</td>
+                    <td style="padding: 12px; border-bottom: 1px solid #FECACA; font-size: 12px;">{val.get('action_required', '')}</td>
+                </tr>
+                """
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Read-Only Mode Active</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{previous_plan} to {new_plan}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your organization <strong>{company_name}</strong> has been downgraded to the <strong>{new_plan}</strong> plan.</p>
+                <div style="background-color: #FEF3C7; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <p style="margin: 0 0 12px; color: #92400E; font-weight: 600;">Your account is now in READ-ONLY MODE</p>
+                    <p style="margin: 0; color: #78350F; font-size: 14px;">Your current usage exceeds the new plan limits. Please reduce usage to restore full access.</p>
+                </div>
+                <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin: 24px 0;">
+                    <thead>
+                        <tr style="background-color: #FEF2F2;">
+                            <th style="padding: 12px; text-align: left;">Resource</th>
+                            <th style="padding: 12px; text-align: left;">Current</th>
+                            <th style="padding: 12px; text-align: left;">Limit</th>
+                            <th style="padding: 12px; text-align: left;">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>{violation_rows}</tbody>
+                </table>
+                <p style="color: #6B7280;">Once you reduce your usage, full access will be automatically restored.</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Downgrade read-only notification sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send downgrade notification: {e}")
+        return False, f"Failed to send downgrade notification: {str(e)}"
+
+
+def send_access_restored_notification(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+) -> Tuple[bool, str]:
+    """
+    Send access restored notification (PS06 Requirement).
+    Notifies tenant admin when read-only mode is disabled after compliance is restored.
+    """
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"ACCESS RESTORED EMAIL (Dev Mode) - To: {to_email}")
+        return True, "Access restored notification logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Full Access Restored - Read-only mode disabled'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Great news! Your account for {company_name} is no longer in read-only mode.
+
+Your usage is now within your plan limits, and full access has been restored. You can now:
+- Upload new resumes
+- Create new job descriptions
+- Use all platform features normally
+
+Thank you for bringing your usage into compliance.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #10B981 0%, #059669 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Full Access Restored!</h1>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Great news! Your account for <strong>{company_name}</strong> is no longer in read-only mode.</p>
+                <div style="background-color: #D1FAE5; border: 1px solid #6EE7B7; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <p style="margin: 0; color: #065F46; font-weight: 600;">You can now:</p>
+                    <ul style="margin: 12px 0 0; padding-left: 20px; color: #047857;">
+                        <li>Upload new resumes</li>
+                        <li>Create new job descriptions</li>
+                        <li>Use all platform features normally</li>
+                    </ul>
+                </div>
+                <p style="color: #6B7280;">Thank you for bringing your usage into compliance.</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Access restored notification sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send access restored notification: {e}")
+        return False, f"Failed to send access restored notification: {str(e)}"
+
+
+def send_access_blocked_notification(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    block_reason: str,
+    tenant_status: str,
+    attempted_action: str = None,
+    support_email: str = "support@talentflow.com",
+) -> Tuple[bool, str]:
+    """
+    Send access blocked notification email (PS04 Requirement).
+    Sent when a user attempts to access platform with suspended/expired tenant.
+    """
+    status_display = {
+        "SUSPENDED": "suspended",
+        "EXPIRED": "expired",
+        "PENDING_ACTIVATION": "pending activation",
+        "PROVISIONING": "still being set up",
+        "DELETED": "deleted",
+        "FAILED": "in a failed state",
+    }.get(tenant_status, tenant_status.lower())
+
+    action_text = f" while trying to {attempted_action}" if attempted_action else ""
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"ACCESS BLOCKED EMAIL (Dev Mode) - To: {to_email}, Status: {tenant_status}")
+        return True, "Access blocked email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Access Blocked - Your account is {status_display}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+We noticed you attempted to access TalentFlow{action_text}, but your organization's account ({company_name}) is currently {status_display}.
+
+Reason: {block_reason}
+
+What you can do:
+- Contact your administrator to resolve this issue
+- Reach out to our support team at {support_email}
+
+Your data remains secure during this time.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #EF4444 0%, #DC2626 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">🚫</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Access Blocked</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">Account {status_display}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your access to TalentFlow was blocked because your organization's account is currently <strong>{status_display}</strong>.</p>
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <p style="margin: 0; color: #991B1B;"><strong>Reason:</strong></p>
+                    <p style="margin: 8px 0 0; color: #7F1D1D;">{block_reason}</p>
+                </div>
+                <p style="color: #6B7280;">To restore access, please contact:</p>
+                <ul style="color: #374151;">
+                    <li>Your organization's administrator</li>
+                    <li>Support: <a href="mailto:{support_email}">{support_email}</a></li>
+                </ul>
+                <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px;">Your data remains secure during this time.</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Access blocked notification sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send access blocked email: {e}")
+        return False, f"Failed to send access blocked email: {str(e)}"
+
+
+def send_plan_expired_email(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    plan_name: str,
+    renewal_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send plan expired notification email (PS03 Requirement).
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    renew_link = renewal_url or f"{base_url}/subscription/renew"
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"PLAN EXPIRED EMAIL (Dev Mode) - To: {to_email}")
+        return True, "Plan expired email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Your {plan_name} Plan Has Expired - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Your {plan_name} subscription for {company_name} has expired.
+
+Your account access is now restricted. To restore full access:
+{renew_link}
+
+Important:
+- Your data is safe and will be retained for 30 days
+- Renew anytime to restore full platform access
+- Contact support if you need assistance
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #6B7280 0%, #4B5563 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">📅</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Plan Expired</h1>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your <strong>{plan_name}</strong> subscription has expired and your account access is now restricted.</p>
+                <div style="background-color: #F3F4F6; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <p style="margin: 0; color: #6B7280;">Your data is safe. Renew to restore full access.</p>
+                </div>
+                <div style="text-align: center;">
+                    <a href="{renew_link}" style="display: inline-block; background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">Renew Subscription</a>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "Plan expired email sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send plan expired email: {e}")
+        return False, f"Failed to send plan expired email: {str(e)}"
+
+
+# ============================================
+# User Limit Enforcement Emails (RBAC01)
+# ============================================
+
+def send_user_limit_reached_notification(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    current_users: int,
+    max_users: int,
+    plan_name: str,
+    upgrade_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send notification when user limit is reached (RBAC01 Requirement).
+    Notifies tenant admin that no more users can be added.
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    upgrade_link = upgrade_url or f"{base_url}/subscription/upgrade"
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"USER LIMIT REACHED EMAIL (Dev Mode) - To: {to_email}, {current_users}/{max_users}")
+        return True, "User limit reached email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'User Limit Reached - {company_name}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Your organization {company_name} has reached its user limit.
+
+Current Usage: {current_users} / {max_users} users
+Plan: {plan_name}
+
+You cannot add more team members until you:
+- Deactivate existing users to free up seats
+- Upgrade to a plan with more seats
+
+Upgrade your plan here:
+{upgrade_link}
+
+If you have questions, please contact our support team.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #EF4444 0%, #DC2626 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">👥</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">User Limit Reached</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{company_name}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your organization has reached its maximum user limit.</p>
+                <div style="background-color: #FEF2F2; border: 1px solid #FECACA; border-radius: 12px; padding: 20px; margin: 24px 0; text-align: center;">
+                    <p style="margin: 0; font-size: 36px; font-weight: bold; color: #DC2626;">{current_users}/{max_users}</p>
+                    <p style="margin: 4px 0 0; color: #991B1B;">users active</p>
+                </div>
+                <p style="color: #6B7280;">To add more team members, you can:</p>
+                <ul style="color: #374151; margin-bottom: 24px;">
+                    <li>Deactivate existing users to free up seats</li>
+                    <li>Upgrade your plan for more seats</li>
+                </ul>
+                <div style="text-align: center;">
+                    <a href="{upgrade_link}" style="display: inline-block; background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">Upgrade Plan</a>
+                </div>
+                <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px; text-align: center;">Current Plan: {plan_name}</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "User limit reached notification sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send user limit reached email: {e}")
+        return False, f"Failed to send user limit reached email: {str(e)}"
+
+
+def send_user_limit_approaching_notification(
+    to_email: str,
+    admin_name: str,
+    company_name: str,
+    current_users: int,
+    max_users: int,
+    plan_name: str,
+    percentage_used: int,
+    upgrade_url: str = None,
+) -> Tuple[bool, str]:
+    """
+    Send notification when approaching user limit (RBAC01 Requirement).
+    Notifies tenant admin when usage reaches 80% of limit.
+    """
+    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    upgrade_link = upgrade_url or f"{base_url}/subscription/upgrade"
+    remaining = max_users - current_users
+
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning(f"USER LIMIT APPROACHING EMAIL (Dev Mode) - To: {to_email}, {current_users}/{max_users} ({percentage_used}%)")
+        return True, "User limit approaching email logged (SMTP not configured)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Approaching User Limit - {remaining} seats remaining'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {admin_name},
+
+Your organization {company_name} is approaching its user limit.
+
+Current Usage: {current_users} / {max_users} users ({percentage_used}% used)
+Remaining Seats: {remaining}
+Plan: {plan_name}
+
+Consider upgrading your plan to add more team members:
+{upgrade_link}
+
+Best regards,
+The TalentFlow Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #F59E0B 0%, #D97706 100%); padding: 32px; text-align: center;">
+                <div style="font-size: 48px; margin-bottom: 16px;">⚠️</div>
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px;">Approaching User Limit</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9);">{remaining} seats remaining</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="color: #374151;">Hi <strong>{admin_name}</strong>,</p>
+                <p style="color: #374151;">Your organization is approaching its maximum user capacity.</p>
+                <div style="background-color: #FFFBEB; border: 1px solid #FCD34D; border-radius: 12px; padding: 20px; margin: 24px 0;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+                        <span style="color: #92400E; font-size: 14px;">User Usage</span>
+                        <span style="color: #92400E; font-weight: 600;">{current_users} / {max_users}</span>
+                    </div>
+                    <div style="background-color: #FEF3C7; border-radius: 8px; height: 12px; overflow: hidden;">
+                        <div style="background: linear-gradient(90deg, #F59E0B, #D97706); height: 100%; width: {percentage_used}%; border-radius: 8px;"></div>
+                    </div>
+                    <p style="margin: 8px 0 0; color: #92400E; font-size: 13px; text-align: center;">{percentage_used}% of limit used</p>
+                </div>
+                <p style="color: #6B7280;">Consider upgrading your plan before you run out of seats.</p>
+                <div style="text-align: center; margin-top: 24px;">
+                    <a href="{upgrade_link}" style="display: inline-block; background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600;">View Upgrade Options</a>
+                </div>
+                <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px; text-align: center;">Current Plan: {plan_name}</p>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        return True, "User limit approaching notification sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send user limit approaching email: {e}")
+        return False, f"Failed to send user limit approaching email: {str(e)}"

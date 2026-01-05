@@ -145,15 +145,15 @@ async def get_queue_status(
 ):
     """
     Get complete queue status for a tenant including current plan, subscription, and queued upgrades.
+    Admin API endpoint is public - don't send token to avoid 403.
     """
     logger.info(f"[PLAN-QUEUE] Getting queue status for tenant {tenant_id}")
 
-    token = getattr(current_user, 'access_token', None)
-
+    # Admin API /plan-queue/status is public - no token needed
     result = await proxy_to_external_api(
         method="GET",
         endpoint=f"/plan-queue/status/{tenant_id}",
-        token=token,
+        # No token - admin API endpoint is public
     )
 
     return result
@@ -199,18 +199,52 @@ async def get_pending_upgrade(
 ):
     """
     Get the pending upgrade for a specific tenant.
+    Returns null data if no pending upgrade exists (instead of 404 error).
+    Admin API endpoint is public - don't send token to avoid 403.
     """
     logger.info(f"[PLAN-QUEUE] Getting pending upgrade for tenant {tenant_id}")
 
-    token = getattr(current_user, 'access_token', None)
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="External API not configured"
+        )
 
-    result = await proxy_to_external_api(
-        method="GET",
-        endpoint=f"/plan-queue/pending/{tenant_id}",
-        token=token,
-    )
+    try:
+        # Admin API /plan-queue/pending is public - no token needed
+        headers = {"Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+            response = await client.get(
+                f"{ADMIN_API_URL}/plan-queue/pending/{tenant_id}",
+                headers=headers,
+            )
 
-    return result
+            # Handle 404 gracefully - no pending upgrade is normal
+            if response.status_code == 404:
+                return {
+                    "status": "success",
+                    "data": None,
+                    "message": "No pending upgrade found"
+                }
+
+            if response.status_code >= 400:
+                try:
+                    error_data = response.json()
+                    detail = error_data.get("detail", str(error_data))
+                except:
+                    detail = response.text or "External API error"
+                raise HTTPException(status_code=response.status_code, detail=detail)
+
+            return response.json()
+
+    except HTTPException:
+        raise
+    except httpx.RequestError as e:
+        logger.error(f"[PLAN-QUEUE] Request error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"External API unavailable: {str(e)}"
+        )
 
 
 @router.delete("/{change_id}")
@@ -291,12 +325,47 @@ async def get_pending_upgrade_public(
 ):
     """
     Get pending upgrade for a tenant (public endpoint for frontend).
+    Returns null data if no pending upgrade exists (instead of 404 error).
     """
     logger.info(f"[PLAN-QUEUE] Getting public pending upgrade for tenant {tenant_id}")
 
-    result = await proxy_to_external_api(
-        method="GET",
-        endpoint=f"/plan-queue/pending/{tenant_id}",
-    )
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="External API not configured"
+        )
 
-    return result
+    try:
+        headers = await get_auth_headers()
+        async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+            response = await client.get(
+                f"{ADMIN_API_URL}/plan-queue/pending/{tenant_id}",
+                headers=headers,
+            )
+
+            # Handle 404 gracefully - no pending upgrade is normal
+            if response.status_code == 404:
+                return {
+                    "status": "success",
+                    "data": None,
+                    "message": "No pending upgrade found"
+                }
+
+            if response.status_code >= 400:
+                try:
+                    error_data = response.json()
+                    detail = error_data.get("detail", str(error_data))
+                except:
+                    detail = response.text or "External API error"
+                raise HTTPException(status_code=response.status_code, detail=detail)
+
+            return response.json()
+
+    except HTTPException:
+        raise
+    except httpx.RequestError as e:
+        logger.error(f"[PLAN-QUEUE] Request error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"External API unavailable: {str(e)}"
+        )

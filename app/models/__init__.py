@@ -17,6 +17,15 @@ from app.models.assessment import (
 )
 from app.models.audit import AuditLog
 from app.models.email_verification import EmailVerification
+from app.models.unit_pool import (
+    UnitType,
+    UnitActionType,
+    ConsumptionStatus,
+    TenantUnitPool,
+    UnitConsumptionLog,
+    UnitAdjustmentLog,
+    UnitPoolSummary,
+)
 
 __all__ = [
     # Tenant
@@ -57,4 +66,12 @@ __all__ = [
     "AuditLog",
     # Email Verification
     "EmailVerification",
+    # Unit Pool (UN01)
+    "UnitType",
+    "UnitActionType",
+    "ConsumptionStatus",
+    "TenantUnitPool",
+    "UnitConsumptionLog",
+    "UnitAdjustmentLog",
+    "UnitPoolSummary",
 ]

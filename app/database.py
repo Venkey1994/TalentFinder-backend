@@ -41,8 +41,21 @@ async def init_db():
     """
     Initialize database (create tables)
     """
+    # Import all models to ensure they're registered with Base.metadata
+    from app.models import (
+        Tenant, Plan, Subscription, User, UserSession,
+        TenantUser, TenantUserRole, CompanySettings,
+        JobDescription, Resume, Folder,
+        AITalentMatchSession, AITalentMatchResult,
+        ResumeScore, BulkScoringJob, BulkScoringItem,
+        Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuestion,
+        AuditLog, EmailVerification,
+        TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog, UnitPoolSummary,  # UN01
+    )
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        print("[MIGRATION] Created/verified all database tables")
 
         # Fix ENUM columns - convert to VARCHAR if they exist as ENUM
         try:
@@ -64,3 +77,43 @@ async def init_db():
             print("[MIGRATION] Checked/fixed tenants.status column type")
         except Exception as e:
             print(f"[MIGRATION] Warning during ENUM fix: {e}")
+
+        # PS03: Add missing tenant lifecycle columns (permanent migration)
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- PS03: Tenant Lifecycle columns
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='suspended_by') THEN
+                        ALTER TABLE tenants ADD COLUMN suspended_by UUID;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='unsuspended_by') THEN
+                        ALTER TABLE tenants ADD COLUMN unsuspended_by UUID;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='reactivated_by') THEN
+                        ALTER TABLE tenants ADD COLUMN reactivated_by UUID;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='suspension_reason') THEN
+                        ALTER TABLE tenants ADD COLUMN suspension_reason VARCHAR(50);
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='suspension_notes') THEN
+                        ALTER TABLE tenants ADD COLUMN suspension_notes TEXT;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='expired_at') THEN
+                        ALTER TABLE tenants ADD COLUMN expired_at TIMESTAMP;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='expiry_notification_sent') THEN
+                        ALTER TABLE tenants ADD COLUMN expiry_notification_sent BOOLEAN DEFAULT FALSE;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='expiry_warning_sent_at') THEN
+                        ALTER TABLE tenants ADD COLUMN expiry_warning_sent_at TIMESTAMP;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='reactivated_at') THEN
+                        ALTER TABLE tenants ADD COLUMN reactivated_at TIMESTAMP;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured all tenant lifecycle columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during tenant columns check: {e}")
