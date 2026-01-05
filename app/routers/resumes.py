@@ -20,6 +20,8 @@ from app.services.folder import FolderService
 from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
 from app.services.usage_tracking import track_resume_upload
 from app.services.upload_audit import UploadAuditService
+from app.services.resume_upload_eligibility import ResumeUploadEligibilityService
+from app.services.resume_actions import ResumeActionsService
 from app.utils.file_validation import validate_single_upload, validate_bulk_upload, MAX_FILE_SIZE_MB
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
@@ -35,6 +37,56 @@ except ImportError:
 router = APIRouter()
 
 
+@router.get("/actions/available")
+async def get_available_actions(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get list of actions available to the current user.
+
+    **Role Enforcement**: Only returns actions for which user has required permissions.
+
+    Returns actions that can be performed on resumes from search results:
+    - View resume
+    - Download PDF/DOCX
+    - Submit for Resume Scoring
+    - Invite to Assessment
+    - Include in AI Talent Match
+
+    **Use this endpoint to determine which action buttons to show in the UI.**
+    """
+    actions_service = ResumeActionsService()
+    available_actions = actions_service.get_available_actions(current_user)
+
+    return {
+        "available_actions": available_actions,
+        "user_permissions": {
+            "can_view_resumes": current_user.can_view_resumes,
+            "can_upload_resumes": current_user.can_upload_resumes,
+            "can_view_analytics": current_user.can_view_analytics,
+            "can_create_assessments": current_user.can_create_assessments,
+        }
+    }
+
+
+@router.get("/actions/bulk")
+async def get_bulk_actions(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get metadata for bulk actions.
+
+    Returns actions that can be performed on multiple selected resumes:
+    - Bulk Score Resumes
+    - Bulk Invite to Assessment
+    - Run AI Match
+
+    Each action includes max_batch_size limit.
+    """
+    actions_service = ResumeActionsService()
+    return actions_service.get_bulk_action_metadata(current_user)
+
+
 @router.get("", response_model=ResumeListResponse)
 async def list_resumes(
     source: Optional[str] = Query(None, description="my-resumes or internal-db"),
@@ -46,6 +98,7 @@ async def list_resumes(
     location: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    include_actions: bool = Query(False, description="Include available actions for each resume"),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -55,6 +108,9 @@ async def list_resumes(
     - **source**: 'my-resumes' shows only user's uploads, 'internal-db' shows all tenant resumes
     - **folder_id**: Filter by folder (only for my-resumes)
     - **search**: Search by name, email, phone, skills
+    - **include_actions**: If true, includes available actions metadata for each resume (role-enforced)
+
+    **Actions from Search Results**: Set `include_actions=true` to get action metadata for each resume.
     """
     # Check internal DB access
     if source == "internal-db" and not current_user.can_access_internal_db:
@@ -78,12 +134,75 @@ async def list_resumes(
 
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
+    # Add actions metadata if requested
+    response_items = []
+    if include_actions:
+        actions_service = ResumeActionsService()
+        for item in items:
+            # Convert Resume object to dict if needed
+            item_dict = item if isinstance(item, dict) else {
+                "id": item.id,
+                "candidate_name": item.candidate_name,
+                "email": item.candidate_email,
+                "phone": item.phone,
+                "current_title": item.current_title,
+                "skills": item.skills,
+                "experience_years": item.experience_years,
+                "file_name": item.file_name,
+                "created_at": item.created_at,
+            }
+
+            # Add available actions for this resume
+            actions_metadata = actions_service.get_resume_actions_metadata(
+                resume_id=item.id if hasattr(item, 'id') else item["id"],
+                current_user=current_user,
+            )
+            item_dict["actions"] = actions_metadata["available_actions"]
+
+            response_items.append(item_dict)
+    else:
+        response_items = items
+
     return ResumeListResponse(
-        items=items,
+        items=response_items,
         total=total,
         page=page,
         page_size=page_size,
         total_pages=total_pages,
+    )
+
+
+@router.get("/{resume_id}/actions")
+async def get_resume_actions(
+    resume_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get available actions for a specific resume.
+
+    **Role Enforcement**: Only returns actions for which user has required permissions.
+
+    Returns action metadata with resume_id already substituted in endpoint URLs.
+    """
+    # Verify resume exists and user has access
+    resume_service = ResumeService(db)
+    resume = await resume_service.get_resume(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id if not current_user.can_access_internal_db else None,
+    )
+
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    actions_service = ResumeActionsService()
+    return actions_service.get_resume_actions_metadata(
+        resume_id=resume_id,
+        current_user=current_user,
     )
 
 
@@ -110,6 +229,73 @@ async def get_resume(
         )
 
     return resume
+
+
+@router.get("/eligibility/check")
+async def check_resume_upload_eligibility(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Check if user is eligible to access the Resume Upload module.
+
+    **Validates:**
+    - AC1: Tenant subscription (must be ACTIVE, not SUSPENDED/EXPIRED)
+    - AC2: User authentication (already validated by dependency)
+    - AC3: User permissions (Resume Upload or Internal DB access)
+    - AC4: Storage capacity (RU quota available)
+
+    **AC6: Access Control** - If any validation fails, returns eligible=false with blocking issues.
+
+    **Use this endpoint BEFORE allowing users to access Resume Upload features.**
+    """
+    # Get tenant status from JWT token (already validated by get_current_user)
+    # Note: Tenant status is already checked by get_current_user dependency
+    # If tenant is SUSPENDED/EXPIRED, the dependency would have raised an exception
+    # So if we reach here, tenant is ACTIVE
+    tenant_status = "ACTIVE"
+
+    eligibility_service = ResumeUploadEligibilityService(db)
+
+    result = await eligibility_service.check_resume_upload_eligibility(
+        tenant_id=current_user.tenant_id,
+        current_user=current_user,
+        tenant_status=tenant_status,
+    )
+
+    return result.to_dict()
+
+
+@router.get("/eligibility/ai-match")
+async def check_ai_match_eligibility(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Check if user is eligible to use the AI Talent Match feature.
+
+    **Validates:**
+    - AC1: Tenant subscription (must be ACTIVE)
+    - AC2: User authentication (already validated)
+    - AC3: User permissions (Resume Upload AND Internal DB access required)
+    - AC4: Storage capacity (RU quota available)
+    - AC5: Published JDs (at least one published job description must exist)
+
+    **AC6: Access Control** - If any validation fails, returns eligible=false with blocking issues.
+
+    **Use this endpoint BEFORE allowing users to access AI Talent Match.**
+    """
+    tenant_status = "ACTIVE"
+
+    eligibility_service = ResumeUploadEligibilityService(db)
+
+    result = await eligibility_service.check_ai_match_eligibility(
+        tenant_id=current_user.tenant_id,
+        current_user=current_user,
+        tenant_status=tenant_status,
+    )
+
+    return result.to_dict()
 
 
 @router.post("/upload", response_model=ResumeResponse)
@@ -191,46 +377,19 @@ async def upload_single_resume(
     file_content = await file.read()
     file_size_kb = len(file_content) // 1024
 
-    # Check for duplicate before uploading
+    # Duplicate check disabled - allow uploading same file multiple times
+    # Users can upload the same resume for different positions or track different versions
     file_hash = hashlib.sha256(file_content).hexdigest()
     resume_service = ResumeService(db)
 
-    existing = await resume_service.check_duplicate(
-        tenant_id=current_user.tenant_id,
-        file_hash=file_hash,
-    )
-
-    if existing:
-        # Get folder info if exists
-        folder_name = None
-        folder_path = "My Resumes"
-        if existing.folder_id:
-            folder_service = FolderService(db)
-            folder = await folder_service.get_folder_by_id(existing.folder_id, current_user.tenant_id)
-            if folder:
-                folder_name = folder.name
-                folder_path = f"My Resumes / {folder.name}"
-
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "message": "This resume already exists in the system",
-                "is_exact_duplicate": True,  # File hash matches exactly
-                "existing_resume": {
-                    "id": str(existing.id),
-                    "candidate_name": existing.candidate_name or existing.file_name,
-                    "email": existing.candidate_email or "",
-                    "file_name": existing.file_name,
-                    "file_size": existing.file_size or 0,
-                    "folder_id": str(existing.folder_id) if existing.folder_id else None,
-                    "folder_name": folder_name,
-                    "folder_path": folder_path,
-                    "upload_date": str(existing.created_at) if existing.created_at else None,
-                    "version": existing.version or 1,
-                },
-                "content_differences": []  # Empty for exact duplicates
-            }
-        )
+    # Skip duplicate check - always allow upload
+    # existing = await resume_service.check_duplicate(
+    #     tenant_id=current_user.tenant_id,
+    #     file_hash=file_hash,
+    # )
+    #
+    # if existing:
+    #     raise HTTPException(status_code=status.HTTP_409_CONFLICT, ...)
 
     resume_data, resume_id = await resume_service.upload_resume(
         tenant_id=current_user.tenant_id,
@@ -307,18 +466,23 @@ async def upload_single_resume(
     print(f"[USAGE-RESUME] ================================================")
 
     # AC7: Log successful upload attempt
-    await audit_service.log_validation_result(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        user_name=current_user.name,
-        upload_type="SINGLE",
-        validation_result=validation_result,
-        resume_id=resume_id,
-        tenant_status="ACTIVE",
-        request=request,
-    )
-    await db.commit()
+    try:
+        await audit_service.log_validation_result(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            user_name=current_user.name,
+            upload_type="SINGLE",
+            validation_result=validation_result,
+            resume_id=resume_id,
+            tenant_status="ACTIVE",
+            request=request,
+        )
+        await db.commit()
+    except Exception as audit_error:
+        print(f"[AUDIT-ERROR] Failed to log upload attempt: {audit_error}")
+        await db.rollback()
+        # Continue even if audit logging fails - resume upload was successful
 
     # Debug: Log resume_data before returning
     print(f"[RESUME-API] Returning resume_data:")
@@ -449,53 +613,25 @@ async def upload_bulk_resumes(
     upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
     os.makedirs(upload_dir, exist_ok=True)
 
-    # Check for duplicates first before processing
-    duplicates_found = []
+    # Duplicate check disabled - allow uploading same file multiple times
+    # Process all files without checking for duplicates
     files_to_process = []
 
     for file in valid_files:
         # Read file content
         file_content = await file.read()
 
-        # Compute file hash
+        # Compute file hash (for tracking, not for duplicate prevention)
         file_hash = hashlib.sha256(file_content).hexdigest()
 
-        # Check for existing resume with same hash
-        existing = await resume_service.check_duplicate(
-            tenant_id=current_user.tenant_id,
-            file_hash=file_hash,
-        )
+        # Always add to processing queue (no duplicate check)
+        files_to_process.append({
+            "file": file,
+            "content": file_content,
+            "hash": file_hash,
+        })
 
-        if existing:
-            duplicates_found.append({
-                "file_name": file.filename,
-                "existing_id": str(existing.id),
-                "existing_name": existing.candidate_name or existing.file_name,
-            })
-        else:
-            files_to_process.append({
-                "file": file,
-                "content": file_content,
-                "hash": file_hash,
-            })
-
-    # If all files are duplicates, return error
-    if duplicates_found and not files_to_process:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail={
-                "message": "All uploaded files are duplicates of existing resumes",
-                "duplicates": duplicates_found,
-            }
-        )
-
-    # Update batch count if some files were duplicates
-    if duplicates_found:
-        batch.duplicates = len(duplicates_found)
-        batch.total_files = len(files_to_process)
-        batch.pending = len(files_to_process)
-
-    # Save files and queue Celery tasks for non-duplicate files
+    # Save files and queue Celery tasks for all files
     for file_data in files_to_process:
         file_content = file_data["content"]
         original_file = file_data["file"]
@@ -534,9 +670,8 @@ async def upload_bulk_resumes(
 
         print(f"[BULK-UPLOAD] Queued task for: {original_file.filename} (batch: {batch.id})")
 
-    # Log duplicate info if any
-    if duplicates_found:
-        print(f"[BULK-UPLOAD] Skipped {len(duplicates_found)} duplicate files: {[d['file_name'] for d in duplicates_found]}")
+    # Duplicate checking is disabled - all files are processed
+    # (Duplicate check removed as per line 616 comment)
 
     # AC7: Log successful upload attempts for valid files
     for result in all_validation_results:

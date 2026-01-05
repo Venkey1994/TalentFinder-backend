@@ -58,8 +58,11 @@ async def list_job_descriptions(
     except Exception:
         applicants_count = 0
 
-    # Convert ORM objects to dicts with applicants count
-    items_dicts = [jd_service._jd_to_dict(jd, [], applicants_count=applicants_count) for jd in items]
+    # Get user names for all JDs
+    items_dicts = []
+    for jd in items:
+        created_by_name = await jd_service._get_user_name(jd.created_by) if jd.created_by else None
+        items_dicts.append(jd_service._jd_to_dict(jd, [], applicants_count=applicants_count, created_by_name=created_by_name))
 
     # Calculate total pages
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
@@ -289,13 +292,24 @@ async def update_job_description(
 ):
     """
     Update a job description.
+
+    AC3: Edit Restriction for Used JDs
+    If JD has been used in any module, update is blocked with error message.
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
-    jd = await jd_service.update_jd(
-        jd_id=jd_id,
-        tenant_id=current_user.tenant_id,
-        data=request,
-    )
+
+    try:
+        jd = await jd_service.update_jd(
+            jd_id=jd_id,
+            tenant_id=current_user.tenant_id,
+            data=request,
+        )
+    except ValueError as e:
+        # AC3: JD has been used, cannot edit
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(e),
+        )
 
     if not jd:
         raise HTTPException(
@@ -316,6 +330,9 @@ async def publish_job_description(
     Publish a job description, making it available for scoring and assessments.
     Creates a version snapshot for audit trail.
     Records usage to external admin API.
+
+    Note: JD description is reformatted by AI in the frontend BEFORE reaching this endpoint,
+    so we publish the JD as-is without additional formatting.
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id, current_user.id)
@@ -369,6 +386,103 @@ async def archive_job_description(
         )
 
     return jd
+
+
+@router.post("/{jd_id}/disable", response_model=JDResponse)
+async def disable_job_description(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Disable a job description.
+
+    AC1: Only Tenant Admin Can Disable
+    AC2: JD Status Changes to "Disabled"
+    AC3: Disabled JDs Must Be Removed from All Modules
+
+    Disabled JDs will not appear in:
+    - Resume Scoring JD selection
+    - AI Talent Match JD selection
+    - Assessment Generator JD list
+    - Reporting filters
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+    jd = await jd_service.disable_jd(jd_id, current_user.tenant_id)
+
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    return jd
+
+
+@router.post("/{jd_id}/republish", response_model=JDResponse)
+async def republish_job_description(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Republish an edited JD that hasn't been used yet.
+
+    AC2: Republish Option for Edited JDs
+    AC3: Cannot republish if JD has been used in modules
+
+    Creates a new version snapshot upon republish.
+    If JD has been used, returns 403 Forbidden.
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    try:
+        jd = await jd_service.republish_jd(jd_id, current_user.tenant_id, current_user.id)
+    except ValueError as e:
+        # JD has been used, cannot republish
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(e),
+        )
+
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    return jd
+
+
+@router.get("/{jd_id}/usage")
+async def check_jd_usage(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Check if a JD has been used in any module.
+
+    Returns:
+    - is_used: Whether JD has been used
+    - can_edit: Whether JD can be edited
+    - usage_details: Count of usage in each module
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # Verify JD exists
+    jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    usage = await jd_service.check_jd_usage(jd_id)
+    return {
+        "jd_id": jd_id,
+        **usage,
+    }
 
 
 @router.delete("/{jd_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -432,6 +546,70 @@ async def get_jd_assessments(
         jd_id=jd_id,
         tenant_id=current_user.tenant_id,
     )
+
+
+# ==================== JD Availability API for Downstream Modules ====================
+
+@router.get("/published/available")
+async def get_published_jds_for_modules(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=500),
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get all published JDs in standardized format for downstream modules.
+
+    **JD Availability API**
+
+    AC1: API Returns Only Published JDs
+    - Only JDs with status='published' are returned
+    - Draft, Disabled, and Archived JDs are excluded
+
+    AC2: JD ID as Single Source of Reference
+    - Each JD includes jd_id as authoritative identifier
+    - Used across Resume Scoring, AI Talent Match, Assessment, Reporting
+
+    AC3: Standardized Output Format
+    - Returns normalized JSON structure with all JD parameters
+    - Includes skills, experience, education, certifications, etc.
+
+    AC4: Real-Time Availability After Publishing
+    - Immediately available after JD is published
+    - Latest data reflected instantly
+
+    AC5: Republish Updates Propagate
+    - Updated JD replaces previous version with same JD ID
+    - Downstream modules receive updated values automatically
+
+    AC6: Disabled/Archived JDs Excluded
+    - Disabled/Archived JDs do not appear in response
+    - Treated as inactive/unavailable
+
+    This API should be consumed by:
+    - Resume Scoring module
+    - AI Talent Match module
+    - Assessment Generator module
+    - Reporting & Analytics module
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+    jds, total = await jd_service.get_published_jds_for_downstream(
+        tenant_id=current_user.tenant_id,
+        page=page,
+        page_size=page_size,
+    )
+
+    # Calculate total pages
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return {
+        "published_jds": jds,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "note": "Only Published JDs are returned. Disabled and Archived JDs are excluded."
+    }
 
 
 # ==================== Version History Endpoints ====================

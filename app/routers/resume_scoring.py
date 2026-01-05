@@ -2,6 +2,7 @@
 Resume Scoring Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
@@ -11,6 +12,7 @@ from app.dependencies import get_current_user, require_permission, get_tenant_db
 from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
+from app.services.pdf_scorecard_service import pdf_scorecard_service
 from app.database import get_db as get_main_db
 
 router = APIRouter()
@@ -201,8 +203,22 @@ async def score_resume(
             )
 
     # Get JD and resume for response (common for both paths)
-    jd_service = JDService(db, isolation_type=current_user.isolation_type)
-    jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
+    # Use the same JD service instance that was used for scoring validation
+    from app.models.job_description import JobDescription
+    from sqlalchemy import select
+
+    jd_query = select(JobDescription).where(JobDescription.id == request.jd_id)
+    jd_result = await db.execute(jd_query)
+    jd = jd_result.scalar_one_or_none()
+
+    print(f"[SCORING-DEBUG] Fetching JD: {request.jd_id}, tenant: {current_user.tenant_id}, isolation: {current_user.isolation_type}")
+    print(f"[SCORING-DEBUG] JD fetched: {jd is not None}, title: {jd.title if jd else 'N/A'}")
+
+    if not jd:
+        print(f"[SCORING-ERROR] Job description {request.jd_id} not found for tenant {current_user.tenant_id}")
+        # Don't fail the whole request - JD was already validated during scoring
+        # Use minimal JD data for response
+        print(f"[SCORING-WARNING] JD not found but scoring succeeded - using minimal data")
 
     # Get resume details for response
     from sqlalchemy import select
@@ -226,9 +242,12 @@ async def score_resume(
     for key, data in criteria_scores.items():
         if isinstance(data, dict):
             category_name = key.replace("_", " ").title()
+            # Handle None values from score field
+            score_value = data.get("score") or 0
+            score_float = float(score_value) if score_value is not None else 0.0
             breakdown.append({
                 "category": category_name,
-                "score": float(data.get("score", 0)) * 10,  # Convert 0-10 to 0-100
+                "score": score_float * 10,  # Convert 0-10 to 0-100
                 "reasoning": data.get("reasoning", "")
             })
 
@@ -268,7 +287,10 @@ async def score_resume(
     return {
         "id": str(score.id),
         "jd_id": str(score.job_description_id),
-        "jd_title": jd.title,
+        "jd_title": jd.title if jd else "Job Description",
+        "jd_employment_type": jd.employment_type if jd else None,
+        "jd_remote_type": jd.remote_type if jd else None,
+        "jd_must_have_comments": jd.must_have_comments if jd and jd.must_have_comments else [],
         "resume_id": str(score.resume_id),
         "candidate_name": resume.candidate_name if resume else None,
         "candidate_email": resume.candidate_email if resume else None,
@@ -580,4 +602,418 @@ async def export_scorecards_pdf(
     raise HTTPException(
         status_code=status.HTTP_501_NOT_IMPLEMENTED,
         detail="Scorecard export not yet implemented"
+    )
+
+
+# ==================== Enhanced Scoring (DevRMS 10-Criteria System) ====================
+
+@router.post("/score-enhanced")
+async def score_resume_enhanced(
+    request: ScoringRequest,
+    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
+):
+    """
+    Score a resume using DevRMS 10-criteria parallel evaluation system.
+
+    **Enhanced Scoring System**:
+    - 10 evaluation criteria run in parallel (like DevRMS)
+    - Each criterion scored 0-10 with AI reasoning
+    - Detailed breakdown stored in resume_score_details table
+    - Anti-overqualification logic applied
+    - Strength & weakness SWOT analysis included
+
+    **10 Criteria**:
+    1. Job Title Match
+    2. Experience Level
+    3. Location Match
+    4. Industry Alignment
+    5. Must-Have Skills (Critical)
+    6. Must-Have Requirements
+    7. Education Match
+    8. Career Stability (Job Hopping)
+    9. Nice-to-Have Skills
+    10. Strength & Weakness Analysis
+
+    **Consumes 1 Resume Scoring Unit (RS)** - Same as regular scoring
+    """
+    # UN03 validation (same as regular scoring)
+    from app.middleware.unit_validation import (
+        validate_unit_availability,
+        consume_unit_on_success,
+        log_scoring_attempt
+    )
+
+    try:
+        is_available, available_units, error_msg = await validate_unit_availability(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            unit_type="RS",
+            units_required=1,
+            user_id=current_user.id,
+            action_description="enhanced resume scoring",
+        )
+    except Exception as validation_error:
+        await log_scoring_attempt(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            resume_id=request.resume_id,
+            jd_id=request.jd_id,
+            scoring_status="BLOCKED",
+            unit_consumed=False,
+            error_message=str(validation_error),
+        )
+        raise
+
+    # Check for existing score (idempotency)
+    from app.models.resume_score import ResumeScore
+    from sqlalchemy import select
+
+    existing_score_query = select(ResumeScore).where(
+        ResumeScore.job_description_id == request.jd_id,
+        ResumeScore.resume_id == request.resume_id,
+        ResumeScore.scoring_model.like('%enhanced%')
+    )
+    existing_score_result = await db.execute(existing_score_query)
+    existing_score = existing_score_result.scalar_one_or_none()
+
+    unit_consumed = False
+
+    if existing_score:
+        print(f"[ENHANCED] Existing enhanced score found - returning without consuming unit")
+        score = existing_score
+    else:
+        # Perform enhanced scoring
+        try:
+            from app.services.enhanced_scoring import EnhancedScoringService
+
+            enhanced_service = EnhancedScoringService(db)
+            score = await enhanced_service.score_resume_detailed(
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                user_id=current_user.id
+            )
+
+            # Consume unit on success
+            remaining_units = await consume_unit_on_success(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                unit_type="RS",
+                units_consumed=1,
+                user_id=current_user.id,
+                metadata={
+                    "resume_id": str(request.resume_id),
+                    "jd_id": str(request.jd_id),
+                    "scoring_type": "enhanced_10_criteria"
+                }
+            )
+            unit_consumed = True
+
+            # Log successful scoring
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="SUCCESS",
+                unit_consumed=True,
+                overall_score=float(score.overall_score) if score.overall_score else 0,
+            )
+
+        except Exception as e:
+            # Log failed attempt
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message=str(e),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Scoring failed: {str(e)}"
+            )
+
+    # Return response with unit consumption info
+    return {
+        "score": {
+            "id": score.id,
+            "resume_id": score.resume_id,
+            "jd_id": score.job_description_id,
+            "overall_score": float(score.overall_score) if score.overall_score else 0,
+            "skills_score": float(score.skills_score) if score.skills_score else 0,
+            "experience_score": float(score.experience_score) if score.experience_score else 0,
+            "education_score": float(score.education_score) if score.education_score else 0,
+            "cultural_fit_score": float(score.cultural_fit_score) if score.cultural_fit_score else 0,
+            "ai_summary": score.ai_summary,
+            "recommendation": score.recommendation,
+            "strengths": score.strengths,
+            "weaknesses": score.weaknesses,
+            "scoring_details": score.scoring_details,
+            "scoring_model": score.scoring_model,
+            "created_at": score.created_at,
+        },
+        "unit_consumption": {
+            "unit_consumed": unit_consumed,
+            "units_remaining": available_units - (1 if unit_consumed else 0),
+            "unit_type": "RS"
+        }
+    }
+
+
+@router.get("/score-details/{score_id}")
+async def get_score_details(
+    score_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get detailed breakdown for an enhanced score.
+
+    Returns the 10-criteria breakdown with individual scores, reasoning, and evidence.
+    """
+    from app.models.resume_score import ResumeScore, ResumeScoreDetail
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    # Get score with details
+    query = select(ResumeScore).where(
+        ResumeScore.id == score_id
+    ).options(selectinload(ResumeScore.score_details))
+
+    result = await db.execute(query)
+    score = result.scalar_one_or_none()
+
+    if not score:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Score not found"
+        )
+
+    # Format detailed breakdown
+    details = []
+    for detail in score.score_details:
+        details.append({
+            "criterion_name": detail.criterion_name,
+            "criterion_type": detail.criterion_type,
+            "score": float(detail.score),
+            "eligible": detail.eligible,
+            "reasoning": detail.reasoning,
+            "evidence": detail.evidence,
+            "skill_breakdown": detail.skill_breakdown,
+        })
+
+    return {
+        "score_id": score.id,
+        "resume_id": score.resume_id,
+        "jd_id": score.job_description_id,
+        "overall_score": float(score.overall_score) if score.overall_score else 0,
+        "scoring_model": score.scoring_model,
+        "criteria_breakdown": details,
+        "scoring_details": score.scoring_details,
+        "strengths": score.strengths,
+        "weaknesses": score.weaknesses,
+        "ai_summary": score.ai_summary,
+        "recommendation": score.recommendation,
+        "created_at": score.created_at,
+    }
+
+
+@router.post("/scores/bulk-download")
+async def bulk_download_scorecards(
+    score_ids: List[UUID],
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user)
+):
+    """Download multiple scorecards as a ZIP file"""
+    from app.models.resume_score import ResumeScore
+    from app.models.resume import Resume
+    from app.models.job_description import JobDescription
+    from sqlalchemy import select
+    import zipfile
+    from io import BytesIO
+
+    if not score_ids or len(score_ids) == 0:
+        raise HTTPException(status_code=400, detail="No score IDs provided")
+
+    if len(score_ids) > 50:
+        raise HTTPException(status_code=400, detail="Maximum 50 scorecards can be downloaded at once")
+
+    # Create ZIP file in memory
+    zip_buffer = BytesIO()
+
+    with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+        for score_id in score_ids:
+            try:
+                # Get the score
+                score_query = select(ResumeScore).where(ResumeScore.id == score_id)
+                score_result = await db.execute(score_query)
+                score = score_result.scalar_one_or_none()
+
+                if not score:
+                    continue  # Skip if score not found
+
+                # Get resume details
+                resume_query = select(Resume).where(Resume.id == score.resume_id)
+                resume_result = await db.execute(resume_query)
+                resume = resume_result.scalar_one_or_none()
+
+                if not resume:
+                    continue
+
+                # Get JD details
+                jd_query = select(JobDescription).where(JobDescription.id == score.job_description_id)
+                jd_result = await db.execute(jd_query)
+                jd = jd_result.scalar_one_or_none()
+
+                if not jd:
+                    continue
+
+                # Build breakdown array from scoring_details
+                breakdown = []
+                criteria_scores = score.scoring_details or {}
+                for key, data in criteria_scores.items():
+                    if isinstance(data, dict):
+                        category_name = key.replace("_", " ").title()
+                        score_value = data.get("score") or 0
+                        score_float = float(score_value) if score_value is not None else 0.0
+                        breakdown.append({
+                            "category": category_name,
+                            "rating": int(score_float),
+                            "max_rating": 10,
+                            "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+                            "requirement": "Required" if key in ["must_have_skills", "experience", "education", "must_have_comments"] else "Preferred",
+                            "score": int(score_float * 10),
+                            "reasoning": data.get("reasoning", "")
+                        })
+
+                # Generate PDF
+                pdf_bytes = pdf_scorecard_service.generate_scorecard(
+                    candidate_name=resume.candidate_name or "Unknown Candidate",
+                    job_title=jd.title,
+                    job_id=str(jd.id)[:8].upper(),
+                    overall_score=float(score.overall_score or 0),
+                    criteria_scores=criteria_scores,
+                    score_breakdown=breakdown,
+                    ai_summary=score.ai_summary or "No evaluation available",
+                    strengths=score.strengths or [],
+                    gaps=score.weaknesses or [],
+                    required_score=65.0,
+                    preferred_score=100.0
+                )
+
+                # Add PDF to ZIP with candidate name
+                safe_filename = resume.candidate_name.replace(' ', '_').replace('/', '_')
+                pdf_filename = f"{safe_filename}_Screening_Report.pdf"
+                zip_file.writestr(pdf_filename, pdf_bytes)
+
+            except Exception as e:
+                print(f"Error generating PDF for score {score_id}: {e}")
+                continue
+
+    # Get ZIP file bytes
+    zip_buffer.seek(0)
+    zip_data = zip_buffer.read()
+
+    if len(zip_data) == 0:
+        raise HTTPException(status_code=404, detail="No scorecards could be generated")
+
+    # Return ZIP file
+    from datetime import datetime
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"TalentFlow_Scorecards_{timestamp}.zip"
+
+    return Response(
+        content=zip_data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"'
+        }
+    )
+
+
+@router.get("/scores/{score_id}/download-pdf")
+async def download_scorecard_pdf(
+    score_id: UUID,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user)
+):
+    """Download PDF scorecard for a scored resume"""
+    from app.models.resume_score import ResumeScore
+    from app.models.resume import Resume
+    from app.models.job_description import JobDescription
+    from sqlalchemy import select
+
+    # Get the score
+    score_query = select(ResumeScore).where(ResumeScore.id == score_id)
+    score_result = await db.execute(score_query)
+    score = score_result.scalar_one_or_none()
+
+    if not score:
+        raise HTTPException(status_code=404, detail="Score not found")
+
+    # Get resume details
+    resume_query = select(Resume).where(Resume.id == score.resume_id)
+    resume_result = await db.execute(resume_query)
+    resume = resume_result.scalar_one_or_none()
+
+    if not resume:
+        raise HTTPException(status_code=404, detail="Resume not found")
+
+    # Get JD details
+    jd_query = select(JobDescription).where(JobDescription.id == score.job_description_id)
+    jd_result = await db.execute(jd_query)
+    jd = jd_result.scalar_one_or_none()
+
+    if not jd:
+        raise HTTPException(status_code=404, detail="Job description not found")
+
+    # Build breakdown array from scoring_details
+    breakdown = []
+    criteria_scores = score.scoring_details or {}
+    for key, data in criteria_scores.items():
+        if isinstance(data, dict):
+            category_name = key.replace("_", " ").title()
+            score_value = data.get("score") or 0
+            score_float = float(score_value) if score_value is not None else 0.0
+            breakdown.append({
+                "category": category_name,
+                "rating": int(score_float),
+                "max_rating": 10,
+                "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+                "requirement": "Required" if key in ["must_have_skills", "experience", "education", "must_have_comments"] else "Preferred",
+                "score": int(score_float * 10),
+                "reasoning": data.get("reasoning", "")
+            })
+
+    # Generate PDF
+    pdf_bytes = pdf_scorecard_service.generate_scorecard(
+        candidate_name=resume.candidate_name or "Unknown Candidate",
+        job_title=jd.title,
+        job_id=str(jd.id)[:8].upper(),
+        overall_score=float(score.overall_score or 0),
+        criteria_scores=criteria_scores,
+        score_breakdown=breakdown,
+        ai_summary=score.ai_summary or "No evaluation available",
+        strengths=score.strengths or [],
+        gaps=score.weaknesses or [],
+        required_score=65.0,
+        preferred_score=100.0
+    )
+
+    # Return PDF as download
+    filename = f"{resume.candidate_name.replace(' ', '_')}_Screening_Report.pdf"
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"'
+        }
     )

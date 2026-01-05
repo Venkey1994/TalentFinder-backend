@@ -40,7 +40,7 @@ from app.routers import (
     viewer,
     unit_pool,
 )
-from app.middleware import TenantMiddleware
+from app.tenant_middleware import TenantMiddleware
 
 
 @asynccontextmanager

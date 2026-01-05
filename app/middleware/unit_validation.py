@@ -338,7 +338,7 @@ async def log_scoring_attempt(
         # Insert audit log entry
         await db.execute(
             text("""
-                INSERT INTO unit_consumption_log (
+                INSERT INTO unit_consumption_logs (
                     tenant_id, unit_type, units_consumed, status,
                     user_id, entity_type, entity_id, entity_name,
                     job_description_id,
@@ -541,7 +541,7 @@ async def log_assessment_attempt(
         # Insert audit log entry
         await db.execute(
             text("""
-                INSERT INTO unit_consumption_log (
+                INSERT INTO unit_consumption_logs (
                     tenant_id, unit_type, units_consumed, status,
                     user_id, candidate_id, entity_type, entity_id, entity_name,
                     failure_reason, created_at
