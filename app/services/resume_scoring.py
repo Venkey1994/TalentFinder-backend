@@ -74,6 +74,7 @@ class ScoringService:
             education_requirements=jd.education_requirements or {},
             industry_type=jd.industry_type or "",
             location=jd.location or "",
+            must_have_comments=jd.must_have_comments or [],
         )
 
         # Extract criteria scores
@@ -268,13 +269,16 @@ class ScoringService:
             for key, data in criteria_scores.items():
                 if isinstance(data, dict):
                     category_name = key.replace("_", " ").title()
+                    # Handle None values from score field
+                    score_value = data.get("score") or 0
+                    score_float = float(score_value) if score_value is not None else 0.0
                     breakdown.append({
                         "category": category_name,
-                        "rating": int(float(data.get("score", 0))),
+                        "rating": int(score_float),
                         "max_rating": 10,
-                        "match_status": "Excellent" if float(data.get("score", 0)) >= 7 else "Good" if float(data.get("score", 0)) >= 5 else "Partial" if float(data.get("score", 0)) >= 3 else "Poor",
-                        "requirement": "Required" if key in ["must_have_skills", "experience", "education"] else "Preferred",
-                        "score": int(float(data.get("score", 0)) * 10),
+                        "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+                        "requirement": "Required" if key in ["must_have_skills", "experience", "education", "must_have_comments"] else "Preferred",
+                        "score": int(score_float * 10),
                         "reasoning": data.get("reasoning", "")
                     })
 
