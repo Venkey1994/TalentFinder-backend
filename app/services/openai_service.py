@@ -78,15 +78,17 @@ Please provide the output in the following JSON format:
         system_prompt = """You are a professional HR assistant specialized in creating comprehensive job descriptions.
 When given a brief description or requirements, you create detailed, professional job descriptions that include:
 - Clear job title
-- Comprehensive description with responsibilities
+- Role summary/overview
+- Key responsibilities
 - Required skills (must-have)
 - Nice-to-have skills
 - Experience requirements
 - Education requirements
+- Certifications (if applicable)
 - Industry and domain keywords
 
 IMPORTANT: The description field must use proper Markdown formatting for professional display:
-- Use ## for section headers (e.g., ## About the Role, ## Responsibilities)
+- Use ## for section headers
 - Use bullet points with - or * for lists
 - Use **bold** for emphasis on key terms
 - Use proper line breaks between sections
@@ -100,7 +102,7 @@ Always return structured JSON that can be directly used for recruiting."""
 Return the output in this exact JSON format:
 {{
     "title": "Job Title",
-    "description": "Full job description in MARKDOWN format. Must include these sections with ## headers:\\n\\n## About the Role\\nBrief overview paragraph...\\n\\n## Key Responsibilities\\n- Responsibility 1\\n- Responsibility 2\\n- Responsibility 3\\n\\n## Requirements\\n### Must Have\\n- Required skill/qualification 1\\n- Required skill/qualification 2\\n\\n### Nice to Have\\n- Preferred skill 1\\n- Preferred skill 2\\n\\n## What We Offer\\n- Benefit 1\\n- Benefit 2",
+    "description": "Full job description in MARKDOWN format. MUST include ALL these sections with ## headers:\\n\\n## About the Role\\nBrief overview paragraph describing the position...\\n\\n## Key Responsibilities\\n- Responsibility 1\\n- Responsibility 2\\n- Responsibility 3\\n\\n## Required Skills\\n- Required skill 1\\n- Required skill 2\\n\\n## Nice to Have\\n- Preferred skill 1\\n- Preferred skill 2\\n\\n## Experience\\n- X+ years of experience in...\\n- Industry experience in...\\n\\n## Education\\n- Bachelor's/Master's degree in...\\n- Or equivalent practical experience\\n\\n## Certifications\\n- Relevant certification 1 (if applicable)\\n- Relevant certification 2 (if applicable)\\n\\n## What We Offer\\n- Benefit 1\\n- Benefit 2",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -196,21 +198,36 @@ We are looking for a talented **{title}** to join our growing team. In this role
 - Mentor junior team members and contribute to technical documentation
 - Troubleshoot and debug applications to optimize performance
 
-## Requirements
+## Required Skills
 
-### Must Have
-- **3+ years** of proven experience in software development
 - Strong proficiency in **JavaScript** and **Python**
 - Experience with modern development frameworks and tools
 - Solid problem-solving and analytical skills
 - Excellent communication and teamwork abilities
 - Ability to work in an agile environment
 
-### Nice to Have
+## Nice to Have
+
 - Experience with **React**, **Node.js**, or similar frameworks
 - Cloud platform experience (**AWS**, **GCP**, or **Azure**)
 - Familiarity with CI/CD pipelines and DevOps practices
 - Knowledge of containerization (Docker, Kubernetes)
+
+## Experience
+
+- **3+ years** of proven experience in software development
+- Experience working in agile/scrum environments
+- Track record of delivering quality software products
+
+## Education
+
+- **Bachelor's degree** in Computer Science, Software Engineering, or related field
+- Or equivalent practical experience with demonstrable skills
+
+## Certifications
+
+- AWS/Azure/GCP certifications (preferred but not required)
+- Relevant technical certifications are a plus
 
 ## What We Offer
 

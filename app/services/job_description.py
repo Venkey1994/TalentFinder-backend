@@ -102,6 +102,7 @@ class JDService:
     status: Optional[str] = None,
     search: Optional[str] = None,
     created_by: Optional[UUID] = None,
+    sort_by: Optional[str] = "latest",  # JD04: Sort parameter
     page: int = 1,
     page_size: int = 20,
 ) -> Tuple[List[JobDescription], int]:
@@ -126,8 +127,21 @@ class JDService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
+        # JD04: Apply sorting based on sort_by parameter
+        if sort_by == "oldest":
+            query = query.order_by(JobDescription.updated_at.asc())
+        elif sort_by == "a-z":
+            query = query.order_by(JobDescription.title.asc())
+        elif sort_by == "z-a":
+            query = query.order_by(JobDescription.title.desc())
+        elif sort_by == "created_latest":
+            query = query.order_by(JobDescription.created_at.desc())
+        elif sort_by == "created_oldest":
+            query = query.order_by(JobDescription.created_at.asc())
+        else:  # "latest" (default) - sort by updated_at descending
+            query = query.order_by(JobDescription.updated_at.desc())
+
         # Paginate
-        query = query.order_by(JobDescription.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
@@ -461,6 +475,60 @@ class JDService:
         await self.db.commit()
         return jd_dict
 
+    # JD15: Disable JD function
+    async def disable_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
+        """
+        JD15: Disable a published JD.
+
+        When disabled:
+        - JD status changes to 'disabled'
+        - JD is excluded from all downstream modules (Resume Scoring, AI Talent Match, Assessment)
+        - JD remains accessible for audit/reference viewing
+        - Version history and metadata are preserved
+
+        Only Tenant Admins should be able to disable JDs.
+        """
+        jd = await self.get_jd_by_id(jd_id, tenant_id)
+        if not jd:
+            return None
+
+        # Only published JDs can be disabled
+        jd_status = jd.status.value if hasattr(jd.status, 'value') else str(jd.status)
+        if jd_status != "published":
+            return None
+
+        jd.status = "disabled"
+
+        # Get locations and convert to dict BEFORE commit
+        locations = await self._get_jd_locations(jd.id)
+        jd_dict = self._jd_to_dict(jd, locations)
+        await self.db.commit()
+        return jd_dict
+
+    # JD15: Re-enable a disabled JD
+    async def enable_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
+        """
+        JD15: Re-enable a disabled JD back to published state.
+
+        This allows a previously disabled JD to be used again in downstream modules.
+        """
+        jd = await self.get_jd_by_id(jd_id, tenant_id)
+        if not jd:
+            return None
+
+        # Only disabled JDs can be re-enabled
+        jd_status = jd.status.value if hasattr(jd.status, 'value') else str(jd.status)
+        if jd_status != "disabled":
+            return None
+
+        jd.status = "published"
+
+        # Get locations and convert to dict BEFORE commit
+        locations = await self._get_jd_locations(jd.id)
+        jd_dict = self._jd_to_dict(jd, locations)
+        await self.db.commit()
+        return jd_dict
+
     async def delete_jd(self, jd_id: UUID, tenant_id: UUID) -> bool:
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
@@ -508,3 +576,239 @@ class JDService:
 
         from app.services.openai_service import openai_service
         return await openai_service.extract_jd_params(jd.description)
+
+    # JD13: Usage status methods for publish/republish logic
+    async def get_usage_status(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
+        """
+        Get the usage status of a JD across all modules.
+        Returns counts of usage in Resume Scoring, Assessment, and AI Talent Match.
+
+        JD13: This determines if a JD can be edited/republished.
+        - If used in any module, editing should be restricted
+        - If not used, editing and republishing are allowed
+        """
+        jd = await self.get_jd_by_id(jd_id, tenant_id)
+        if not jd:
+            return None
+
+        # Import models to check usage
+        from app.models.resume_score import ResumeScore
+        from app.models.assessment import Assessment
+        from app.models.ai_talent_match import AITalentMatchSession
+
+        # Count resume scores for this JD
+        score_query = select(func.count()).select_from(ResumeScore).where(
+            ResumeScore.job_description_id == jd_id
+        )
+        score_result = await self.db.execute(score_query)
+        resume_scores_count = score_result.scalar() or 0
+
+        # Count assessments for this JD
+        assessment_query = select(func.count()).select_from(Assessment).where(
+            Assessment.jd_id == jd_id
+        )
+        assessment_result = await self.db.execute(assessment_query)
+        assessments_count = assessment_result.scalar() or 0
+
+        # Count AI talent match sessions for this JD
+        ai_match_query = select(func.count()).select_from(AITalentMatchSession).where(
+            AITalentMatchSession.jd_id == jd_id
+        )
+        ai_match_result = await self.db.execute(ai_match_query)
+        ai_matches_count = ai_match_result.scalar() or 0
+
+        # Determine if JD has been used in any module
+        is_used = (resume_scores_count > 0 or assessments_count > 0 or ai_matches_count > 0)
+
+        # Get JD status
+        jd_status = jd.status.value if hasattr(jd.status, 'value') else str(jd.status)
+        is_published = jd_status == "published"
+
+        return {
+            "jd_id": str(jd_id),
+            "status": jd_status,
+            "is_published": is_published,
+            "usage": {
+                "resume_scores_count": resume_scores_count,
+                "assessments_count": assessments_count,
+                "ai_matches_count": ai_matches_count,
+                "total_usage_count": resume_scores_count + assessments_count + ai_matches_count,
+            },
+            "is_used": is_used,
+            "can_edit": not is_used,  # Can edit only if not used in any module
+            "can_republish": is_published and not is_used,  # Can republish only if published and not used
+            "edit_restriction_reason": (
+                "This JD has been used in scoring, assessments, or AI matching and cannot be edited."
+                if is_used else None
+            ),
+        }
+
+    # JD14: Downstream module API methods
+    async def list_jds_for_downstream(
+        self,
+        tenant_id: UUID,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> Dict[str, Any]:
+        """
+        JD14: List only published JDs for downstream module consumption.
+
+        This is the SINGLE SOURCE OF TRUTH for all downstream modules:
+        - Resume Scoring
+        - AI Talent Match
+        - Assessment Generator
+        - Reporting & Analytics
+
+        Only returns JDs with status='published'.
+        Draft, Disabled, and Archived JDs are excluded.
+        """
+        from app.models.job_description import JDStatus
+
+        # Base query - only published JDs
+        query = select(JobDescription).where(
+            JobDescription.status == JDStatus.PUBLISHED
+        )
+
+        if not self.skip_tenant_filter:
+            query = query.where(JobDescription.tenant_id == tenant_id)
+
+        # Apply search filter
+        if search:
+            search_term = f"%{search.lower()}%"
+            query = query.where(
+                (func.lower(JobDescription.title).like(search_term)) |
+                (func.lower(JobDescription.department).like(search_term))
+            )
+
+        # Count total
+        count_query = select(func.count()).select_from(query.subquery())
+        count_result = await self.db.execute(count_query)
+        total = count_result.scalar() or 0
+
+        # Apply pagination and ordering
+        query = query.order_by(JobDescription.published_at.desc())
+        query = query.offset((page - 1) * page_size).limit(page_size)
+
+        result = await self.db.execute(query)
+        jds = result.scalars().all()
+
+        # Convert to standardized downstream format
+        items = []
+        for jd in jds:
+            locations = await self._get_jd_locations(jd.id)
+            created_by_name = await self._get_user_name(jd.created_by)
+            jd_dict = self._jd_to_downstream_dict(jd, locations, created_by_name)
+            items.append(jd_dict)
+
+        return {
+            "items": items,
+            "total": total,
+        }
+
+    async def get_published_jd_for_downstream(
+        self, jd_id: UUID, tenant_id: UUID
+    ) -> Optional[Dict[str, Any]]:
+        """
+        JD14: Get a single published JD for downstream module consumption.
+
+        Returns the JD ONLY if it is published.
+        Draft, Disabled, and Archived JDs return None.
+
+        This ensures downstream modules always work with the latest
+        published version of the JD.
+        """
+        from app.models.job_description import JDStatus
+
+        query = select(JobDescription).where(
+            JobDescription.id == jd_id,
+            JobDescription.status == JDStatus.PUBLISHED
+        )
+
+        if not self.skip_tenant_filter:
+            query = query.where(JobDescription.tenant_id == tenant_id)
+
+        result = await self.db.execute(query)
+        jd = result.scalar_one_or_none()
+
+        if not jd:
+            return None
+
+        locations = await self._get_jd_locations(jd.id)
+        created_by_name = await self._get_user_name(jd.created_by)
+        return self._jd_to_downstream_dict(jd, locations, created_by_name)
+
+    def _jd_to_downstream_dict(
+        self, jd: JobDescription, locations: List[JDLocation] = None, created_by_name: str = None
+    ) -> Dict[str, Any]:
+        """
+        JD14: Convert JD to standardized downstream format.
+
+        This format is optimized for consumption by:
+        - Resume Scoring (needs skills, experience, education)
+        - AI Talent Match (needs title, description, skills)
+        - Assessment Generator (needs coding_required, supported_languages)
+        - Reporting & Analytics (needs metadata)
+        """
+        return {
+            # Core Identification (JD ID as Single Source of Reference)
+            "jd_id": str(jd.id),
+            "tenant_id": str(jd.tenant_id),
+
+            # Job Information
+            "title": jd.title,
+            "description": jd.description,
+            "department": jd.department,
+            "location": jd.location,
+            "employment_type": jd.employment_type,
+            "remote_type": jd.remote_type,
+
+            # Scoring Configuration (for Resume Scoring & AI Talent Match)
+            "must_have_skills": jd.must_have_skills or [],
+            "nice_to_have_skills": jd.nice_to_have_skills or [],
+            "domain_keywords": jd.domain_keywords or [],
+
+            # Requirements (for Resume Scoring)
+            "experience_min": jd.experience_min,
+            "experience_max": jd.experience_max,
+            "education_requirements": jd.education_requirements or {},
+            "certifications": jd.certifications or [],
+            "job_level": jd.job_level,
+            "industry_type": jd.industry_type,
+
+            # Compensation
+            "salary_min": float(jd.salary_min) if jd.salary_min else None,
+            "salary_max": float(jd.salary_max) if jd.salary_max else None,
+            "salary_currency": jd.salary_currency or "USD",
+            "compensation_type": jd.compensation_type,
+
+            # Assessment Configuration (for Assessment Generator)
+            "coding_required": jd.coding_required or False,
+            "supported_languages": jd.supported_languages or [],
+            "assessment_guidance": jd.assessment_guidance,
+            "allow_overqualified": jd.allow_overqualified if jd.allow_overqualified is not None else True,
+
+            # Internal Notes (for Recruiters only)
+            "internal_comments": jd.internal_comments,
+            "must_have_comments": jd.must_have_comments or [],
+
+            # Status & Metadata
+            "status": "published",  # Always published in downstream API
+            "published_at": jd.published_at.isoformat() if jd.published_at else None,
+            "created_at": jd.created_at.isoformat() if jd.created_at else None,
+            "updated_at": jd.updated_at.isoformat() if jd.updated_at else None,
+            "created_by": str(jd.created_by) if jd.created_by else None,
+            "created_by_name": created_by_name,
+
+            # Locations (structured)
+            "locations": [
+                {
+                    "city": loc.city,
+                    "state": loc.state,
+                    "country": loc.country,
+                    "radius_km": loc.radius_km,
+                    "is_required": loc.is_required,
+                }
+                for loc in (locations or [])
+            ],
+        }

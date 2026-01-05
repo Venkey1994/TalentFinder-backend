@@ -268,3 +268,82 @@ class JDGenerateResponse(BaseModel):
     title: str
     description: str
     extracted_params: JDExtractedParams
+
+
+# ==========================================
+# JD01: PRE-FLIGHT VALIDATION SCHEMAS
+# ==========================================
+
+class ValidationStatus(BaseModel):
+    """Individual validation check result"""
+    passed: bool
+    message: Optional[str] = None
+    code: Optional[str] = None  # Error code if failed
+
+
+class SubscriptionValidation(ValidationStatus):
+    """Subscription/tenant status validation"""
+    status: Optional[str] = None  # ACTIVE, SUSPENDED, EXPIRED, etc.
+    suspended_reason: Optional[str] = None
+    expired_at: Optional[datetime] = None
+
+
+class AuthenticationValidation(ValidationStatus):
+    """Authentication validation"""
+    user_id: Optional[UUID] = None
+    tenant_id: Optional[UUID] = None
+
+
+class AuthorizationValidation(ValidationStatus):
+    """Authorization/permission validation"""
+    permission: str = "can_create_jd"
+    role: Optional[str] = None
+    is_tenant_admin: bool = False
+
+
+class UnitAvailability(BaseModel):
+    """Unit availability for a specific type"""
+    available: int = 0
+    required: int = 1
+    sufficient: bool = False
+    is_unlimited: bool = False
+
+
+class UnitsValidation(ValidationStatus):
+    """Active units validation for RS/AS/AIU"""
+    RS: UnitAvailability = UnitAvailability()  # Resume Scoring
+    AS: UnitAvailability = UnitAvailability()  # Assessment
+    AIU: UnitAvailability = UnitAvailability()  # AI Interview
+
+
+class JobQuotaValidation(ValidationStatus):
+    """Job quota (max_jobs) validation"""
+    used: int = 0
+    limit: int = 0
+    remaining: int = 0
+    is_unlimited: bool = False
+
+
+class JDAccessCheckResponse(BaseModel):
+    """
+    JD01: Pre-flight validation response for JD module access.
+    Returns consolidated validation status for all pre-conditions.
+    """
+    all_checks_passed: bool = False
+    can_create_jd: bool = False
+    blocking_error: Optional[str] = None
+    blocking_error_code: Optional[str] = None
+
+    # Individual validations
+    subscription: SubscriptionValidation
+    authentication: AuthenticationValidation
+    authorization: AuthorizationValidation
+    units: UnitsValidation
+    job_quota: JobQuotaValidation
+
+    # Summary for frontend
+    failed_checks: List[str] = []
+    warnings: List[str] = []
+
+    class Config:
+        from_attributes = True
