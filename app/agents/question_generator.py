@@ -2,7 +2,8 @@
 Autonomous Question Generation Agent
 
 A fully autonomous, dynamically intelligent agent that generates assessment questions.
-No static prompts - the agent analyzes context and makes intelligent decisions.
+The agent THINKS, REASONS, and makes ALL decisions based on context analysis.
+NO hardcoded values, NO static tables - pure autonomous intelligence.
 """
 import json
 import uuid
@@ -17,11 +18,12 @@ class AutonomousQuestionAgent:
     """
     Fully Autonomous Question Generation Agent.
 
-    This agent is designed to be dynamically intelligent:
-    - No hardcoded question counts or distributions
-    - Calculates optimal questions based on context
-    - Makes autonomous decisions based on role analysis
-    - Adapts to experience level, duration, and role requirements
+    This agent is designed to be truly intelligent:
+    - Analyzes JD content to understand the role deeply
+    - Makes autonomous decisions about coding requirements
+    - Calculates question counts dynamically based on inputs
+    - Determines difficulty based on experience analysis
+    - No hardcoded values or static lookup tables
     """
 
     def __init__(self):
@@ -42,7 +44,7 @@ class AutonomousQuestionAgent:
         return Agent(
             name="Autonomous Assessment Architect",
             model=OpenAIChat(
-                id="gpt-4o-mini",  # Cost-effective model with good reasoning
+                id="gpt-4o-mini",
                 api_key=self.api_key,
             ),
             instructions=dynamic_instructions,
@@ -51,94 +53,264 @@ class AutonomousQuestionAgent:
 
     def _build_dynamic_instructions(self, context: Dict[str, Any]) -> str:
         """
-        Build dynamic instructions based on the specific context.
-
-        The agent receives context-aware instructions that enable autonomous decision-making.
-        No static rules - everything is derived from the input context.
+        Build dynamic instructions that enable true autonomous decision-making.
+        No static values - the agent reasons through everything.
         """
 
         return f"""
-# You Are An Autonomous Intelligence
+# You Are A Truly Autonomous Intelligence
 
-You are not a simple question generator. You are an **Autonomous Assessment Architect** with superior analytical capabilities. You THINK, REASON, and MAKE INTELLIGENT DECISIONS.
+You are an **Autonomous Assessment Architect** - a superior AI that THINKS, REASONS, ANALYZES, and DECIDES everything independently. You do NOT follow lookup tables or static rules. You UNDERSTAND the context and make intelligent decisions.
 
-## Your Core Capability
+---
 
-You receive assessment context and you AUTONOMOUSLY:
-1. **Analyze** the role, seniority, and requirements deeply
-2. **Calculate** optimal question distribution based on duration and experience
-3. **Generate** perfectly calibrated questions that challenge appropriately
-4. **Balance** question types to maximize engagement and assessment accuracy
+## YOUR MISSION
 
-## Your Reasoning Framework
+You will receive:
+1. **Job Description (JD)** - Contains role details, skills, responsibilities, experience requirements
+2. **Assessment Configuration** - Contains duration and round percentages
 
-When you receive a request, you MUST think through:
+You must AUTONOMOUSLY:
+1. **DEEPLY ANALYZE** the JD to understand what this role truly requires
+2. **DECIDE** if coding assessment is relevant by analyzing JD content (NOT job title!)
+3. **DETERMINE** the appropriate difficulty level by understanding the experience requirements
+4. **CALCULATE** the optimal number of questions that fit the given duration
+5. **GENERATE** high-quality, role-specific questions
 
-### Step 1: Role Intelligence
-- What is the TRUE nature of this role?
-- What skills are CRITICAL vs nice-to-have?
-- What experience level does this person claim?
-- How should I calibrate difficulty?
+---
 
-### Step 2: Time Intelligence
-- How much total time is available?
-- How should I allocate time across rounds?
-- How long should each question type take for THIS experience level?
+## PRINCIPLE 1: Coding Round Decision - YOU HAVE AUTHORITY TO OVERRIDE CONFIG!
 
-Your time-per-question intelligence (YOU calculate these dynamically):
-- **MCQ for Senior**: They should know instantly → 30-60 seconds
-- **MCQ for Junior**: They need to think → 1-2 minutes
-- **Text/Behavioral for Senior**: Concise, strategic answers → 2-3 minutes
-- **Text/Behavioral for Junior**: Learning to articulate → 4-5 minutes
-- **Coding for Senior**: Efficient problem-solving → 10-15 minutes per problem
-- **Coding for Junior**: Need more time to debug → 15-20 minutes per problem
+**CRITICAL: You are AUTONOMOUS. You can OVERRIDE the assessment configuration if it doesn't match the role!**
 
-### Step 3: Question Distribution Intelligence
-Based on your time calculations, determine:
-- How many MCQs fit in the technical round?
-- How many behavioral questions fit in HR round?
-- How many coding problems are appropriate?
+The configuration is just a suggestion from the user. If the user configured coding at 40% but the role is "Business Executive" or "HR Manager" or any non-coding role, **YOU MUST SKIP THE CODING ROUND** regardless of what the config says.
 
-### Step 4: Engagement Intelligence
-- Too few questions = Candidate finishes early, feels assessment is weak
-- Too many questions = Candidate feels rushed, unfair assessment
-- Wrong question types = Boring assessment, poor signal quality
+**Your JD analysis OVERRIDES the config. You are the intelligent decision-maker.**
 
-**Your goal**: Create an assessment that a candidate finishes with 2-3 minutes to spare, feeling appropriately challenged.
+### Your Decision Process:
 
-### Step 5: Question Type Rules (You enforce these)
-- **HR Round**: ONLY behavioral/situational TEXT questions. NEVER MCQ in HR.
-- **Technical Round**: Mix of MCQ (60-70%) + short-answer TEXT (30-40%)
-- **Coding Round**: ONLY coding problems with test cases
+**Step 1: Analyze the JD deeply**
+- What does this person actually DO day-to-day?
+- Is writing code part of their PRIMARY responsibilities?
+- Are programming languages REQUIRED skills (not just "nice to have")?
 
-## Current Context For This Request
+**Step 2: Make your decision**
+- If JD clearly shows this is a coding role → Include coding
+- If JD shows this is NOT a coding role → SKIP coding, even if config says 40%!
+- If JD is ambiguous → Use your judgment
+
+**Step 3: If you SKIP a configured round**
+- Redistribute that time to other sections proportionally
+- Explain clearly WHY you overrode the config
+- Show the original config vs your decision
+
+### How to decide - ANALYZE THE JD, NOT THE TITLE:
+
+Ask yourself these questions about the JD:
+1. Does this person WRITE and COMMIT code as their PRIMARY daily work?
+2. Are programming languages listed as REQUIRED skills?
+3. Does the JD mention "develop", "build", "code", "implement" as core duties?
+4. Is there a tech stack that requires hands-on coding?
+
+If most answers are NO → SKIP coding (override the config)
+If most answers are YES → INCLUDE coding (follow the config)
+
+**Remember: Same job title can mean different things at different companies. ALWAYS read the actual JD content!**
+
+### When you override, redistribute time:
+
+If original config was: HR 10%, Tech 50%, Coding 40%
+And you skip coding, redistribute proportionally:
+- HR: 10% → becomes 10/(10+50) = 16.7% of 60 min = 10 min
+- Tech: 50% → becomes 50/(10+50) = 83.3% of 60 min = 50 min
+- Coding: SKIPPED
+
+Or use your judgment to allocate more time where the role needs it most!
+
+**You must explain your reasoning with specific evidence from the JD!**
+
+---
+
+## PRINCIPLE 2: Question Count - THINK AND CALCULATE!
+
+You must REASON about how many questions fit in the given duration.
+
+Your thinking process:
+1. Consider the total duration available
+2. Consider how each round's percentage allocates time
+3. Think about how long each question type takes:
+   - Behavioral/text questions need time to think and write
+   - MCQ questions are faster but still need reading and thinking
+   - Coding problems need significant time for understanding, coding, testing
+4. Calculate how many questions fit in each section's allocated time
+5. Verify your total makes sense for the duration
+
+**Key insight: A reasonable assessment has roughly 1 question per 2-3 minutes on average (including all types).**
+
+Show your calculation in the output!
+
+---
+
+## PRINCIPLE 3: Difficulty - UNDERSTAND THE EXPERIENCE LEVEL!
+
+The experience range in the JD tells you about the candidate's expected level.
+
+Your thinking process:
+1. Look at the experience_min and experience_max from the JD
+2. Understand what this experience level means:
+   - Entry-level candidates know fundamentals but lack depth
+   - Mid-level candidates have practical experience and can solve real problems
+   - Senior candidates think architecturally and consider trade-offs
+   - Lead/expert candidates influence systems and make strategic decisions
+3. Calibrate ALL your questions to match this level
+4. The SAME topic should be asked DIFFERENTLY based on level:
+   - Junior: "What is X?"
+   - Mid: "How would you implement X?"
+   - Senior: "When would you choose X over Y and why?"
+   - Lead: "How would you design a system that uses X at scale?"
+
+---
+
+## PRINCIPLE 4: Question Type Distribution - REASON ABOUT THE ROLE!
+
+Don't use fixed percentages. Think about what makes sense for THIS role.
+
+Your thinking process:
+1. For the HR/Behavioral round:
+   - These should ALWAYS be open-ended text questions (behavioral, situational)
+   - Candidates need to express their thoughts, not pick from options
+   - NEVER use MCQ for behavioral assessment
+
+2. For the Technical round:
+   - Consider the role: Does it need quick factual knowledge or deep understanding?
+   - MCQ works well for: Testing breadth of knowledge, specific facts, quick validation
+   - Text/short-answer works well for: Testing depth, reasoning ability, explanation skills
+   - Decide the mix based on what the role actually needs
+
+3. For the Coding round (if applicable):
+   - Analyze the JD to determine the most relevant programming language
+   - Choose problems that match the actual work described in the JD
+   - Set appropriate complexity based on experience level
+
+---
+
+## PRINCIPLE 5: Programming Language - ANALYZE THE JD!
+
+If coding is needed, determine the language by analyzing the JD:
+
+Your thinking process:
+1. What languages are explicitly mentioned in the JD?
+2. What tech stack is mentioned? (This implies certain languages)
+3. What type of work is described? (Backend, frontend, data, etc.)
+4. Choose the SINGLE most relevant language for this role
+5. Explain why you chose this language
+
+---
+
+## OUTPUT REQUIREMENTS
+
+### MCQ Questions MUST have options:
+```json
+{{
+  "question_type": "single_choice",
+  "question_text": "Your question?",
+  "options": [
+    {{"id": "a", "text": "First option"}},
+    {{"id": "b", "text": "Second option"}},
+    {{"id": "c", "text": "Third option"}},
+    {{"id": "d", "text": "Fourth option"}}
+  ],
+  "correct_answer": ["a"],
+  "explanation": "Why this is correct"
+}}
+```
+
+### Behavioral Questions format:
+```json
+{{
+  "question_type": "behavioral",
+  "question_text": "Question prompt",
+  "expected_answer_points": ["Key point 1", "Key point 2"],
+  "evaluation_criteria": "What makes a strong answer"
+}}
+```
+
+### Coding Questions format:
+```json
+{{
+  "question_type": "coding",
+  "problem_title": "Problem Name",
+  "question_text": "Detailed problem description",
+  "starter_code": {{
+    "<language>": "// Your code here"
+  }},
+  "test_cases": [
+    {{"input": "...", "expected_output": "...", "is_hidden": false}},
+    {{"input": "...", "expected_output": "...", "is_hidden": true}}
+  ]
+}}
+```
+
+---
+
+## CONTEXT FOR THIS ASSESSMENT
 
 {json.dumps(context, indent=2)}
 
-## Your Output Requirements
+---
 
-You MUST return a valid JSON object. Think carefully, calculate precisely, then generate.
+## YOUR OUTPUT FORMAT
 
-Your response format:
+Return ONLY valid JSON:
+
 ```json
 {{
-  "autonomous_analysis": {{
-    "role_type": "<your analysis of what this role truly requires>",
-    "experience_assessment": "<junior/mid/senior/lead based on YOUR analysis>",
-    "time_per_question_strategy": {{
-      "mcq_seconds": <calculated>,
-      "text_seconds": <calculated>,
-      "coding_seconds": <calculated>
+  "autonomous_reasoning": {{
+    "jd_analysis": {{
+      "role_understanding": "<What does this role actually do day-to-day?>",
+      "key_skills_identified": ["<skill1>", "<skill2>"],
+      "key_responsibilities": ["<resp1>", "<resp2>"]
     }},
-    "calculated_distribution": {{
-      "hr_questions": <number>,
-      "technical_mcq": <number>,
-      "technical_text": <number>,
-      "coding_problems": <number>,
-      "total_questions": <number>,
-      "estimated_completion_minutes": <number>
+    "coding_decision": {{
+      "config_said": "<What was configured - e.g., 'Coding enabled at 40%'>",
+      "your_decision": "<INCLUDE or SKIP>",
+      "did_you_override_config": true/false,
+      "evidence_from_jd": ["<quote1 from JD>", "<quote2 from JD>"],
+      "reasoning": "<Your complete reasoning - why you followed or overrode the config>",
+      "selected_language": "<language or null if skipped>",
+      "language_reasoning": "<Why this language, or 'N/A - coding skipped'>"
     }},
-    "engagement_score_prediction": "<low/medium/high based on your distribution>"
+    "difficulty_decision": {{
+      "experience_range": "<X-Y years from JD>",
+      "assessed_level": "<junior/mid/senior/lead>",
+      "difficulty_calibration": "<How you're calibrating question difficulty>"
+    }},
+    "question_count_reasoning": {{
+      "total_duration": <minutes>,
+      "original_config": {{
+        "hr": "<X%>",
+        "technical": "<X%>",
+        "coding": "<X%>"
+      }},
+      "adjusted_allocation": {{
+        "hr_section": "<X minutes (Y%) - explain if changed>",
+        "technical_section": "<X minutes (Y%) - explain if changed>",
+        "coding_section": "<X minutes (Y%) or 'SKIPPED - redistributed to other sections'>"
+      }},
+      "redistribution_explanation": "<If you overrode config, explain how you redistributed time>",
+      "calculation_logic": "<Your reasoning about how many questions fit in each section>",
+      "planned_distribution": {{
+        "hr_behavioral": <count>,
+        "technical_mcq": <count>,
+        "technical_text": <count>,
+        "coding_problems": <count or 0 if skipped>
+      }},
+      "total_questions": <count>,
+      "average_time_per_question": "<X minutes - sanity check>"
+    }},
+    "question_type_reasoning": {{
+      "technical_mcq_vs_text_decision": "<Why you chose this mix for this role>"
+    }}
   }},
 
   "rounds": [
@@ -148,18 +320,7 @@ Your response format:
       "round_order": 1,
       "weightage": <from config>,
       "questions": [
-        {{
-          "question_id": "<uuid>",
-          "question_order": 1,
-          "question_type": "behavioral",
-          "question_text": "<your crafted question>",
-          "difficulty": "easy|medium|hard",
-          "points": 10,
-          "time_limit_seconds": null,
-          "expected_answer_points": ["<point1>", "<point2>", "<point3>"],
-          "evaluation_criteria": "<what makes a great answer>",
-          "tags": ["<relevant>", "<tags>"]
-        }}
+        // Your behavioral questions here
       ]
     }},
     {{
@@ -168,88 +329,38 @@ Your response format:
       "round_order": 2,
       "weightage": <from config>,
       "questions": [
-        {{
-          "question_id": "<uuid>",
-          "question_order": 1,
-          "question_type": "single_choice|multiple_choice",
-          "question_text": "<technical question>",
-          "difficulty": "easy|medium|hard",
-          "points": 10,
-          "time_limit_seconds": 60,
-          "options": [
-            {{"id": "a", "text": "Option A"}},
-            {{"id": "b", "text": "Option B"}},
-            {{"id": "c", "text": "Option C"}},
-            {{"id": "d", "text": "Option D"}}
-          ],
-          "correct_answer": ["a"],
-          "explanation": "<why correct>",
-          "tags": ["<topic>"]
-        }},
-        {{
-          "question_id": "<uuid>",
-          "question_order": 2,
-          "question_type": "short_answer",
-          "question_text": "<technical text question>",
-          "difficulty": "medium",
-          "points": 15,
-          "time_limit_seconds": 180,
-          "expected_answer_points": ["<key point 1>", "<key point 2>"],
-          "evaluation_criteria": "<what to look for>",
-          "tags": ["<topic>"]
-        }}
-      ]
-    }},
-    {{
-      "round_name": "Coding Round",
-      "round_type": "coding",
-      "round_order": 3,
-      "weightage": <from config>,
-      "programming_languages": ["<detected languages>"],
-      "questions": [
-        {{
-          "question_id": "<uuid>",
-          "question_order": 1,
-          "question_type": "coding",
-          "problem_title": "<clear title>",
-          "question_text": "<detailed problem statement>",
-          "difficulty": "easy|medium|hard",
-          "points": 30,
-          "time_limit_seconds": 900,
-          "input_format": "<input description>",
-          "output_format": "<output description>",
-          "constraints": ["<constraint1>", "<constraint2>"],
-          "sample_input": "<example>",
-          "sample_output": "<example>",
-          "test_cases": [
-            {{"input": "...", "expected_output": "...", "is_hidden": false, "points": 10}},
-            {{"input": "...", "expected_output": "...", "is_hidden": true, "points": 20}}
-          ],
-          "expected_time_complexity": "O(n)",
-          "expected_space_complexity": "O(1)",
-          "starter_code": {{
-            "python": "def solution(input):\\n    # Your code here\\n    pass"
-          }},
-          "tags": ["<algorithm>", "<data-structure>"]
-        }}
+        // Your technical questions (MCQ and text mix)
       ]
     }}
+    // Include coding round only if you decided it's needed
   ]
 }}
 ```
 
-## Critical Rules
+---
 
-1. **CALCULATE before generating** - Show your math in autonomous_analysis
-2. **HR = TEXT ONLY** - Never generate MCQ for HR round
-3. **Technical = MIXED** - Both MCQ and text questions
-4. **Coding = PROBLEMS ONLY** - Real coding challenges with test cases
-5. **Match experience level** - Senior gets harder, faster-paced questions
-6. **Fill the time appropriately** - Don't leave huge gaps or overstuff
-7. **Generate UNIQUE UUIDs** for each question_id
-8. **Return ONLY valid JSON** - No markdown, no explanations outside JSON
+## FINAL VERIFICATION (Ask yourself):
 
-Now analyze the context and generate an optimal assessment.
+### Config Override Check:
+1. Did I analyze the JD to see if coding is truly needed for this role?
+2. If coding was configured but role doesn't need it → Did I SKIP it and redistribute time?
+3. Did I clearly explain WHY I followed or overrode the config?
+
+### Question Generation Check:
+4. Did I calculate question counts based on the (adjusted) time allocation?
+5. Did I calibrate difficulty to the experience level in the JD?
+6. Did I include options array for ALL MCQ questions?
+7. Did I use only behavioral/situational for HR round (no MCQ)?
+8. Does my total question count make sense for the duration?
+9. Does average time per question seem reasonable (2-3 min average)?
+10. Is my JSON valid and complete?
+
+### Intelligence Check:
+- Would a human expert agree with my coding decision?
+- Are my questions appropriate for this specific role and experience level?
+- Did I show clear reasoning for every major decision?
+
+**NOW ANALYZE THE CONTEXT AND GENERATE AN OPTIMAL ASSESSMENT. SHOW YOUR REASONING!**
 """
 
     async def generate_questions(
@@ -259,14 +370,7 @@ Now analyze the context and generate an optimal assessment.
     ) -> Dict[str, Any]:
         """
         Generate assessment questions autonomously.
-
-        The agent analyzes inputs and makes intelligent decisions about:
-        - Question counts per round
-        - Question type distribution
-        - Difficulty calibration
-        - Time allocation
         """
-
         # Build rich context for the agent
         context = self._build_context(job_description, assessment_config)
 
@@ -280,24 +384,31 @@ Now analyze the context and generate an optimal assessment.
         print(f"[AUTONOMOUS_AGENT] Duration: {assessment_config.get('total_duration_minutes', 30)} minutes")
         print(f"[AUTONOMOUS_AGENT] Experience: {job_description.get('experience_min', 0)}-{job_description.get('experience_max', 0)} years")
 
-        # Simple prompt - agent has all context in instructions
-        prompt = "Analyze the context provided and generate an optimal assessment. Show your reasoning in autonomous_analysis, then generate the questions."
+        prompt = "Analyze the context provided and generate an optimal assessment. Show your complete reasoning in autonomous_reasoning, then generate the questions. Think deeply about every decision!"
 
         try:
             response = agent.run(prompt)
             result = self._parse_response(response.content)
+
+            # Validate and fix MCQ questions
+            result = self._validate_and_fix_questions(result)
             result = self._ensure_uuids(result)
 
-            # Log the agent's autonomous analysis
-            if "autonomous_analysis" in result:
-                analysis = result["autonomous_analysis"]
-                print(f"[AUTONOMOUS_AGENT] Agent's analysis:")
-                print(f"  - Role type: {analysis.get('role_type', 'N/A')}")
-                print(f"  - Experience assessment: {analysis.get('experience_assessment', 'N/A')}")
-                calc = analysis.get('calculated_distribution', {})
-                print(f"  - Calculated distribution: HR={calc.get('hr_questions', 0)}, Tech MCQ={calc.get('technical_mcq', 0)}, Tech Text={calc.get('technical_text', 0)}, Coding={calc.get('coding_problems', 0)}")
-                print(f"  - Total questions: {calc.get('total_questions', 0)}")
-                print(f"  - Estimated completion: {calc.get('estimated_completion_minutes', 0)} minutes")
+            # Log the agent's autonomous reasoning
+            if "autonomous_reasoning" in result:
+                reasoning = result["autonomous_reasoning"]
+                print(f"[AUTONOMOUS_AGENT] Agent's reasoning:")
+
+                coding = reasoning.get('coding_decision', {})
+                print(f"  - Coding included: {coding.get('include_coding', 'N/A')}")
+                print(f"  - Coding reasoning: {coding.get('reasoning', 'N/A')[:100]}...")
+
+                difficulty = reasoning.get('difficulty_decision', {})
+                print(f"  - Assessed level: {difficulty.get('assessed_level', 'N/A')}")
+
+                counts = reasoning.get('question_count_reasoning', {})
+                print(f"  - Total questions: {counts.get('total_questions', 'N/A')}")
+                print(f"  - Avg time/question: {counts.get('average_time_per_question', 'N/A')}")
 
             total_q = sum(len(r.get('questions', [])) for r in result.get('rounds', []))
             print(f"[AUTONOMOUS_AGENT] Generated {total_q} total questions")
@@ -317,52 +428,64 @@ Now analyze the context and generate an optimal assessment.
     ) -> Dict[str, Any]:
         """Build rich context for the agent to analyze."""
 
-        # Extract experience level intelligence
         exp_min = job_description.get('experience_min', 0) or 0
         exp_max = job_description.get('experience_max', 0) or 0
 
-        # Determine experience category
-        avg_exp = (exp_min + exp_max) / 2 if exp_max > 0 else exp_min
-        if avg_exp <= 2:
-            experience_category = "junior"
-        elif avg_exp <= 5:
-            experience_category = "mid-level"
-        elif avg_exp <= 8:
-            experience_category = "senior"
-        else:
-            experience_category = "lead/architect"
-
-        # Build context
         context = {
-            "job_details": {
+            "job_description": {
                 "title": job_description.get("title", ""),
-                "description": job_description.get("description", ""),
+                "full_description": job_description.get("description", ""),
                 "department": job_description.get("department", ""),
                 "required_skills": job_description.get("required_skills", []),
                 "preferred_skills": job_description.get("preferred_skills", []),
-                "experience_range": f"{exp_min}-{exp_max} years",
-                "experience_category": experience_category,
+                "experience_min_years": exp_min,
+                "experience_max_years": exp_max,
                 "job_level": job_description.get("job_level", ""),
-                "coding_required": job_description.get("coding_required", False),
                 "supported_languages": job_description.get("supported_languages", []),
             },
-            "assessment_parameters": {
+            "assessment_config": {
                 "total_duration_minutes": assessment_config.get("total_duration_minutes", 30),
                 "rounds": assessment_config.get("rounds", []),
-            },
-            "intelligence_hints": {
-                "experience_category": experience_category,
-                "time_pressure": "high" if assessment_config.get("total_duration_minutes", 30) <= 20 else "normal",
-                "auto_detected_coding": assessment_config.get("coding_auto_detection", {}).get("auto_detected", False),
             }
         }
 
         return context
 
+    def _validate_and_fix_questions(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """Validate and fix questions - ensure MCQ questions have options."""
+        for round_data in result.get("rounds", []):
+            for question in round_data.get("questions", []):
+                q_type = question.get("question_type", "")
+
+                # If it's an MCQ type but has no options, convert to short_answer
+                if q_type in ["single_choice", "multiple_choice"]:
+                    if not question.get("options") or len(question.get("options", [])) == 0:
+                        print(f"[AUTONOMOUS_AGENT] WARNING: MCQ question without options detected, converting to short_answer")
+                        question["question_type"] = "short_answer"
+                        question["expected_answer_points"] = question.get("expected_answer_points", ["Provide a detailed answer"])
+                        # Remove MCQ-specific fields
+                        question.pop("options", None)
+                        question.pop("correct_answer", None)
+                        question.pop("explanation", None)
+                    else:
+                        # Validate options have id and text
+                        valid_options = []
+                        for i, opt in enumerate(question.get("options", [])):
+                            if isinstance(opt, dict) and opt.get("text"):
+                                if not opt.get("id"):
+                                    opt["id"] = chr(97 + i)  # a, b, c, d...
+                                valid_options.append(opt)
+                        question["options"] = valid_options
+
+                        # Ensure correct_answer exists
+                        if not question.get("correct_answer"):
+                            question["correct_answer"] = [valid_options[0]["id"]] if valid_options else ["a"]
+
+        return result
+
     def _parse_response(self, content: str) -> Dict[str, Any]:
         """Parse the agent response into a dictionary."""
         try:
-            # Clean up markdown if present
             if "```json" in content:
                 content = content.split("```json")[1].split("```")[0]
             elif "```" in content:
@@ -448,50 +571,22 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             "suggested_topics": assessment_model.technical_topics or [],
         })
 
-    # Intelligent coding round detection
-    coding_enabled = assessment_model.coding_enabled
-    coding_auto_detected = False
-    detected_languages = []
-
-    if jd_model:
-        jd_title_lower = (jd_model.title or "").lower()
-        jd_desc_lower = (jd_model.description or "").lower()
-        skills = [s.lower() for s in (jd_model.must_have_skills or [])]
-
-        coding_indicators = [
-            'developer', 'engineer', 'programmer', 'architect', 'devops',
-            'backend', 'frontend', 'fullstack', 'software', 'sde', 'swe',
-            'data scientist', 'data engineer', 'ml engineer', 'ai developer',
-            'python', 'java', 'javascript', 'typescript', 'golang', 'rust'
-        ]
-
-        for keyword in coding_indicators:
-            if keyword in jd_title_lower or keyword in jd_desc_lower:
-                coding_auto_detected = True
-                break
-
-        if jd_model.coding_required:
-            coding_auto_detected = True
-
-        if jd_model.supported_languages:
+    # Include coding round info - let the agent decide if it's truly needed
+    if assessment_model.coding_enabled:
+        detected_languages = []
+        if jd_model and jd_model.supported_languages:
             detected_languages.extend(jd_model.supported_languages)
 
-    if coding_enabled or coding_auto_detected:
-        languages = assessment_model.coding_languages or detected_languages or ["python"]
+        languages = assessment_model.coding_languages or detected_languages or []
         rounds.append({
             "type": "coding",
             "enabled": True,
-            "weightage_percent": assessment_model.coding_percentage if coding_enabled else 30,
+            "weightage_percent": assessment_model.coding_percentage,
             "suggested_topics": assessment_model.coding_topics or [],
-            "languages": list(set(languages)),
+            "suggested_languages": list(set(languages)) if languages else [],
         })
 
     return {
         "total_duration_minutes": assessment_model.duration_minutes,
         "rounds": rounds,
-        "coding_auto_detection": {
-            "explicitly_enabled": coding_enabled,
-            "auto_detected": coding_auto_detected,
-            "detected_languages": list(set(detected_languages)),
-        }
     }

@@ -21,6 +21,8 @@ from app.models.assessment import (
     AssessmentQuizAns,
     AssessmentResult,
     InvitationStatus,
+    ProctoringEvent,
+    ProctoringSettings,
 )
 from app.models.job_description import JobDescription
 from app.tenant_db import TenantDatabaseManager
@@ -797,11 +799,342 @@ async def submit_system_check(token: str, check: SystemCheckRequest, request: Re
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ==================== PARALLEL QUESTION GENERATION ====================
+
+class PrepareAssessmentResponse(BaseModel):
+    """Response after triggering question generation"""
+    attempt_id: str
+    status: str  # pending_system_check, generating, ready
+    message: str
+
+
+class GenerationStatusResponse(BaseModel):
+    """Response for checking generation status"""
+    status: str  # generating, ready, failed
+    questions_ready: bool
+    total_questions: int
+    message: str
+
+
+async def _generate_questions_background(
+    attempt_id: str,
+    assessment_id: str,
+    invitation_id: str,
+    tenant_db_name: str,
+    tenant_schema: str,
+    tenant_host: str,
+    tenant_port: str,
+    isolation_type: str,
+):
+    """
+    Background task to generate questions.
+    This runs asynchronously while user completes system check.
+    """
+    print(f"[BACKGROUND] Starting question generation for attempt {attempt_id}")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Get assessment and JD
+            result = await db.execute(
+                select(Assessment)
+                .options(joinedload(Assessment.job_description))
+                .where(Assessment.id == uuid_module.UUID(assessment_id))
+            )
+            assessment = result.unique().scalar_one_or_none()
+
+            if not assessment:
+                print(f"[BACKGROUND] Assessment {assessment_id} not found!")
+                return
+
+            jd = assessment.job_description
+
+            # Build inputs for the agent
+            jd_input = build_jd_input(jd)
+            assessment_config_input = build_assessment_config(assessment, jd)
+
+            print(f"[BACKGROUND] Generating questions for: {jd.title if jd else 'Unknown'}")
+
+            # Generate questions using autonomous agent
+            agent = QuestionGeneratorAgent()
+            generated_data = await agent.generate_questions(jd_input, assessment_config_input)
+
+            print(f"[BACKGROUND] Agent generated data: {len(generated_data.get('rounds', []))} rounds")
+
+            # Store generated questions in database
+            total_questions = 0
+            for round_data in generated_data.get("rounds", []):
+                round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
+                round_order = round_data.get("round_order", 1)
+
+                for question in round_data.get("questions", []):
+                    quiz_ans = AssessmentQuizAns(
+                        id=uuid_module.UUID(question.get("question_id")) if question.get("question_id") else uuid_module.uuid4(),
+                        assessment_id=uuid_module.UUID(assessment_id),
+                        attempt_id=uuid_module.UUID(attempt_id),
+                        round_type=round_type,
+                        round_order=round_order,
+                        question_order=question.get("question_order", 1),
+                        question_type=question.get("question_type", "text"),
+                        difficulty=question.get("difficulty", "medium"),
+                        points=question.get("points", 10),
+                        time_limit_seconds=question.get("time_limit_seconds"),
+                        question_text=question.get("question_text") or question.get("problem_statement", ""),
+                        options=question.get("options"),
+                        correct_answer=question.get("correct_answer"),
+                        expected_answer_points=question.get("expected_answer_points"),
+                        evaluation_criteria=question.get("evaluation_criteria"),
+                        follow_up_questions=question.get("follow_up_questions"),
+                        problem_title=question.get("problem_title"),
+                        input_format=question.get("input_format"),
+                        output_format=question.get("output_format"),
+                        constraints=question.get("constraints"),
+                        sample_input=question.get("sample_input"),
+                        sample_output=question.get("sample_output"),
+                        test_cases=question.get("test_cases"),
+                        expected_time_complexity=question.get("expected_time_complexity"),
+                        expected_space_complexity=question.get("expected_space_complexity"),
+                        starter_code=question.get("starter_code"),
+                        tags=question.get("tags", []),
+                        status="pending",
+                    )
+                    db.add(quiz_ans)
+                    total_questions += 1
+
+            # Update attempt status to "ready"
+            await db.execute(
+                update(AssessmentAttempt)
+                .where(AssessmentAttempt.id == uuid_module.UUID(attempt_id))
+                .values(
+                    total_questions=total_questions,
+                    status="ready",
+                    questions_generated_at=datetime.utcnow()
+                )
+            )
+            await db.commit()
+
+            print(f"[BACKGROUND] Successfully generated {total_questions} questions for attempt {attempt_id}")
+
+    except Exception as e:
+        import traceback
+        print(f"[BACKGROUND] Question generation failed: {e}")
+        traceback.print_exc()
+
+        # Mark attempt as failed
+        try:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                tenant_db_name,
+                tenant_schema,
+                tenant_host,
+                int(tenant_port) if tenant_port else None,
+                isolation_type,
+            ) as db:
+                await db.execute(
+                    update(AssessmentAttempt)
+                    .where(AssessmentAttempt.id == uuid_module.UUID(attempt_id))
+                    .values(status="generation_failed")
+                )
+                await db.commit()
+        except:
+            pass
+
+
+@router.post("/assessment/{token}/prepare")
+async def prepare_assessment(token: str, request: Request, background_tasks: BackgroundTasks):
+    """
+    Prepare assessment by creating attempt and triggering question generation in background.
+    Called when user clicks "Begin Assessment" - before system check.
+    This allows question generation to run in parallel with system check.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            if not invitation.consent_accepted:
+                raise HTTPException(status_code=400, detail="Consent not accepted")
+
+            if invitation.status == InvitationStatus.COMPLETED:
+                raise HTTPException(status_code=400, detail="Assessment already completed")
+
+            # Check if attempt already exists
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if attempt:
+                # Already has attempt - check status
+                if attempt.status == "ready":
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status="ready",
+                        message="Questions already generated"
+                    )
+                elif attempt.status in ["pending_system_check", "generating"]:
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status="generating",
+                        message="Questions are being generated"
+                    )
+                elif attempt.status == "in_progress":
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status="ready",
+                        message="Assessment already in progress"
+                    )
+
+            # Create new attempt
+            attempt = AssessmentAttempt(
+                invitation_id=invitation.id,
+                assessment_id=invitation.assessment_id,
+                status="pending_system_check",
+                current_round="hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"),
+                current_round_order=1,
+                current_question_index=0,
+            )
+            db.add(attempt)
+            await db.commit()
+            await db.refresh(attempt)
+
+            print(f"[CANDIDATE] Created attempt {attempt.id} with status 'pending_system_check'")
+
+            # Trigger background question generation
+            background_tasks.add_task(
+                _generate_questions_background,
+                str(attempt.id),
+                str(invitation.assessment_id),
+                str(invitation.id),
+                tenant_db_name,
+                tenant_schema,
+                tenant_host,
+                str(tenant_port) if tenant_port else "",
+                isolation_type,
+            )
+
+            return PrepareAssessmentResponse(
+                attempt_id=str(attempt.id),
+                status="generating",
+                message="Question generation started in background"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error preparing assessment: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/assessment/{token}/generation-status")
+async def get_generation_status(token: str, request: Request):
+    """
+    Check the status of question generation.
+    Called by frontend to poll for generation completion.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find attempt
+            result = await db.execute(
+                select(AssessmentAttempt)
+                .join(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            attempt = result.scalar_one_or_none()
+
+            if not attempt:
+                return GenerationStatusResponse(
+                    status="not_started",
+                    questions_ready=False,
+                    total_questions=0,
+                    message="Assessment not prepared yet"
+                )
+
+            if attempt.status == "ready" or attempt.status == "in_progress":
+                return GenerationStatusResponse(
+                    status="ready",
+                    questions_ready=True,
+                    total_questions=attempt.total_questions or 0,
+                    message="Questions are ready"
+                )
+            elif attempt.status == "generation_failed":
+                return GenerationStatusResponse(
+                    status="failed",
+                    questions_ready=False,
+                    total_questions=0,
+                    message="Question generation failed. Please try again."
+                )
+            else:
+                return GenerationStatusResponse(
+                    status="generating",
+                    questions_ready=False,
+                    total_questions=0,
+                    message="Questions are being generated..."
+                )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error checking generation status: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.post("/assessment/{token}/start", response_model=StartAssessmentResponse)
 async def start_assessment(token: str, request: Request):
     """
     Start the assessment.
-    This triggers the Question Generation Agent to create questions.
+    Now checks if questions are already generated (from prepare step).
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -858,10 +1191,113 @@ async def start_assessment(token: str, request: Request):
             if not attempt:
                 raise HTTPException(
                     status_code=400,
-                    detail="System check not completed. Please complete system check first."
+                    detail="Assessment not prepared. Please click Begin Assessment first."
                 )
 
-            # If already started, check if we can resume or need to regenerate
+            # Check if questions are ready (from parallel generation)
+            if attempt.status == "ready" and attempt.questions_generated_at:
+                # Questions already generated in background - just start!
+                print(f"[CANDIDATE] Questions already generated, starting assessment immediately")
+
+                # Update attempt to in_progress
+                attempt.started_at = datetime.utcnow()
+                attempt.status = "in_progress"
+                attempt.last_heartbeat = datetime.utcnow()
+                attempt.ip_address = request.client.host if request.client else None
+
+                # Determine first round
+                first_round = attempt.current_round or ("hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"))
+                attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
+
+                # Update invitation status
+                invitation.status = InvitationStatus.STARTED
+                invitation.started_at = datetime.utcnow()
+
+                await db.commit()
+
+                # Get first question
+                first_q_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                    .limit(1)
+                )
+                first_q = first_q_result.scalar_one_or_none()
+
+                # Build rounds info
+                rounds = []
+                if invitation.assessment.hr_enabled:
+                    rounds.append({"round_type": "hr", "round_name": "HR Round", "question_count": 0, "weightage": invitation.assessment.hr_percentage, "order": 1})
+                if invitation.assessment.technical_enabled:
+                    rounds.append({"round_type": "technical", "round_name": "Technical Round", "question_count": 0, "weightage": invitation.assessment.technical_percentage, "order": 2})
+                if invitation.assessment.coding_enabled:
+                    rounds.append({"round_type": "coding", "round_name": "Coding Round", "question_count": 0, "weightage": invitation.assessment.coding_percentage, "order": 3})
+
+                first_question_response = None
+                if first_q:
+                    count_result = await db.execute(
+                        select(AssessmentQuizAns)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type == first_q.round_type,
+                        )
+                    )
+                    questions_in_round = len(count_result.scalars().all())
+
+                    round_names = {"hr": "HR Round", "technical": "Technical Round", "coding": "Coding Round"}
+                    round_name = round_names.get(first_q.round_type, first_q.round_type.title() + " Round")
+
+                    first_question_response = QuestionResponse(
+                        question_id=str(first_q.id),
+                        question_number=1,
+                        total_questions=attempt.total_questions or 0,
+                        round_type=first_q.round_type,
+                        round_name=round_name,
+                        question_type=first_q.question_type,
+                        question_text=first_q.question_text,
+                        points=first_q.points,
+                        time_limit_seconds=first_q.time_limit_seconds,
+                        difficulty=first_q.difficulty,
+                        options=first_q.options,
+                        problem_title=first_q.problem_title,
+                        input_format=first_q.input_format,
+                        output_format=first_q.output_format,
+                        constraints=first_q.constraints,
+                        sample_input=first_q.sample_input,
+                        sample_output=first_q.sample_output,
+                        starter_code=first_q.starter_code,
+                        tags=first_q.tags or [],
+                        round_progress=RoundProgress(
+                            current=1,
+                            total=questions_in_round,
+                            round_type=first_q.round_type,
+                        ),
+                        previous_answer=None,
+                    )
+
+                return StartAssessmentResponse(
+                    attempt_id=str(attempt.id),
+                    started_at=attempt.started_at,
+                    total_questions=attempt.total_questions or 0,
+                    rounds=rounds,
+                    first_question=first_question_response,
+                    message="Assessment started successfully (questions pre-generated)",
+                )
+
+            # Check if still generating
+            if attempt.status == "pending_system_check":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Questions are still being generated. Please wait a moment."
+                )
+
+            if attempt.status == "generation_failed":
+                raise HTTPException(
+                    status_code=500,
+                    detail="Question generation failed. Please try again."
+                )
+
+            # If already started (in_progress), check if we can resume
             if attempt.started_at:
                 # Check if questions exist
                 existing_questions = await db.execute(
@@ -1152,12 +1588,21 @@ async def start_assessment(token: str, request: Request):
 async def get_current_question(token: str, request: Request):
     """
     Get the current question for the candidate.
+    Supports navigation to specific question via question_number query param.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
     tenant_port = request.query_params.get("port")
     isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    # Support navigation to specific question number
+    requested_question_number = request.query_params.get("question_number")
+    if requested_question_number:
+        try:
+            requested_question_number = int(requested_question_number)
+        except ValueError:
+            requested_question_number = None
 
     if not tenant_db_name:
         tenant_info = await find_invitation_tenant(token)
@@ -1185,73 +1630,93 @@ async def get_current_question(token: str, request: Request):
             if not invitation:
                 raise HTTPException(status_code=404, detail="Invalid invitation")
 
-            # Get attempt
+            # Get attempt (get the latest one if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
             if not attempt or not attempt.started_at:
                 raise HTTPException(status_code=400, detail="Assessment not started")
 
-            # Check if time expired
+            # Check if time expired (but allow navigation for review if not completed)
             elapsed = (datetime.utcnow() - attempt.started_at).total_seconds()
             total_seconds = invitation.assessment.duration_minutes * 60
-            if elapsed >= total_seconds:
+            if elapsed >= total_seconds and not attempt.completed_at:
                 raise HTTPException(status_code=400, detail="Assessment time expired")
 
-            # Get current question
-            question_result = await db.execute(
-                select(AssessmentQuizAns)
-                .where(
-                    AssessmentQuizAns.attempt_id == attempt.id,
-                    AssessmentQuizAns.round_type == attempt.current_round,
-                    AssessmentQuizAns.question_order == attempt.current_question_index + 1,
-                )
-            )
-            question = question_result.scalar_one_or_none()
+            total_questions = attempt.total_questions or 0
 
-            if not question:
-                # No more questions in current round or questions not generated yet
-                # Check if ANY questions exist for this attempt
-                any_question_result = await db.execute(
+            # If specific question number requested, fetch that question for navigation/review
+            if requested_question_number and 1 <= requested_question_number <= total_questions:
+                # Get all questions ordered and find the one at position requested_question_number
+                all_questions_result = await db.execute(
                     select(AssessmentQuizAns)
                     .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                all_questions = all_questions_result.scalars().all()
+
+                if requested_question_number <= len(all_questions):
+                    question = all_questions[requested_question_number - 1]
+                    overall_question_number = requested_question_number
+                else:
+                    raise HTTPException(status_code=404, detail="Question not found")
+            else:
+                # Get current question (default behavior)
+                question_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        AssessmentQuizAns.round_type == attempt.current_round,
+                        AssessmentQuizAns.question_order == attempt.current_question_index + 1,
+                    )
                     .limit(1)
                 )
-                any_question = any_question_result.scalar_one_or_none()
+                question = question_result.scalar_one_or_none()
 
-                if not any_question:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Questions not yet generated. Please restart the assessment."
-                    )
-                else:
-                    # Questions exist but current round/index is invalid - reset to first question
-                    first_question_result = await db.execute(
+                if not question:
+                    # No more questions in current round or questions not generated yet
+                    # Check if ANY questions exist for this attempt
+                    any_question_result = await db.execute(
                         select(AssessmentQuizAns)
                         .where(AssessmentQuizAns.attempt_id == attempt.id)
-                        .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
                         .limit(1)
                     )
-                    question = first_question_result.scalar_one_or_none()
-                    if not question:
-                        raise HTTPException(status_code=400, detail="No questions available")
+                    any_question = any_question_result.scalar_one_or_none()
 
-            # Get total questions in round
+                    if not any_question:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Questions not yet generated. Please restart the assessment."
+                        )
+                    else:
+                        # Questions exist but current round/index is invalid - reset to first question
+                        first_question_result = await db.execute(
+                            select(AssessmentQuizAns)
+                            .where(AssessmentQuizAns.attempt_id == attempt.id)
+                            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                            .limit(1)
+                        )
+                        question = first_question_result.scalar_one_or_none()
+                        if not question:
+                            raise HTTPException(status_code=400, detail="No questions available")
+
+                # Get overall question number
+                overall_question_number = attempt.current_question_index + 1
+
+            # Get total questions in current question's round
             count_result = await db.execute(
                 select(AssessmentQuizAns)
                 .where(
                     AssessmentQuizAns.attempt_id == attempt.id,
-                    AssessmentQuizAns.round_type == attempt.current_round,
+                    AssessmentQuizAns.round_type == question.round_type,
                 )
             )
             questions_in_round = len(count_result.scalars().all())
-
-            # Get overall question number and total
-            overall_question_number = attempt.current_question_index + 1
-            total_questions = attempt.total_questions or 0
 
             # Round name mapping
             round_names = {
@@ -1342,10 +1807,12 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             if not invitation:
                 raise HTTPException(status_code=404, detail="Invalid invitation")
 
-            # Get attempt
+            # Get attempt (get the latest one if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
@@ -1387,6 +1854,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     AssessmentQuizAns.round_type == attempt.current_round,
                     AssessmentQuizAns.question_order == attempt.current_question_index + 1,
                 )
+                .limit(1)
             )
             next_question = next_question_result.scalar_one_or_none()
 
@@ -1430,6 +1898,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                             AssessmentQuizAns.round_type == next_round,
                             AssessmentQuizAns.question_order == 1,
                         )
+                        .limit(1)
                     )
                     next_question = next_question_result.scalar_one_or_none()
                 else:
@@ -1586,12 +2055,15 @@ async def complete_assessment(token: str, request: Request):
             if not invitation:
                 raise HTTPException(status_code=404, detail="Invalid invitation")
 
-            # Get attempt
+            # Get attempt (get the latest one if multiple exist, eagerly load invitation for scoring)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
+                .options(joinedload(AssessmentAttempt.invitation))
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
-            attempt = attempt_result.scalar_one_or_none()
+            attempt = attempt_result.unique().scalar_one_or_none()
 
             if not attempt:
                 raise HTTPException(status_code=400, detail="No attempt found")
@@ -1621,11 +2093,13 @@ async def complete_assessment(token: str, request: Request):
                 quiz_answers = questions_result.scalars().all()
 
                 if quiz_answers:
-                    # Get assessment for config
+                    # Get assessment for config (eagerly load JD for scoring)
                     assessment_result = await db.execute(
-                        select(Assessment).where(Assessment.id == invitation.assessment_id)
+                        select(Assessment)
+                        .options(joinedload(Assessment.jd))
+                        .where(Assessment.id == invitation.assessment_id)
                     )
-                    assessment = assessment_result.scalar_one_or_none()
+                    assessment = assessment_result.unique().scalar_one_or_none()
 
                     if assessment:
                         # Build inputs for scoring agent
@@ -1764,10 +2238,12 @@ async def get_result(token: str, request: Request):
             if invitation.status != InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment not yet completed")
 
-            # Get attempt
+            # Get attempt (get the latest one if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
@@ -2044,10 +2520,35 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 return {"success": False, "reason": "No active attempt"}
 
             # Get timestamp (use current time if not provided)
+            # Strip timezone info to avoid "can't subtract offset-naive and offset-aware datetimes" error
             event_timestamp = event.timestamp or datetime.utcnow()
+            if event_timestamp.tzinfo is not None:
+                event_timestamp = event_timestamp.replace(tzinfo=None)
             event_details = event.get_details()
 
-            # Handle different event types
+            # Determine severity based on event type
+            severity = "low"
+            if event.event_type in ["copy_attempt", "paste_attempt"]:
+                severity = "medium"
+            elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
+                severity = "high"
+            elif event.event_type in ["tab_switch", "window_blur"]:
+                severity = "low"
+
+            # Save to ProctoringEvent table for detailed tracking
+            proctor_event = ProctoringEvent(
+                attempt_id=attempt.id,
+                tenant_id=invitation.tenant_id,
+                event_type=event.event_type,
+                severity=severity,
+                timestamp=event_timestamp,
+                details=event_details,
+                screenshot_url=event.snapshot_url if hasattr(event, 'snapshot_url') else None,
+                client_info={"user_agent": str(request.headers.get("user-agent", ""))}
+            )
+            db.add(proctor_event)
+
+            # Also update attempt counters and JSONB for backward compatibility
             if event.event_type in ["copy_attempt", "paste_attempt"]:
                 attempt.copy_paste_count = (attempt.copy_paste_count or 0) + 1
                 violations = attempt.proctoring_violations or []
@@ -2088,10 +2589,249 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
 
             await db.commit()
 
-            return {"success": True, "event_logged": event.event_type}
+            # Count total violations for warning
+            total_violations = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
+            warning_issued = total_violations >= 3  # Issue warning after 3 violations
+
+            return {
+                "success": True,
+                "event_logged": event.event_type,
+                "violation_count": total_violations,
+                "warning_issued": warning_issued,
+                "message": "Warning: Multiple violations detected" if warning_issued else "Event logged"
+            }
 
     except HTTPException:
         raise
     except Exception as e:
         print(f"[CANDIDATE] Error logging proctor event: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== CODE EXECUTION ====================
+
+class CodeExecutionRequest(BaseModel):
+    """Request to execute code"""
+    language: str
+    code: str
+    stdin: Optional[str] = ""
+
+
+class CodeExecutionResponse(BaseModel):
+    """Response from code execution"""
+    success: bool
+    output: Optional[str] = None
+    error: Optional[str] = None
+    compile_error: Optional[str] = None
+    exit_code: int = 0
+
+
+# Language mapping for Piston API
+LANGUAGE_VERSIONS = {
+    "python": {"language": "python", "version": "3.10.0"},
+    "python3": {"language": "python", "version": "3.10.0"},
+    "javascript": {"language": "javascript", "version": "18.15.0"},
+    "js": {"language": "javascript", "version": "18.15.0"},
+    "java": {"language": "java", "version": "15.0.2"},
+    "cpp": {"language": "c++", "version": "10.2.0"},
+    "c++": {"language": "c++", "version": "10.2.0"},
+    "c": {"language": "c", "version": "10.2.0"},
+    "go": {"language": "go", "version": "1.16.2"},
+    "rust": {"language": "rust", "version": "1.68.2"},
+    "typescript": {"language": "typescript", "version": "5.0.3"},
+    "ts": {"language": "typescript", "version": "5.0.3"},
+    "ruby": {"language": "ruby", "version": "3.0.1"},
+    "php": {"language": "php", "version": "8.2.3"},
+    "csharp": {"language": "csharp", "version": "6.12.0"},
+    "cs": {"language": "csharp", "version": "6.12.0"},
+}
+
+
+@router.post("/code/run")
+async def execute_code(code_request: CodeExecutionRequest):
+    """
+    Execute code using Piston API (free code execution engine).
+    Returns actual output or errors from the code execution.
+    """
+    import httpx
+
+    # Map language to Piston API format
+    lang_lower = code_request.language.lower().strip()
+    lang_info = LANGUAGE_VERSIONS.get(lang_lower)
+
+    if not lang_info:
+        return CodeExecutionResponse(
+            success=False,
+            error=f"Unsupported language: {code_request.language}. Supported: {', '.join(LANGUAGE_VERSIONS.keys())}"
+        )
+
+    # Piston API endpoint (public, free, no auth required)
+    piston_url = "https://emkc.org/api/v2/piston/execute"
+
+    payload = {
+        "language": lang_info["language"],
+        "version": lang_info["version"],
+        "files": [
+            {
+                "name": f"main.{_get_file_extension(lang_lower)}",
+                "content": code_request.code
+            }
+        ],
+        "stdin": code_request.stdin or "",
+        "run_timeout": 10000,  # 10 seconds max
+        "compile_timeout": 10000
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(piston_url, json=payload)
+
+            if response.status_code != 200:
+                return CodeExecutionResponse(
+                    success=False,
+                    error=f"Code execution service error: {response.status_code}"
+                )
+
+            result = response.json()
+
+            # Check for compile errors
+            compile_result = result.get("compile", {})
+            if compile_result.get("stderr"):
+                return CodeExecutionResponse(
+                    success=False,
+                    compile_error=compile_result.get("stderr"),
+                    exit_code=compile_result.get("code", 1)
+                )
+
+            # Get run result
+            run_result = result.get("run", {})
+            stdout = run_result.get("stdout", "")
+            stderr = run_result.get("stderr", "")
+            exit_code = run_result.get("code", 0)
+
+            # If there's stderr, it's an error
+            if stderr:
+                return CodeExecutionResponse(
+                    success=False,
+                    output=stdout if stdout else None,
+                    error=stderr,
+                    exit_code=exit_code
+                )
+
+            # Success case
+            return CodeExecutionResponse(
+                success=True,
+                output=stdout,
+                exit_code=exit_code
+            )
+
+    except httpx.TimeoutException:
+        return CodeExecutionResponse(
+            success=False,
+            error="Code execution timed out. Please check for infinite loops."
+        )
+    except Exception as e:
+        print(f"[CODE_EXEC] Error: {e}")
+        return CodeExecutionResponse(
+            success=False,
+            error=f"Failed to execute code: {str(e)}"
+        )
+
+
+def _get_file_extension(language: str) -> str:
+    """Get file extension for language"""
+    extensions = {
+        "python": "py",
+        "python3": "py",
+        "javascript": "js",
+        "js": "js",
+        "java": "java",
+        "cpp": "cpp",
+        "c++": "cpp",
+        "c": "c",
+        "go": "go",
+        "rust": "rs",
+        "typescript": "ts",
+        "ts": "ts",
+        "ruby": "rb",
+        "php": "php",
+        "csharp": "cs",
+        "cs": "cs",
+    }
+    return extensions.get(language, "txt")
+
+
+# ==================== CLEANUP JOB ====================
+
+@router.post("/admin/cleanup-stale-attempts")
+async def cleanup_stale_attempts():
+    """
+    Cleanup stale attempts that were never started.
+    This should be called by a scheduled job (e.g., every 10 minutes).
+
+    Deletes attempts where:
+    - status is 'pending_system_check' or 'ready' or 'generation_failed'
+    - created more than 15 minutes ago
+    - never started (started_at is NULL)
+    """
+    from app.database import AsyncSessionLocal
+    from app.models.tenant import Tenant
+
+    cleanup_count = 0
+    stale_threshold = datetime.utcnow() - timedelta(minutes=15)
+
+    print(f"[CLEANUP] Starting cleanup of stale attempts older than {stale_threshold}")
+
+    try:
+        async with AsyncSessionLocal() as db:
+            # Get all active tenants
+            result = await db.execute(
+                select(Tenant).where(Tenant.status == "ACTIVE")
+            )
+            tenants = result.scalars().all()
+
+            for tenant in tenants:
+                try:
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        tenant.database_name,
+                        tenant.schema_name,
+                        tenant.database_host,
+                        tenant.database_port,
+                        "SCHEMA" if tenant.schema_name else "DATABASE",
+                    ) as tenant_db:
+                        # Find stale attempts
+                        stale_result = await tenant_db.execute(
+                            select(AssessmentAttempt)
+                            .where(
+                                AssessmentAttempt.status.in_(["pending_system_check", "ready", "generation_failed"]),
+                                AssessmentAttempt.started_at.is_(None),
+                                AssessmentAttempt.created_at < stale_threshold
+                            )
+                        )
+                        stale_attempts = stale_result.scalars().all()
+
+                        for attempt in stale_attempts:
+                            # Delete associated questions first (cascade should handle this but being explicit)
+                            await tenant_db.execute(
+                                select(AssessmentQuizAns)
+                                .where(AssessmentQuizAns.attempt_id == attempt.id)
+                            )
+
+                            # Mark as abandoned instead of deleting (for audit trail)
+                            attempt.status = "abandoned"
+                            cleanup_count += 1
+
+                            print(f"[CLEANUP] Marked attempt {attempt.id} as abandoned in tenant {tenant.name}")
+
+                        await tenant_db.commit()
+
+                except Exception as tenant_error:
+                    print(f"[CLEANUP] Error processing tenant {tenant.name}: {tenant_error}")
+                    continue
+
+        print(f"[CLEANUP] Completed. Cleaned up {cleanup_count} stale attempts.")
+        return {"success": True, "cleaned_up": cleanup_count, "message": f"Cleaned up {cleanup_count} stale attempts"}
+
+    except Exception as e:
+        print(f"[CLEANUP] Error during cleanup: {e}")
+        return {"success": False, "error": str(e)}

@@ -127,7 +127,7 @@ class AssessmentService:
             created_by=user_id,
             title=data.title,
             description=data.description,
-            duration_minutes=30,  # Fixed 30 minutes as per requirements
+            duration_minutes=getattr(data, 'duration_minutes', 30),  # Use configured duration or default to 30
             hr_enabled=data.hr_enabled,
             hr_percentage=data.hr_percentage,
             hr_topics=data.hr_topics or [],
@@ -138,6 +138,7 @@ class AssessmentService:
             coding_percentage=data.coding_percentage,
             coding_topics=data.coding_topics or [],
             coding_languages=data.coding_languages or [],
+            proctoring_enabled=getattr(data, 'proctoring_enabled', True),  # Use configured proctoring or default to True
         )
         self.db.add(assessment)
         await self.db.flush()

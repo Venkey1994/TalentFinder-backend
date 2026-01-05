@@ -41,7 +41,7 @@ from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User
-from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, RefundStatus
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus
 
 router = APIRouter()
 
@@ -269,10 +269,58 @@ async def get_assessment(
 
     # Fetch JD title for response
     from app.models.job_description import JobDescription
+    from sqlalchemy import func
+
     jd_result = await db.execute(
         select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
     )
     jd_title = jd_result.scalar() or "Unknown"
+
+    # Count invitations for this assessment
+    invitations_count_result = await db.execute(
+        select(func.count(AssessmentInvitation.id))
+        .where(AssessmentInvitation.assessment_id == assessment_id)
+    )
+    invitations_count = invitations_count_result.scalar() or 0
+
+    # Count completed invitations
+    completed_count_result = await db.execute(
+        select(func.count(AssessmentInvitation.id))
+        .where(
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.status == "COMPLETED"
+        )
+    )
+    completed_count = completed_count_result.scalar() or 0
+
+    # Count passed assessments and calculate average score (from results table)
+    passed_count_result = await db.execute(
+        select(func.count(AssessmentResult.id))
+        .join(AssessmentAttempt, AssessmentResult.attempt_id == AssessmentAttempt.id)
+        .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+        .where(
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentResult.pass_status == "passed"
+        )
+    )
+    passed_count = passed_count_result.scalar() or 0
+
+    # Calculate average score from all results for this assessment
+    avg_score_result = await db.execute(
+        select(func.avg(AssessmentResult.overall_score))
+        .join(AssessmentAttempt, AssessmentResult.attempt_id == AssessmentAttempt.id)
+        .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+        .where(AssessmentInvitation.assessment_id == assessment_id)
+    )
+    average_score = avg_score_result.scalar()
+    # Round to 1 decimal place if not None
+    if average_score is not None:
+        average_score = round(float(average_score), 1)
+
+    # Calculate pass rate (passed / completed * 100)
+    pass_rate = None
+    if completed_count > 0:
+        pass_rate = round((passed_count / completed_count) * 100, 1)
 
     return AssessmentResponse(
         id=assessment.id,
@@ -294,11 +342,15 @@ async def get_assessment(
         coding_percentage=assessment.coding_percentage,
         coding_topics=assessment.coding_topics or [],
         coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
         status=assessment.status,
         published_at=assessment.published_at,
-        invitations_count=0,
-        completed_count=0,
-        passed_count=0,
+        invitations_count=invitations_count,
+        completed_count=completed_count,
+        passed_count=passed_count,
+        average_score=average_score,
+        pass_rate=pass_rate,
+        candidates=invitations_count,  # Alias for frontend compatibility
         created_at=assessment.created_at,
         updated_at=assessment.updated_at,
     )
@@ -366,11 +418,15 @@ async def create_assessment(
         coding_percentage=assessment.coding_percentage,
         coding_topics=assessment.coding_topics or [],
         coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
         status=assessment.status,
         published_at=assessment.published_at,
         invitations_count=0,
         completed_count=0,
         passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
         created_at=assessment.created_at,
         updated_at=assessment.updated_at,
     )
@@ -426,11 +482,15 @@ async def update_assessment(
         coding_percentage=assessment.coding_percentage,
         coding_topics=assessment.coding_topics or [],
         coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
         status=assessment.status,
         published_at=assessment.published_at,
         invitations_count=0,
         completed_count=0,
         passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
         created_at=assessment.created_at,
         updated_at=assessment.updated_at,
     )
@@ -484,11 +544,15 @@ async def publish_assessment(
         coding_percentage=assessment.coding_percentage,
         coding_topics=assessment.coding_topics or [],
         coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
         status=assessment.status,
         published_at=assessment.published_at,
         invitations_count=0,
         completed_count=0,
         passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
         created_at=assessment.created_at,
         updated_at=assessment.updated_at,
     )

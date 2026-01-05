@@ -14,6 +14,7 @@ class AssessmentCreate(BaseModel):
     jd_id: UUID
     title: str = Field(..., min_length=2, max_length=255)
     description: Optional[str] = None
+    duration_minutes: int = Field(default=30, ge=15, le=180)  # Assessment duration in minutes
 
     # Section Configuration
     hr_enabled: bool = True
@@ -28,6 +29,9 @@ class AssessmentCreate(BaseModel):
     coding_percentage: int = Field(default=20, ge=0, le=100)
     coding_topics: List[str] = []
     coding_languages: List[str] = []  # java, python, c, cpp, php
+
+    # Proctoring
+    proctoring_enabled: bool = True  # Enable/disable proctoring for this assessment
 
 
 class AssessmentUpdate(BaseModel):
@@ -46,6 +50,8 @@ class AssessmentUpdate(BaseModel):
     coding_percentage: Optional[int] = Field(None, ge=0, le=100)
     coding_topics: Optional[List[str]] = None
     coding_languages: Optional[List[str]] = None
+
+    proctoring_enabled: Optional[bool] = None
 
     status: Optional[AssessmentStatus] = None
 
@@ -75,6 +81,8 @@ class AssessmentResponse(BaseModel):
     coding_topics: List[str] = []
     coding_languages: List[str] = []
 
+    proctoring_enabled: bool = True
+
     status: AssessmentStatus
     published_at: Optional[datetime] = None
 
@@ -82,6 +90,11 @@ class AssessmentResponse(BaseModel):
     invitations_count: int = 0
     completed_count: int = 0
     passed_count: int = 0
+    average_score: Optional[float] = None  # Average score of completed assessments
+    pass_rate: Optional[float] = None  # Percentage of candidates who passed
+
+    # Alias for frontend compatibility
+    candidates: int = 0  # Same as invitations_count
 
     created_at: datetime
     updated_at: datetime
@@ -360,3 +373,113 @@ class RefundProcessResponse(BaseModel):
     refund_status: RefundStatus
     units_restored: int = 0  # 1 if approved, 0 if rejected
     message: str
+
+
+# ===================== PROCTORING SCHEMAS =====================
+
+class ProctoringSettingsUpdate(BaseModel):
+    """Update proctoring settings for tenant"""
+    proctoring_enabled: Optional[bool] = None
+    webcam_monitoring: Optional[bool] = None
+    screen_recording: Optional[bool] = None
+    tab_switch_detection: Optional[bool] = None
+    copy_paste_blocking: Optional[bool] = None
+    browser_lockdown: Optional[bool] = None
+    ai_cheating_prevention: Optional[bool] = None
+    max_tab_switches: Optional[int] = Field(None, ge=1, le=20)
+    max_violations_before_flag: Optional[int] = Field(None, ge=1, le=50)
+    recording_retention_days: Optional[int] = Field(None, ge=7, le=365)
+
+
+class ProctoringSettingsResponse(BaseModel):
+    """Response for proctoring settings"""
+    id: UUID
+    tenant_id: UUID
+    proctoring_enabled: bool
+    webcam_monitoring: bool
+    screen_recording: bool
+    tab_switch_detection: bool
+    copy_paste_blocking: bool
+    browser_lockdown: bool
+    ai_cheating_prevention: bool
+    max_tab_switches: int
+    max_violations_before_flag: int
+    recording_retention_days: int
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ProctoringEventCreate(BaseModel):
+    """Create a proctoring event (from candidate)"""
+    event_type: str  # tab_switch, copy_attempt, paste_attempt, window_blur, etc.
+    details: Optional[dict] = None
+    client_info: Optional[dict] = None
+
+
+class ProctoringEventResponse(BaseModel):
+    """Response for a single proctoring event"""
+    id: UUID
+    attempt_id: UUID
+    event_type: str
+    severity: str
+    timestamp: datetime
+    details: Optional[dict] = None
+    screenshot_url: Optional[str] = None
+    client_info: Optional[dict] = None
+    reviewed: bool
+    reviewed_by: Optional[UUID] = None
+    reviewed_at: Optional[datetime] = None
+    review_notes: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ProctoringEventWithContext(ProctoringEventResponse):
+    """Proctoring event with candidate/assessment context"""
+    candidate_name: Optional[str] = None
+    candidate_email: Optional[str] = None
+    assessment_title: Optional[str] = None
+    attempt_status: Optional[str] = None
+
+
+class ProctoringEventsListResponse(BaseModel):
+    """List of proctoring events"""
+    items: List[ProctoringEventWithContext]
+    total: int
+    page: int
+    page_size: int
+    # Summary stats
+    total_tab_switches: int = 0
+    total_copy_attempts: int = 0
+    total_paste_attempts: int = 0
+    total_window_blurs: int = 0
+    total_other: int = 0
+    flagged_attempts: int = 0
+
+
+class ProctoringEventReview(BaseModel):
+    """Review a proctoring event"""
+    review_notes: Optional[str] = None
+
+
+class AttemptProctoringStats(BaseModel):
+    """Proctoring statistics for a single attempt"""
+    attempt_id: UUID
+    candidate_name: str
+    candidate_email: str
+    assessment_title: str
+    total_events: int
+    tab_switches: int
+    copy_attempts: int
+    paste_attempts: int
+    window_blurs: int
+    other_events: int
+    integrity_status: str  # clean, flagged, suspicious
+    proctoring_score: Optional[float] = None
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None

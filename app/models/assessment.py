@@ -75,6 +75,67 @@ class HiringRecommendation(str, enum.Enum):
     STRONG_NO = "strong_no"
 
 
+class ProctoringSettings(Base):
+    """
+    Tenant-level proctoring settings.
+    Controls which proctoring features are enabled for all assessments.
+    """
+    __tablename__ = "proctoring_settings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, unique=True)
+
+    # Master toggle
+    proctoring_enabled = Column(Boolean, default=True)
+
+    # Individual features
+    webcam_monitoring = Column(Boolean, default=True)
+    screen_recording = Column(Boolean, default=True)
+    tab_switch_detection = Column(Boolean, default=True)
+    copy_paste_blocking = Column(Boolean, default=True)
+    browser_lockdown = Column(Boolean, default=False)
+    ai_cheating_prevention = Column(Boolean, default=True)
+
+    # Thresholds
+    max_tab_switches = Column(Integer, default=3)  # Max allowed before warning
+    max_violations_before_flag = Column(Integer, default=5)  # Max before flagging attempt
+
+    # Recording retention (days)
+    recording_retention_days = Column(Integer, default=90)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ProctoringEvent(Base):
+    """
+    Individual proctoring events/violations during an assessment attempt.
+    """
+    __tablename__ = "proctoring_events"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False)
+    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+
+    # Event details
+    event_type = Column(String(50), nullable=False)  # tab_switch, copy_attempt, paste_attempt, window_blur, camera_disabled, screen_share_stopped, fullscreen_exit
+    severity = Column(String(20), default="low")  # low, medium, high
+    timestamp = Column(DateTime, default=datetime.utcnow)
+
+    # Context
+    details = Column(JSONB, default={})  # Additional event-specific data
+    screenshot_url = Column(Text)  # Screenshot if captured
+    client_info = Column(JSONB)  # Browser, IP, etc.
+
+    # Review status
+    reviewed = Column(Boolean, default=False)
+    reviewed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    reviewed_at = Column(DateTime)
+    review_notes = Column(Text)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class Assessment(Base):
     __tablename__ = "assessments"
 
@@ -102,6 +163,9 @@ class Assessment(Base):
     coding_percentage = Column(Integer, default=0)
     coding_topics = Column(JSONB, default=[])
     coding_languages = Column(JSONB, default=[])  # Supported: java, python, c, cpp, php
+
+    # Proctoring Configuration (per-assessment override)
+    proctoring_enabled = Column(Boolean, default=True)  # Enable/disable proctoring for this assessment
 
     # Metadata
     status = Column(Enum(AssessmentStatus, native_enum=False), default=AssessmentStatus.DRAFT)
@@ -223,6 +287,15 @@ class AssessmentAttempt(Base):
     # System Check Results
     system_check_passed = Column(Boolean, default=False)
     system_check_results = Column(JSONB, default={})  # {"camera": true, "mic": true, "screen": true, "speed": 50}
+
+    # Attempt Status (for parallel question generation flow)
+    # pending_system_check: Created when "Begin Assessment" clicked, questions generating
+    # ready: Questions generated, waiting for user to start
+    # in_progress: User started the assessment
+    # completed: User finished the assessment
+    # abandoned: User left without completing (cleanup target)
+    status = Column(String(30), default="pending_system_check")
+    questions_generated_at = Column(DateTime)  # When AI finished generating questions
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

@@ -59,6 +59,7 @@ async def run_migration():
                 coding_percentage INTEGER DEFAULT 0,
                 coding_topics JSONB DEFAULT '[]',
                 coding_languages JSONB DEFAULT '[]',
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
                 status VARCHAR(20) DEFAULT 'draft',
                 published_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -227,6 +228,44 @@ async def run_migration():
                 evaluated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 evaluated_by VARCHAR(50) DEFAULT 'scoring_agent'
             )
+            ''',
+            # proctoring_settings table
+            f'''
+            CREATE TABLE IF NOT EXISTS "{SCHEMA_NAME}".proctoring_settings (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL UNIQUE,
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
+                webcam_monitoring BOOLEAN DEFAULT TRUE,
+                screen_recording BOOLEAN DEFAULT TRUE,
+                tab_switch_detection BOOLEAN DEFAULT TRUE,
+                copy_paste_blocking BOOLEAN DEFAULT TRUE,
+                browser_lockdown BOOLEAN DEFAULT FALSE,
+                ai_cheating_prevention BOOLEAN DEFAULT TRUE,
+                max_tab_switches INTEGER DEFAULT 3,
+                max_violations_before_flag INTEGER DEFAULT 5,
+                recording_retention_days INTEGER DEFAULT 90,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''',
+            # proctoring_events table
+            f'''
+            CREATE TABLE IF NOT EXISTS "{SCHEMA_NAME}".proctoring_events (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                attempt_id UUID NOT NULL,
+                tenant_id UUID NOT NULL,
+                event_type VARCHAR(50) NOT NULL,
+                severity VARCHAR(20) DEFAULT 'low',
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                details JSONB DEFAULT '{{}}',
+                screenshot_url TEXT,
+                client_info JSONB,
+                reviewed BOOLEAN DEFAULT FALSE,
+                reviewed_by UUID,
+                reviewed_at TIMESTAMP,
+                review_notes TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
             '''
         ]
 
@@ -242,6 +281,16 @@ async def run_migration():
             f'CREATE INDEX IF NOT EXISTS idx_quiz_ans_attempt_id ON "{SCHEMA_NAME}".assessment_quiz_ans(attempt_id)',
             f'CREATE INDEX IF NOT EXISTS idx_quiz_ans_assessment_id ON "{SCHEMA_NAME}".assessment_quiz_ans(assessment_id)',
             f'CREATE INDEX IF NOT EXISTS idx_results_attempt_id ON "{SCHEMA_NAME}".assessment_results(attempt_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_proctoring_settings_tenant ON "{SCHEMA_NAME}".proctoring_settings(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_proctoring_events_attempt ON "{SCHEMA_NAME}".proctoring_events(attempt_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_proctoring_events_tenant ON "{SCHEMA_NAME}".proctoring_events(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_proctoring_events_type ON "{SCHEMA_NAME}".proctoring_events(event_type)',
+        ]
+
+        TABLE_NAMES = [
+            "assessments", "assessment_invitations", "assessment_attempts",
+            "assessment_quiz_ans", "assessment_results", "proctoring_settings",
+            "proctoring_events"
         ]
 
         # Run CREATE TABLE statements
@@ -249,10 +298,10 @@ async def run_migration():
         for i, stmt in enumerate(CREATE_STATEMENTS):
             try:
                 await conn.execute(stmt)
-                table_name = ["assessments", "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results"][i]
-                print(f"  [{i+1}/5] Created: {table_name}")
+                table_name = TABLE_NAMES[i] if i < len(TABLE_NAMES) else f"table_{i+1}"
+                print(f"  [{i+1}/{len(CREATE_STATEMENTS)}] Created: {table_name}")
             except Exception as e:
-                print(f"  [{i+1}/5] Error: {e}")
+                print(f"  [{i+1}/{len(CREATE_STATEMENTS)}] Error: {e}")
 
         # Run INDEX statements
         print("\nCreating indexes...")
@@ -262,6 +311,20 @@ async def run_migration():
                 print(f"  [{i+1}/{len(INDEX_STATEMENTS)}] Index created")
             except Exception as e:
                 print(f"  [{i+1}/{len(INDEX_STATEMENTS)}] Index skip: {str(e)[:50]}")
+
+        # Add missing columns to existing tables
+        ALTER_STATEMENTS = [
+            f'ALTER TABLE "{SCHEMA_NAME}".assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE',
+            f'ALTER TABLE "{SCHEMA_NAME}".assessment_attempts ADD COLUMN IF NOT EXISTS status VARCHAR(20) DEFAULT \'not_started\'',
+        ]
+
+        print("\nAdding missing columns...")
+        for i, stmt in enumerate(ALTER_STATEMENTS):
+            try:
+                await conn.execute(stmt)
+                print(f"  [{i+1}/{len(ALTER_STATEMENTS)}] Column added")
+            except Exception as e:
+                print(f"  [{i+1}/{len(ALTER_STATEMENTS)}] Column skip: {str(e)[:50]}")
 
         await conn.close()
         print("\n" + "=" * 60)
