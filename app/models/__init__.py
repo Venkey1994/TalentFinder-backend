@@ -13,7 +13,17 @@ from app.models.assessment import (
     Assessment,
     AssessmentInvitation,
     AssessmentAttempt,
-    AssessmentQuestion,
+    AssessmentQuizAns,
+    AssessmentResult,
+    # Enums
+    AssessmentStatus,
+    InvitationStatus,
+    RefundStatus,
+    QuestionType,
+    QuestionDifficulty,
+    QuizStatus,
+    RoundType,
+    HiringRecommendation,
 )
 from app.models.audit import AuditLog
 from app.models.email_verification import EmailVerification
@@ -62,7 +72,17 @@ __all__ = [
     "Assessment",
     "AssessmentInvitation",
     "AssessmentAttempt",
-    "AssessmentQuestion",
+    "AssessmentQuizAns",
+    "AssessmentResult",
+    # Assessment Enums
+    "AssessmentStatus",
+    "InvitationStatus",
+    "RefundStatus",
+    "QuestionType",
+    "QuestionDifficulty",
+    "QuizStatus",
+    "RoundType",
+    "HiringRecommendation",
     # Audit
     "AuditLog",
     # Email Verification
