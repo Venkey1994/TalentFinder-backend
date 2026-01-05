@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from typing import Optional, List, Dict, Any
 from uuid import UUID
+import httpx
 
 from app.database import get_db
 from app.schemas.auth import UserResponse, PermissionsResponse
@@ -16,6 +17,7 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User, UserRole
+from app.config import settings
 from app.services.email import (
     send_user_limit_reached_notification,
     send_user_limit_approaching_notification,
@@ -27,6 +29,126 @@ from app.services.tenant_admin import (
 )
 
 router = APIRouter()
+
+# External Admin API URL
+ADMIN_API_URL = settings.ADMIN_API_URL
+
+
+# ============================================
+# Admin API User Sync (Control Plane Integration)
+# ============================================
+
+async def notify_admin_api_user_created(
+    tenant_id: UUID,
+    user_id: str,
+    email: str,
+    role: str,
+    created_by: str,
+    metadata: Dict[str, Any] = None,
+) -> Dict[str, Any]:
+    """
+    Notify Admin API when a user is created.
+    POST /api/v1/external/users/{tenant_id}/users/created
+    """
+    if not ADMIN_API_URL:
+        print("[USER-SYNC] Admin API URL not configured, skipping user created notification")
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            payload = {
+                "user_id": str(user_id),
+                "email": email,
+                "role": role,
+                "created_by": created_by,
+                "metadata": metadata or {},
+            }
+
+            print(f"[USER-SYNC] Notifying Admin API of user creation: {email}")
+            response = await client.post(
+                f"{ADMIN_API_URL}/external/users/{tenant_id}/users/created",
+                json=payload,
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                print(f"[USER-SYNC] User creation recorded: current={result.get('current_count')}, max={result.get('max_seats')}, remaining={result.get('remaining')}")
+                return result
+            else:
+                print(f"[USER-SYNC] Admin API returned {response.status_code}: {response.text}")
+                return None
+
+    except Exception as e:
+        print(f"[USER-SYNC] Error notifying Admin API of user creation: {e}")
+        return None
+
+
+async def notify_admin_api_user_deleted(
+    tenant_id: UUID,
+    user_id: str,
+    email: str,
+    deleted_by: str,
+    reason: str = None,
+) -> Dict[str, Any]:
+    """
+    Notify Admin API when a user is deleted/deactivated.
+    POST /api/v1/external/users/{tenant_id}/users/deleted
+    """
+    if not ADMIN_API_URL:
+        print("[USER-SYNC] Admin API URL not configured, skipping user deleted notification")
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            payload = {
+                "user_id": str(user_id),
+                "email": email,
+                "deleted_by": deleted_by,
+                "reason": reason or "User deactivated",
+            }
+
+            print(f"[USER-SYNC] Notifying Admin API of user deletion: {email}")
+            response = await client.post(
+                f"{ADMIN_API_URL}/external/users/{tenant_id}/users/deleted",
+                json=payload,
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                print(f"[USER-SYNC] User deletion recorded: current={result.get('current_count')}, remaining={result.get('remaining')}")
+                return result
+            else:
+                print(f"[USER-SYNC] Admin API returned {response.status_code}: {response.text}")
+                return None
+
+    except Exception as e:
+        print(f"[USER-SYNC] Error notifying Admin API of user deletion: {e}")
+        return None
+
+
+async def get_admin_api_user_status(tenant_id: UUID) -> Dict[str, Any]:
+    """
+    Get user status from Admin API.
+    GET /api/v1/external/users/{tenant_id}/users/status
+    """
+    if not ADMIN_API_URL:
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(
+                f"{ADMIN_API_URL}/external/users/{tenant_id}/users/status",
+            )
+
+            if response.status_code == 200:
+                return response.json()
+            else:
+                print(f"[USER-SYNC] Admin API status returned {response.status_code}")
+                return None
+
+    except Exception as e:
+        print(f"[USER-SYNC] Error getting user status from Admin API: {e}")
+        return None
 
 
 # ============================================
@@ -504,6 +626,20 @@ async def create_user(
     except Exception as e:
         print(f"[DEBUG] Failed to log audit for user_create: {e}")
 
+    # Notify Admin API of user creation (async, don't block on failure)
+    try:
+        role_str = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
+        await notify_admin_api_user_created(
+            tenant_id=current_user.tenant_id,
+            user_id=str(user.get("id")),
+            email=request.email,
+            role=role_str,
+            created_by=current_user.email,
+            metadata={"name": request.name},
+        )
+    except Exception as e:
+        print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
+
     return dict_to_response(user, current_user.tenant_id)
 
 
@@ -575,8 +711,8 @@ async def update_user(
     return dict_to_response(user, current_user.tenant_id)
 
 
-@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def deactivate_user(
+@router.post("/{user_id}/deactivate", status_code=status.HTTP_200_OK)
+async def deactivate_user_post(
     user_id: UUID,
     req: Request,
     current_user: CurrentUser = Depends(require_permission("can_manage_users")),
@@ -584,7 +720,7 @@ async def deactivate_user(
     main_db: AsyncSession = Depends(get_db),
 ):
     """
-    Deactivate a user (soft delete).
+    Deactivate a user (soft delete) - POST method for frontend compatibility.
     RBAC02: Ensures at least one Tenant Admin remains active.
     """
     if user_id == current_user.id:
@@ -640,6 +776,98 @@ async def deactivate_user(
     except Exception:
         pass
 
+    # Notify Admin API of user deactivation (async, don't block on failure)
+    try:
+        await notify_admin_api_user_deleted(
+            tenant_id=current_user.tenant_id,
+            user_id=str(user_id),
+            email=user_info.get("email") if user_info else "",
+            deleted_by=current_user.email,
+            reason="User deactivated by admin",
+        )
+    except Exception as e:
+        print(f"[USER-SYNC] Failed to notify Admin API of user deactivation: {e}")
+
+    return {"message": "User deactivated successfully"}
+
+
+@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def deactivate_user(
+    user_id: UUID,
+    req: Request,
+    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """
+    Deactivate a user (soft delete) - DELETE method.
+    RBAC02: Ensures at least one Tenant Admin remains active.
+    """
+    if user_id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot deactivate yourself",
+        )
+
+    # RBAC02: Validate that this won't leave tenant without an admin
+    is_valid, error_message = await validate_tenant_admin_deactivation(
+        tenant_db=db,
+        main_db=main_db,
+        tenant_id=current_user.tenant_id,
+        user_id=user_id,
+        current_user_id=current_user.id,
+        request=req,
+    )
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "LAST_ADMIN_DEACTIVATION_BLOCKED",
+                "message": error_message,
+            }
+        )
+
+    user_service = TenantUserService(db)
+
+    # Get user info before deactivation for audit
+    user_info = await user_service.get_user_by_id(user_id=user_id)
+
+    success = await user_service.delete_user(user_id=user_id)
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+    # Log audit
+    try:
+        await log_audit(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_DEACTIVATE,
+            entity_type="user",
+            entity_id=user_id,
+            details={"email": user_info.get("email") if user_info else None},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
+    # Notify Admin API of user deactivation (async, don't block on failure)
+    try:
+        await notify_admin_api_user_deleted(
+            tenant_id=current_user.tenant_id,
+            user_id=str(user_id),
+            email=user_info.get("email") if user_info else "",
+            deleted_by=current_user.email,
+            reason="User deactivated by admin",
+        )
+    except Exception as e:
+        print(f"[USER-SYNC] Failed to notify Admin API of user deactivation: {e}")
+
 
 @router.post("/{user_id}/activate")
 async def activate_user(
@@ -691,6 +919,20 @@ async def activate_user(
     except Exception:
         pass
 
+    # Notify Admin API of user reactivation (counts as adding a user for seats)
+    try:
+        role_str = user_info.get("role", "recruiter") if user_info else "recruiter"
+        await notify_admin_api_user_created(
+            tenant_id=current_user.tenant_id,
+            user_id=str(user_id),
+            email=user_info.get("email") if user_info else "",
+            role=role_str,
+            created_by=current_user.email,
+            metadata={"reactivated": True, "name": user_info.get("full_name") if user_info else ""},
+        )
+    except Exception as e:
+        print(f"[USER-SYNC] Failed to notify Admin API of user reactivation: {e}")
+
     return {"message": "User activated successfully"}
 
 
@@ -708,7 +950,45 @@ async def get_user_limits_status(
     """
     Get current user count and plan limits (RBAC01 Requirement).
     Returns visibility into active user count vs subscription plan limits.
+    Fetches data from Admin API when available for accurate seat tracking.
     """
+    # Try to get status from Admin API first (source of truth for seat limits)
+    admin_status = await get_admin_api_user_status(current_user.tenant_id)
+
+    if admin_status and admin_status.get("success"):
+        # Use Admin API data
+        data = admin_status.get("data", admin_status)
+        current_users = data.get("current_count", 0)
+        max_users = data.get("max_seats", 5)
+        is_unlimited = max_users == -1
+        remaining = data.get("remaining", max(0, max_users - current_users) if max_users != -1 else -1)
+        warning_level = data.get("warning_level")
+
+        if is_unlimited:
+            percentage_used = 0
+            status_level = "healthy"
+        else:
+            percentage_used = int((current_users / max_users) * 100) if max_users > 0 else 0
+            if warning_level == "exceeded" or percentage_used >= 100:
+                status_level = "exceeded"
+            elif warning_level == "warning" or percentage_used >= 80:
+                status_level = "warning"
+            else:
+                status_level = "healthy"
+
+        return {
+            "current_users": current_users,
+            "max_users": max_users if not is_unlimited else "Unlimited",
+            "remaining_seats": remaining if not is_unlimited else "Unlimited",
+            "percentage_used": percentage_used,
+            "is_unlimited": is_unlimited,
+            "plan_name": data.get("plan_name", "Unknown"),
+            "status": status_level,
+            "can_add_users": is_unlimited or current_users < max_users,
+            "source": "admin_api",
+        }
+
+    # Fallback to local data
     limits = await get_user_limits(db, main_db, current_user.tenant_id)
 
     # Calculate percentage
@@ -753,6 +1033,7 @@ async def get_user_limits_status(
         "plan_name": limits["plan_name"],
         "status": status_level,
         "can_add_users": limits["is_unlimited"] or limits["current"] < limits["max"],
+        "source": "local",
     }
 
 

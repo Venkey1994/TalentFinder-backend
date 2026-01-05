@@ -411,7 +411,7 @@ async def get_quota_status(
     Get quota status for the current tenant.
 
     Calls external admin API (talentflowapi.mo.vc/api/v1/external/usage/{tenant_id}/quota-status)
-    which automatically detects whether tenant is on Free Trial or Subscription Plan.
+    which is the SINGLE SOURCE OF TRUTH for all quota data including addons.
 
     Returns (from external API):
     - is_trial: true/false
@@ -419,7 +419,8 @@ async def get_quota_status(
     - plan_name: "Free Trial (STANDARD)" or "Professional" etc.
     - trial_info: Trial details + credits (if trial)
     - plan_info: Plan ID, name, tier (if subscription)
-    - quotas: RU, RS, AS, AIU with used/remaining/percentage
+    - quotas: RU, RS, AS, AIU, max_jobs, max_seats with subscription + addon details
+    - billing_period: start/end dates
     """
     tenant_id = str(current_user.tenant_id)
 
@@ -427,9 +428,9 @@ async def get_quota_status(
     from sqlalchemy import text
     from app.database import AsyncSessionLocal
 
-    # FIRST: Always try external admin API (handles both trial and subscription)
+    # Call external admin API - SINGLE SOURCE OF TRUTH for all quota/addon data
     try:
-        print(f"[USAGE] Calling external API for tenant {tenant_id}")
+        print(f"[USAGE] Calling admin API for tenant {tenant_id}")
         async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
             response = await client.get(
                 f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status",
@@ -444,7 +445,7 @@ async def get_quota_status(
                 plan_name = api_data.get("plan_name", "")
 
                 if quota_source and plan_name:
-                    print(f"[USAGE] External API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
+                    print(f"[USAGE] Admin API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
 
                     # Override with local plan dates AND addon credits from company_settings
                     try:
@@ -470,14 +471,33 @@ async def get_quota_status(
                                 await tenant_db.rollback()
 
                             # Query plan dates AND addon credits (separate from plan limits)
-                            cs_result = await tenant_db.execute(
-                                text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name,
-                                        COALESCE(addon_credits_ru, 0), COALESCE(addon_credits_rs, 0),
-                                        COALESCE(addon_credits_as, 0), COALESCE(addon_credits_aiu, 0),
-                                        COALESCE(addon_credits_seats, 0), COALESCE(addon_credits_jobs, 0)
-                                        FROM company_settings LIMIT 1""")
-                            )
-                            cs_row = cs_result.fetchone()
+                            # Use try/catch to handle case where addon columns don't exist yet
+                            cs_row = None
+                            local_max_ru = local_max_rs = local_max_as = local_max_aiu = local_max_seats = local_max_jobs = 0
+                            try:
+                                cs_result = await tenant_db.execute(
+                                    text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name,
+                                            COALESCE(addon_credits_ru, 0), COALESCE(addon_credits_rs, 0),
+                                            COALESCE(addon_credits_as, 0), COALESCE(addon_credits_aiu, 0),
+                                            COALESCE(addon_credits_seats, 0), COALESCE(addon_credits_jobs, 0)
+                                            FROM company_settings LIMIT 1""")
+                                )
+                                cs_row = cs_result.fetchone()
+                            except Exception as addon_err:
+                                # Addon columns don't exist, query without them
+                                print(f"[USAGE] Addon columns not found, using basic query: {addon_err}")
+                                await tenant_db.rollback()
+                                try:
+                                    cs_result = await tenant_db.execute(
+                                        text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name
+                                                FROM company_settings LIMIT 1""")
+                                    )
+                                    basic_row = cs_result.fetchone()
+                                    if basic_row:
+                                        # Create a tuple with the basic fields + zeros for addon credits
+                                        cs_row = (basic_row[0], basic_row[1], basic_row[2], basic_row[3], 0, 0, 0, 0, 0, 0)
+                                except Exception as basic_err:
+                                    print(f"[USAGE] Basic company_settings query failed: {basic_err}")
                             if cs_row:
                                 local_plan_start = cs_row[0]
                                 local_plan_end = cs_row[1]
@@ -569,12 +589,12 @@ async def get_quota_status(
                         }
                     }
                 else:
-                    print(f"[USAGE] External API returned incomplete data, trying local fallback")
+                    print(f"[USAGE] Admin API returned incomplete data, trying local fallback")
             else:
-                print(f"[USAGE] External API returned {response.status_code}, trying local fallback")
+                print(f"[USAGE] Admin API returned {response.status_code}, trying local fallback")
 
     except httpx.RequestError as e:
-        print(f"[USAGE] External API error: {e}, trying local fallback")
+        print(f"[USAGE] Admin API error: {e}, trying local fallback")
     except Exception as e:
         print(f"[USAGE] Unexpected error: {e}, trying local fallback")
 

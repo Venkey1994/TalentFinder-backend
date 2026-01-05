@@ -15,7 +15,8 @@ from app.models.assessment import (
     Assessment,
     AssessmentInvitation,
     AssessmentAttempt,
-    AssessmentQuestion,
+    AssessmentQuizAns,
+    AssessmentResult,
     AssessmentStatus,
     InvitationStatus,
     RefundStatus,
@@ -126,7 +127,7 @@ class AssessmentService:
             created_by=user_id,
             title=data.title,
             description=data.description,
-            duration_minutes=30,  # Fixed 30 minutes as per requirements
+            duration_minutes=getattr(data, 'duration_minutes', 30),  # Use configured duration or default to 30
             hr_enabled=data.hr_enabled,
             hr_percentage=data.hr_percentage,
             hr_topics=data.hr_topics or [],
@@ -137,10 +138,11 @@ class AssessmentService:
             coding_percentage=data.coding_percentage,
             coding_topics=data.coding_topics or [],
             coding_languages=data.coding_languages or [],
+            proctoring_enabled=getattr(data, 'proctoring_enabled', True),  # Use configured proctoring or default to True
         )
         self.db.add(assessment)
+        await self.db.flush()
         await self.db.commit()
-        await self.db.refresh(assessment)
         return assessment
 
     async def update_assessment(
@@ -157,7 +159,6 @@ class AssessmentService:
                 setattr(assessment, key, value)
 
         await self.db.commit()
-        await self.db.refresh(assessment)
         return assessment
 
     async def publish_assessment(
@@ -170,7 +171,6 @@ class AssessmentService:
         assessment.status = "published"
         assessment.published_at = datetime.utcnow()
         await self.db.commit()
-        await self.db.refresh(assessment)
         return assessment
 
     async def delete_assessment(
@@ -198,27 +198,13 @@ class AssessmentService:
 
         token = str(uuid4())
         expires_at = datetime.utcnow() + timedelta(days=7)
+        invitation_link = f"/assessment/take/{token}"
 
-        invitation = AssessmentInvitation(
-            assessment_id=assessment_id,
-            tenant_id=tenant_id,
-            invited_by=invited_by,
-            candidate_name=candidate_name,
-            candidate_email=candidate_email,
-            resume_id=resume_id,
-            invitation_token=token,
-            expires_at=expires_at,
-        )
-        self.db.add(invitation)
-        await self.db.commit()
-        await self.db.refresh(invitation)
-
-        # Get assessment title for email
+        # Get assessment title for email first (before creating invitation)
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         assessment_title = assessment.title if assessment else "Assessment"
 
-        # Send invitation email
-        invitation_link = f"/assessment/take/{token}"
+        # Send invitation email first
         success, message = send_assessment_invitation_email(
             to_email=candidate_email,
             candidate_name=candidate_name,
@@ -227,13 +213,25 @@ class AssessmentService:
             expires_at=expires_at,
         )
 
-        # Update invitation status if email sent successfully
+        # Create invitation with all fields set at once
+        invitation = AssessmentInvitation(
+            assessment_id=assessment_id,
+            tenant_id=tenant_id,
+            invited_by=invited_by,
+            candidate_name=candidate_name,
+            candidate_email=candidate_email,
+            resume_id=resume_id,
+            invitation_token=token,
+            invitation_link=invitation_link,
+            expires_at=expires_at,
+            status=InvitationStatus.SENT if success else InvitationStatus.PENDING,
+            sent_at=datetime.utcnow() if success else None,
+        )
+        self.db.add(invitation)
+        await self.db.flush()
+        await self.db.commit()
+
         if success:
-            invitation.status = InvitationStatus.SENT
-            invitation.sent_at = datetime.utcnow()
-            invitation.invitation_link = invitation_link
-            await self.db.commit()
-            await self.db.refresh(invitation)
             print(f"[ASSESSMENT] Invitation email sent to {candidate_email}")
         else:
             print(f"[ASSESSMENT] Failed to send invitation email: {message}")
@@ -335,22 +333,24 @@ class AssessmentService:
 
         await self.db.flush()
 
-        # Generate questions using LLM
+        # Generate questions using LLM (legacy placeholder - now using Question Generation Agent)
         questions = await self._generate_questions(invitation.assessment)
-        for q in questions:
-            question = AssessmentQuestion(
+        for idx, q in enumerate(questions):
+            question = AssessmentQuizAns(
+                assessment_id=invitation.assessment_id,
                 attempt_id=attempt.id,
-                section=q["section"],
+                round_type=q["section"],
+                round_order=1 if q["section"] == "hr" else (2 if q["section"] == "technical" else 3),
+                question_order=idx + 1,
                 question_type=q["type"],
                 question_text=q["text"],
                 options=q.get("options"),
                 correct_answer=q.get("correct_answer"),
-                max_score=q.get("max_score", 10),
+                points=q.get("max_score", 10),
             )
             self.db.add(question)
 
         await self.db.commit()
-        await self.db.refresh(attempt)
         return attempt
 
     async def _generate_questions(self, assessment: Assessment) -> List[dict]:
@@ -387,24 +387,25 @@ class AssessmentService:
 
     async def submit_answer(
         self, question_id: UUID, answer: str
-    ) -> Optional[AssessmentQuestion]:
+    ) -> Optional[AssessmentQuizAns]:
         result = await self.db.execute(
-            select(AssessmentQuestion).where(AssessmentQuestion.id == question_id)
+            select(AssessmentQuizAns).where(AssessmentQuizAns.id == question_id)
         )
         question = result.scalar_one_or_none()
         if not question:
             return None
 
-        question.candidate_answer = answer
+        question.candidate_answer_text = answer
         question.answered_at = datetime.utcnow()
+        question.status = "answered"
 
         # Auto-grade MCQ
-        if question.question_type == "mcq" and question.correct_answer:
+        if question.question_type in ["mcq", "single_choice"] and question.correct_answer:
             question.is_correct = answer == question.correct_answer
-            question.score = question.max_score if question.is_correct else 0
+            question.points_earned = question.points if question.is_correct else 0
+            question.score = 100 if question.is_correct else 0
 
         await self.db.commit()
-        await self.db.refresh(question)
         return question
 
     async def complete_assessment(
@@ -441,7 +442,6 @@ class AssessmentService:
             invitation.completed_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(attempt)
         return attempt
 
     async def list_invitations(
@@ -481,6 +481,8 @@ class AssessmentService:
         tenant_id: UUID,
         passed: Optional[bool] = None,
         score_min: Optional[float] = None,
+        score_max: Optional[float] = None,
+        search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[AssessmentAttempt], int]:
@@ -502,12 +504,25 @@ class AssessmentService:
             query = query.where(AssessmentAttempt.passed == passed)
 
         if score_min is not None:
-            query = query.where(AssessmentAttempt.percentage >= score_min)
+            query = query.where(AssessmentAttempt.overall_score >= score_min)
+
+        if score_max is not None:
+            query = query.where(AssessmentAttempt.overall_score <= score_max)
+
+        if search:
+            # Search by candidate name or email
+            search_term = f"%{search}%"
+            query = query.where(
+                or_(
+                    AssessmentInvitation.candidate_name.ilike(search_term),
+                    AssessmentInvitation.candidate_email.ilike(search_term),
+                )
+            )
 
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
-        query = query.order_by(AssessmentAttempt.percentage.desc())
+        query = query.order_by(AssessmentAttempt.overall_score.desc().nullslast())
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
@@ -654,8 +669,8 @@ class AssessmentService:
         )
 
         self.db.add(cloned)
+        await self.db.flush()
         await self.db.commit()
-        await self.db.refresh(cloned)
         return cloned
 
     # 3. Export Results API
@@ -803,14 +818,22 @@ class AssessmentService:
         invitations = result.unique().scalars().all()
 
         # Get user names for invited_by
+        # Use raw SQL to avoid User model tenant_id column issue in schema-isolated tenants
+        from sqlalchemy import text
         user_ids = list(set([inv.invited_by for inv in invitations if inv.invited_by]))
         user_map = {}
         if user_ids:
-            users_result = await self.db.execute(
-                select(User).where(User.id.in_(user_ids))
-            )
-            for user in users_result.scalars().all():
-                user_map[str(user.id)] = {"name": user.full_name, "email": user.email}
+            # Convert UUIDs to strings for SQL IN clause
+            user_ids_str = ", ".join([f"'{str(uid)}'" for uid in user_ids])
+            try:
+                result = await self.db.execute(
+                    text(f"SELECT id, name, email FROM users WHERE id IN ({user_ids_str})")
+                )
+                for row in result.all():
+                    user_map[str(row.id)] = {"name": row.name, "email": row.email}
+            except Exception as e:
+                # If query fails, just continue without user info
+                pass
 
         # Format response
         items = []
@@ -891,7 +914,6 @@ class AssessmentService:
         invitation.refund_requested_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(invitation)
         return invitation
 
     # 6. Process Refund API (Approve/Reject)
@@ -931,7 +953,6 @@ class AssessmentService:
             invitation.refund_rejection_reason = rejection_reason
 
         await self.db.commit()
-        await self.db.refresh(invitation)
         return invitation, units_restored
 
     # Helper: Get invitation by ID

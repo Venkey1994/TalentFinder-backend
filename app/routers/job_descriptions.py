@@ -15,6 +15,14 @@ from app.schemas.job_description import (
     JDGenerateRequest,
     JDGenerateResponse,
     JDExtractedParams,
+    # JD01: Pre-flight validation schemas
+    JDAccessCheckResponse,
+    SubscriptionValidation,
+    AuthenticationValidation,
+    AuthorizationValidation,
+    UnitsValidation,
+    UnitAvailability,
+    JobQuotaValidation,
 )
 from app.services.job_description import JDService
 from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
@@ -23,10 +31,323 @@ from app.models.job_description import JDStatus
 router = APIRouter()
 
 
+# ==========================================
+# JD01: PRE-FLIGHT ACCESS VALIDATION
+# ==========================================
+
+@router.get("/access-check", response_model=JDAccessCheckResponse)
+async def check_jd_access_preconditions(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    JD01: Pre-flight validation for JD module access.
+
+    Validates ALL required pre-conditions before user can access or create a Job Description:
+    1. Tenant has active subscription (not SUSPENDED/EXPIRED)
+    2. User is authenticated (valid JWT token)
+    3. User is authorized (has can_create_jd permission)
+    4. Active Units are available for RS/AS/AIU operations
+    5. Job quota (max_jobs) is available
+
+    Returns a consolidated response with all validation statuses.
+    Frontend should call this when:
+    - User navigates to JD module
+    - User clicks "Create New JD"
+
+    If any validation fails, the blocking error is returned with a specific message.
+    """
+    from app.models.tenant import Tenant, TenantStatus
+    from app.services.usage_tracking import check_quota_external
+    from sqlalchemy import select
+
+    failed_checks = []
+    warnings = []
+    blocking_error = None
+    blocking_error_code = None
+
+    # ==========================================
+    # 1. AUTHENTICATION VALIDATION
+    # (Already passed if we reached this point - get_current_user succeeded)
+    # ==========================================
+    auth_validation = AuthenticationValidation(
+        passed=True,
+        message="User authenticated successfully",
+        user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    # ==========================================
+    # 2. SUBSCRIPTION/TENANT STATUS VALIDATION
+    # ==========================================
+    tenant_result = await db.execute(
+        select(Tenant).where(Tenant.id == current_user.tenant_id)
+    )
+    tenant = tenant_result.scalar_one_or_none()
+
+    subscription_validation = SubscriptionValidation(
+        passed=True,
+        status="ACTIVE",
+    )
+
+    if tenant:
+        tenant_status = tenant.status.value if hasattr(tenant.status, 'value') else str(tenant.status)
+        subscription_validation.status = tenant_status
+
+        if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
+            subscription_validation.passed = False
+            subscription_validation.message = "Your organization's account has been suspended."
+            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
+
+            # Get suspension reason
+            if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
+                reason_val = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
+                subscription_validation.suspended_reason = reason_val
+
+            failed_checks.append("Subscription Inactive")
+            blocking_error = "Subscription Inactive"
+            blocking_error_code = "SUBSCRIPTION_INACTIVE"
+
+        elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
+            subscription_validation.passed = False
+            subscription_validation.message = "Your organization's subscription plan has expired."
+            subscription_validation.code = "SUBSCRIPTION_EXPIRED"
+            subscription_validation.expired_at = tenant.expired_at if hasattr(tenant, 'expired_at') else None
+
+            failed_checks.append("Subscription Expired")
+            blocking_error = "Subscription Expired"
+            blocking_error_code = "SUBSCRIPTION_EXPIRED"
+
+        elif tenant_status not in [TenantStatus.ACTIVE.value, "ACTIVE"]:
+            subscription_validation.passed = False
+            subscription_validation.message = f"Your organization's account is {tenant_status.lower()}."
+            subscription_validation.code = "TENANT_INACTIVE"
+
+            failed_checks.append("Account Inactive")
+            blocking_error = f"Account {tenant_status}"
+            blocking_error_code = "TENANT_INACTIVE"
+    else:
+        subscription_validation.passed = False
+        subscription_validation.message = "Tenant not found"
+        subscription_validation.code = "TENANT_NOT_FOUND"
+        failed_checks.append("Tenant Not Found")
+        blocking_error = "Tenant not found"
+        blocking_error_code = "TENANT_NOT_FOUND"
+
+    # ==========================================
+    # 3. AUTHORIZATION VALIDATION (can_create_jd permission)
+    # ==========================================
+    has_permission = current_user.is_tenant_admin or getattr(current_user, 'can_create_jd', False)
+
+    authorization_validation = AuthorizationValidation(
+        passed=has_permission,
+        permission="can_create_jd",
+        role=current_user.role,
+        is_tenant_admin=current_user.is_tenant_admin,
+    )
+
+    if not has_permission:
+        authorization_validation.message = "You do not have permission to create Job Descriptions."
+        authorization_validation.code = "USER_NOT_AUTHORIZED"
+        failed_checks.append("User Not Authorized")
+        if not blocking_error:
+            blocking_error = "User Not Authorized"
+            blocking_error_code = "USER_NOT_AUTHORIZED"
+    else:
+        authorization_validation.message = "User has JD creation permission"
+
+    # ==========================================
+    # 4. ACTIVE UNITS VALIDATION (RS, AS, AIU)
+    # ==========================================
+    # Check unit availability from external API or local unit pool
+    rs_unit = UnitAvailability(available=0, required=1, sufficient=False)
+    as_unit = UnitAvailability(available=0, required=1, sufficient=False)
+    aiu_unit = UnitAvailability(available=0, required=1, sufficient=False)
+
+    units_all_sufficient = True
+    insufficient_units = []
+
+    try:
+        # Check RS (Resume Scoring) units
+        rs_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RS",
+        )
+        rs_remaining = rs_quota.get("remaining", 0)
+        rs_is_unlimited = rs_quota.get("is_unlimited", False) or rs_remaining == -1
+        rs_unit = UnitAvailability(
+            available=rs_remaining if rs_remaining != -1 else 999999,
+            required=1,
+            sufficient=rs_is_unlimited or rs_remaining >= 1,
+            is_unlimited=rs_is_unlimited,
+        )
+        if not rs_unit.sufficient:
+            insufficient_units.append("Resume Scoring")
+            units_all_sufficient = False
+
+        # Check AS (Assessment) units
+        as_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="AS",
+        )
+        as_remaining = as_quota.get("remaining", 0)
+        as_is_unlimited = as_quota.get("is_unlimited", False) or as_remaining == -1
+        as_unit = UnitAvailability(
+            available=as_remaining if as_remaining != -1 else 999999,
+            required=1,
+            sufficient=as_is_unlimited or as_remaining >= 1,
+            is_unlimited=as_is_unlimited,
+        )
+        if not as_unit.sufficient:
+            insufficient_units.append("Assessment")
+            units_all_sufficient = False
+
+        # Check AIU (AI Interview) units
+        aiu_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="AIU",
+        )
+        aiu_remaining = aiu_quota.get("remaining", 0)
+        aiu_is_unlimited = aiu_quota.get("is_unlimited", False) or aiu_remaining == -1
+        aiu_unit = UnitAvailability(
+            available=aiu_remaining if aiu_remaining != -1 else 999999,
+            required=1,
+            sufficient=aiu_is_unlimited or aiu_remaining >= 1,
+            is_unlimited=aiu_is_unlimited,
+        )
+        if not aiu_unit.sufficient:
+            insufficient_units.append("AI Interview")
+            units_all_sufficient = False
+
+    except Exception as e:
+        print(f"[JD01] Error checking unit availability: {e}")
+        # On error, allow access (fail-open for units check)
+        rs_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
+        as_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
+        aiu_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
+        units_all_sufficient = True
+        warnings.append("Could not verify unit availability")
+
+    units_validation = UnitsValidation(
+        passed=units_all_sufficient,
+        RS=rs_unit,
+        AS=as_unit,
+        AIU=aiu_unit,
+    )
+
+    if not units_all_sufficient:
+        units_validation.message = f"Insufficient units: {', '.join(insufficient_units)}"
+        units_validation.code = "INSUFFICIENT_UNITS"
+        failed_checks.append("Insufficient Units")
+        if not blocking_error:
+            blocking_error = f"Insufficient Units ({', '.join(insufficient_units)})"
+            blocking_error_code = "INSUFFICIENT_UNITS"
+    else:
+        units_validation.message = "All unit types have sufficient availability"
+
+    # ==========================================
+    # 5. JOB QUOTA VALIDATION (max_jobs)
+    # ==========================================
+    job_quota_validation = JobQuotaValidation(
+        passed=True,
+        used=0,
+        limit=0,
+        remaining=0,
+        is_unlimited=False,
+    )
+
+    try:
+        job_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="max_jobs",
+        )
+
+        job_limit = job_quota.get("limit", 0)
+        job_used = job_quota.get("used", 0)
+        job_remaining = job_quota.get("remaining", 0)
+        job_is_unlimited = job_quota.get("is_unlimited", False) or job_limit == -1 or job_remaining == -1
+        job_allowed = job_quota.get("allowed", True)
+
+        job_quota_validation = JobQuotaValidation(
+            passed=job_allowed or job_is_unlimited,
+            used=job_used if job_used != -1 else 0,
+            limit=job_limit if job_limit != -1 else 999999,
+            remaining=job_remaining if job_remaining != -1 else 999999,
+            is_unlimited=job_is_unlimited,
+        )
+
+        if not job_quota_validation.passed:
+            job_quota_validation.message = f"Job creation quota exhausted. Used: {job_used}/{job_limit}."
+            job_quota_validation.code = "JOB_QUOTA_EXHAUSTED"
+            failed_checks.append("Job Quota Exhausted")
+            if not blocking_error:
+                blocking_error = f"Job Quota Exhausted ({job_used}/{job_limit})"
+                blocking_error_code = "JOB_QUOTA_EXHAUSTED"
+        else:
+            job_quota_validation.message = f"Job quota available: {job_remaining} remaining"
+
+            # Add warning if quota is low (< 20%)
+            if not job_is_unlimited and job_limit > 0:
+                quota_percentage = (job_remaining / job_limit) * 100
+                if quota_percentage < 20:
+                    warnings.append(f"Job quota running low: {job_remaining}/{job_limit} remaining")
+
+    except Exception as e:
+        print(f"[JD01] Error checking job quota: {e}")
+        # On error, allow access (fail-open)
+        job_quota_validation = JobQuotaValidation(
+            passed=True,
+            message="Could not verify job quota - allowing access",
+        )
+        warnings.append("Could not verify job quota")
+
+    # ==========================================
+    # FINAL RESULT
+    # ==========================================
+    all_checks_passed = (
+        subscription_validation.passed and
+        auth_validation.passed and
+        authorization_validation.passed and
+        units_validation.passed and
+        job_quota_validation.passed
+    )
+
+    # Can create JD if all critical checks pass
+    # (subscription, auth, authorization, job_quota are critical)
+    # Unit availability is a warning, not a blocker for JD creation
+    can_create = (
+        subscription_validation.passed and
+        auth_validation.passed and
+        authorization_validation.passed and
+        job_quota_validation.passed
+    )
+
+    # Log the access check
+    print(f"[JD01] Access check for tenant {current_user.tenant_id}: passed={all_checks_passed}, can_create={can_create}")
+    if failed_checks:
+        print(f"[JD01] Failed checks: {failed_checks}")
+
+    return JDAccessCheckResponse(
+        all_checks_passed=all_checks_passed,
+        can_create_jd=can_create,
+        blocking_error=blocking_error,
+        blocking_error_code=blocking_error_code,
+        subscription=subscription_validation,
+        authentication=auth_validation,
+        authorization=authorization_validation,
+        units=units_validation,
+        job_quota=job_quota_validation,
+        failed_checks=failed_checks,
+        warnings=warnings,
+    )
+
+
 @router.get("", response_model=JDListResponse)
 async def list_job_descriptions(
     status: Optional[JDStatus] = None,
     search: Optional[str] = None,
+    source: Optional[str] = Query(None, description="Filter source: 'my-jds' for own JDs, 'all' or empty for all JDs"),
+    sort_by: Optional[str] = Query("latest", description="Sort order: 'latest', 'oldest', 'a-z', 'z-a', 'created_latest', 'created_oldest'"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: CurrentUser = Depends(get_current_user),
@@ -34,17 +355,35 @@ async def list_job_descriptions(
 ):
     """
     List all job descriptions for the tenant.
-    Supports filtering by status and search.
+    Supports filtering by status, search, and sorting.
+
+    JD02B: Added source filter for recruiters:
+    - source='my-jds': Shows only JDs created by the current user
+    - source='all' or empty: Shows all JDs the user has permission to view
+
+    JD04: Added sort_by parameter:
+    - 'latest': Sort by updated_at descending (default)
+    - 'oldest': Sort by updated_at ascending
+    - 'a-z': Sort by title ascending
+    - 'z-a': Sort by title descending
+    - 'created_latest': Sort by created_at descending
+    - 'created_oldest': Sort by created_at ascending
     """
     from sqlalchemy import text
 
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
+
+    # JD02B: Filter by creator if source='my-jds'
+    created_by = current_user.id if source == "my-jds" else None
+
     items, total = await jd_service.list_jds(
         tenant_id=current_user.tenant_id,
         status=status_str,
         search=search,
+        created_by=created_by,  # JD02B: Pass creator filter
+        sort_by=sort_by,  # JD04: Pass sort order
         page=page,
         page_size=page_size,
     )
@@ -698,4 +1037,122 @@ async def get_jd_current_version(
     return {
         "jd_id": jd_id,
         "current_version": current_version,
+    }
+
+
+# JD13: Usage status endpoint for publish/republish logic
+@router.get("/{jd_id}/usage-status")
+async def get_jd_usage_status(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    JD13: Get usage status of a job description across all modules.
+
+    Returns:
+    - usage counts for Resume Scoring, Assessment, AI Talent Match
+    - whether JD can be edited (not used in any module)
+    - whether JD can be republished (published but not used)
+
+    Used to determine if a published JD can be edited and republished.
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    usage_status = await jd_service.get_usage_status(jd_id, current_user.tenant_id)
+    if not usage_status:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found",
+        )
+
+    return usage_status
+
+
+# ==========================================
+# JD14: DOWNSTREAM MODULE API
+# ==========================================
+
+@router.get("/published")
+async def list_published_jds_for_downstream(
+    search: Optional[str] = Query(None, description="Search in title and department"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    JD14: Standardized API for Downstream Modules.
+
+    Returns ONLY published JDs in a normalized format for consumption by:
+    - Resume Scoring module
+    - AI Talent Match module
+    - Assessment Generator module
+    - Reporting & Analytics engines
+
+    This is the SINGLE SOURCE OF TRUTH for all downstream modules.
+    Draft, Disabled, and Archived JDs are excluded.
+
+    Response format is optimized for downstream consumption with:
+    - Complete JD metadata (id, title, description, status)
+    - Extracted parameters (skills, experience, education, certifications)
+    - Scoring configuration (must_have_skills, nice_to_have_skills, domain_keywords)
+    - Assessment settings (coding_required, supported_languages, assessment_guidance)
+
+    All downstream modules should consume JDs via this endpoint and use the JD ID
+    as the authoritative identifier for cross-module consistency.
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    # JD14: Only return published JDs
+    result = await jd_service.list_jds_for_downstream(
+        tenant_id=current_user.tenant_id,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    return {
+        "items": result["items"],
+        "total": result["total"],
+        "page": page,
+        "page_size": page_size,
+        "total_pages": (result["total"] + page_size - 1) // page_size,
+        "api_version": "1.0",
+        "source": "jd-downstream-api",
+    }
+
+
+@router.get("/published/{jd_id}")
+async def get_published_jd_for_downstream(
+    jd_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    JD14: Get a single published JD for downstream module consumption.
+
+    Returns the JD in a standardized format ONLY if it is published.
+    Draft, Disabled, and Archived JDs will return 404.
+
+    This ensures downstream modules (Resume Scoring, AI Talent Match, Assessment)
+    always work with the latest published version of the JD.
+
+    The JD ID returned is the authoritative identifier that should be used
+    across all modules for cross-module consistency.
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+
+    jd = await jd_service.get_published_jd_for_downstream(jd_id, current_user.tenant_id)
+
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Published job description not found. Only published JDs are available through this API.",
+        )
+
+    return {
+        **jd,
+        "api_version": "1.0",
+        "source": "jd-downstream-api",
     }

@@ -45,7 +45,7 @@ async def init_db():
     from app.models import (
         Tenant, Plan, Subscription, User, UserSession,
         TenantUser, TenantUserRole, CompanySettings,
-        JobDescription, Resume, Folder,
+        JobDescription, Resume, Folder, ResumeUploadAttempt,
         AITalentMatchSession, AITalentMatchResult,
         ResumeScore, BulkScoringJob, BulkScoringItem,
         Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuestion,
@@ -87,6 +87,9 @@ async def init_db():
                     -- PS03: Tenant Lifecycle columns
                     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='suspended_by') THEN
                         ALTER TABLE tenants ADD COLUMN suspended_by UUID;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='unsuspended_at') THEN
+                        ALTER TABLE tenants ADD COLUMN unsuspended_at TIMESTAMP;
                     END IF;
                     IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='unsuspended_by') THEN
                         ALTER TABLE tenants ADD COLUMN unsuspended_by UUID;

@@ -39,6 +39,8 @@ from app.routers import (
     billing_manager,
     viewer,
     unit_pool,
+    candidate,
+    proctoring,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -126,6 +128,7 @@ app.include_router(folders.router, prefix="/api/v1/folders", tags=["Folders"])
 app.include_router(ai_talent_match.router, prefix="/api/v1/ai-match", tags=["AI Talent Match"])
 app.include_router(resume_scoring.router, prefix="/api/v1/scoring", tags=["Resume Scoring"])
 app.include_router(assessments.router, prefix="/api/v1/assessments", tags=["Assessments"])
+app.include_router(proctoring.router, prefix="/api/v1/proctoring", tags=["Proctoring"])
 app.include_router(reports.router, prefix="/api/v1/reports", tags=["Reports & Exports"])
 app.include_router(migrations.router, prefix="/api/v1/migrations", tags=["Database Migrations"])
 app.include_router(company_settings.router, prefix="/api/v1/settings", tags=["Company Settings"])
@@ -146,6 +149,7 @@ app.include_router(tenant_admin.router, prefix="/api/v1/tenant-admin", tags=["Te
 app.include_router(billing_manager.router, prefix="/api/v1/billing-access", tags=["Billing Manager (RBAC03)"])
 app.include_router(viewer.router, prefix="/api/v1", tags=["Viewer Dashboard (RBAC05)"])
 app.include_router(unit_pool.router, prefix="/api/v1/unit-pool", tags=["Unit Pool (UN01)"])
+app.include_router(candidate.router, prefix="/api/v1/candidate", tags=["Candidate Assessment (Public)"])
 
 
 # ---------------------------

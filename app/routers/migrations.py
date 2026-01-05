@@ -292,6 +292,169 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "assessment_invitations": """
+        CREATE TABLE IF NOT EXISTS assessment_invitations (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            assessment_id UUID NOT NULL,
+            tenant_id UUID,
+            invited_by UUID,
+            candidate_name VARCHAR(255) NOT NULL,
+            candidate_email VARCHAR(255) NOT NULL,
+            resume_id UUID,
+            invitation_token UUID DEFAULT gen_random_uuid(),
+            invitation_link TEXT,
+            status VARCHAR(20) DEFAULT 'pending',
+            sent_at TIMESTAMP,
+            opened_at TIMESTAMP,
+            started_at TIMESTAMP,
+            completed_at TIMESTAMP,
+            expires_at TIMESTAMP,
+            consent_accepted BOOLEAN DEFAULT FALSE,
+            consent_accepted_at TIMESTAMP,
+            consent_ip VARCHAR(50),
+            refund_status VARCHAR(20) DEFAULT 'none',
+            refund_reason TEXT,
+            refund_requested_by UUID,
+            refund_requested_at TIMESTAMP,
+            refund_processed_by UUID,
+            refund_processed_at TIMESTAMP,
+            refund_rejection_reason TEXT,
+            unit_consumed BOOLEAN DEFAULT FALSE,
+            errors JSONB DEFAULT '[]',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "assessment_attempts": """
+        CREATE TABLE IF NOT EXISTS assessment_attempts (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            invitation_id UUID NOT NULL,
+            assessment_id UUID,
+            questions JSONB DEFAULT '[]',
+            answers JSONB DEFAULT '[]',
+            started_at TIMESTAMP,
+            completed_at TIMESTAMP,
+            time_spent_seconds INTEGER,
+            hr_score DECIMAL(5, 2),
+            technical_score DECIMAL(5, 2),
+            coding_score DECIMAL(5, 2),
+            overall_score DECIMAL(5, 2),
+            passed BOOLEAN,
+            ai_evaluation JSONB,
+            status VARCHAR(20) DEFAULT 'not_started',
+            current_round VARCHAR(20),
+            current_round_order INTEGER DEFAULT 1,
+            current_question_index INTEGER DEFAULT 0,
+            total_questions INTEGER DEFAULT 0,
+            round_start_times JSONB DEFAULT '{}',
+            round_end_times JSONB DEFAULT '{}',
+            proctoring_enabled BOOLEAN DEFAULT TRUE,
+            camera_enabled BOOLEAN DEFAULT FALSE,
+            screen_share_enabled BOOLEAN DEFAULT FALSE,
+            proctoring_snapshots JSONB DEFAULT '[]',
+            tab_switch_count INTEGER DEFAULT 0,
+            copy_paste_count INTEGER DEFAULT 0,
+            proctoring_violations JSONB DEFAULT '[]',
+            last_heartbeat TIMESTAMP,
+            browser_info JSONB,
+            ip_address VARCHAR(50),
+            resumed_count INTEGER DEFAULT 0,
+            system_check_passed BOOLEAN DEFAULT FALSE,
+            system_check_results JSONB DEFAULT '{}',
+            auto_saved_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "assessment_quiz_ans": """
+        CREATE TABLE IF NOT EXISTS assessment_quiz_ans (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            assessment_id UUID NOT NULL,
+            attempt_id UUID NOT NULL,
+            round_type VARCHAR(20) NOT NULL,
+            round_order INTEGER NOT NULL,
+            question_order INTEGER NOT NULL,
+            question_type VARCHAR(30) NOT NULL,
+            difficulty VARCHAR(10) NOT NULL DEFAULT 'medium',
+            points INTEGER NOT NULL DEFAULT 10,
+            time_limit_seconds INTEGER,
+            question_text TEXT NOT NULL,
+            options JSONB,
+            correct_answer JSONB,
+            expected_answer_points JSONB,
+            evaluation_criteria TEXT,
+            follow_up_questions JSONB,
+            problem_title VARCHAR(255),
+            input_format TEXT,
+            output_format TEXT,
+            constraints JSONB,
+            sample_input TEXT,
+            sample_output TEXT,
+            test_cases JSONB,
+            expected_time_complexity VARCHAR(50),
+            expected_space_complexity VARCHAR(50),
+            starter_code JSONB,
+            tags JSONB DEFAULT '[]',
+            candidate_answer_text TEXT,
+            candidate_answer_video_url TEXT,
+            candidate_selected_options JSONB,
+            candidate_code_submission TEXT,
+            candidate_code_language VARCHAR(30),
+            candidate_test_results JSONB,
+            time_taken_seconds INTEGER,
+            answered_at TIMESTAMP,
+            score DECIMAL(5, 2),
+            points_earned DECIMAL(5, 2),
+            is_correct BOOLEAN,
+            feedback TEXT,
+            strengths JSONB,
+            improvements JSONB,
+            scored_at TIMESTAMP,
+            status VARCHAR(20) DEFAULT 'pending',
+            is_flagged BOOLEAN DEFAULT FALSE,
+            flag_reason TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "assessment_results": """
+        CREATE TABLE IF NOT EXISTS assessment_results (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            attempt_id UUID NOT NULL UNIQUE,
+            overall_score DECIMAL(5, 2) NOT NULL,
+            pass_status VARCHAR(10) NOT NULL,
+            passing_threshold DECIMAL(5, 2),
+            hr_score DECIMAL(5, 2),
+            hr_weightage INTEGER,
+            hr_questions_total INTEGER,
+            hr_questions_correct INTEGER,
+            technical_score DECIMAL(5, 2),
+            technical_weightage INTEGER,
+            technical_questions_total INTEGER,
+            technical_questions_correct INTEGER,
+            coding_score DECIMAL(5, 2),
+            coding_weightage INTEGER,
+            coding_questions_total INTEGER,
+            coding_tests_passed INTEGER,
+            round_scores JSONB NOT NULL DEFAULT '[]',
+            candidate_insights JSONB,
+            skill_assessment JSONB,
+            hiring_recommendation VARCHAR(20),
+            recommendation_reason TEXT,
+            summary TEXT,
+            total_time_taken_seconds INTEGER,
+            average_time_per_question INTEGER,
+            time_management_rating VARCHAR(20),
+            proctoring_score DECIMAL(5, 2),
+            proctoring_flags JSONB,
+            integrity_status VARCHAR(20) DEFAULT 'clean',
+            evaluated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            evaluated_by VARCHAR(50) DEFAULT 'scoring_agent'
+        )
+    """,
+
     "resume_scores": """
         CREATE TABLE IF NOT EXISTS resume_scores (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -731,6 +894,23 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_resume_upload_batches_status ON resume_upload_batches(status)",
     "CREATE INDEX IF NOT EXISTS idx_resume_upload_items_batch ON resume_upload_items(batch_id)",
     "CREATE INDEX IF NOT EXISTS idx_resume_upload_items_status ON resume_upload_items(status)",
+    # Assessment invitations indexes
+    "CREATE INDEX IF NOT EXISTS idx_invitations_assessment_id ON assessment_invitations(assessment_id)",
+    "CREATE INDEX IF NOT EXISTS idx_invitations_tenant_id ON assessment_invitations(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_invitations_token ON assessment_invitations(invitation_token)",
+    "CREATE INDEX IF NOT EXISTS idx_invitations_email ON assessment_invitations(candidate_email)",
+    "CREATE INDEX IF NOT EXISTS idx_invitations_status ON assessment_invitations(status)",
+    # Assessment attempts indexes
+    "CREATE INDEX IF NOT EXISTS idx_attempts_invitation_id ON assessment_attempts(invitation_id)",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_assessment_id ON assessment_attempts(assessment_id)",
+    "CREATE INDEX IF NOT EXISTS idx_attempts_status ON assessment_attempts(status)",
+    # Assessment quiz answers indexes
+    "CREATE INDEX IF NOT EXISTS idx_quiz_ans_attempt_id ON assessment_quiz_ans(attempt_id)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_ans_assessment_id ON assessment_quiz_ans(assessment_id)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_ans_round_order ON assessment_quiz_ans(attempt_id, round_order, question_order)",
+    "CREATE INDEX IF NOT EXISTS idx_quiz_ans_status ON assessment_quiz_ans(attempt_id, status)",
+    # Assessment results indexes
+    "CREATE INDEX IF NOT EXISTS idx_results_attempt_id ON assessment_results(attempt_id)",
 ]
 
 
@@ -773,21 +953,26 @@ ON CONFLICT (code) DO NOTHING
 """
 
 RBAC_SEED_ROLES = [
-    # Viewer role first (lowest priority, no parent)
+    # Viewer role first (lowest priority, no parent) - NOT system, can be edited
     """INSERT INTO roles (code, name, description, is_system, is_default, priority)
-       VALUES ('viewer', 'Viewer', 'Read-only access to view data', TRUE, FALSE, 10)
+       VALUES ('viewer', 'Viewer', 'Read-only access to view data', FALSE, FALSE, 10)
        ON CONFLICT (code) DO NOTHING""",
-    # Recruiter role (medium priority, inherits from Viewer)
+    # Recruiter role (medium priority, inherits from Viewer) - NOT system, can be edited
     """INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-       SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', TRUE, TRUE, 50, id
+       SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
        FROM roles WHERE code = 'viewer'
        ON CONFLICT (code) DO NOTHING""",
-    # Admin role (highest priority, inherits from Recruiter)
+    # Admin role (highest priority, inherits from Recruiter) - IS system, cannot be edited
     """INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
        SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
        FROM roles WHERE code = 'recruiter'
        ON CONFLICT (code) DO NOTHING""",
 ]
+
+# Update existing databases to make recruiter and viewer editable
+RBAC_FIX_SYSTEM_ROLES = """
+UPDATE roles SET is_system = FALSE WHERE code IN ('recruiter', 'viewer');
+"""
 
 RBAC_SEED_ROLE_PERMISSIONS = [
     # Admin gets all permissions
@@ -862,7 +1047,12 @@ ON CONFLICT (code) DO NOTHING
 # ============================================================
 
 # Minimum required tables to consider migration complete
-REQUIRED_TABLES = {"users", "job_descriptions", "resumes", "assessments", "folders", "resume_scores", "company_settings"}
+REQUIRED_TABLES = {
+    "users", "job_descriptions", "resumes", "assessments", "folders",
+    "resume_scores", "company_settings",
+    # Assessment tables
+    "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results"
+}
 
 
 async def check_migration_complete(database_name: str, schema_name: Optional[str] = None) -> bool:
@@ -979,7 +1169,8 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     # Wave 3: Depends on wave 2
     WAVE_3_TABLES = ["jd_locations", "resumes", "assessments", "ai_talent_match_sessions", "interviews", "activity_logs"]
     # Wave 4: Depends on wave 3
-    WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results"]
+    WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results",
+                     "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results"]
 
     ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES]
 
@@ -1854,6 +2045,21 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
                 message="3 default roles seeded (Admin, Recruiter, Viewer)"
             ))
 
+            # Fix: Make recruiter and viewer roles editable (not system roles)
+            try:
+                await conn.execute(text(RBAC_FIX_SYSTEM_ROLES))
+                results.append(TableInfo(
+                    name="rbac_fix_system_roles",
+                    status="updated",
+                    message="Made recruiter and viewer roles editable"
+                ))
+            except Exception as e:
+                results.append(TableInfo(
+                    name="rbac_fix_system_roles",
+                    status="error",
+                    message=str(e)
+                ))
+
             # Seed role permissions
             for i, perm_sql in enumerate(RBAC_SEED_ROLE_PERMISSIONS):
                 try:
@@ -2541,3 +2747,78 @@ async def run_rbac_migration(
         message="RBAC migration completed successfully" if success else f"RBAC migration completed with {len(errors)} errors",
         timestamp=datetime.utcnow()
     )
+
+
+@router.post("/force", response_model=MigrationResponse)
+async def force_migration(
+    request: ApplyMigrationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Force-run migrations by clearing the migration cache first.
+    Use this when tables are missing even though the system thinks migration is complete.
+
+    Examples:
+    - POST /api/v1/migrations/force {"tenant_id": "550e..."}
+    - POST /api/v1/migrations/force {"database_name": "tenant_db", "schema_name": "tenant_xyz"}
+    """
+    from app.tenant_db import TenantDatabaseManager
+
+    database_name = None
+    schema_name = request.schema_name
+
+    # Get database info from request
+    if request.database_name:
+        database_name = request.database_name
+        # Lookup schema_name if not provided
+        if not schema_name:
+            try:
+                result = await db.execute(
+                    text("SELECT schema_name FROM tenants WHERE database_name = :database_name"),
+                    {"database_name": database_name}
+                )
+                row = result.fetchone()
+                if row and row[0]:
+                    schema_name = row[0]
+            except Exception as e:
+                print(f"[FORCE-MIGRATION] Error looking up schema: {e}")
+    elif request.tenant_id:
+        try:
+            result = await db.execute(
+                text("SELECT database_name, schema_name FROM tenants WHERE id = :id"),
+                {"id": UUID(request.tenant_id)}
+            )
+            row = result.fetchone()
+            if row:
+                database_name = row[0]
+                schema_name = row[1] or schema_name
+        except Exception as e:
+            print(f"[FORCE-MIGRATION] Error looking up tenant: {e}")
+    elif request.subdomain:
+        database_name = f"tenant_{request.subdomain.replace('-', '_').lower()}"
+        try:
+            result = await db.execute(
+                text("SELECT schema_name FROM tenants WHERE subdomain = :subdomain"),
+                {"subdomain": request.subdomain.lower()}
+            )
+            row = result.fetchone()
+            if row and row[0]:
+                schema_name = row[0]
+        except Exception as e:
+            print(f"[FORCE-MIGRATION] Error looking up subdomain: {e}")
+
+    if not database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Provide database_name, subdomain, or valid tenant_id"
+        )
+
+    # Clear the migration cache for this database/schema
+    print(f"[FORCE-MIGRATION] Clearing cache for: {database_name} / {schema_name or 'public'}")
+    TenantDatabaseManager.clear_migration_cache(database_name=database_name, schema_name=schema_name)
+
+    # Now run the migration
+    print(f"[FORCE-MIGRATION] Running migration for: {database_name} / {schema_name or 'public'}")
+
+    # Delegate to apply_migrations_to_database
+    return await apply_migrations_to_database(request, db)

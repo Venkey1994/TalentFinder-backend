@@ -150,6 +150,7 @@ CREATE TABLE job_descriptions (
     -- Additional
     assessment_guidance TEXT,
     internal_comments TEXT,
+    must_have_comments JSONB DEFAULT '[]', -- JD16: Must-Have Comments for scoring guidance
     coding_required BOOLEAN DEFAULT FALSE,
     supported_languages JSONB DEFAULT '[]', -- for coding assessment
     allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -157,6 +158,7 @@ CREATE TABLE job_descriptions (
     -- Metadata
     creation_method creation_method DEFAULT 'manual',
     status jd_status DEFAULT 'draft',
+    creation_stage VARCHAR(20) DEFAULT 'create', -- JD draft stage: create, extract, review
     published_at TIMESTAMP,
 
     -- Vector embedding for AI Talent Match
@@ -176,6 +178,61 @@ CREATE TABLE jd_locations (
     country VARCHAR(100),
     is_primary BOOLEAN DEFAULT FALSE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- JD16: JD Version History
+-- Stores snapshots of JDs at time of publish for version tracking
+CREATE TABLE jd_versions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    jd_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+
+    -- Version Info
+    version_number INTEGER NOT NULL,
+    published_by UUID NOT NULL REFERENCES users(id),
+    published_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    -- Snapshot of all JD fields at time of publish
+    title VARCHAR(255) NOT NULL,
+    description TEXT NOT NULL,
+    department VARCHAR(100),
+    location VARCHAR(255),
+    employment_type VARCHAR(50),
+    remote_type VARCHAR(50),
+
+    -- Skills and Requirements
+    must_have_skills JSONB DEFAULT '[]',
+    nice_to_have_skills JSONB DEFAULT '[]',
+    education_requirements JSONB DEFAULT '{}',
+    certifications JSONB DEFAULT '[]',
+    experience_min INTEGER,
+    experience_max INTEGER,
+    domain_keywords JSONB DEFAULT '[]',
+    job_level VARCHAR(50),
+    industry_type VARCHAR(100),
+
+    -- Salary
+    salary_min DECIMAL(12,2),
+    salary_max DECIMAL(12,2),
+    salary_currency VARCHAR(10) DEFAULT 'USD',
+    compensation_type VARCHAR(20),
+
+    -- Additional
+    assessment_guidance TEXT,
+    internal_comments TEXT,
+    must_have_comments JSONB DEFAULT '[]',
+    coding_required BOOLEAN DEFAULT FALSE,
+    supported_languages JSONB DEFAULT '[]',
+    allow_overqualified BOOLEAN DEFAULT TRUE,
+
+    -- Locations snapshot (stored as JSON)
+    locations_snapshot JSONB DEFAULT '[]',
+
+    -- Metadata
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+    -- Ensure unique version numbers per JD
+    UNIQUE(jd_id, version_number)
 );
 
 -- =====================================================
@@ -557,6 +614,11 @@ CREATE INDEX idx_jd_tenant ON job_descriptions(tenant_id);
 CREATE INDEX idx_jd_status ON job_descriptions(status);
 CREATE INDEX idx_jd_created_by ON job_descriptions(created_by);
 CREATE INDEX idx_jd_locations_jd_id ON jd_locations(jd_id);
+
+-- JD Versions (JD16: Version History)
+CREATE INDEX idx_jd_versions_jd_id ON jd_versions(jd_id);
+CREATE INDEX idx_jd_versions_tenant ON jd_versions(tenant_id);
+CREATE INDEX idx_jd_versions_published_at ON jd_versions(published_at DESC);
 
 -- Resumes
 CREATE INDEX idx_resumes_tenant ON resumes(tenant_id);

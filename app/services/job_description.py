@@ -102,6 +102,7 @@ class JDService:
     status: Optional[str] = None,
     search: Optional[str] = None,
     created_by: Optional[UUID] = None,
+    sort_by: Optional[str] = "latest",  # JD04: Sort parameter
     page: int = 1,
     page_size: int = 20,
 ) -> Tuple[List[JobDescription], int]:
@@ -126,8 +127,21 @@ class JDService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
+        # JD04: Apply sorting based on sort_by parameter
+        if sort_by == "oldest":
+            query = query.order_by(JobDescription.updated_at.asc())
+        elif sort_by == "a-z":
+            query = query.order_by(JobDescription.title.asc())
+        elif sort_by == "z-a":
+            query = query.order_by(JobDescription.title.desc())
+        elif sort_by == "created_latest":
+            query = query.order_by(JobDescription.created_at.desc())
+        elif sort_by == "created_oldest":
+            query = query.order_by(JobDescription.created_at.asc())
+        else:  # "latest" (default) - sort by updated_at descending
+            query = query.order_by(JobDescription.updated_at.desc())
+
         # Paginate
-        query = query.order_by(JobDescription.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
