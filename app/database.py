@@ -48,7 +48,7 @@ async def init_db():
         JobDescription, Resume, Folder, ResumeUploadAttempt,
         AITalentMatchSession, AITalentMatchResult,
         ResumeScore, BulkScoringJob, BulkScoringItem,
-        Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuestion,
+        Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuizAns,
         AuditLog, EmailVerification,
         TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog, UnitPoolSummary,  # UN01
     )
