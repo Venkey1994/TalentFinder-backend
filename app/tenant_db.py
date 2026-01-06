@@ -185,6 +185,8 @@ class TenantDatabaseManager:
                 city VARCHAR(100),
                 state VARCHAR(100),
                 country VARCHAR(100),
+                radius_km INTEGER,
+                is_required BOOLEAN DEFAULT FALSE,
                 is_primary BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -397,6 +399,29 @@ class TenantDatabaseManager:
                 evaluated_by VARCHAR(50) DEFAULT 'scoring_agent'
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS resume_upload_attempts (
+                id UUID PRIMARY KEY,
+                tenant_id UUID NOT NULL,
+                user_id UUID NOT NULL,
+                user_email VARCHAR(255),
+                user_name VARCHAR(255),
+                upload_type VARCHAR(20) NOT NULL,
+                batch_id UUID,
+                file_name VARCHAR(255) NOT NULL,
+                file_size INTEGER NOT NULL,
+                file_type VARCHAR(20),
+                content_type VARCHAR(100),
+                validation_status VARCHAR(30) NOT NULL,
+                rejection_reason TEXT,
+                validation_details JSONB,
+                resume_id UUID,
+                ip_address VARCHAR(50),
+                user_agent VARCHAR(500),
+                tenant_status VARCHAR(20),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
@@ -546,6 +571,10 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_assessments_tenant_id ON assessments(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_assessments_jd_id ON assessments(jd_id)",
             "CREATE INDEX IF NOT EXISTS idx_assessments_status ON assessments(status)",
+            # resume_upload_attempts indexes
+            "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant_id ON resume_upload_attempts(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user_id ON resume_upload_attempts(user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created_at ON resume_upload_attempts(created_at)",
         ]
 
         try:
@@ -872,6 +901,8 @@ class TenantDatabaseManager:
                 city VARCHAR(100),
                 state VARCHAR(100),
                 country VARCHAR(100),
+                radius_km INTEGER,
+                is_required BOOLEAN DEFAULT FALSE,
                 is_primary BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -971,6 +1002,29 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".resume_upload_attempts (
+                id UUID PRIMARY KEY,
+                tenant_id UUID NOT NULL,
+                user_id UUID NOT NULL,
+                user_email VARCHAR(255),
+                user_name VARCHAR(255),
+                upload_type VARCHAR(20) NOT NULL,
+                batch_id UUID,
+                file_name VARCHAR(255) NOT NULL,
+                file_size INTEGER NOT NULL,
+                file_type VARCHAR(20),
+                content_type VARCHAR(100),
+                validation_status VARCHAR(30) NOT NULL,
+                rejection_reason TEXT,
+                validation_details JSONB,
+                resume_id UUID,
+                ip_address VARCHAR(50),
+                user_agent VARCHAR(500),
+                tenant_status VARCHAR(20),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
@@ -1003,6 +1057,10 @@ class TenantDatabaseManager:
             f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_tenant_id ON "{schema_name}".queued_plan_upgrades(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_status ON "{schema_name}".queued_plan_upgrades(status)',
             f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_auto_apply ON "{schema_name}".queued_plan_upgrades(auto_apply_date)',
+            # resume_upload_attempts indexes
+            f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant_id ON "{schema_name}".resume_upload_attempts(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user_id ON "{schema_name}".resume_upload_attempts(user_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created_at ON "{schema_name}".resume_upload_attempts(created_at)',
         ]
 
         # ALTER statements to add missing columns to existing tables

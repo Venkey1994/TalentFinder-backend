@@ -109,6 +109,8 @@ class JDLocation(Base):
     city = Column(String(100))
     state = Column(String(100))
     country = Column(String(100))
+    radius_km = Column(Integer, nullable=True)
+    is_required = Column(Boolean, default=False)
     is_primary = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 

@@ -109,11 +109,13 @@ MIGRATION_TABLES = {
             compensation_type VARCHAR(50),
             assessment_guidance TEXT,
             internal_comments TEXT,
+            must_have_comments JSONB DEFAULT '[]',
             coding_required BOOLEAN DEFAULT FALSE,
             supported_languages JSONB DEFAULT '[]',
             allow_overqualified BOOLEAN DEFAULT TRUE,
             creation_method VARCHAR(50) DEFAULT 'manual',
             status VARCHAR(50) DEFAULT 'draft',
+            creation_stage VARCHAR(20) DEFAULT 'create',
             published_at TIMESTAMP,
             requirements TEXT,
             responsibilities TEXT,
@@ -2822,3 +2824,182 @@ async def force_migration(
 
     # Delegate to apply_migrations_to_database
     return await apply_migrations_to_database(request, db)
+
+
+@router.post("/apply-all")
+async def apply_migrations_to_all_tenants(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Apply migrations to ALL tenant databases/schemas.
+    This is useful when new columns/tables are added and need to be applied to all existing tenants.
+
+    POST /api/v1/migrations/apply-all
+    """
+    from app.tenant_db import TenantDatabaseManager
+    import asyncpg
+
+    # Get all tenants
+    result = await db.execute(
+        text("SELECT id, name, database_name, schema_name, isolation_type FROM tenants WHERE status != 'deleted'")
+    )
+    tenants = result.fetchall()
+
+    if not tenants:
+        return {"success": True, "message": "No tenants found", "results": []}
+
+    results = []
+
+    # All job_descriptions columns
+    JD_COLUMNS = [
+        ("tenant_id", "UUID"),
+        ("must_have_comments", "JSONB DEFAULT '[]'"),
+        ("creation_method", "VARCHAR(50) DEFAULT 'manual'"),
+        ("creation_stage", "VARCHAR(20) DEFAULT 'create'"),
+        ("coding_required", "BOOLEAN DEFAULT FALSE"),
+        ("supported_languages", "JSONB DEFAULT '[]'"),
+        ("allow_overqualified", "BOOLEAN DEFAULT TRUE"),
+        ("compensation_type", "VARCHAR(20)"),
+        ("assessment_guidance", "TEXT"),
+        ("internal_comments", "TEXT"),
+        ("domain_keywords", "JSONB DEFAULT '[]'"),
+        ("job_level", "VARCHAR(50)"),
+        ("industry_type", "VARCHAR(100)"),
+    ]
+
+    # All assessments columns
+    ASSESSMENT_COLUMNS = [
+        ("tenant_id", "UUID"),
+        ("jd_id", "UUID"),
+        ("hr_enabled", "BOOLEAN DEFAULT TRUE"),
+        ("hr_percentage", "INTEGER DEFAULT 0"),
+        ("hr_topics", "JSONB DEFAULT '[]'"),
+        ("technical_enabled", "BOOLEAN DEFAULT TRUE"),
+        ("technical_percentage", "INTEGER DEFAULT 0"),
+        ("technical_topics", "JSONB DEFAULT '[]'"),
+        ("coding_enabled", "BOOLEAN DEFAULT FALSE"),
+        ("coding_percentage", "INTEGER DEFAULT 0"),
+        ("coding_topics", "JSONB DEFAULT '[]'"),
+        ("coding_languages", "JSONB DEFAULT '[]'"),
+        ("published_at", "TIMESTAMP"),
+    ]
+
+    # Group by database
+    db_schemas = {}
+    for t in tenants:
+        db_name = t[2]  # database_name
+        if db_name not in db_schemas:
+            db_schemas[db_name] = []
+        db_schemas[db_name].append({
+            "id": str(t[0]),
+            "name": t[1],
+            "schema_name": t[3],
+            "isolation_type": t[4]
+        })
+
+    for db_name, schemas in db_schemas.items():
+        try:
+            conn = await asyncpg.connect(
+                host=settings.DATABASE_HOST,
+                port=settings.DATABASE_PORT,
+                user=settings.DATABASE_USER,
+                password=settings.DATABASE_PASSWORD,
+                database=db_name
+            )
+
+            for tenant in schemas:
+                schema_name = tenant["schema_name"]
+                tenant_result = {"tenant": tenant["name"], "schema": schema_name, "status": "success", "errors": []}
+
+                try:
+                    # Job descriptions columns
+                    for col_name, col_def in JD_COLUMNS:
+                        try:
+                            await conn.execute(f'''
+                                ALTER TABLE "{schema_name}".job_descriptions
+                                ADD COLUMN IF NOT EXISTS {col_name} {col_def}
+                            ''')
+                        except Exception as e:
+                            if "does not exist" not in str(e):
+                                tenant_result["errors"].append(f"jd.{col_name}: {str(e)[:50]}")
+
+                    # Assessments columns
+                    for col_name, col_def in ASSESSMENT_COLUMNS:
+                        try:
+                            await conn.execute(f'''
+                                ALTER TABLE "{schema_name}".assessments
+                                ADD COLUMN IF NOT EXISTS {col_name} {col_def}
+                            ''')
+                        except Exception as e:
+                            if "does not exist" not in str(e):
+                                tenant_result["errors"].append(f"assessments.{col_name}: {str(e)[:50]}")
+
+                    # JD Locations columns
+                    JD_LOCATIONS_COLUMNS = [
+                        ("radius_km", "INTEGER"),
+                        ("is_required", "BOOLEAN DEFAULT FALSE"),
+                    ]
+                    for col_name, col_def in JD_LOCATIONS_COLUMNS:
+                        try:
+                            await conn.execute(f'''
+                                ALTER TABLE "{schema_name}".jd_locations
+                                ADD COLUMN IF NOT EXISTS {col_name} {col_def}
+                            ''')
+                        except Exception as e:
+                            if "does not exist" not in str(e):
+                                tenant_result["errors"].append(f"jd_locations.{col_name}: {str(e)[:50]}")
+
+                    # Resume upload attempts table
+                    try:
+                        await conn.execute(f'''
+                            CREATE TABLE IF NOT EXISTS "{schema_name}".resume_upload_attempts (
+                                id UUID PRIMARY KEY,
+                                tenant_id UUID NOT NULL,
+                                user_id UUID NOT NULL,
+                                user_email VARCHAR(255),
+                                user_name VARCHAR(255),
+                                upload_type VARCHAR(20) NOT NULL,
+                                batch_id UUID,
+                                file_name VARCHAR(255) NOT NULL,
+                                file_size INTEGER NOT NULL,
+                                file_type VARCHAR(20),
+                                content_type VARCHAR(100),
+                                validation_status VARCHAR(30) NOT NULL,
+                                rejection_reason TEXT,
+                                validation_details JSONB,
+                                resume_id UUID,
+                                ip_address VARCHAR(50),
+                                user_agent VARCHAR(500),
+                                tenant_status VARCHAR(20),
+                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                            )
+                        ''')
+                    except Exception as e:
+                        tenant_result["errors"].append(f"resume_upload_attempts: {str(e)[:50]}")
+
+                    if tenant_result["errors"]:
+                        tenant_result["status"] = "partial"
+
+                except Exception as e:
+                    tenant_result["status"] = "error"
+                    tenant_result["errors"].append(str(e)[:100])
+
+                results.append(tenant_result)
+
+            await conn.close()
+
+            # Clear migration cache for this database
+            TenantDatabaseManager.clear_migration_cache(database_name=db_name)
+
+        except Exception as e:
+            results.append({"database": db_name, "status": "error", "errors": [str(e)[:100]]})
+
+    success_count = len([r for r in results if r.get("status") == "success"])
+    error_count = len([r for r in results if r.get("status") == "error"])
+
+    return {
+        "success": error_count == 0,
+        "message": f"Migrated {success_count} tenants, {error_count} errors",
+        "total_tenants": len(tenants),
+        "results": results
+    }

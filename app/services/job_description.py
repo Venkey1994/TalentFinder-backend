@@ -83,6 +83,19 @@ class JDService:
             "updated_at": jd.updated_at,
             "applicants_count": applicants_count,
             "scored_resumes_count": scored_resumes_count,
+            "locations": [
+                {
+                    "id": loc.id,
+                    "location": loc.location,
+                    "city": loc.city,
+                    "state": loc.state,
+                    "country": loc.country,
+                    "radius_km": loc.radius_km,
+                    "is_required": loc.is_required,
+                    "is_primary": loc.is_primary,
+                }
+                for loc in (locations or [])
+            ],
         }
 
     async def get_jd_by_id(self, jd_id: UUID, tenant_id: UUID) -> Optional[JobDescription]:
@@ -216,6 +229,8 @@ class JDService:
                 "city": loc.city,
                 "state": loc.state,
                 "country": loc.country,
+                "radius_km": loc.radius_km,
+                "is_required": loc.is_required,
                 "is_primary": loc.is_primary,
             }
             for loc in locations_list
@@ -287,9 +302,43 @@ class JDService:
 
         update_data = data.model_dump(exclude_unset=True)
 
+        # Handle locations separately - it's a relationship, not a column
+        new_locations = update_data.pop('locations', None)
+
         for key, value in update_data.items():
             if hasattr(jd, key):
                 setattr(jd, key, value)
+
+        # Update locations if provided
+        if new_locations is not None:
+            # Delete existing locations
+            await self.db.execute(
+                delete(JDLocation).where(JDLocation.jd_id == jd.id)
+            )
+            await self.db.flush()
+
+            # Add new locations
+            for loc_data in new_locations:
+                # Build location string from city, state, country
+                loc_parts = [loc_data.get('city')]
+                if loc_data.get('state'):
+                    loc_parts.append(loc_data.get('state'))
+                if loc_data.get('country'):
+                    loc_parts.append(loc_data.get('country'))
+                location_str = ", ".join([p for p in loc_parts if p]) or loc_data.get('city', '')
+
+                location = JDLocation(
+                    jd_id=jd.id,
+                    location=location_str,
+                    city=loc_data.get('city'),
+                    state=loc_data.get('state'),
+                    country=loc_data.get('country'),
+                    radius_km=loc_data.get('radius_km'),
+                    is_required=loc_data.get('is_required', False),
+                    is_primary=loc_data.get('is_primary', False),
+                )
+                self.db.add(location)
+            await self.db.flush()
 
         # Get locations and convert to dict BEFORE commit
         locations = await self._get_jd_locations(jd.id)
@@ -386,6 +435,8 @@ class JDService:
                         "city": loc.city,
                         "state": loc.state,
                         "country": loc.country,
+                        "radius_km": loc.radius_km,
+                        "is_required": loc.is_required,
                     }
                     for loc in locations
                 ],
@@ -411,6 +462,8 @@ class JDService:
                 "city": loc.city,
                 "state": loc.state,
                 "country": loc.country,
+                "radius_km": loc.radius_km,
+                "is_required": loc.is_required,
                 "is_primary": loc.is_primary,
             }
             for loc in locations
@@ -516,6 +569,8 @@ class JDService:
                         "city": loc.city,
                         "state": loc.state,
                         "country": loc.country,
+                        "radius_km": loc.radius_km,
+                        "is_required": loc.is_required,
                     }
                     for loc in locations
                 ],
@@ -773,6 +828,8 @@ class JDService:
                         "city": loc.city,
                         "state": loc.state,
                         "country": loc.country,
+                        "radius_km": loc.radius_km,
+                        "is_required": loc.is_required,
                     }
                     for loc in locations
                 ],
@@ -836,7 +893,7 @@ class JDService:
 
         AC3: Edit Restriction for Used JDs - Check usage before allowing edit
         """
-        from app.models.resume_scoring import ResumeScore
+        from app.models.resume_score import ResumeScore
         from app.models.assessment import Assessment
         from app.models.ai_talent_match import AITalentMatchSession
 
@@ -978,6 +1035,8 @@ class JDService:
                         "city": loc.city,
                         "state": loc.state,
                         "country": loc.country,
+                        "radius_km": loc.radius_km,
+                        "is_required": loc.is_required,
                     }
                     for loc in locations
                 ],
@@ -1015,6 +1074,8 @@ class JDService:
                 "city": loc.city,
                 "state": loc.state,
                 "country": loc.country,
+                "radius_km": loc.radius_km,
+                "is_required": loc.is_required,
                 "is_primary": loc.is_primary,
             }
             for loc in locations
@@ -1119,6 +1180,8 @@ class JDService:
                         "city": loc.city,
                         "state": loc.state,
                         "country": loc.country,
+                        "radius_km": loc.radius_km,
+                        "is_required": loc.is_required,
                     }
                     for loc in locations
                 ],
