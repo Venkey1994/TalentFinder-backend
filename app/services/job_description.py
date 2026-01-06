@@ -48,6 +48,7 @@ class JDService:
         """
         return {
             "id": jd.id,
+            "job_id": jd.job_id,
             "tenant_id": jd.tenant_id,
             "created_by": jd.created_by,
             "created_by_name": created_by_name,
@@ -78,6 +79,7 @@ class JDService:
             "allow_overqualified": jd.allow_overqualified,
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
             "creation_stage": jd.creation_stage or "create",
+            "creation_method": jd.creation_method or "manual",
             "published_at": jd.published_at,
             "created_at": jd.created_at,
             "updated_at": jd.updated_at,
@@ -162,9 +164,24 @@ class JDService:
 
         return list(jds), total
 
+    async def _generate_job_id(self, tenant_id: UUID) -> str:
+        """Generate a human-readable job ID like JD-001, JD-002 for this tenant."""
+        # Get the count of existing JDs for this tenant
+        query = select(func.count(JobDescription.id))
+        if not self.skip_tenant_filter:
+            query = query.where(JobDescription.tenant_id == tenant_id)
+        result = await self.db.execute(query)
+        count = result.scalar() or 0
+        # Generate next job_id (1-indexed)
+        return f"JD-{str(count + 1).zfill(3)}"
+
     async def create_jd(self, tenant_id: UUID, user_id: UUID, data: JDCreate) -> Dict[str, Any]:
         """Create a JD and return a dictionary to avoid lazy loading issues."""
+        # Generate human-readable job_id
+        job_id = await self._generate_job_id(tenant_id)
+
         jd = JobDescription(
+            job_id=job_id,
             tenant_id=tenant_id,
             created_by=user_id,
             title=data.title,
@@ -192,6 +209,7 @@ class JDService:
             supported_languages=data.supported_languages,
             allow_overqualified=data.allow_overqualified,
             creation_stage=data.creation_stage or "create",
+            creation_method=data.creation_method or "manual",
         )
         # First, add and flush the JD to ensure it exists in database
         self.db.add(jd)
@@ -239,6 +257,7 @@ class JDService:
         # Convert to dict BEFORE commit while all attributes are loaded
         jd_dict = {
             "id": jd.id,
+            "job_id": jd.job_id,
             "tenant_id": jd.tenant_id,
             "created_by": jd.created_by,
             "title": jd.title,
@@ -268,6 +287,7 @@ class JDService:
             "allow_overqualified": jd.allow_overqualified,
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
             "creation_stage": jd.creation_stage or "create",
+            "creation_method": jd.creation_method or "manual",
             "published_at": jd.published_at,
             "created_at": jd.created_at,
             "updated_at": jd.updated_at,

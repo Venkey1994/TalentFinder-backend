@@ -94,6 +94,7 @@ class Resume(Base):
     source = Column(String(50), default="manual_upload")  # manual_upload, bulk_upload, api_import, ai_match
     version = Column(Integer, default=1)
     parent_resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
+    is_latest_version = Column(Boolean, default=True)
     is_duplicate = Column(Boolean, default=False)
     duplicate_of = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
     is_valid_resume = Column(Boolean, default=False)

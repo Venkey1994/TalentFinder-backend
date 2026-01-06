@@ -738,6 +738,54 @@ async def upload_bulk_resumes(
     return batch
 
 
+@router.get("/upload/batches")
+async def list_upload_batches(
+    limit: int = 20,
+    only_processing: bool = True,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    List upload batches for the current tenant.
+    By default only shows batches still processing (pending > 0).
+    Set only_processing=false to see all batches including completed ones.
+    """
+    resume_service = ResumeService(db)
+    batches = await resume_service.list_upload_batches(
+        tenant_id=current_user.tenant_id,
+        limit=limit,
+        only_processing=only_processing,
+    )
+
+    # Get items for each batch to provide detailed status
+    result = []
+    for batch in batches:
+        items = await resume_service.get_batch_items(batch.id)
+        result.append({
+            "id": str(batch.id),
+            "date": batch.created_at.isoformat() if batch.created_at else None,
+            "batch_name": batch.batch_name or f"Bulk Upload ({batch.total_files} files)",
+            "total_files": batch.total_files,
+            "completed": batch.completed,
+            "pending": batch.pending,
+            "duplicates": batch.duplicates,
+            "versions": batch.versions,
+            "errors": batch.errors,
+            "status": batch.status,
+            "items": [
+                {
+                    "id": str(item.id),
+                    "file_name": item.file_name,
+                    "status": item.status,
+                    "error_message": item.error_message,
+                }
+                for item in items
+            ],
+        })
+
+    return {"batches": result}
+
+
 @router.get("/upload/batch/{batch_id}", response_model=UploadBatchResponse)
 async def get_upload_batch_status(
     batch_id: UUID,

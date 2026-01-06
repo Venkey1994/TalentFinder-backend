@@ -274,18 +274,26 @@ class PlanDowngradeService:
 
             # Update company_settings to disable read-only mode
             if tenant_db_session:
-                await tenant_db_session.execute(
-                    text("""
-                        UPDATE company_settings SET
-                            is_read_only = 'false',
-                            read_only_reason = NULL,
-                            read_only_since = NULL,
-                            read_only_violations = NULL,
-                            updated_at = :now
-                    """),
-                    {"now": datetime.utcnow()}
+                # First get the company_settings ID
+                cs_result = await tenant_db_session.execute(
+                    text("SELECT id FROM company_settings LIMIT 1")
                 )
-                await tenant_db_session.commit()
+                cs_row = cs_result.fetchone()
+
+                if cs_row:
+                    await tenant_db_session.execute(
+                        text("""
+                            UPDATE company_settings SET
+                                is_read_only = 'false',
+                                read_only_reason = NULL,
+                                read_only_since = NULL,
+                                read_only_violations = NULL,
+                                updated_at = :now
+                            WHERE id = :cs_id
+                        """),
+                        {"now": datetime.utcnow(), "cs_id": cs_row[0]}
+                    )
+                    await tenant_db_session.commit()
 
             # Log compliance restored audit
             await self._log_compliance_restored_audit(

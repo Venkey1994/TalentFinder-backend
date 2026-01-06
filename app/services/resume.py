@@ -167,11 +167,48 @@ class ResumeService:
         database_name: Optional[str] = None,
     ) -> tuple[Dict[str, Any], UUID]:
         """
-        Upload and process a resume file.
-        - Saves the file to disk
-        - Extracts text and parses with AI
-        - Generates embedding for vector search
+        Upload and process a resume file with duplicate detection.
+
+        Rules:
+        1. If email doesn't exist → Allow upload (new candidate)
+        2. If email exists:
+           - Same content hash → Reject (exact duplicate)
+           - Different content hash → Create new version
         """
+        # Compute file hash for duplicate detection
+        file_hash = self._compute_file_hash(file_content)
+
+        # Parse resume first to get email for duplicate check
+        parsed = None
+        candidate_email = None
+        if parse_resume:
+            try:
+                parser = get_resume_parser()
+                parsed = await parser.parse_resume(file_content, file_name)
+                candidate_email = parsed.email.lower() if parsed.email else None
+            except Exception as e:
+                print(f"Error pre-parsing resume for duplicate check: {e}")
+
+        # Check for existing resume by email
+        existing_by_email = None
+        is_new_version = False
+        version_number = 1
+
+        if candidate_email:
+            existing_by_email = await self.check_duplicate_by_email(tenant_id, candidate_email)
+
+            if existing_by_email:
+                # Email exists - check if content is same
+                if existing_by_email.file_hash == file_hash:
+                    # Exact duplicate - reject
+                    raise ValueError(f"DUPLICATE:Duplicate resume detected. This resume already exists.|{existing_by_email.id}|{existing_by_email.candidate_name or file_name}")
+                else:
+                    # Different content - create new version
+                    is_new_version = True
+                    # Get current max version for this email
+                    max_version = await self._get_max_version_by_email(tenant_id, candidate_email)
+                    version_number = max_version + 1
+
         # Generate unique file path
         file_ext = os.path.splitext(file_name)[1]
         unique_name = f"{uuid4()}{file_ext}"
@@ -184,13 +221,10 @@ class ResumeService:
         async with aiofiles.open(file_path, "wb") as f:
             await f.write(file_content)
 
-        # Compute file hash for duplicate detection
-        file_hash = self._compute_file_hash(file_content)
+        # Check for duplicates by hash (fallback for non-email cases)
+        existing = await self.check_duplicate(tenant_id, file_hash) if not existing_by_email else None
 
-        # Check for duplicates
-        existing = await self.check_duplicate(tenant_id, file_hash)
-
-        # Create resume record
+        # Create resume record with version info
         resume = Resume(
             tenant_id=tenant_id,
             uploaded_by=user_id,
@@ -203,31 +237,38 @@ class ResumeService:
             status="processing",
             is_duplicate=existing is not None,
             duplicate_of=existing.id if existing else None,
+            version=version_number,
+            parent_resume_id=existing_by_email.id if is_new_version else None,
+            is_latest_version=True,
         )
         self.db.add(resume)
         await self.db.flush()
 
+        # If this is a new version, mark previous version as not latest
+        if is_new_version and existing_by_email:
+            existing_by_email.is_latest_version = False
+
         # Store the resume ID immediately after flush (before any commit expires the object)
         stored_resume_id = resume.id
 
-        # Parse resume if enabled
+        # Use already parsed data if available, otherwise parse now
         if parse_resume:
-            try:
-                parser = get_resume_parser()
-                parsed = await parser.parse_resume(file_content, file_name)
+            if not parsed:
+                try:
+                    parser = get_resume_parser()
+                    parsed = await parser.parse_resume(file_content, file_name)
+                except Exception as e:
+                    print(f"Error parsing resume: {e}")
+                    resume.status = "error"
+                    parsed = None
 
+            if parsed:
                 # Debug: Log parsed data before saving
                 print(f"[RESUME-SAVE] ========== SAVING PARSED DATA ==========")
                 print(f"[RESUME-SAVE] candidate_name: {parsed.candidate_name}")
                 print(f"[RESUME-SAVE] email: {parsed.email}")
-                print(f"[RESUME-SAVE] phone: {parsed.phone}")
-                print(f"[RESUME-SAVE] location: {parsed.location}")
-                print(f"[RESUME-SAVE] current_title: {parsed.current_title}")
-                print(f"[RESUME-SAVE] current_company: {parsed.current_company}")
-                print(f"[RESUME-SAVE] previous_company: {parsed.previous_company}")
-                print(f"[RESUME-SAVE] experience_years: {parsed.total_experience_years}")
-                print(f"[RESUME-SAVE] education: {parsed.education}")
-                print(f"[RESUME-SAVE] skills: {parsed.skills}")
+                print(f"[RESUME-SAVE] version: {version_number}")
+                print(f"[RESUME-SAVE] is_new_version: {is_new_version}")
                 print(f"[RESUME-SAVE] ==========================================")
 
                 # Update resume with parsed data
@@ -607,6 +648,21 @@ class ResumeService:
         )
         return list(result.scalars().all())
 
+    async def list_upload_batches(
+        self, tenant_id: UUID, limit: int = 20, only_processing: bool = False
+    ) -> List[ResumeUploadBatch]:
+        """List upload batches for a tenant, ordered by most recent first"""
+        query = select(ResumeUploadBatch).where(ResumeUploadBatch.tenant_id == tenant_id)
+
+        if only_processing:
+            # Only show batches that are still processing (pending > 0)
+            query = query.where(ResumeUploadBatch.pending > 0)
+
+        result = await self.db.execute(
+            query.order_by(ResumeUploadBatch.created_at.desc()).limit(limit)
+        )
+        return list(result.scalars().all())
+
     async def check_duplicate(
         self, tenant_id: UUID, file_hash: str
     ) -> Optional[Resume]:
@@ -622,7 +678,7 @@ class ResumeService:
     async def check_duplicate_by_email(
         self, tenant_id: UUID, email: str
     ) -> Optional[Resume]:
-        """Check for duplicate resume by email address"""
+        """Check for duplicate resume by email address - returns latest version"""
         if not email:
             return None
         result = await self.db.execute(
@@ -630,9 +686,25 @@ class ResumeService:
                 Resume.tenant_id == tenant_id,
                 Resume.candidate_email == email.lower(),
                 Resume.is_active == True,
-            ).limit(1)
+            ).order_by(Resume.version.desc()).limit(1)
         )
         return result.scalars().first()
+
+    async def _get_max_version_by_email(
+        self, tenant_id: UUID, email: str
+    ) -> int:
+        """Get the maximum version number for a candidate email"""
+        if not email:
+            return 0
+        result = await self.db.execute(
+            select(func.max(Resume.version)).where(
+                Resume.tenant_id == tenant_id,
+                Resume.candidate_email == email.lower(),
+                Resume.is_active == True,
+            )
+        )
+        max_version = result.scalar()
+        return max_version or 0
 
     async def resolve_duplicate(
         self, batch_item_id: UUID, action: str, tenant_id: UUID

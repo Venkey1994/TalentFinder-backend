@@ -26,6 +26,43 @@ def parse_int_or_none(v: Any) -> Optional[int]:
     return None
 
 
+# Maximum salary value that fits in NUMERIC(12, 2) database column
+# 10^10 - 1 = 9,999,999,999.99
+MAX_SALARY_VALUE = Decimal("9999999999.99")
+
+
+def validate_salary(v: Any) -> Optional[Decimal]:
+    """
+    Validate and cap salary values to fit within NUMERIC(12, 2) database column.
+    Returns None for invalid values, caps at MAX_SALARY_VALUE for excessive values.
+    """
+    if v is None:
+        return None
+
+    try:
+        if isinstance(v, str):
+            if v.lower() in ("not specified", "none", "n/a", "na", ""):
+                return None
+            v = Decimal(v)
+        elif isinstance(v, (int, float)):
+            v = Decimal(str(v))
+        elif not isinstance(v, Decimal):
+            return None
+
+        # Cap at maximum allowed value to prevent database overflow
+        if v > MAX_SALARY_VALUE:
+            print(f"[SALARY VALIDATION] Capping salary from {v} to {MAX_SALARY_VALUE}")
+            return MAX_SALARY_VALUE
+
+        # Ensure non-negative
+        if v < 0:
+            return None
+
+        return v
+    except Exception:
+        return None
+
+
 class LocationSchema(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
@@ -75,8 +112,17 @@ class JDCreate(BaseModel):
     # Stage tracking for drafts
     creation_stage: Optional[str] = "create"  # create, extract, review
 
+    # Creation method (manual or ai_generated)
+    creation_method: Optional[str] = "manual"  # manual, ai_generated
+
     # Locations
     locations: List[LocationSchema] = []
+
+    @field_validator('salary_min', 'salary_max', mode='before')
+    @classmethod
+    def validate_salary_fields(cls, v):
+        """Validate and cap salary values to fit within database constraints"""
+        return validate_salary(v)
 
 
 class JDUpdate(BaseModel):
@@ -111,11 +157,19 @@ class JDUpdate(BaseModel):
 
     status: Optional[str] = None
     creation_stage: Optional[str] = None  # create, extract, review
+    creation_method: Optional[str] = None  # manual, ai_generated
     locations: Optional[List[LocationSchema]] = None
+
+    @field_validator('salary_min', 'salary_max', mode='before')
+    @classmethod
+    def validate_salary_fields(cls, v):
+        """Validate and cap salary values to fit within database constraints"""
+        return validate_salary(v)
 
 
 class JDResponse(BaseModel):
     id: UUID
+    job_id: Optional[str] = None  # Human-readable ID like JD-001
     tenant_id: UUID
     created_by: UUID
     created_by_name: Optional[str] = None
@@ -250,11 +304,27 @@ class JDExtractedParams(BaseModel):
         """Ensure list fields never return None"""
         return v if v is not None else []
 
-    @field_validator('experience_min', 'experience_max', 'salary_min', 'salary_max', mode='before')
+    @field_validator('experience_min', 'experience_max', mode='before')
     @classmethod
     def parse_experience(cls, v):
         """Convert 'Not Specified' and other invalid values to None"""
         return parse_int_or_none(v)
+
+    @field_validator('salary_min', 'salary_max', mode='before')
+    @classmethod
+    def parse_salary(cls, v):
+        """Validate and cap salary values to fit within database constraints (NUMERIC(12,2))"""
+        parsed = parse_int_or_none(v)
+        if parsed is None:
+            return None
+        # Cap at maximum value that fits in NUMERIC(12, 2): 9,999,999,999
+        max_int_salary = 9999999999
+        if parsed > max_int_salary:
+            print(f"[SALARY VALIDATION] Capping extracted salary from {parsed} to {max_int_salary}")
+            return max_int_salary
+        if parsed < 0:
+            return None
+        return parsed
 
 
 class JDGenerateResponse(BaseModel):

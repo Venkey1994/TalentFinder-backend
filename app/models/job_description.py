@@ -46,6 +46,9 @@ class JobDescription(Base):
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
 
+    # Human-readable Job ID (auto-generated like JD-001, JD-002)
+    job_id = Column(String(20), nullable=True, index=True)
+
     # Basic Info
     title = Column(String(255), nullable=False)
     description = Column(Text, nullable=False)
