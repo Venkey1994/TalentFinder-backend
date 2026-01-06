@@ -431,6 +431,8 @@ async def get_company_settings(
                         :max_resume_searches, :max_assessments, :max_ai_interviews, :storage_limit_gb,
                         CURRENT_TIMESTAMP, :trial_end_date, 'none'
                     )
+                    ON CONFLICT (tenant_id) DO UPDATE SET
+                        updated_at = CURRENT_TIMESTAMP
                     RETURNING id, tenant_id, current_plan_id, current_plan_name,
                               subscription_status, plan_start_date, plan_expiry_date,
                               last_synced_at, status, max_seats, max_jobs,

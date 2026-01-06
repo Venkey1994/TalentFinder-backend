@@ -547,6 +547,8 @@ class TenantDatabaseManager:
 
         # Index statements
         INDEX_STATEMENTS = [
+            # Ensure unique constraint on company_settings.tenant_id to prevent duplicates
+            "CREATE UNIQUE INDEX IF NOT EXISTS company_settings_tenant_id_key ON company_settings(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_id ON resumes(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_uploaded_by ON resumes(uploaded_by)",
@@ -1033,6 +1035,8 @@ class TenantDatabaseManager:
         ]
 
         INDEX_STATEMENTS = [
+            # Ensure unique constraint on company_settings.tenant_id to prevent duplicates
+            f'CREATE UNIQUE INDEX IF NOT EXISTS company_settings_tenant_id_key ON "{schema_name}".company_settings(tenant_id)',
             # Assessment indexes
             f'CREATE INDEX IF NOT EXISTS idx_assessments_tenant_id ON "{schema_name}".assessments(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_assessments_jd_id ON "{schema_name}".assessments(jd_id)',

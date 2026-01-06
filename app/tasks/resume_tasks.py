@@ -212,8 +212,9 @@ def process_resume_task(
 
         db.commit()
 
-        # Update batch item status
-        update_batch_item(db, batch_item_id, "completed", resume_id)
+        # Update batch item status - use "versioned" for new versions
+        item_status = "versioned" if is_new_version else "completed"
+        update_batch_item(db, batch_item_id, item_status, resume_id)
         update_batch_counts(db, batch_id)
 
         # Track usage via external API
@@ -230,12 +231,15 @@ def process_resume_task(
                     "file_name": file_name,
                     "file_size_kb": len(file_content) // 1024,
                     "batch_id": batch_id,
+                    "is_new_version": is_new_version,
+                    "version": version_number,
                 }
             )
         except Exception as e:
             print(f"[CELERY-RESUME] Usage tracking error: {e}")
 
-        print(f"[CELERY-RESUME] Completed: {file_name} (resume_id: {resume_id})")
+        status_msg = f"v{version_number}" if is_new_version else "new"
+        print(f"[CELERY-RESUME] Completed: {file_name} ({status_msg}, resume_id: {resume_id})")
 
         return {
             "status": "success",
@@ -299,11 +303,13 @@ def update_batch_counts(db: Session, batch_id: str):
     ).all()
 
     completed = sum(1 for i in items if i.status == "completed")
+    versioned = sum(1 for i in items if i.status == "versioned")
     errors = sum(1 for i in items if i.status == "error")
     duplicates = sum(1 for i in items if i.status == "duplicate")
     pending = sum(1 for i in items if i.status in ("pending", "processing"))
 
-    batch.completed = completed
+    batch.completed = completed + versioned  # Both are successful uploads
+    batch.versions = versioned
     batch.errors = errors
     batch.duplicates = duplicates
     batch.pending = pending

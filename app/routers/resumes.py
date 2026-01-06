@@ -381,11 +381,15 @@ async def upload_single_resume(
 
     # Parse resume to extract email for duplicate check
     from app.services.resume_parser import get_resume_parser
+    import hashlib
     parser = get_resume_parser()
     parsed_resume = await parser.parse_resume(file_content, file.filename)
     candidate_email = (parsed_resume.email or "").strip().lower() if parsed_resume else ""
 
-    # Check for duplicate based on email only
+    # Compute file hash for exact duplicate detection
+    file_hash = hashlib.sha256(file_content).hexdigest()
+
+    # Check for duplicate based on email
     if candidate_email:
         existing = await resume_service.check_duplicate_by_email(
             tenant_id=current_user.tenant_id,
@@ -393,14 +397,30 @@ async def upload_single_resume(
         )
 
         if existing:
+            # Check if it's an exact duplicate (same content) or updated version (different content)
+            is_exact_duplicate = existing.file_hash == file_hash
+
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
                     "error": "DUPLICATE_EMAIL",
-                    "message": f"A resume with email '{candidate_email}' already exists in your database",
-                    "existing_resume_id": str(existing.id),
-                    "existing_candidate_name": existing.candidate_name,
-                    "uploaded_on": existing.created_at.isoformat() if existing.created_at else None,
+                    "message": f"A resume with email '{candidate_email}' already exists" + (
+                        ". This is an exact duplicate." if is_exact_duplicate
+                        else ". The content has changed - you can save it as a new version."
+                    ),
+                    "is_exact_duplicate": is_exact_duplicate,
+                    "existing_resume": {
+                        "id": str(existing.id),
+                        "candidate_name": existing.candidate_name,
+                        "email": existing.candidate_email,
+                        "file_name": existing.file_name,
+                        "folder_name": None,  # Could be fetched if needed
+                        "folder_path": "My Resumes",
+                        "upload_date": existing.created_at.isoformat() if existing.created_at else None,
+                        "file_size": existing.file_size or 0,
+                        "version": existing.version or 1,
+                    },
+                    "content_differences": [] if is_exact_duplicate else ["Content has been modified"],
                 }
             )
 

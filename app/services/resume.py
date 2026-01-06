@@ -293,10 +293,6 @@ class ResumeService:
                 resume.extracted_text = parser.extract_text(file_content, file_name)
                 resume.status = "parsed"
 
-            except Exception as e:
-                print(f"Error parsing resume: {e}")
-                resume.status = "error"
-
         # Generate embedding if enabled
         if generate_embedding and resume.status == "parsed":
             try:

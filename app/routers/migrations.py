@@ -482,6 +482,21 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "resume_score_details": """
+        CREATE TABLE IF NOT EXISTS resume_score_details (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            resume_score_id UUID NOT NULL REFERENCES resume_scores(id) ON DELETE CASCADE,
+            criterion_name VARCHAR(100) NOT NULL,
+            criterion_type VARCHAR(20) NOT NULL,
+            score DECIMAL(4, 2) NOT NULL,
+            eligible BOOLEAN DEFAULT FALSE,
+            reasoning TEXT,
+            evidence JSONB DEFAULT '{}',
+            skill_breakdown JSONB DEFAULT '{}',
+            created_at TIMESTAMP DEFAULT NOW()
+        )
+    """,
+
     "ai_matches": """
         CREATE TABLE IF NOT EXISTS ai_matches (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -844,6 +859,8 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_assessment_submissions_assessment_id ON assessment_submissions(assessment_id)",
     "CREATE INDEX IF NOT EXISTS idx_resume_scores_resume_id ON resume_scores(resume_id)",
     "CREATE INDEX IF NOT EXISTS idx_resume_scores_job_description_id ON resume_scores(job_description_id)",
+    "CREATE INDEX IF NOT EXISTS idx_resume_score_details_score_id ON resume_score_details(resume_score_id)",
+    "CREATE INDEX IF NOT EXISTS idx_resume_score_details_criterion_type ON resume_score_details(criterion_type)",
     "CREATE INDEX IF NOT EXISTS idx_ai_matches_job_description_id ON ai_matches(job_description_id)",
     "CREATE INDEX IF NOT EXISTS idx_ai_matches_resume_id ON ai_matches(resume_id)",
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id)",
@@ -1277,6 +1294,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS embedding JSONB;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS parent_resume_id UUID;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN DEFAULT FALSE;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
@@ -2110,7 +2128,8 @@ ADD COLUMN IF NOT EXISTS technical_skills JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS soft_skills JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]',
 ADD COLUMN IF NOT EXISTS embedding JSONB,
-ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
+ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE,
+ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE;
 
 -- Rename columns if they exist with different names
 DO $$
@@ -2126,6 +2145,62 @@ END $$;
 CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_resumes_status_new ON resumes(status);
 CREATE INDEX IF NOT EXISTS idx_resumes_experience ON resumes(experience_years);
+CREATE INDEX IF NOT EXISTS idx_resumes_is_latest_version ON resumes(is_latest_version);
+"""
+
+# Quick fix migration for is_latest_version column
+IS_LATEST_VERSION_MIGRATION = """
+-- Add is_latest_version column to resumes table
+ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE;
+
+-- Create index for better query performance
+CREATE INDEX IF NOT EXISTS idx_resumes_is_latest_version ON resumes(is_latest_version);
+CREATE INDEX IF NOT EXISTS idx_resumes_parent_version ON resumes(parent_resume_id, is_latest_version);
+"""
+
+# Migration for resume_score_details table
+RESUME_SCORE_DETAILS_MIGRATION = """
+-- Create resume_score_details table for detailed criterion-level scoring
+CREATE TABLE IF NOT EXISTS resume_score_details (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    resume_score_id UUID NOT NULL REFERENCES resume_scores(id) ON DELETE CASCADE,
+    criterion_name VARCHAR(100) NOT NULL,
+    criterion_type VARCHAR(20) NOT NULL,
+    score DECIMAL(4, 2) NOT NULL,
+    eligible BOOLEAN DEFAULT FALSE,
+    reasoning TEXT,
+    evidence JSONB DEFAULT '{}',
+    skill_breakdown JSONB DEFAULT '{}',
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+-- Create indexes for faster queries
+CREATE INDEX IF NOT EXISTS idx_resume_score_details_score_id ON resume_score_details(resume_score_id);
+CREATE INDEX IF NOT EXISTS idx_resume_score_details_criterion_type ON resume_score_details(criterion_type);
+"""
+
+# Comprehensive fix-all migration (combines multiple fixes)
+COMPREHENSIVE_SCHEMA_FIX = """
+-- Fix 1: Add is_latest_version column to resumes
+ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE;
+CREATE INDEX IF NOT EXISTS idx_resumes_is_latest_version ON resumes(is_latest_version);
+CREATE INDEX IF NOT EXISTS idx_resumes_parent_version ON resumes(parent_resume_id, is_latest_version);
+
+-- Fix 2: Create resume_score_details table
+CREATE TABLE IF NOT EXISTS resume_score_details (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    resume_score_id UUID NOT NULL REFERENCES resume_scores(id) ON DELETE CASCADE,
+    criterion_name VARCHAR(100) NOT NULL,
+    criterion_type VARCHAR(20) NOT NULL,
+    score DECIMAL(4, 2) NOT NULL,
+    eligible BOOLEAN DEFAULT FALSE,
+    reasoning TEXT,
+    evidence JSONB DEFAULT '{}',
+    skill_breakdown JSONB DEFAULT '{}',
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_resume_score_details_score_id ON resume_score_details(resume_score_id);
+CREATE INDEX IF NOT EXISTS idx_resume_score_details_criterion_type ON resume_score_details(criterion_type);
 """
 
 AI_MATCH_MIGRATION = """
@@ -3000,6 +3075,300 @@ async def apply_migrations_to_all_tenants(
     return {
         "success": error_count == 0,
         "message": f"Migrated {success_count} tenants, {error_count} errors",
+        "total_tenants": len(tenants),
+        "results": results
+    }
+
+
+# ============================================================
+# QUICK FIX MIGRATION: is_latest_version column
+# ============================================================
+
+@router.post("/fix-is-latest-version")
+async def fix_is_latest_version_column(
+    request: ResumeFeaturesRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Quick fix migration to add is_latest_version column to resumes table.
+    This column is required for resume versioning functionality.
+
+    Example: POST /api/v1/migrations/fix-is-latest-version
+    Body: {"tenant_id": "66459377-e225-4e68-93ed-b9c5048c94c5"}
+    """
+    # Lookup tenant info
+    result = await db.execute(
+        text("SELECT database_name, schema_name, isolation_type FROM tenants WHERE id = :id"),
+        {"id": UUID(request.tenant_id)}
+    )
+    row = result.fetchone()
+
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Tenant not found"
+        )
+
+    database_name = row[0]
+    schema_name = row[1]
+    isolation_type = row[2]
+
+    all_results = []
+
+    try:
+        # Connect to tenant database
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+
+        async with engine.begin() as conn:
+            # Set search path for schema-based isolation
+            if isolation_type == 'SCHEMA' and schema_name:
+                await conn.execute(text(f"SET search_path TO {schema_name}, public"))
+
+            # Run the migration
+            try:
+                await conn.execute(text(IS_LATEST_VERSION_MIGRATION))
+                all_results.append(TableInfo(
+                    name="is_latest_version_column",
+                    status="created",
+                    message="Added is_latest_version column and indexes to resumes table"
+                ))
+            except Exception as e:
+                all_results.append(TableInfo(
+                    name="is_latest_version_column",
+                    status="error",
+                    message=str(e)
+                ))
+
+        await engine.dispose()
+
+    except Exception as e:
+        all_results.append(TableInfo(
+            name="connection",
+            status="error",
+            message=f"Failed to connect to database: {str(e)}"
+        ))
+
+    errors = [t for t in all_results if t.status == "error"]
+    success = len(errors) == 0
+
+    return MigrationResponse(
+        success=success,
+        database_name=database_name,
+        tables=all_results,
+        message="is_latest_version migration completed successfully" if success else f"Migration failed: {errors[0].message if errors else 'Unknown error'}",
+        timestamp=datetime.utcnow()
+    )
+
+
+@router.post("/fix-is-latest-version-all")
+async def fix_is_latest_version_all_tenants(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Apply is_latest_version migration to ALL tenants.
+    Use this to fix the column across all tenant databases.
+
+    Example: POST /api/v1/migrations/fix-is-latest-version-all
+    """
+    # Get all tenants (without is_active filter as column may not exist)
+    result = await db.execute(
+        text("SELECT id, database_name, schema_name, isolation_type, name FROM tenants")
+    )
+    tenants = result.fetchall()
+
+    if not tenants:
+        return {"success": True, "message": "No active tenants found", "results": []}
+
+    results = []
+
+    for tenant in tenants:
+        tenant_id, database_name, schema_name, isolation_type, tenant_name = tenant
+
+        try:
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+
+            async with engine.begin() as conn:
+                # Set search path for schema-based isolation
+                if isolation_type == 'SCHEMA' and schema_name:
+                    await conn.execute(text(f"SET search_path TO {schema_name}, public"))
+
+                # Run the migration
+                await conn.execute(text(IS_LATEST_VERSION_MIGRATION))
+
+            await engine.dispose()
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "success"
+            })
+
+        except Exception as e:
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "error",
+                "error": str(e)[:200]
+            })
+
+    success_count = len([r for r in results if r.get("status") == "success"])
+    error_count = len([r for r in results if r.get("status") == "error"])
+
+    return {
+        "success": error_count == 0,
+        "message": f"Applied migration to {success_count} tenants, {error_count} errors",
+        "total_tenants": len(tenants),
+        "results": results
+    }
+
+
+@router.post("/fix-schema-all")
+async def fix_all_schema_issues(
+    request: MigrationRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Apply comprehensive schema fixes to a tenant database.
+    Fixes: is_latest_version column, resume_score_details table, and other common issues.
+
+    Example: POST /api/v1/migrations/fix-schema-all
+    Body: {"tenant_id": "66459377-e225-4e68-93ed-b9c5048c94c5"}
+    """
+    all_results = []
+
+    if not request.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="tenant_id is required"
+        )
+
+    # Get tenant info
+    result = await db.execute(
+        text("SELECT id, database_name, schema_name, isolation_type, name FROM tenants WHERE id = :tid"),
+        {"tid": request.tenant_id}
+    )
+    tenant = result.fetchone()
+
+    if not tenant:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Tenant not found: {request.tenant_id}"
+        )
+
+    tenant_id, database_name, schema_name, isolation_type, tenant_name = tenant
+
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+
+        async with engine.begin() as conn:
+            # Set search path for schema-based isolation
+            if isolation_type == 'SCHEMA' and schema_name:
+                await conn.execute(text(f"SET search_path TO {schema_name}, public"))
+
+            # Run comprehensive schema fix
+            try:
+                await conn.execute(text(COMPREHENSIVE_SCHEMA_FIX))
+                all_results.append(TableInfo(
+                    name="comprehensive_schema_fix",
+                    status="created",
+                    message="Applied all schema fixes (is_latest_version, resume_score_details)"
+                ))
+            except Exception as e:
+                all_results.append(TableInfo(
+                    name="comprehensive_schema_fix",
+                    status="error",
+                    message=str(e)[:200]
+                ))
+
+        await engine.dispose()
+
+    except Exception as e:
+        all_results.append(TableInfo(
+            name="connection",
+            status="error",
+            message=f"Failed to connect to database: {str(e)}"
+        ))
+
+    success_count = len([r for r in all_results if r.status == "created"])
+    error_count = len([r for r in all_results if r.status == "error"])
+
+    return MigrationResponse(
+        success=error_count == 0,
+        database_name=database_name or "unknown",
+        tables=all_results,
+        message=f"Schema fix completed: {success_count} successful, {error_count} errors",
+        timestamp=datetime.utcnow()
+    )
+
+
+@router.post("/fix-schema-all-tenants")
+async def fix_all_schema_issues_all_tenants(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Apply comprehensive schema fixes to ALL tenant databases.
+    Fixes: is_latest_version column, resume_score_details table, and other common issues.
+
+    Example: POST /api/v1/migrations/fix-schema-all-tenants
+    """
+    # Get all tenants (without is_active filter as column may not exist)
+    result = await db.execute(
+        text("SELECT id, database_name, schema_name, isolation_type, name FROM tenants")
+    )
+    tenants = result.fetchall()
+
+    if not tenants:
+        return {"success": True, "message": "No active tenants found", "results": []}
+
+    results = []
+
+    for tenant in tenants:
+        tenant_id, database_name, schema_name, isolation_type, tenant_name = tenant
+
+        try:
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+
+            async with engine.begin() as conn:
+                # Set search path for schema-based isolation
+                if isolation_type == 'SCHEMA' and schema_name:
+                    await conn.execute(text(f"SET search_path TO {schema_name}, public"))
+
+                # Run comprehensive schema fix
+                await conn.execute(text(COMPREHENSIVE_SCHEMA_FIX))
+
+            await engine.dispose()
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "success",
+                "fixes_applied": ["is_latest_version", "resume_score_details"]
+            })
+
+        except Exception as e:
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "error",
+                "error": str(e)[:200]
+            })
+
+    success_count = len([r for r in results if r.get("status") == "success"])
+    error_count = len([r for r in results if r.get("status") == "error"])
+
+    return {
+        "success": error_count == 0,
+        "message": f"Applied schema fixes to {success_count} tenants, {error_count} errors",
         "total_tenants": len(tenants),
         "results": results
     }

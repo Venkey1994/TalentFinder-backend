@@ -300,6 +300,23 @@ class PlanUpgradeService:
                         :max_as, :max_aiu, :storage_gb,
                         :now, :now
                     )
+                    ON CONFLICT (tenant_id) DO UPDATE SET
+                        current_plan_id = EXCLUDED.current_plan_id,
+                        current_plan_name = EXCLUDED.current_plan_name,
+                        subscription_status = EXCLUDED.subscription_status,
+                        status = EXCLUDED.status,
+                        plan_start_date = EXCLUDED.plan_start_date,
+                        plan_expiry_date = EXCLUDED.plan_expiry_date,
+                        payment_status = EXCLUDED.payment_status,
+                        payment_reference = EXCLUDED.payment_reference,
+                        max_seats = EXCLUDED.max_seats,
+                        max_jobs = EXCLUDED.max_jobs,
+                        max_resume_uploads = EXCLUDED.max_resume_uploads,
+                        max_resume_searches = EXCLUDED.max_resume_searches,
+                        max_assessments = EXCLUDED.max_assessments,
+                        max_ai_interviews = EXCLUDED.max_ai_interviews,
+                        storage_limit_gb = EXCLUDED.storage_limit_gb,
+                        updated_at = EXCLUDED.updated_at
                 """),
                 {
                     "tenant_id": str(tenant_id),
