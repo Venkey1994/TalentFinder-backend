@@ -37,6 +37,7 @@ class AssessmentCreate(BaseModel):
 class AssessmentUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=2, max_length=255)
     description: Optional[str] = None
+    duration_minutes: Optional[int] = Field(None, ge=15, le=180)
 
     hr_enabled: Optional[bool] = None
     hr_percentage: Optional[int] = Field(None, ge=0, le=100)

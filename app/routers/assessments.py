@@ -727,10 +727,48 @@ async def list_invitations(
     List all invitations for an assessment.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    return await assessment_service.list_invitations(
+
+    # Get the assessment to get title
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    assessment_title = assessment.title or "Untitled Assessment"
+
+    invitations, total = await assessment_service.list_invitations(
         assessment_id=assessment_id,
         tenant_id=current_user.tenant_id,
         status=status,
+        page=page,
+        page_size=page_size,
+    )
+
+    # Build response items
+    items = [
+        InvitationResponse(
+            id=inv.id,
+            assessment_id=inv.assessment_id,
+            assessment_title=assessment_title,
+            candidate_name=inv.candidate_name,
+            candidate_email=inv.candidate_email,
+            resume_id=inv.resume_id,
+            invitation_token=inv.invitation_token,
+            invitation_link=f"/assessment/take/{inv.invitation_token}",
+            status=inv.status,
+            sent_at=inv.sent_at,
+            opened_at=inv.opened_at,
+            started_at=inv.started_at,
+            completed_at=inv.completed_at,
+            expires_at=inv.expires_at,
+            consent_accepted=inv.consent_accepted or False,
+            created_at=inv.created_at,
+        )
+        for inv in invitations
+    ]
+
+    return InvitationListResponse(
+        items=items,
+        total=total,
         page=page,
         page_size=page_size,
     )
@@ -752,6 +790,17 @@ async def list_assessment_results(
     List completed assessment results.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    # Get the assessment to get title and JD info
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    assessment_title = assessment.title or "Untitled Assessment"
+    jd_title = "General Assessment"
+    if assessment.job_description:
+        jd_title = assessment.job_description.title or jd_title
+
     attempts, total = await assessment_service.list_results(
         assessment_id=assessment_id,
         tenant_id=current_user.tenant_id,
@@ -777,9 +826,10 @@ async def list_assessment_results(
         items.append(AssessmentAttemptResponse(
             id=attempt.id,
             invitation_id=attempt.invitation_id,
-            assessment_id=attempt.assessment_id,
             candidate_name=invitation.candidate_name if invitation else "Unknown",
             candidate_email=invitation.candidate_email if invitation else "",
+            assessment_title=assessment_title,
+            jd_title=jd_title,
             started_at=attempt.started_at,
             completed_at=attempt.completed_at,
             time_spent_seconds=attempt.time_spent_seconds,
@@ -788,7 +838,6 @@ async def list_assessment_results(
             coding_score=attempt.coding_score,
             overall_score=attempt.overall_score,
             passed=attempt.passed,
-            created_at=attempt.created_at,
         ))
 
     return AssessmentResultsListResponse(

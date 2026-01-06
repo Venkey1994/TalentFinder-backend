@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func, and_, or_, case
+from sqlalchemy import select, update, delete, func, and_, or_, case
 from sqlalchemy.orm import selectinload, joinedload
 import csv
 import io
@@ -34,7 +34,11 @@ class AssessmentService:
     async def get_assessment_by_id(
         self, assessment_id: UUID, tenant_id: UUID
     ) -> Optional[Assessment]:
-        query = select(Assessment).where(Assessment.id == assessment_id)
+        query = (
+            select(Assessment)
+            .options(selectinload(Assessment.job_description))  # Eagerly load JD relationship
+            .where(Assessment.id == assessment_id)
+        )
         if not self.skip_tenant_filter:
             query = query.where(Assessment.tenant_id == tenant_id)
         result = await self.db.execute(query)
@@ -84,9 +88,107 @@ class AssessmentService:
             )
             jd_titles = {row[0]: row[1] for row in jd_result.fetchall()}
 
-        # Build response with jd_title
+        # Get all assessment IDs to batch fetch counts
+        assessment_ids = [a.id for a in assessments]
+
+        # Batch count invitations per assessment
+        invitations_counts = {}
+        completed_counts = {}
+        passed_counts = {}
+        average_scores = {}
+        avg_times = {}
+        avg_hr_scores = {}
+        avg_tech_scores = {}
+        avg_coding_scores = {}
+
+        if assessment_ids:
+            # Count invitations
+            inv_result = await self.db.execute(
+                select(
+                    AssessmentInvitation.assessment_id,
+                    func.count(AssessmentInvitation.id).label('count')
+                )
+                .where(AssessmentInvitation.assessment_id.in_(assessment_ids))
+                .group_by(AssessmentInvitation.assessment_id)
+            )
+            for row in inv_result.fetchall():
+                invitations_counts[row[0]] = row[1]
+
+            # Count completed (use lowercase "completed" to match InvitationStatus.COMPLETED enum value)
+            comp_result = await self.db.execute(
+                select(
+                    AssessmentInvitation.assessment_id,
+                    func.count(AssessmentInvitation.id).label('count')
+                )
+                .where(
+                    AssessmentInvitation.assessment_id.in_(assessment_ids),
+                    AssessmentInvitation.status == "completed"
+                )
+                .group_by(AssessmentInvitation.assessment_id)
+            )
+            for row in comp_result.fetchall():
+                completed_counts[row[0]] = row[1]
+
+            # Count passed and get average scores from results
+            results_query = await self.db.execute(
+                select(
+                    AssessmentInvitation.assessment_id,
+                    func.count(case((AssessmentResult.pass_status == "passed", 1))).label('passed'),
+                    func.avg(AssessmentResult.overall_score).label('avg_score')
+                )
+                .join(AssessmentAttempt, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+                .join(AssessmentResult, AssessmentResult.attempt_id == AssessmentAttempt.id)
+                .where(AssessmentInvitation.assessment_id.in_(assessment_ids))
+                .group_by(AssessmentInvitation.assessment_id)
+            )
+            for row in results_query.fetchall():
+                passed_counts[row[0]] = row[1] or 0
+                if row[2] is not None:
+                    average_scores[row[0]] = round(float(row[2]), 1)
+
+            # Get average time and section scores from attempts
+            attempts_stats = await self.db.execute(
+                select(
+                    AssessmentInvitation.assessment_id,
+                    func.avg(AssessmentAttempt.time_spent_seconds).label('avg_time'),
+                    func.avg(AssessmentAttempt.hr_score).label('avg_hr'),
+                    func.avg(AssessmentAttempt.technical_score).label('avg_tech'),
+                    func.avg(AssessmentAttempt.coding_score).label('avg_coding')
+                )
+                .join(AssessmentAttempt, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+                .where(
+                    AssessmentInvitation.assessment_id.in_(assessment_ids),
+                    AssessmentAttempt.completed_at.isnot(None)
+                )
+                .group_by(AssessmentInvitation.assessment_id)
+            )
+            avg_times = {}
+            avg_hr_scores = {}
+            avg_tech_scores = {}
+            avg_coding_scores = {}
+            for row in attempts_stats.fetchall():
+                if row[1] is not None:
+                    avg_times[row[0]] = round(float(row[1]))
+                if row[2] is not None:
+                    avg_hr_scores[row[0]] = round(float(row[2]), 1)
+                if row[3] is not None:
+                    avg_tech_scores[row[0]] = round(float(row[3]), 1)
+                if row[4] is not None:
+                    avg_coding_scores[row[0]] = round(float(row[4]), 1)
+
+        # Build response with jd_title and actual counts
         assessment_list = []
         for a in assessments:
+            inv_count = invitations_counts.get(a.id, 0)
+            comp_count = completed_counts.get(a.id, 0)
+            pass_count = passed_counts.get(a.id, 0)
+            avg_score = average_scores.get(a.id)
+            pass_rate = round((pass_count / comp_count) * 100, 1) if comp_count > 0 else None
+            avg_time = avg_times.get(a.id)
+            hr_score = avg_hr_scores.get(a.id)
+            tech_score = avg_tech_scores.get(a.id)
+            coding_score = avg_coding_scores.get(a.id)
+
             assessment_list.append({
                 "id": a.id,
                 "tenant_id": a.tenant_id,
@@ -109,9 +211,16 @@ class AssessmentService:
                 "coding_languages": a.coding_languages or [],
                 "status": a.status,
                 "published_at": a.published_at,
-                "invitations_count": 0,
-                "completed_count": 0,
-                "passed_count": 0,
+                "invitations_count": inv_count,
+                "completed_count": comp_count,
+                "passed_count": pass_count,
+                "average_score": avg_score,
+                "pass_rate": pass_rate,
+                "average_time_seconds": avg_time,
+                "hr_score": hr_score,
+                "technical_score": tech_score,
+                "coding_score": coding_score,
+                "candidates": inv_count,  # Alias for frontend
                 "created_at": a.created_at,
                 "updated_at": a.updated_at,
             })
@@ -176,11 +285,35 @@ class AssessmentService:
     async def delete_assessment(
         self, assessment_id: UUID, tenant_id: UUID
     ) -> bool:
-        """Delete an assessment."""
+        """Delete an assessment and all related data."""
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return False
 
+        # Delete related records in correct order to avoid FK constraints
+        # 1. Delete quiz answers (references attempts and assessments)
+        await self.db.execute(
+            delete(AssessmentQuizAns).where(AssessmentQuizAns.assessment_id == assessment_id)
+        )
+
+        # 2. Get all invitation IDs for this assessment
+        invitation_result = await self.db.execute(
+            select(AssessmentInvitation.id).where(AssessmentInvitation.assessment_id == assessment_id)
+        )
+        invitation_ids = [inv_id for (inv_id,) in invitation_result.fetchall()]
+
+        # 3. Delete attempts (references invitations)
+        if invitation_ids:
+            await self.db.execute(
+                delete(AssessmentAttempt).where(AssessmentAttempt.invitation_id.in_(invitation_ids))
+            )
+
+        # 4. Delete invitations
+        await self.db.execute(
+            delete(AssessmentInvitation).where(AssessmentInvitation.assessment_id == assessment_id)
+        )
+
+        # 5. Delete the assessment itself
         await self.db.delete(assessment)
         await self.db.commit()
         return True
@@ -494,6 +627,7 @@ class AssessmentService:
         query = (
             select(AssessmentAttempt)
             .join(AssessmentInvitation)
+            .options(selectinload(AssessmentAttempt.invitation))  # Eagerly load invitation
             .where(
                 AssessmentInvitation.assessment_id == assessment_id,
                 AssessmentAttempt.completed_at.isnot(None),

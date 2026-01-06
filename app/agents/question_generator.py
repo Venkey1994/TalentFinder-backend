@@ -451,29 +451,48 @@ Return ONLY valid JSON:
 
         return context
 
-    def _validate_and_fix_questions(self, result: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate and fix questions - ensure MCQ questions have options."""
+    def _validate_and_fix_questions(self, result: Dict[str, Any], max_retries: int = 2) -> Dict[str, Any]:
+        """Validate and fix questions - ensure MCQ questions have options with retry logic."""
         for round_data in result.get("rounds", []):
-            for question in round_data.get("questions", []):
+            for i, question in enumerate(round_data.get("questions", [])):
                 q_type = question.get("question_type", "")
 
-                # If it's an MCQ type but has no options, convert to short_answer
+                # If it's an MCQ type but has no options, try to regenerate
                 if q_type in ["single_choice", "multiple_choice"]:
                     if not question.get("options") or len(question.get("options", [])) == 0:
-                        print(f"[AUTONOMOUS_AGENT] WARNING: MCQ question without options detected, converting to short_answer")
-                        question["question_type"] = "short_answer"
-                        question["expected_answer_points"] = question.get("expected_answer_points", ["Provide a detailed answer"])
-                        # Remove MCQ-specific fields
-                        question.pop("options", None)
-                        question.pop("correct_answer", None)
-                        question.pop("explanation", None)
+                        print(f"[AUTONOMOUS_AGENT] WARNING: MCQ question without options detected, attempting retry...")
+
+                        # Try to regenerate the MCQ question with options
+                        regenerated = self._regenerate_mcq_with_options(
+                            question_text=question.get("question_text", ""),
+                            round_type=round_data.get("round_type", "technical"),
+                            difficulty=question.get("difficulty", "medium"),
+                            max_retries=max_retries
+                        )
+
+                        if regenerated and regenerated.get("options"):
+                            # Successfully regenerated - update the question
+                            print(f"[AUTONOMOUS_AGENT] SUCCESS: MCQ question regenerated with {len(regenerated['options'])} options")
+                            question["options"] = regenerated["options"]
+                            question["correct_answer"] = regenerated.get("correct_answer", ["a"])
+                            if regenerated.get("explanation"):
+                                question["explanation"] = regenerated["explanation"]
+                        else:
+                            # Retry failed - fall back to short_answer
+                            print(f"[AUTONOMOUS_AGENT] FALLBACK: Converting MCQ to short_answer after {max_retries} retries")
+                            question["question_type"] = "short_answer"
+                            question["expected_answer_points"] = question.get("expected_answer_points", ["Provide a detailed answer"])
+                            # Remove MCQ-specific fields
+                            question.pop("options", None)
+                            question.pop("correct_answer", None)
+                            question.pop("explanation", None)
                     else:
                         # Validate options have id and text
                         valid_options = []
-                        for i, opt in enumerate(question.get("options", [])):
+                        for idx, opt in enumerate(question.get("options", [])):
                             if isinstance(opt, dict) and opt.get("text"):
                                 if not opt.get("id"):
-                                    opt["id"] = chr(97 + i)  # a, b, c, d...
+                                    opt["id"] = chr(97 + idx)  # a, b, c, d...
                                 valid_options.append(opt)
                         question["options"] = valid_options
 
@@ -482,6 +501,91 @@ Return ONLY valid JSON:
                             question["correct_answer"] = [valid_options[0]["id"]] if valid_options else ["a"]
 
         return result
+
+    def _regenerate_mcq_with_options(
+        self,
+        question_text: str,
+        round_type: str,
+        difficulty: str,
+        max_retries: int = 2
+    ) -> Optional[Dict[str, Any]]:
+        """Regenerate a single MCQ question with proper options."""
+
+        retry_prompt = f"""
+You must generate OPTIONS for this multiple choice question. This is CRITICAL.
+
+Question: {question_text}
+Round Type: {round_type}
+Difficulty: {difficulty}
+
+Generate EXACTLY this JSON structure (no other text):
+{{
+    "options": [
+        {{"id": "a", "text": "First option text here"}},
+        {{"id": "b", "text": "Second option text here"}},
+        {{"id": "c", "text": "Third option text here"}},
+        {{"id": "d", "text": "Fourth option text here"}}
+    ],
+    "correct_answer": ["a"],
+    "explanation": "Brief explanation of why this is correct"
+}}
+
+RULES:
+1. Generate exactly 4 options (a, b, c, d)
+2. One option must be clearly correct
+3. Other options should be plausible but incorrect
+4. Output ONLY the JSON, no markdown, no explanation outside JSON
+"""
+
+        for attempt in range(max_retries):
+            try:
+                print(f"[AUTONOMOUS_AGENT] MCQ retry attempt {attempt + 1}/{max_retries}")
+
+                # Create a simple agent for this specific task
+                retry_agent = Agent(
+                    name="MCQ Option Generator",
+                    model=OpenAIChat(
+                        id="gpt-4o-mini",
+                        api_key=self.api_key,
+                    ),
+                    instructions="You are a precise JSON generator. Output ONLY valid JSON, nothing else.",
+                    markdown=False,
+                )
+
+                response = retry_agent.run(retry_prompt)
+                content = response.content.strip()
+
+                # Parse the response
+                if "```json" in content:
+                    content = content.split("```json")[1].split("```")[0]
+                elif "```" in content:
+                    parts = content.split("```")
+                    if len(parts) >= 2:
+                        content = parts[1]
+
+                result = json.loads(content.strip())
+
+                # Validate the result has options
+                if result.get("options") and len(result["options"]) >= 2:
+                    # Validate each option has id and text
+                    valid_options = []
+                    for idx, opt in enumerate(result["options"]):
+                        if isinstance(opt, dict) and opt.get("text"):
+                            if not opt.get("id"):
+                                opt["id"] = chr(97 + idx)
+                            valid_options.append(opt)
+
+                    if len(valid_options) >= 2:
+                        result["options"] = valid_options
+                        return result
+
+                print(f"[AUTONOMOUS_AGENT] Retry {attempt + 1} produced invalid options, retrying...")
+
+            except Exception as e:
+                print(f"[AUTONOMOUS_AGENT] Retry {attempt + 1} failed: {e}")
+                continue
+
+        return None
 
     def _parse_response(self, content: str) -> Dict[str, Any]:
         """Parse the agent response into a dictionary."""

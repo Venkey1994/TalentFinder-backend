@@ -241,6 +241,7 @@ class QuestionEvaluationResponse(BaseModel):
     question_id: str
     question_text: str
     round_type: str
+    question_type: str
     score: float
     points_earned: float
     points_possible: float
@@ -248,6 +249,16 @@ class QuestionEvaluationResponse(BaseModel):
     feedback: str
     strengths: List[str]
     areas_for_improvement: List[str]
+    # Candidate's answer
+    candidate_answer_text: Optional[str] = None
+    candidate_selected_options: Optional[List[str]] = None
+    candidate_code_submission: Optional[str] = None
+    # Correct answer (for MCQ)
+    correct_answer: Optional[List[str]] = None
+    # Options (for MCQ - to show option text)
+    options: Optional[List[Dict[str, str]]] = None
+    # Expected answer points (for text questions)
+    expected_answer_points: Optional[List[str]] = None
 
 
 class RoundScoreResponse(BaseModel):
@@ -423,6 +434,17 @@ async def run_background_scoring(scoring_info: dict):
             for q_eval in scoring_result.get("question_evaluations", []):
                 q_id = q_eval.get("question_id")
                 if q_id:
+                    # Handle feedback - could be string or object
+                    feedback_data = q_eval.get("feedback", "")
+                    if isinstance(feedback_data, dict):
+                        feedback_text = feedback_data.get("summary", "")
+                        strengths = feedback_data.get("strengths", [])
+                        improvements = feedback_data.get("improvements", [])
+                    else:
+                        feedback_text = str(feedback_data) if feedback_data else ""
+                        strengths = q_eval.get("strengths", [])
+                        improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
+
                     await db.execute(
                         update(AssessmentQuizAns)
                         .where(AssessmentQuizAns.id == q_id)
@@ -430,9 +452,9 @@ async def run_background_scoring(scoring_info: dict):
                             score=q_eval.get("score", 0),
                             points_earned=q_eval.get("points_earned", 0),
                             is_correct=q_eval.get("is_correct", False),
-                            feedback=q_eval.get("feedback", ""),
-                            strengths=q_eval.get("strengths", []),
-                            improvements=q_eval.get("improvements", []),
+                            feedback=feedback_text,
+                            strengths=strengths,
+                            improvements=improvements,
                             scored_at=datetime.utcnow(),
                             status="scored",
                         )
@@ -444,6 +466,138 @@ async def run_background_scoring(scoring_info: dict):
     except Exception as e:
         print(f"[SCORING] Background scoring failed: {e}")
         traceback.print_exc()
+
+        # Try fallback scoring
+        try:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                scoring_info['tenant_db_name'],
+                scoring_info['tenant_schema'],
+                scoring_info['tenant_host'],
+                int(scoring_info['tenant_port']) if scoring_info['tenant_port'] else None,
+                scoring_info['isolation_type'],
+            ) as db:
+                from uuid import UUID
+                attempt_id = UUID(scoring_info['attempt_id'])
+
+                # Get attempt and assessment
+                attempt_result = await db.execute(
+                    select(AssessmentAttempt)
+                    .options(joinedload(AssessmentAttempt.invitation).joinedload(AssessmentInvitation.assessment))
+                    .where(AssessmentAttempt.id == attempt_id)
+                )
+                attempt = attempt_result.scalar_one_or_none()
+                if not attempt:
+                    return
+
+                assessment = attempt.invitation.assessment
+
+                # Get questions
+                questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                )
+                quiz_answers = questions_result.scalars().all()
+
+                print(f"[SCORING] Creating fallback results for {len(quiz_answers)} questions")
+
+                # Calculate basic scores and track per-round stats
+                total_points = 0
+                earned_points = 0
+                round_stats = {}
+
+                for q in quiz_answers:
+                    q_points = q.points or 10
+                    total_points += q_points
+                    q_earned = 0
+                    q_is_correct = False
+
+                    rt = q.round_type or "unknown"
+                    if rt not in round_stats:
+                        round_stats[rt] = {"total": 0, "correct": 0, "total_points": 0, "earned_points": 0}
+                    round_stats[rt]["total"] += 1
+                    round_stats[rt]["total_points"] += q_points
+
+                    # Check if MCQ and answered correctly
+                    if q.question_type in ['single_choice', 'multiple_choice']:
+                        if q.candidate_selected_options and q.correct_answer:
+                            correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
+                            if set(q.candidate_selected_options) == set(correct_ans):
+                                q_is_correct = True
+                                q_earned = q_points
+                                round_stats[rt]["correct"] += 1
+                    elif q.candidate_answer_text:
+                        q_earned = q_points * 0.5
+                    elif q.question_type == 'coding' and q.candidate_code_submission:
+                        q_earned = q_points * 0.5
+
+                    earned_points += q_earned
+                    round_stats[rt]["earned_points"] += q_earned
+
+                    # Update question scores
+                    await db.execute(
+                        update(AssessmentQuizAns)
+                        .where(AssessmentQuizAns.id == q.id)
+                        .values(
+                            score=q_earned,
+                            points_earned=q_earned,
+                            is_correct=q_is_correct,
+                            feedback="Evaluated using basic scoring." if q_earned > 0 else "No answer provided or incorrect.",
+                            scored_at=datetime.utcnow(),
+                            status="scored",
+                        )
+                    )
+
+                fallback_score = round((earned_points / total_points * 100) if total_points > 0 else 0, 1)
+                pass_status = "passed" if fallback_score >= 60 else "failed"
+
+                # Build round_scores
+                round_scores_list = []
+                weightage_map = {
+                    "hr": assessment.hr_percentage if assessment else 30,
+                    "technical": assessment.technical_percentage if assessment else 40,
+                    "coding": assessment.coding_percentage if assessment else 30,
+                }
+
+                for rt, stats in round_stats.items():
+                    raw_score = (stats["earned_points"] / stats["total_points"] * 100) if stats["total_points"] > 0 else 0
+                    weightage = weightage_map.get(rt, 30)
+                    round_scores_list.append({
+                        "round_type": rt,
+                        "raw_score": round(raw_score, 1),
+                        "weighted_score": round(raw_score * weightage / 100, 1),
+                        "questions_total": stats["total"],
+                        "questions_correct": stats["correct"],
+                        "weightage_percent": weightage,
+                    })
+
+                # Create result record
+                fallback_result = AssessmentResult(
+                    attempt_id=attempt.id,
+                    overall_score=fallback_score,
+                    pass_status=pass_status,
+                    passing_threshold=60,
+                    round_scores=round_scores_list,
+                    candidate_insights={
+                        "summary": "Results calculated using basic scoring due to AI evaluation unavailability.",
+                        "strengths": [],
+                        "improvement_areas": [],
+                    },
+                    hiring_recommendation="pending_review",
+                    recommendation_reason="AI scoring was unavailable. Manual review recommended.",
+                    summary=f"Basic score: {fallback_score}%.",
+                    total_time_taken_seconds=attempt.time_spent_seconds,
+                )
+                db.add(fallback_result)
+
+                attempt.overall_score = fallback_score
+                attempt.passed = pass_status == "passed"
+
+                await db.commit()
+                print(f"[SCORING] Fallback results stored: {fallback_score}% with {len(round_scores_list)} rounds")
+
+        except Exception as fallback_error:
+            print(f"[SCORING] Even fallback scoring failed: {fallback_error}")
+            traceback.print_exc()
 
 
 # ==================== API ENDPOINTS ====================
@@ -547,10 +701,12 @@ async def get_assessment_info(token: str, request: Request):
             if invitation.expires_at and invitation.expires_at < datetime.utcnow():
                 is_expired = True
 
-            # Check for existing attempt
+            # Check for existing attempt (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
@@ -746,10 +902,12 @@ async def submit_system_check(token: str, check: SystemCheckRequest, request: Re
             if not invitation.consent_accepted:
                 raise HTTPException(status_code=400, detail="Consent not accepted yet")
 
-            # Find or create attempt
+            # Find or create attempt (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
@@ -872,14 +1030,36 @@ async def _generate_questions_background(
                 round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
                 round_order = round_data.get("round_order", 1)
 
+                # Track question order within each round
+                question_order_counter = 0
                 for question in round_data.get("questions", []):
+                    question_order_counter += 1
+
+                    # Extract sample_input/sample_output from test_cases if not provided directly
+                    sample_input = question.get("sample_input")
+                    sample_output = question.get("sample_output")
+                    test_cases = question.get("test_cases")
+
+                    # For coding questions: extract from first visible test case if needed
+                    if question.get("question_type") == "coding" and test_cases:
+                        # Find first non-hidden test case for sample
+                        visible_test = next(
+                            (tc for tc in test_cases if not tc.get("is_hidden", False)),
+                            test_cases[0] if test_cases else None
+                        )
+                        if visible_test:
+                            if not sample_input:
+                                sample_input = visible_test.get("input", "")
+                            if not sample_output:
+                                sample_output = visible_test.get("expected_output", "")
+
                     quiz_ans = AssessmentQuizAns(
                         id=uuid_module.UUID(question.get("question_id")) if question.get("question_id") else uuid_module.uuid4(),
                         assessment_id=uuid_module.UUID(assessment_id),
                         attempt_id=uuid_module.UUID(attempt_id),
                         round_type=round_type,
                         round_order=round_order,
-                        question_order=question.get("question_order", 1),
+                        question_order=question.get("question_order", question_order_counter),
                         question_type=question.get("question_type", "text"),
                         difficulty=question.get("difficulty", "medium"),
                         points=question.get("points", 10),
@@ -894,9 +1074,9 @@ async def _generate_questions_background(
                         input_format=question.get("input_format"),
                         output_format=question.get("output_format"),
                         constraints=question.get("constraints"),
-                        sample_input=question.get("sample_input"),
-                        sample_output=question.get("sample_output"),
-                        test_cases=question.get("test_cases"),
+                        sample_input=sample_input,
+                        sample_output=sample_output,
+                        test_cases=test_cases,
                         expected_time_complexity=question.get("expected_time_complexity"),
                         expected_space_complexity=question.get("expected_space_complexity"),
                         starter_code=question.get("starter_code"),
@@ -989,10 +1169,12 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
             if invitation.status == InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
-            # Check if attempt already exists
+            # Check if attempt already exists (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
@@ -1027,17 +1209,20 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
                 current_question_index=0,
             )
             db.add(attempt)
+            await db.flush()  # Get the ID without committing
+            attempt_id = attempt.id  # Save ID before commit
+            assessment_id = invitation.assessment_id
+            invitation_id = invitation.id
             await db.commit()
-            await db.refresh(attempt)
 
-            print(f"[CANDIDATE] Created attempt {attempt.id} with status 'pending_system_check'")
+            print(f"[CANDIDATE] Created attempt {attempt_id} with status 'pending_system_check'")
 
             # Trigger background question generation
             background_tasks.add_task(
                 _generate_questions_background,
-                str(attempt.id),
-                str(invitation.assessment_id),
-                str(invitation.id),
+                str(attempt_id),
+                str(assessment_id),
+                str(invitation_id),
                 tenant_db_name,
                 tenant_schema,
                 tenant_host,
@@ -1046,7 +1231,7 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
             )
 
             return PrepareAssessmentResponse(
-                attempt_id=str(attempt.id),
+                attempt_id=str(attempt_id),
                 status="generating",
                 message="Question generation started in background"
             )
@@ -1085,11 +1270,13 @@ async def get_generation_status(token: str, request: Request):
             int(tenant_port) if tenant_port else None,
             isolation_type,
         ) as db:
-            # Find attempt
+            # Find attempt (get latest if multiple exist)
             result = await db.execute(
                 select(AssessmentAttempt)
                 .join(AssessmentInvitation)
                 .where(AssessmentInvitation.invitation_token == token)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = result.scalar_one_or_none()
 
@@ -1181,10 +1368,12 @@ async def start_assessment(token: str, request: Request):
             if invitation.expires_at and invitation.expires_at < datetime.utcnow():
                 raise HTTPException(status_code=400, detail="Invitation has expired")
 
-            # Find or get existing attempt
+            # Find or get existing attempt (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
@@ -1451,14 +1640,36 @@ async def start_assessment(token: str, request: Request):
                     round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
                     round_order = round_data.get("round_order", 1)
 
+                    # Track question order within each round
+                    question_order_counter = 0
                     for question in round_data.get("questions", []):
+                        question_order_counter += 1
+
+                        # Extract sample_input/sample_output from test_cases if not provided directly
+                        sample_input = question.get("sample_input")
+                        sample_output = question.get("sample_output")
+                        test_cases = question.get("test_cases")
+
+                        # For coding questions: extract from first visible test case if needed
+                        if question.get("question_type") == "coding" and test_cases:
+                            # Find first non-hidden test case for sample
+                            visible_test = next(
+                                (tc for tc in test_cases if not tc.get("is_hidden", False)),
+                                test_cases[0] if test_cases else None
+                            )
+                            if visible_test:
+                                if not sample_input:
+                                    sample_input = visible_test.get("input", "")
+                                if not sample_output:
+                                    sample_output = visible_test.get("expected_output", "")
+
                         quiz_ans = AssessmentQuizAns(
                             id=uuid_module.UUID(question.get("question_id")) if question.get("question_id") else uuid_module.uuid4(),
                             assessment_id=assessment.id,
                             attempt_id=attempt.id,
                             round_type=round_type,
                             round_order=round_order,
-                            question_order=question.get("question_order", 1),
+                            question_order=question.get("question_order", question_order_counter),
                             question_type=question.get("question_type", "text"),
                             difficulty=question.get("difficulty", "medium"),
                             points=question.get("points", 10),
@@ -1474,9 +1685,9 @@ async def start_assessment(token: str, request: Request):
                             input_format=question.get("input_format"),
                             output_format=question.get("output_format"),
                             constraints=question.get("constraints"),
-                            sample_input=question.get("sample_input"),
-                            sample_output=question.get("sample_output"),
-                            test_cases=question.get("test_cases"),
+                            sample_input=sample_input,
+                            sample_output=sample_output,
+                            test_cases=test_cases,
                             expected_time_complexity=question.get("expected_time_complexity"),
                             expected_space_complexity=question.get("expected_space_complexity"),
                             starter_code=question.get("starter_code"),
@@ -2152,6 +2363,17 @@ async def complete_assessment(token: str, request: Request):
 
                         # Update individual question scores
                         for q_eval in scoring_result.get("question_evaluations", []):
+                            # Handle feedback - could be string or object
+                            feedback_data = q_eval.get("feedback", "")
+                            if isinstance(feedback_data, dict):
+                                feedback_text = feedback_data.get("summary", "")
+                                strengths = feedback_data.get("strengths", [])
+                                improvements = feedback_data.get("improvements", [])
+                            else:
+                                feedback_text = str(feedback_data) if feedback_data else ""
+                                strengths = q_eval.get("strengths", [])
+                                improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
+
                             await db.execute(
                                 update(AssessmentQuizAns)
                                 .where(AssessmentQuizAns.id == q_eval.get("question_id"))
@@ -2159,9 +2381,9 @@ async def complete_assessment(token: str, request: Request):
                                     score=q_eval.get("score"),
                                     points_earned=q_eval.get("points_earned"),
                                     is_correct=q_eval.get("is_correct"),
-                                    feedback=q_eval.get("feedback"),
-                                    strengths=q_eval.get("strengths"),
-                                    improvements=q_eval.get("areas_for_improvement"),
+                                    feedback=feedback_text,
+                                    strengths=strengths,
+                                    improvements=improvements,
                                     scored_at=datetime.utcnow(),
                                     status="scored",
                                 )
@@ -2179,7 +2401,119 @@ async def complete_assessment(token: str, request: Request):
                 import traceback
                 print(f"[CANDIDATE] Scoring failed: {scoring_error}")
                 traceback.print_exc()
-                # Don't fail the completion - scoring can be retried
+
+                # Create fallback results when AI scoring fails
+                print(f"[CANDIDATE] Creating fallback results for attempt {attempt.id}")
+                try:
+                    # Calculate basic scores from answers and track per-round stats
+                    total_questions = len(quiz_answers) if quiz_answers else 0
+                    total_points = 0
+                    earned_points = 0
+
+                    # Track stats per round
+                    round_stats = {}  # {round_type: {total: 0, correct: 0, total_points: 0, earned_points: 0}}
+
+                    for q in quiz_answers:
+                        q_points = q.points or 10
+                        total_points += q_points
+                        q_earned = 0
+                        q_is_correct = False
+
+                        # Initialize round stats if needed
+                        rt = q.round_type or "unknown"
+                        if rt not in round_stats:
+                            round_stats[rt] = {"total": 0, "correct": 0, "total_points": 0, "earned_points": 0}
+                        round_stats[rt]["total"] += 1
+                        round_stats[rt]["total_points"] += q_points
+
+                        # Check if MCQ and answered correctly
+                        if q.question_type in ['single_choice', 'multiple_choice']:
+                            if q.candidate_selected_options and q.correct_answer:
+                                correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
+                                if set(q.candidate_selected_options) == set(correct_ans):
+                                    q_is_correct = True
+                                    q_earned = q_points
+                                    round_stats[rt]["correct"] += 1
+                        # For text/behavioral questions, give partial credit if answered
+                        elif q.candidate_answer_text:
+                            q_earned = q_points * 0.5  # 50% for attempting
+                        # For coding questions, give partial credit if code submitted
+                        elif q.question_type == 'coding' and q.candidate_code_submission:
+                            q_earned = q_points * 0.5  # 50% for attempting
+
+                        earned_points += q_earned
+                        round_stats[rt]["earned_points"] += q_earned
+
+                        # Update individual question with scores
+                        await db.execute(
+                            update(AssessmentQuizAns)
+                            .where(AssessmentQuizAns.id == q.id)
+                            .values(
+                                score=q_earned,
+                                points_earned=q_earned,
+                                is_correct=q_is_correct,
+                                feedback="Evaluated using basic scoring." if q_earned > 0 else "No answer provided or incorrect.",
+                                scored_at=datetime.utcnow(),
+                                status="scored",
+                            )
+                        )
+
+                    fallback_score = round((earned_points / total_points * 100) if total_points > 0 else 0, 1)
+                    pass_status = "passed" if fallback_score >= 60 else "failed"
+
+                    # Build round_scores array
+                    round_scores_list = []
+                    weightage_map = {
+                        "hr": assessment.hr_percentage if assessment else 30,
+                        "technical": assessment.technical_percentage if assessment else 40,
+                        "coding": assessment.coding_percentage if assessment else 30,
+                    }
+
+                    for rt, stats in round_stats.items():
+                        raw_score = (stats["earned_points"] / stats["total_points"] * 100) if stats["total_points"] > 0 else 0
+                        weightage = weightage_map.get(rt, 30)
+                        round_scores_list.append({
+                            "round_type": rt,
+                            "raw_score": round(raw_score, 1),
+                            "weighted_score": round(raw_score * weightage / 100, 1),
+                            "questions_total": stats["total"],
+                            "questions_correct": stats["correct"],
+                            "weightage_percent": weightage,
+                        })
+
+                    # Create fallback result record
+                    fallback_result = AssessmentResult(
+                        attempt_id=attempt.id,
+                        overall_score=fallback_score,
+                        pass_status=pass_status,
+                        passing_threshold=60,
+                        round_scores=round_scores_list,
+                        candidate_insights={
+                            "summary": "Results calculated using basic scoring due to AI evaluation unavailability.",
+                            "strengths": [],
+                            "improvement_areas": [],
+                        },
+                        hiring_recommendation="pending_review",
+                        recommendation_reason="AI scoring was unavailable. Manual review recommended.",
+                        summary=f"Basic score: {fallback_score}%. AI scoring failed - manual review recommended.",
+                        total_time_taken_seconds=attempt.time_spent_seconds,
+                    )
+                    db.add(fallback_result)
+
+                    # Update attempt
+                    attempt.overall_score = fallback_score
+                    attempt.passed = pass_status == "passed"
+
+                    await db.commit()
+                    print(f"[CANDIDATE] Fallback results stored: {fallback_score}% with {len(round_scores_list)} rounds")
+
+                    scoring_result = {
+                        "overall_score": fallback_score,
+                        "pass_status": pass_status,
+                    }
+                except Exception as fallback_error:
+                    print(f"[CANDIDATE] Even fallback scoring failed: {fallback_error}")
+                    traceback.print_exc()
 
             return {
                 "success": True,
@@ -2291,10 +2625,16 @@ async def get_result(token: str, request: Request):
             # Build question evaluations
             question_evaluations = []
             for q in questions:
+                # Format correct_answer as list
+                correct_ans = None
+                if q.correct_answer:
+                    correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
+
                 question_evaluations.append(QuestionEvaluationResponse(
                     question_id=str(q.id),
                     question_text=q.question_text or "",
                     round_type=q.round_type,
+                    question_type=q.question_type or "text",
                     score=float(q.score or 0),
                     points_earned=float(q.points_earned or 0),
                     points_possible=float(q.points or 10),
@@ -2302,6 +2642,15 @@ async def get_result(token: str, request: Request):
                     feedback=q.feedback or "",
                     strengths=q.strengths or [],
                     areas_for_improvement=q.improvements or [],
+                    # Candidate's answer
+                    candidate_answer_text=q.candidate_answer_text,
+                    candidate_selected_options=q.candidate_selected_options,
+                    candidate_code_submission=q.candidate_code_submission,
+                    # Correct answer and options for MCQ
+                    correct_answer=correct_ans,
+                    options=q.options,
+                    # Expected points for text questions
+                    expected_answer_points=q.expected_answer_points,
                 ))
 
             # Build round scores
@@ -2420,10 +2769,12 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
             if not invitation:
                 raise HTTPException(status_code=404, detail="Invalid invitation")
 
-            # Get attempt
+            # Get attempt (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 
@@ -2509,10 +2860,12 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
             if not invitation:
                 raise HTTPException(status_code=404, detail="Invalid invitation")
 
-            # Get attempt
+            # Get attempt (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
                 .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
             )
             attempt = attempt_result.scalar_one_or_none()
 

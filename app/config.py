@@ -54,8 +54,8 @@ class Settings(BaseSettings):
     # JWT Authentication - Secret MUST come from environment
     JWT_SECRET_KEY: str = ""  # Required: Set in .env (generate with: openssl rand -hex 32)
     JWT_ALGORITHM: str = "HS256"
-    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
-    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8 hours (increased from 1 hour)
+    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 30  # 30 days (increased from 7 days)
 
     # OpenAI / LLM
     OPENAI_API_KEY: Optional[str] = None  # Required for resume parsing/embeddings
