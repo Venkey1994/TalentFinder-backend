@@ -26,6 +26,43 @@ def parse_int_or_none(v: Any) -> Optional[int]:
     return None
 
 
+# Maximum salary value that fits in NUMERIC(12, 2) database column
+# 10^10 - 1 = 9,999,999,999.99
+MAX_SALARY_VALUE = Decimal("9999999999.99")
+
+
+def validate_salary(v: Any) -> Optional[Decimal]:
+    """
+    Validate and cap salary values to fit within NUMERIC(12, 2) database column.
+    Returns None for invalid values, caps at MAX_SALARY_VALUE for excessive values.
+    """
+    if v is None:
+        return None
+
+    try:
+        if isinstance(v, str):
+            if v.lower() in ("not specified", "none", "n/a", "na", ""):
+                return None
+            v = Decimal(v)
+        elif isinstance(v, (int, float)):
+            v = Decimal(str(v))
+        elif not isinstance(v, Decimal):
+            return None
+
+        # Cap at maximum allowed value to prevent database overflow
+        if v > MAX_SALARY_VALUE:
+            print(f"[SALARY VALIDATION] Capping salary from {v} to {MAX_SALARY_VALUE}")
+            return MAX_SALARY_VALUE
+
+        # Ensure non-negative
+        if v < 0:
+            return None
+
+        return v
+    except Exception:
+        return None
+
+
 class LocationSchema(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
@@ -61,7 +98,7 @@ class JDCreate(BaseModel):
     # Salary
     salary_min: Optional[Decimal] = None
     salary_max: Optional[Decimal] = None
-    salary_currency: str = "USD"
+    salary_currency: str = "INR"
     compensation_type: Optional[str] = None
 
     # Additional
@@ -75,8 +112,17 @@ class JDCreate(BaseModel):
     # Stage tracking for drafts
     creation_stage: Optional[str] = "create"  # create, extract, review
 
+    # Creation method (manual or ai_generated)
+    creation_method: Optional[str] = "manual"  # manual, ai_generated
+
     # Locations
     locations: List[LocationSchema] = []
+
+    @field_validator('salary_min', 'salary_max', mode='before')
+    @classmethod
+    def validate_salary_fields(cls, v):
+        """Validate and cap salary values to fit within database constraints"""
+        return validate_salary(v)
 
 
 class JDUpdate(BaseModel):
@@ -111,11 +157,19 @@ class JDUpdate(BaseModel):
 
     status: Optional[str] = None
     creation_stage: Optional[str] = None  # create, extract, review
+    creation_method: Optional[str] = None  # manual, ai_generated
     locations: Optional[List[LocationSchema]] = None
+
+    @field_validator('salary_min', 'salary_max', mode='before')
+    @classmethod
+    def validate_salary_fields(cls, v):
+        """Validate and cap salary values to fit within database constraints"""
+        return validate_salary(v)
 
 
 class JDResponse(BaseModel):
     id: UUID
+    job_id: Optional[str] = None  # Human-readable ID like JD-001
     tenant_id: UUID
     created_by: UUID
     created_by_name: Optional[str] = None
@@ -139,7 +193,7 @@ class JDResponse(BaseModel):
 
     salary_min: Optional[Decimal] = None
     salary_max: Optional[Decimal] = None
-    salary_currency: str = "USD"
+    salary_currency: str = "INR"
     compensation_type: Optional[str] = None
 
     assessment_guidance: Optional[str] = None
@@ -228,15 +282,15 @@ class JDExtractedParams(BaseModel):
     locations: List[ExtractedLocation] = []
     salary_min: Optional[int] = None
     salary_max: Optional[int] = None
-    salary_currency: Optional[str] = "USD"
+    salary_currency: Optional[str] = "INR"
     compensation_type: Optional[str] = "yearly"  # yearly, monthly, hourly, daily
     must_have_comments: List[str] = []
 
     @field_validator('salary_currency', mode='before')
     @classmethod
     def parse_salary_currency(cls, v):
-        """Default to USD if None"""
-        return v if v else "USD"
+        """Default to INR if None"""
+        return v if v else "INR"
 
     @field_validator('compensation_type', mode='before')
     @classmethod
@@ -244,23 +298,33 @@ class JDExtractedParams(BaseModel):
         """Default to yearly if None"""
         return v if v else "yearly"
 
-    @field_validator('experience_min', 'experience_max', 'salary_min', 'salary_max', mode='before')
+    @field_validator('suggested_languages', 'must_have_skills', 'nice_to_have_skills', 'certifications', 'domain_keywords', 'locations', 'must_have_comments', mode='before')
+    @classmethod
+    def parse_list_fields(cls, v):
+        """Ensure list fields never return None"""
+        return v if v is not None else []
+
+    @field_validator('experience_min', 'experience_max', mode='before')
     @classmethod
     def parse_experience(cls, v):
         """Convert 'Not Specified' and other invalid values to None"""
         return parse_int_or_none(v)
 
-    @field_validator('salary_currency', mode='before')
+    @field_validator('salary_min', 'salary_max', mode='before')
     @classmethod
-    def parse_salary_currency(cls, v):
-        """Convert None to default USD"""
-        return v if v is not None else "USD"
-
-    @field_validator('compensation_type', mode='before')
-    @classmethod
-    def parse_compensation_type(cls, v):
-        """Convert None to default yearly"""
-        return v if v is not None else "yearly"
+    def parse_salary(cls, v):
+        """Validate and cap salary values to fit within database constraints (NUMERIC(12,2))"""
+        parsed = parse_int_or_none(v)
+        if parsed is None:
+            return None
+        # Cap at maximum value that fits in NUMERIC(12, 2): 9,999,999,999
+        max_int_salary = 9999999999
+        if parsed > max_int_salary:
+            print(f"[SALARY VALIDATION] Capping extracted salary from {parsed} to {max_int_salary}")
+            return max_int_salary
+        if parsed < 0:
+            return None
+        return parsed
 
 
 class JDGenerateResponse(BaseModel):
@@ -268,3 +332,82 @@ class JDGenerateResponse(BaseModel):
     title: str
     description: str
     extracted_params: JDExtractedParams
+
+
+# ==========================================
+# JD01: PRE-FLIGHT VALIDATION SCHEMAS
+# ==========================================
+
+class ValidationStatus(BaseModel):
+    """Individual validation check result"""
+    passed: bool
+    message: Optional[str] = None
+    code: Optional[str] = None  # Error code if failed
+
+
+class SubscriptionValidation(ValidationStatus):
+    """Subscription/tenant status validation"""
+    status: Optional[str] = None  # ACTIVE, SUSPENDED, EXPIRED, etc.
+    suspended_reason: Optional[str] = None
+    expired_at: Optional[datetime] = None
+
+
+class AuthenticationValidation(ValidationStatus):
+    """Authentication validation"""
+    user_id: Optional[UUID] = None
+    tenant_id: Optional[UUID] = None
+
+
+class AuthorizationValidation(ValidationStatus):
+    """Authorization/permission validation"""
+    permission: str = "can_create_jd"
+    role: Optional[str] = None
+    is_tenant_admin: bool = False
+
+
+class UnitAvailability(BaseModel):
+    """Unit availability for a specific type"""
+    available: int = 0
+    required: int = 1
+    sufficient: bool = False
+    is_unlimited: bool = False
+
+
+class UnitsValidation(ValidationStatus):
+    """Active units validation for RS/AS/AIU"""
+    RS: UnitAvailability = UnitAvailability()  # Resume Scoring
+    AS: UnitAvailability = UnitAvailability()  # Assessment
+    AIU: UnitAvailability = UnitAvailability()  # AI Interview
+
+
+class JobQuotaValidation(ValidationStatus):
+    """Job quota (max_jobs) validation"""
+    used: int = 0
+    limit: int = 0
+    remaining: int = 0
+    is_unlimited: bool = False
+
+
+class JDAccessCheckResponse(BaseModel):
+    """
+    JD01: Pre-flight validation response for JD module access.
+    Returns consolidated validation status for all pre-conditions.
+    """
+    all_checks_passed: bool = False
+    can_create_jd: bool = False
+    blocking_error: Optional[str] = None
+    blocking_error_code: Optional[str] = None
+
+    # Individual validations
+    subscription: SubscriptionValidation
+    authentication: AuthenticationValidation
+    authorization: AuthorizationValidation
+    units: UnitsValidation
+    job_quota: JobQuotaValidation
+
+    # Summary for frontend
+    failed_checks: List[str] = []
+    warnings: List[str] = []
+
+    class Config:
+        from_attributes = True

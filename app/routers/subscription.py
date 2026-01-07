@@ -1073,10 +1073,12 @@ async def select_plan(
         try:
             from app.tenant_db import TenantDatabaseManager
 
-            async with TenantDatabaseManager.get_tenant_session(
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
                 current_user.database_name,
+                current_user.schema_name,
                 current_user.database_host,
                 current_user.database_port,
+                current_user.isolation_type or "DATABASE",
             ) as tenant_db:
                 # Check if company_settings exists
                 result = await tenant_db.execute(
@@ -1143,6 +1145,25 @@ async def select_plan(
                                 :max_as, :max_aiu, :storage_gb,
                                 :now, :now
                             )
+                            ON CONFLICT (tenant_id) DO UPDATE SET
+                                current_plan_id = EXCLUDED.current_plan_id,
+                                current_plan_name = EXCLUDED.current_plan_name,
+                                subscription_status = EXCLUDED.subscription_status,
+                                status = EXCLUDED.status,
+                                plan_start_date = EXCLUDED.plan_start_date,
+                                plan_expiry_date = EXCLUDED.plan_expiry_date,
+                                payment_status = EXCLUDED.payment_status,
+                                payment_reference = EXCLUDED.payment_reference,
+                                payment_method = EXCLUDED.payment_method,
+                                payment_attempted_at = EXCLUDED.payment_attempted_at,
+                                max_seats = EXCLUDED.max_seats,
+                                max_jobs = EXCLUDED.max_jobs,
+                                max_resume_uploads = EXCLUDED.max_resume_uploads,
+                                max_resume_searches = EXCLUDED.max_resume_searches,
+                                max_assessments = EXCLUDED.max_assessments,
+                                max_ai_interviews = EXCLUDED.max_ai_interviews,
+                                storage_limit_gb = EXCLUDED.storage_limit_gb,
+                                updated_at = EXCLUDED.updated_at
                         """),
                         {
                             "tenant_id": str(current_user.tenant_id),
@@ -1647,39 +1668,50 @@ async def apply_queued_upgrade(
             current_user.isolation_type or "DATABASE",
         ) as tenant_db:
             # Update company_settings with new plan
-            await tenant_db.execute(
-                text("""
-                    UPDATE company_settings SET
-                        current_plan_id = :plan_id,
-                        current_plan_name = :plan_name,
-                        subscription_status = 'active',
-                        status = 'active',
-                        plan_start_date = :plan_start,
-                        plan_expiry_date = :plan_end,
-                        max_seats = :max_seats,
-                        max_jobs = :max_jobs,
-                        max_resume_uploads = :max_ru,
-                        max_resume_searches = :max_rs,
-                        max_assessments = :max_as,
-                        max_ai_interviews = :max_aiu,
-                        storage_limit_gb = :storage_gb,
-                        updated_at = :now
-                """),
-                {
-                    "plan_id": new_plan_id,
-                    "plan_name": new_plan_name,
-                    "plan_start": now,
-                    "plan_end": plan_end,
-                    "max_seats": plan_quotas.get("max_seats", 5),
-                    "max_jobs": plan_quotas.get("max_jobs", 10),
-                    "max_ru": plan_quotas.get("RU", 100),
-                    "max_rs": plan_quotas.get("RS", 100),
-                    "max_as": plan_quotas.get("AS", 10),
-                    "max_aiu": plan_quotas.get("AIU", 10),
-                    "storage_gb": plan_quotas.get("storage_gb", 10),
-                    "now": now,
-                }
+            # First get the company_settings ID to update
+            cs_result = await tenant_db.execute(
+                text("SELECT id FROM company_settings LIMIT 1")
             )
+            cs_row = cs_result.fetchone()
+
+            if cs_row:
+                await tenant_db.execute(
+                    text("""
+                        UPDATE company_settings SET
+                            current_plan_id = :plan_id,
+                            current_plan_name = :plan_name,
+                            subscription_status = 'active',
+                            status = 'active',
+                            plan_start_date = :plan_start,
+                            plan_expiry_date = :plan_end,
+                            max_seats = :max_seats,
+                            max_jobs = :max_jobs,
+                            max_resume_uploads = :max_ru,
+                            max_resume_searches = :max_rs,
+                            max_assessments = :max_as,
+                            max_ai_interviews = :max_aiu,
+                            storage_limit_gb = :storage_gb,
+                            updated_at = :now
+                        WHERE id = :cs_id
+                    """),
+                    {
+                        "plan_id": new_plan_id,
+                        "plan_name": new_plan_name,
+                        "plan_start": now,
+                        "plan_end": plan_end,
+                        "max_seats": plan_quotas.get("max_seats", 5),
+                        "max_jobs": plan_quotas.get("max_jobs", 10),
+                        "max_ru": plan_quotas.get("RU", 100),
+                        "max_rs": plan_quotas.get("RS", 100),
+                        "max_as": plan_quotas.get("AS", 10),
+                        "max_aiu": plan_quotas.get("AIU", 10),
+                        "storage_gb": plan_quotas.get("storage_gb", 10),
+                        "now": now,
+                        "cs_id": cs_row[0],
+                    }
+                )
+            else:
+                print(f"[APPLY-UPGRADE] Warning: No company_settings found for tenant {tenant_id}")
 
             # Try to update local queued_plan_upgrades if exists
             try:

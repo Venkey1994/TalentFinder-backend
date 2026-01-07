@@ -60,6 +60,7 @@ class ResumeScore(Base):
     # Relationships
     job_description = relationship("JobDescription", back_populates="resume_scores")
     resume = relationship("Resume", back_populates="scores")
+    score_details = relationship("ResumeScoreDetail", back_populates="resume_score", cascade="all, delete-orphan")
 
     # Helper properties to maintain compatibility with service code
     @property
@@ -131,3 +132,35 @@ class BulkScoringItem(Base):
 
     # Relationships
     job = relationship("BulkScoringJob", back_populates="items")
+
+
+class ResumeScoreDetail(Base):
+    """
+    Detailed scoring breakdown for each evaluation criterion.
+    Similar to ApplicationScore in DevRMS staging.
+    Stores individual scores for 10 evaluation criteria.
+    """
+    __tablename__ = "resume_score_details"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    resume_score_id = Column(UUID(as_uuid=True), ForeignKey("resume_scores.id", ondelete="CASCADE"), nullable=False)
+
+    # Criterion Information
+    criterion_name = Column(String(100), nullable=False)  # e.g., "Job Title Match", "Must Have Skills"
+    criterion_type = Column(String(20), nullable=False)  # "essential" or "preferred"
+
+    # Scoring (0-10 scale like DevRMS)
+    score = Column(DECIMAL(4, 2), nullable=False)  # 0.00 to 10.00
+    eligible = Column(Boolean, default=False)  # True if score >= 7
+
+    # AI Reasoning
+    reasoning = Column(Text)  # AI-generated explanation for the score
+
+    # Additional metadata (JSON for flexibility)
+    evidence = Column(JSONB, default={})  # Specific evidence from resume
+    skill_breakdown = Column(JSONB, default={})  # Detailed skill-by-skill scores
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    resume_score = relationship("ResumeScore", back_populates="score_details")

@@ -6,6 +6,7 @@ from functools import wraps
 from typing import Callable, Optional
 from uuid import UUID
 from fastapi import HTTPException, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.unit_pool import UnitPoolService
@@ -33,34 +34,32 @@ class UnitValidationError(HTTPException):
         unit_name = unit_names.get(unit_type, unit_type)
 
         if reason == "TENANT_SUSPENDED":
-            detail = {
-                "error": "TENANT_SUSPENDED",
-                "message": "Your organization's account is suspended. Unit-consuming operations are blocked.",
-                "unit_type": unit_type,
-                "unit_name": unit_name,
-                "tenant_status": tenant_status,
-                "action_required": "Contact support to resolve the suspension.",
-            }
+            message = "Your organization's account is suspended. Unit-consuming operations are blocked."
+            action = "Contact support to resolve the suspension."
+            error_code = "TENANT_SUSPENDED"
         elif reason == "TENANT_EXPIRED":
-            detail = {
-                "error": "TENANT_EXPIRED",
-                "message": "Your organization's subscription has expired. Please renew to continue.",
-                "unit_type": unit_type,
-                "unit_name": unit_name,
-                "tenant_status": tenant_status,
-                "action_required": "Contact your Tenant Admin to renew your subscription.",
-            }
+            message = "Your organization's subscription has expired. Please renew to continue."
+            action = "Contact your Tenant Admin to renew your subscription."
+            error_code = "TENANT_EXPIRED"
         else:  # INSUFFICIENT_UNITS
-            detail = {
-                "error": "INSUFFICIENT_UNITS",
-                "message": f"Insufficient {unit_name} units available.",
-                "unit_type": unit_type,
-                "unit_name": unit_name,
-                "available_units": available,
-                "required_units": required,
-                "shortfall": required - available,
-                "action_required": "Contact your Tenant Admin to add more units or upgrade your plan.",
-            }
+            message = f"You have run out of {unit_name} credits. Please contact your administrator to add more credits."
+            action = "Contact your Tenant Admin to add more units or upgrade your plan."
+            error_code = "INSUFFICIENT_UNITS"
+
+        # Format response for frontend compatibility - message at top level
+        detail = {
+            "error": error_code,
+            "code": error_code,
+            "message": message,
+            "user_message": message,  # Alternative key for frontend
+            "unit_type": unit_type,
+            "unit_name": unit_name,
+            "available_units": available,
+            "required_units": required,
+            "shortfall": max(0, required - available),
+            "tenant_status": tenant_status,
+            "action_required": action,
+        }
 
         super().__init__(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
@@ -338,13 +337,13 @@ async def log_scoring_attempt(
         # Insert audit log entry
         await db.execute(
             text("""
-                INSERT INTO unit_consumption_log (
-                    tenant_id, unit_type, units_consumed, status,
+                INSERT INTO unit_consumption_logs (
+                    id, tenant_id, unit_type, units_consumed, status,
                     user_id, entity_type, entity_id, entity_name,
                     job_description_id,
                     failure_reason, created_at
                 ) VALUES (
-                    :tenant_id, 'RS', :units_consumed, :status,
+                    gen_random_uuid(), :tenant_id, 'RS', :units_consumed, :status,
                     :user_id, 'resume_scoring', :entity_id, :entity_name,
                     :job_description_id,
                     :failure_reason, :created_at
@@ -541,12 +540,12 @@ async def log_assessment_attempt(
         # Insert audit log entry
         await db.execute(
             text("""
-                INSERT INTO unit_consumption_log (
-                    tenant_id, unit_type, units_consumed, status,
+                INSERT INTO unit_consumption_logs (
+                    id, tenant_id, unit_type, units_consumed, status,
                     user_id, candidate_id, entity_type, entity_id, entity_name,
                     failure_reason, created_at
                 ) VALUES (
-                    :tenant_id, 'AS', :units_consumed, :status,
+                    gen_random_uuid(), :tenant_id, 'AS', :units_consumed, :status,
                     :user_id, :candidate_id, 'assessment_attempt', :entity_id, :entity_name,
                     :failure_reason, :created_at
                 )

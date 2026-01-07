@@ -78,15 +78,17 @@ Please provide the output in the following JSON format:
         system_prompt = """You are a professional HR assistant specialized in creating comprehensive job descriptions.
 When given a brief description or requirements, you create detailed, professional job descriptions that include:
 - Clear job title
-- Comprehensive description with responsibilities
+- Role summary/overview
+- Key responsibilities
 - Required skills (must-have)
 - Nice-to-have skills
 - Experience requirements
 - Education requirements
+- Certifications (if applicable)
 - Industry and domain keywords
 
 IMPORTANT: The description field must use proper Markdown formatting for professional display:
-- Use ## for section headers (e.g., ## About the Role, ## Responsibilities)
+- Use ## for section headers
 - Use bullet points with - or * for lists
 - Use **bold** for emphasis on key terms
 - Use proper line breaks between sections
@@ -100,7 +102,7 @@ Always return structured JSON that can be directly used for recruiting."""
 Return the output in this exact JSON format:
 {{
     "title": "Job Title",
-    "description": "Full job description in MARKDOWN format. Must include these sections with ## headers:\\n\\n## About the Role\\nBrief overview paragraph...\\n\\n## Key Responsibilities\\n- Responsibility 1\\n- Responsibility 2\\n- Responsibility 3\\n\\n## Requirements\\n### Must Have\\n- Required skill/qualification 1\\n- Required skill/qualification 2\\n\\n### Nice to Have\\n- Preferred skill 1\\n- Preferred skill 2\\n\\n## What We Offer\\n- Benefit 1\\n- Benefit 2",
+    "description": "Full job description in MARKDOWN format. MUST include ALL these sections with ## headers:\\n\\n## About the Role\\nBrief overview paragraph describing the position...\\n\\n## Key Responsibilities\\n- Responsibility 1\\n- Responsibility 2\\n- Responsibility 3\\n\\n## Required Skills\\n- Required skill 1\\n- Required skill 2\\n\\n## Nice to Have\\n- Preferred skill 1\\n- Preferred skill 2\\n\\n## Experience\\n- X+ years of experience in...\\n- Industry experience in...\\n\\n## Education\\n- Bachelor's/Master's degree in...\\n- Or equivalent practical experience\\n\\n## Certifications\\n- Relevant certification 1 (if applicable)\\n- Relevant certification 2 (if applicable)\\n\\n## What We Offer\\n- Benefit 1\\n- Benefit 2",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -122,7 +124,7 @@ Return the output in this exact JSON format:
         ],
         "salary_min": 50000,
         "salary_max": 80000,
-        "salary_currency": "USD",
+        "salary_currency": "INR",
         "compensation_type": "yearly",
         "must_have_comments": [
             "Extract ALL mandatory conditions from the generated JD"
@@ -196,21 +198,36 @@ We are looking for a talented **{title}** to join our growing team. In this role
 - Mentor junior team members and contribute to technical documentation
 - Troubleshoot and debug applications to optimize performance
 
-## Requirements
+## Required Skills
 
-### Must Have
-- **3+ years** of proven experience in software development
 - Strong proficiency in **JavaScript** and **Python**
 - Experience with modern development frameworks and tools
 - Solid problem-solving and analytical skills
 - Excellent communication and teamwork abilities
 - Ability to work in an agile environment
 
-### Nice to Have
+## Nice to Have
+
 - Experience with **React**, **Node.js**, or similar frameworks
 - Cloud platform experience (**AWS**, **GCP**, or **Azure**)
 - Familiarity with CI/CD pipelines and DevOps practices
 - Knowledge of containerization (Docker, Kubernetes)
+
+## Experience
+
+- **3+ years** of proven experience in software development
+- Experience working in agile/scrum environments
+- Track record of delivering quality software products
+
+## Education
+
+- **Bachelor's degree** in Computer Science, Software Engineering, or related field
+- Or equivalent practical experience with demonstrable skills
+
+## Certifications
+
+- AWS/Azure/GCP certifications (preferred but not required)
+- Relevant technical certifications are a plus
 
 ## What We Offer
 
@@ -236,7 +253,7 @@ We are looking for a talented **{title}** to join our growing team. In this role
                 "locations": [],
                 "salary_min": None,
                 "salary_max": None,
-                "salary_currency": "USD",
+                "salary_currency": "INR",
                 "compensation_type": "yearly",
                 "must_have_comments": []
             }
@@ -274,7 +291,7 @@ Extract and return in this exact JSON format:
     ],
     "salary_min": 50000,
     "salary_max": 80000,
-    "salary_currency": "USD",
+    "salary_currency": "INR",
     "compensation_type": "yearly/monthly/hourly/daily",
     "must_have_comments": [
         "Extract ALL 'must have' or 'required' conditions from the JD"
@@ -328,6 +345,154 @@ Be specific and extract actual values mentioned in the job description. If a fie
             print(f"OpenAI error: {e}")
             return self._mock_extract_params()
 
+    async def reformat_jd_description(self, jd_data: Dict[str, Any]) -> str:
+        """
+        Reformat JD description into professional format for publishing.
+        Takes existing JD data and reformats the description with proper structure.
+        """
+        if not self.is_available():
+            return self._mock_reformat_description(jd_data)
+
+        # Build context from JD data
+        title = jd_data.get("title", "")
+        current_description = jd_data.get("description", "")
+        must_have_skills = jd_data.get("must_have_skills", [])
+        nice_to_have_skills = jd_data.get("nice_to_have_skills", [])
+        experience_min = jd_data.get("experience_min")
+        experience_max = jd_data.get("experience_max")
+        education = jd_data.get("education_requirements", {})
+        certifications = jd_data.get("certifications", [])
+        must_have_comments = jd_data.get("must_have_comments", [])
+        industry = jd_data.get("industry_type")
+        job_level = jd_data.get("job_level")
+
+        system_prompt = """You are a professional HR document formatter specializing in creating polished,
+recruiter-friendly job descriptions. Your task is to reformat job descriptions into a clean, professional
+format that's easy to read and understand."""
+
+        user_prompt = f"""Reformat the following job description into a professional, well-structured format.
+
+**Current Job Title:** {title}
+
+**Current Description/Details:**
+{current_description}
+
+**Extracted Information:**
+- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'Not specified'}
+- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
+- Experience Required: {f"{experience_min}-{experience_max} years" if experience_min or experience_max else "Not specified"}
+- Education: {education.get('degree', '') + (' in ' + education.get('field', '') if education.get('field') else '') if education else 'Not specified'}
+- Certifications: {', '.join(certifications) if certifications else 'Not specified'}
+- Additional Requirements: {', '.join(must_have_comments) if must_have_comments else 'Not specified'}
+- Industry: {industry or 'Not specified'}
+- Job Level: {job_level or 'Not specified'}
+
+**FORMATTING REQUIREMENTS:**
+Create a professional job description with these sections in this exact order:
+
+1. **Job Title:** (use the provided title)
+2. **Job Overview:** A 2-3 sentence compelling summary
+3. **Key Responsibilities:** Bullet points with - prefix
+4. **Required Skills and Experience:** Detailed bullet points combining must-have skills and experience
+5. **Preferred Skills:** (if nice-to-have skills exist)
+6. **Education:** (if specified)
+7. **Experience Level:** (if specified)
+8. **Industry:** (if specified)
+9. **Why Join Us:** 2-3 compelling benefit points
+
+**IMPORTANT RULES:**
+- Use clear section headers with proper formatting
+- Use bullet points (- prefix) for all lists
+- Keep language professional but engaging
+- Incorporate ALL must-have skills into "Required Skills and Experience"
+- Incorporate ALL nice-to-have skills into "Preferred Skills"
+- If certifications exist, mention in Required Skills
+- If must_have_comments exist, incorporate them naturally into requirements
+- Make the tone professional and welcoming
+- Return ONLY the formatted description, no JSON, no extra explanation
+
+**Example Format:**
+Job Title: .NET Developer
+
+Job Overview:
+We are looking for a skilled .NET Developer with at least 2 years of experience to join our dynamic development team...
+
+Key Responsibilities:
+- Develop, test, and maintain web applications using .NET Core and ASP.NET frameworks
+- Write clean, scalable, and efficient code
+- Collaborate with cross-functional teams
+
+Required Skills and Experience:
+- Minimum 2 years of hands-on experience with .NET Framework and .NET Core
+- Proficiency in C# and familiarity with object-oriented programming (OOP) concepts
+- Experience with ASP.NET MVC, Web API, and Entity Framework
+
+Preferred Skills:
+- Experience with Azure or other cloud platforms
+- Familiarity with unit testing and test-driven development (TDD)
+
+Education:
+Bachelor's degree in Computer Science, Information Technology, or related field
+
+Experience Level:
+Junior Level (2-4 years) - Required
+
+Industry:
+Information Technology - Preferred
+
+Why Join Us:
+- Competitive salary and benefits
+- Opportunity to work with cutting-edge technologies
+- Professional development and growth opportunities
+
+Now reformat the job description following this structure:"""
+
+        try:
+            response = await self.async_client.chat.completions.create(
+                model=settings.LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.7,
+            )
+            formatted_description = response.choices[0].message.content.strip()
+            return formatted_description
+        except Exception as e:
+            print(f"[REFORMAT] OpenAI error: {e}")
+            return self._mock_reformat_description(jd_data)
+
+    def _mock_reformat_description(self, jd_data: Dict[str, Any]) -> str:
+        """Mock fallback for JD reformatting"""
+        title = jd_data.get("title", "Job Position")
+        must_have = jd_data.get("must_have_skills", [])
+        nice_to_have = jd_data.get("nice_to_have_skills", [])
+        exp_min = jd_data.get("experience_min")
+        exp_max = jd_data.get("experience_max")
+
+        return f"""Job Title: {title}
+
+Job Overview:
+We are seeking a qualified {title} to join our team. This role offers an excellent opportunity for professional growth and development.
+
+Key Responsibilities:
+- Execute core responsibilities related to {title} position
+- Collaborate with cross-functional teams to achieve project goals
+- Maintain high standards of quality and professionalism
+- Contribute to continuous improvement initiatives
+
+Required Skills and Experience:
+{chr(10).join([f"- {skill}" for skill in must_have]) if must_have else "- Skills to be discussed during interview"}
+{f"- {exp_min}-{exp_max} years of relevant experience" if exp_min or exp_max else ""}
+
+Preferred Skills:
+{chr(10).join([f"- {skill}" for skill in nice_to_have]) if nice_to_have else "- Additional skills are a plus"}
+
+Why Join Us:
+- Competitive compensation package
+- Collaborative work environment
+- Professional development opportunities"""
+
     async def score_resume(
         self,
         resume_text: str,
@@ -340,6 +505,7 @@ Be specific and extract actual values mentioned in the job description. If a fie
         education_requirements: Dict = None,
         industry_type: str = "",
         location: str = "",
+        must_have_comments: List[str] = None,
     ) -> Dict[str, Any]:
         """
         Score a resume against a job description using GPT with multi-criteria evaluation.
@@ -369,11 +535,50 @@ EVALUATION CRITERIA:
   * Experience Level: Do they meet minimum experience requirements?
   * Must-Have Skills: Do they possess required skills?
   * Education: Do they meet educational requirements?
+  * Must-Have Comments: If specified, evaluate how well candidate meets critical qualifications, competencies, or essential requirements including location preferences
 
 - Non-Essential Criteria (bonus points, don't disqualify):
   * Nice-to-Have Skills: Do they have preferred skills?
   * Industry Match: Have they worked in the same industry?
   * Location: Can they work from the required location?
+  * Job Hopping: Evaluate job tenure history and career stability (only for candidates with substantial experience, skip for interns/minimal experience)
+
+JOB HOPPING EVALUATION (Non-Essential):
+**Rule**: If candidate's resume shows intern or minimal year of experience, do not evaluate this criterion (return null/skip).
+
+You are evaluating job tenure history on a scale of 0-10:
+- **10**: Minimal concern regarding job changes (stable career trajectory)
+- **0**: Red flag due to frequent job changes or incomplete/invalid resume
+
+**Instructions**:
+1. **Job Tenure**: Analyze duration in each role
+   - Short stints (<1-2 years) can be a concern unless justified (consulting, contract work)
+   - Longer tenures (3-5+ years) suggest stability and commitment
+2. **Patterns**: Look for career progression, promotions, increased responsibilities
+   - Don't penalize for contract work, freelancing, relocation, layoffs, restructuring
+3. **Recent Stability**: Even if early career shows job-hopping, recent stability indicates improvement
+4. **Special Cases**:
+   - Interns/minimal experience: Skip this evaluation entirely
+   - Improper/invalid resumes: Score 0
+
+MUST-HAVE COMMENTS EVALUATION (Essential, if provided):
+**Rule**: If no must-have comments are specified, do not evaluate this criterion (return null/skip).
+If candidate resume is not proper, score it as 0.
+
+Evaluate how well the candidate meets critical requirements specified in must-have comments (0-10 scale, 7+ is passing):
+
+**Instructions**:
+1. **Understand Requirements**: Review must-have comments for core qualifications, skills, certifications, experience
+2. **Evaluate Relevance**: Check if candidate directly addresses these requirements
+3. **Assess Specificity**: Look for clear evidence vs vague statements
+4. **Quality and Depth**: Candidate should demonstrate experience with concrete examples and achievements
+5. **Location Fit** (if mentioned in must-have):
+   - Perfect match (same city/region): 8-10
+   - Different location but willing to relocate: 6-7
+   - Distant location, no relocation mention: 0-5
+
+**Scoring**: Only score based on must-have comments, don't take additional values from resume.
+A score of 7+ is a pass, below 7 is a fail.
 
 MATCH CLASSIFICATION:
 - "exact_match": Meets most essential criteria (scores >= 7 on essentials)
@@ -394,6 +599,9 @@ Description:
 
 === MUST HAVE SKILLS (Essential) ===
 {', '.join(must_have_skills) if must_have_skills else 'Not specified'}
+
+=== MUST HAVE COMMENTS (Essential Requirements) ===
+{', '.join(must_have_comments) if must_have_comments else 'Not specified - Skip this evaluation'}
 
 === NICE TO HAVE SKILLS (Non-Essential) ===
 {', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
@@ -455,6 +663,18 @@ Return in this exact JSON format:
             "score": 10,
             "eligible": true,
             "reasoning": "Located in required city",
+            "is_essential": false
+        }},
+        "must_have_comments": {{
+            "score": 8,
+            "eligible": true,
+            "reasoning": "Meets all critical requirements including location preference",
+            "is_essential": true
+        }},
+        "job_hopping": {{
+            "score": 9,
+            "eligible": true,
+            "reasoning": "Stable career with 3+ years tenure in recent roles, showing career progression",
             "is_essential": false
         }}
     }},
@@ -671,7 +891,7 @@ Extract in JSON format:
             "locations": [],
             "salary_min": None,
             "salary_max": None,
-            "salary_currency": "USD",
+            "salary_currency": "INR",
             "compensation_type": "yearly",
             "must_have_comments": []
         }

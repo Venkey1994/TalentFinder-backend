@@ -31,7 +31,7 @@ def get_visibility_level(user_role: str) -> str:
     UN06 AC1: Determine visibility level based on user role.
 
     Args:
-        user_role: User's role (tenant_admin, standard_user, billing_manager, etc.)
+        user_role: User's role (tenant_admin, standard_user, billing_manager, recruiter, etc.)
 
     Returns:
         VisibilityLevel constant
@@ -42,12 +42,21 @@ def get_visibility_level(user_role: str) -> str:
     if role_lower in ["tenant_admin", "admin", "owner"]:
         return VisibilityLevel.FULL
 
+    # JD02B: Recruiter - Full visibility to units (needed for scoring/assessment workflows)
+    # Recruiters need to see available units to perform their work effectively
+    if role_lower in ["recruiter"]:
+        return VisibilityLevel.FULL
+
     # Billing Manager: Billing summaries only
     if role_lower in ["billing_manager", "finance"]:
         return VisibilityLevel.BILLING_ONLY
 
     # Standard User: Own consumption + team summary
     if role_lower in ["standard_user", "user", "member"]:
+        return VisibilityLevel.OWN_AND_TEAM
+
+    # Viewer: Own and team visibility (read-only)
+    if role_lower in ["viewer"]:
         return VisibilityLevel.OWN_AND_TEAM
 
     # Default: No access

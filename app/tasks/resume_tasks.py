@@ -77,30 +77,57 @@ def process_resume_task(
         file_ext = os.path.splitext(file_name)[1]
         file_hash = compute_file_hash(file_content)
 
-        # Check for duplicates
-        existing = db.query(Resume).filter(
-            Resume.tenant_id == UUID(tenant_id),
-            Resume.file_hash == file_hash,
-            Resume.is_active == True,
-        ).first()
+        # Parse resume first to get email for duplicate check
+        parsed = None
+        candidate_email = None
+        try:
+            parser = get_resume_parser()
+            parsed = parser.parse_resume_sync(file_content, file_name)
+            candidate_email = parsed.email.lower() if parsed.email else None
+        except Exception as e:
+            print(f"[CELERY-RESUME] Pre-parse error for {file_name}: {e}")
 
-        # If duplicate found, skip creating new resume and mark as duplicate
-        if existing:
-            print(f"[CELERY-RESUME] Duplicate detected: {file_name} matches existing resume {existing.id}")
-            update_batch_item(db, batch_item_id, "duplicate", existing.id, f"Duplicate of {existing.candidate_name or existing.file_name}")
-            update_batch_counts(db, batch_id)
-            # Clean up the uploaded file
-            try:
-                os.remove(file_path)
-            except:
-                pass
-            return {
-                "status": "duplicate",
-                "existing_resume_id": str(existing.id),
-                "candidate_name": existing.candidate_name,
-            }
+        # Check for existing resume by email (email-based duplicate detection)
+        existing_by_email = None
+        is_new_version = False
+        version_number = 1
 
-        # Create resume record
+        if candidate_email:
+            existing_by_email = db.query(Resume).filter(
+                Resume.tenant_id == UUID(tenant_id),
+                Resume.candidate_email == candidate_email,
+                Resume.is_active == True,
+            ).order_by(Resume.version.desc()).first()
+
+            if existing_by_email:
+                # Email exists - check if content is same
+                if existing_by_email.file_hash == file_hash:
+                    # Exact duplicate - reject
+                    print(f"[CELERY-RESUME] Exact duplicate detected: {file_name} (email: {candidate_email})")
+                    update_batch_item(db, batch_item_id, "duplicate", existing_by_email.id,
+                                      f"Duplicate resume detected. This resume already exists.")
+                    update_batch_counts(db, batch_id)
+                    try:
+                        os.remove(file_path)
+                    except:
+                        pass
+                    return {
+                        "status": "duplicate",
+                        "existing_resume_id": str(existing_by_email.id),
+                        "candidate_name": existing_by_email.candidate_name,
+                    }
+                else:
+                    # Different content - create new version
+                    is_new_version = True
+                    max_version = db.query(Resume.version).filter(
+                        Resume.tenant_id == UUID(tenant_id),
+                        Resume.candidate_email == candidate_email,
+                        Resume.is_active == True,
+                    ).order_by(Resume.version.desc()).first()
+                    version_number = (max_version[0] if max_version else 0) + 1
+                    print(f"[CELERY-RESUME] New version detected: {file_name} (email: {candidate_email}, version: {version_number})")
+
+        # Create resume record with version info
         resume = Resume(
             tenant_id=UUID(tenant_id),
             uploaded_by=UUID(user_id),
@@ -112,16 +139,20 @@ def process_resume_task(
             file_hash=file_hash,
             status="processing",
             is_duplicate=False,
+            version=version_number,
+            parent_resume_id=existing_by_email.id if is_new_version else None,
+            is_latest_version=True,
         )
         db.add(resume)
         db.flush()
         resume_id = resume.id
 
-        # Parse resume
-        try:
-            parser = get_resume_parser()
-            parsed = parser.parse_resume_sync(file_content, file_name)
+        # If new version, mark previous as not latest
+        if is_new_version and existing_by_email:
+            existing_by_email.is_latest_version = False
 
+        # Use already parsed data if available
+        if parsed:
             resume.candidate_name = parsed.candidate_name
             resume.candidate_email = parsed.email
             resume.phone = parsed.phone
@@ -142,16 +173,13 @@ def process_resume_task(
             resume.is_valid_resume = parsed.is_valid_resume
             resume.extracted_text = parser.extract_text(file_content, file_name)
             resume.status = "parsed"
-
-            print(f"[CELERY-RESUME] Parsed: {file_name} -> {parsed.candidate_name}")
-
-        except Exception as e:
-            print(f"[CELERY-RESUME] Parse error for {file_name}: {e}")
+            print(f"[CELERY-RESUME] Parsed: {file_name} -> {parsed.candidate_name} (v{version_number})")
+        else:
             resume.status = "error"
             db.commit()
-            update_batch_item(db, batch_item_id, "error", resume_id, str(e))
+            update_batch_item(db, batch_item_id, "error", resume_id, "Failed to parse resume")
             update_batch_counts(db, batch_id)
-            return {"status": "error", "error": str(e)}
+            return {"status": "error", "error": "Failed to parse resume"}
 
         # Generate embedding
         if resume.status == "parsed":
@@ -184,8 +212,9 @@ def process_resume_task(
 
         db.commit()
 
-        # Update batch item status
-        update_batch_item(db, batch_item_id, "completed", resume_id)
+        # Update batch item status - use "versioned" for new versions
+        item_status = "versioned" if is_new_version else "completed"
+        update_batch_item(db, batch_item_id, item_status, resume_id)
         update_batch_counts(db, batch_id)
 
         # Track usage via external API
@@ -202,12 +231,15 @@ def process_resume_task(
                     "file_name": file_name,
                     "file_size_kb": len(file_content) // 1024,
                     "batch_id": batch_id,
+                    "is_new_version": is_new_version,
+                    "version": version_number,
                 }
             )
         except Exception as e:
             print(f"[CELERY-RESUME] Usage tracking error: {e}")
 
-        print(f"[CELERY-RESUME] Completed: {file_name} (resume_id: {resume_id})")
+        status_msg = f"v{version_number}" if is_new_version else "new"
+        print(f"[CELERY-RESUME] Completed: {file_name} ({status_msg}, resume_id: {resume_id})")
 
         return {
             "status": "success",
@@ -271,11 +303,13 @@ def update_batch_counts(db: Session, batch_id: str):
     ).all()
 
     completed = sum(1 for i in items if i.status == "completed")
+    versioned = sum(1 for i in items if i.status == "versioned")
     errors = sum(1 for i in items if i.status == "error")
     duplicates = sum(1 for i in items if i.status == "duplicate")
     pending = sum(1 for i in items if i.status in ("pending", "processing"))
 
-    batch.completed = completed
+    batch.completed = completed + versioned  # Both are successful uploads
+    batch.versions = versioned
     batch.errors = errors
     batch.duplicates = duplicates
     batch.pending = pending

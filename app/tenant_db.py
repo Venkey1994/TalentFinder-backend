@@ -12,6 +12,10 @@ from contextlib import asynccontextmanager
 
 from app.config import settings
 
+# Schema version - increment this when adding new tables or columns
+# This ensures existing tenants get new schema changes applied
+SCHEMA_VERSION = 3  # Bumped to 3 for job_id column in job_descriptions
+
 
 class TenantDatabaseManager:
     """Manages database connections for multi-tenant isolation"""
@@ -71,15 +75,15 @@ class TenantDatabaseManager:
     async def run_auto_migration(cls, database_name: str, database_host: str = None, database_port: int = None) -> bool:
         """
         Run essential migrations on tenant database if not already done.
-        Only runs once per database per application session.
+        Only runs once per database per application session per schema version.
         """
-        cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}"
+        cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}/v{SCHEMA_VERSION}"
 
-        # Skip if already migrated this session
+        # Skip if already migrated this session with current schema version
         if cache_key in cls._migrated_databases:
             return True
 
-        print(f"[AUTO-MIGRATION] Running migrations for: {database_name}")
+        print(f"[AUTO-MIGRATION] Running migrations for: {database_name} (schema v{SCHEMA_VERSION})")
 
         # CREATE TABLE statements for tables that may not exist
         CREATE_TABLE_STATEMENTS = [
@@ -185,6 +189,8 @@ class TenantDatabaseManager:
                 city VARCHAR(100),
                 state VARCHAR(100),
                 country VARCHAR(100),
+                radius_km INTEGER,
+                is_required BOOLEAN DEFAULT FALSE,
                 is_primary BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -397,6 +403,29 @@ class TenantDatabaseManager:
                 evaluated_by VARCHAR(50) DEFAULT 'scoring_agent'
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS resume_upload_attempts (
+                id UUID PRIMARY KEY,
+                tenant_id UUID NOT NULL,
+                user_id UUID NOT NULL,
+                user_email VARCHAR(255),
+                user_name VARCHAR(255),
+                upload_type VARCHAR(20) NOT NULL,
+                batch_id UUID,
+                file_name VARCHAR(255) NOT NULL,
+                file_size INTEGER NOT NULL,
+                file_type VARCHAR(20),
+                content_type VARCHAR(100),
+                validation_status VARCHAR(30) NOT NULL,
+                rejection_reason TEXT,
+                validation_details JSONB,
+                resume_id UUID,
+                ip_address VARCHAR(50),
+                user_agent VARCHAR(500),
+                tenant_status VARCHAR(20),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
@@ -452,6 +481,7 @@ class TenantDatabaseManager:
             "ALTER TABLE folders ADD COLUMN IF NOT EXISTS resume_count INTEGER DEFAULT 0",
             # job_descriptions table
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_id VARCHAR(20)",
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual'",
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_stage VARCHAR(20) DEFAULT 'create'",
@@ -517,6 +547,8 @@ class TenantDatabaseManager:
 
         # Index statements
         INDEX_STATEMENTS = [
+            # Ensure unique constraint on company_settings.tenant_id to prevent duplicates
+            "CREATE UNIQUE INDEX IF NOT EXISTS company_settings_tenant_id_key ON company_settings(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_id ON resumes(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_tenant_active ON resumes(tenant_id, is_active)",
             "CREATE INDEX IF NOT EXISTS idx_resumes_uploaded_by ON resumes(uploaded_by)",
@@ -546,6 +578,10 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_assessments_tenant_id ON assessments(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_assessments_jd_id ON assessments(jd_id)",
             "CREATE INDEX IF NOT EXISTS idx_assessments_status ON assessments(status)",
+            # resume_upload_attempts indexes
+            "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant_id ON resume_upload_attempts(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user_id ON resume_upload_attempts(user_id)",
+            "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created_at ON resume_upload_attempts(created_at)",
         ]
 
         try:
@@ -672,15 +708,15 @@ class TenantDatabaseManager:
     async def run_schema_migration(cls, database_name: str, schema_name: str, database_host: str = None, database_port: int = None) -> bool:
         """
         Run essential migrations for a specific schema.
-        Only runs once per schema per application session.
+        Only runs once per schema per application session per schema version.
         """
-        cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}/{schema_name}"
+        cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}/{schema_name}/v{SCHEMA_VERSION}"
 
-        # Skip if already migrated this session
+        # Skip if already migrated this session with current schema version
         if cache_key in cls._migrated_databases:
             return True
 
-        print(f"[AUTO-MIGRATION] Running schema migrations for: {database_name}.{schema_name}")
+        print(f"[AUTO-MIGRATION] Running schema migrations for: {database_name}.{schema_name} (schema v{SCHEMA_VERSION})")
 
         # CREATE TABLE statements for tables that may not exist
         CREATE_TABLE_STATEMENTS = [
@@ -872,6 +908,8 @@ class TenantDatabaseManager:
                 city VARCHAR(100),
                 state VARCHAR(100),
                 country VARCHAR(100),
+                radius_km INTEGER,
+                is_required BOOLEAN DEFAULT FALSE,
                 is_primary BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
@@ -971,9 +1009,34 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".resume_upload_attempts (
+                id UUID PRIMARY KEY,
+                tenant_id UUID NOT NULL,
+                user_id UUID NOT NULL,
+                user_email VARCHAR(255),
+                user_name VARCHAR(255),
+                upload_type VARCHAR(20) NOT NULL,
+                batch_id UUID,
+                file_name VARCHAR(255) NOT NULL,
+                file_size INTEGER NOT NULL,
+                file_type VARCHAR(20),
+                content_type VARCHAR(100),
+                validation_status VARCHAR(30) NOT NULL,
+                rejection_reason TEXT,
+                validation_details JSONB,
+                resume_id UUID,
+                ip_address VARCHAR(50),
+                user_agent VARCHAR(500),
+                tenant_status VARCHAR(20),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
+            # Ensure unique constraint on company_settings.tenant_id to prevent duplicates
+            f'CREATE UNIQUE INDEX IF NOT EXISTS company_settings_tenant_id_key ON "{schema_name}".company_settings(tenant_id)',
             # Assessment indexes
             f'CREATE INDEX IF NOT EXISTS idx_assessments_tenant_id ON "{schema_name}".assessments(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_assessments_jd_id ON "{schema_name}".assessments(jd_id)',
@@ -1003,6 +1066,10 @@ class TenantDatabaseManager:
             f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_tenant_id ON "{schema_name}".queued_plan_upgrades(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_status ON "{schema_name}".queued_plan_upgrades(status)',
             f'CREATE INDEX IF NOT EXISTS idx_queued_plan_upgrades_auto_apply ON "{schema_name}".queued_plan_upgrades(auto_apply_date)',
+            # resume_upload_attempts indexes
+            f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant_id ON "{schema_name}".resume_upload_attempts(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user_id ON "{schema_name}".resume_upload_attempts(user_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created_at ON "{schema_name}".resume_upload_attempts(created_at)',
         ]
 
         # ALTER statements to add missing columns to existing tables
@@ -1044,6 +1111,7 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".resumes ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT \'manual_upload\'',
             # job_descriptions table
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID',
+            f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS job_id VARCHAR(20)',
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT \'manual\'',
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS creation_stage VARCHAR(20) DEFAULT \'create\'',
