@@ -235,7 +235,7 @@ class AssessmentAttempt(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     invitation_id = Column(UUID(as_uuid=True), ForeignKey("assessment_invitations.id", ondelete="CASCADE"), nullable=False)
-    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id"), nullable=False)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
 
     # Generated Questions (AI generates at start) - Legacy, now using assessment_quiz_ans
     questions = Column(JSONB, default=[])
