@@ -204,6 +204,7 @@ MIGRATION_TABLES = {
             education JSONB DEFAULT '[]',
             experience JSONB DEFAULT '[]',
             certifications JSONB DEFAULT '[]',
+            languages JSONB DEFAULT '[]',
             experience_years DECIMAL(4,1),
             file_name VARCHAR(500),
             file_path TEXT,
@@ -216,6 +217,7 @@ MIGRATION_TABLES = {
             source VARCHAR(100) DEFAULT 'manual_upload',
             version INTEGER DEFAULT 1,
             parent_resume_id UUID,
+            is_latest_version BOOLEAN DEFAULT TRUE,
             is_duplicate BOOLEAN DEFAULT FALSE,
             duplicate_of UUID,
             is_valid_resume BOOLEAN DEFAULT FALSE,
@@ -1203,7 +1205,8 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     # Define table creation order (respecting foreign key dependencies)
     # Wave 1: No dependencies
     WAVE_1_TABLES = ["users", "permissions", "roles", "folders", "settings", "email_templates",
-                     "master_experience_levels", "master_education_levels", "master_industry_types", "company_settings"]
+                     "master_experience_levels", "master_education_levels", "master_industry_types", "company_settings",
+                     "audit_logs"]
     # Wave 2: Depends on wave 1
     WAVE_2_TABLES = ["job_descriptions", "role_permissions", "user_roles", "rbac_audit_log"]
     # Wave 3: Depends on wave 2

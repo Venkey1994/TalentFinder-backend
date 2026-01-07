@@ -149,39 +149,58 @@ async def log_blocked_access_audit(
     """
     Log blocked access attempt to audit log (PS04 Requirement).
     Logs include: Tenant ID, User ID, feature/action attempted, status, timestamp.
+    Uses raw SQL with explicit public schema to avoid ORM schema issues.
     """
     try:
-        from app.models.audit import AuditLog, AuditAction
+        from sqlalchemy import text
+        import json
+        import uuid as uuid_module
 
         # Determine the appropriate audit action
         if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
-            audit_action = AuditAction.ACCESS_BLOCKED_SUSPENDED
+            audit_action = "access_blocked_suspended"
         elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
-            audit_action = AuditAction.ACCESS_BLOCKED_EXPIRED
+            audit_action = "access_blocked_expired"
         else:
-            audit_action = AuditAction.ACCESS_BLOCKED_INACTIVE
+            audit_action = "access_blocked_inactive"
 
-        audit_log = AuditLog(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            action=audit_action,
-            entity_type="tenant",
-            entity_id=tenant_id,
-            details={
-                "tenant_status": tenant_status,
-                "action_attempted": action_attempted or request_path,
-                "request_path": request_path,
-                "blocked_at": datetime.utcnow().isoformat(),
-                "reason": f"Access denied due to tenant status: {tenant_status}",
-            },
-            ip_address=ip_address,
-            user_agent=user_agent,
+        details = {
+            "tenant_status": tenant_status,
+            "action_attempted": action_attempted or request_path,
+            "request_path": request_path,
+            "blocked_at": datetime.utcnow().isoformat(),
+            "reason": f"Access denied due to tenant status: {tenant_status}",
+        }
+
+        # Use raw SQL with explicit public schema to avoid ORM issues
+        await db.execute(
+            text("""
+                INSERT INTO public.audit_logs
+                (id, tenant_id, user_id, action, entity_type, entity_id, details, ip_address, user_agent, created_at)
+                VALUES (:id, :tenant_id, :user_id, :action, :entity_type, :entity_id, CAST(:details AS jsonb), :ip_address, :user_agent, :created_at)
+            """),
+            {
+                "id": uuid_module.uuid4(),
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "action": audit_action,
+                "entity_type": "tenant",
+                "entity_id": tenant_id,
+                "details": json.dumps(details),
+                "ip_address": ip_address,
+                "user_agent": user_agent,
+                "created_at": datetime.utcnow(),
+            }
         )
-        db.add(audit_log)
         await db.commit()
         print(f"[PS04] Blocked access logged: tenant={tenant_id}, user={user_id}, status={tenant_status}")
     except Exception as e:
         print(f"[PS04] Failed to log blocked access audit: {e}")
+        # Rollback to prevent PendingRollbackError in subsequent operations
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         # Don't raise - logging failure shouldn't block the status check
 
 
@@ -190,12 +209,19 @@ def check_tenant_status_and_raise(
     user_id: UUID = None,
     db: AsyncSession = None,
     request_path: str = None,
+    tenant_status: str = None,
 ):
     """
     Check tenant status and raise appropriate exception if not active (PS04).
     This is the core enforcement function called on every authenticated request.
     """
-    tenant_status = tenant.status if hasattr(tenant.status, 'value') else tenant.status
+    # Use pre-extracted tenant_status to avoid lazy-loading issues
+    if tenant_status is None:
+        try:
+            tenant_status = tenant.status if hasattr(tenant.status, 'value') else tenant.status
+        except Exception:
+            # If we can't access tenant.status (lazy-loading issue), treat as inactive
+            raise TenantInactiveException(tenant_status="UNKNOWN")
     status_value = tenant_status.value if hasattr(tenant_status, 'value') else str(tenant_status)
 
     # Active tenants have full access
@@ -290,8 +316,8 @@ async def get_current_user(
             tenant_status=tenant_status,
             action_attempted="authenticated_request",
         )
-        # Raise appropriate exception based on status
-        check_tenant_status_and_raise(tenant)
+        # Raise appropriate exception based on status (pass pre-extracted status to avoid lazy-loading)
+        check_tenant_status_and_raise(tenant, tenant_status=tenant_status)
 
     # Use database config from tenants table (not JWT token)
     db_name = tenant.database_name
