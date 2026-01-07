@@ -68,12 +68,13 @@ Please provide the output in the following JSON format:
             return result
         except Exception as e:
             print(f"OpenAI error: {e}")
-            return self._mock_generate_jd(title, department, level)
+            # Raise the error instead of returning mock data
+            raise Exception(f"AI service error: {str(e)}")
 
     async def generate_jd_from_prompt(self, prompt: str) -> Dict[str, Any]:
         """Generate a complete JD from a free-form prompt"""
         if not self.is_available():
-            return self._mock_generate_jd_from_prompt(prompt)
+            raise Exception("AI service is not configured. Please check OpenAI API key.")
 
         system_prompt = """You are a professional HR assistant specialized in creating comprehensive job descriptions.
 When given a brief description or requirements, you create detailed, professional job descriptions that include:
@@ -168,7 +169,8 @@ EXTRACTION RULES for extracted_params:
             return result
         except Exception as e:
             print(f"OpenAI error: {e}")
-            return self._mock_generate_jd_from_prompt(prompt)
+            # Raise the error instead of returning mock data
+            raise Exception(f"AI service error: {str(e)}")
 
     def _mock_generate_jd_from_prompt(self, prompt: str) -> Dict:
         """Mock fallback for JD generation from prompt"""
@@ -262,7 +264,7 @@ We are looking for a talented **{title}** to join our growing team. In this role
     async def extract_jd_params(self, jd_text: str) -> Dict[str, Any]:
         """Extract parameters from a job description using GPT"""
         if not self.is_available():
-            return self._mock_extract_params()
+            raise Exception("AI service is not configured. Please check OpenAI API key.")
 
         prompt = f"""Analyze the following job description and extract key parameters:
 
@@ -343,7 +345,8 @@ Be specific and extract actual values mentioned in the job description. If a fie
             return json.loads(response.choices[0].message.content)
         except Exception as e:
             print(f"OpenAI error: {e}")
-            return self._mock_extract_params()
+            # Raise the error instead of returning mock data
+            raise Exception(f"AI service error: {str(e)}")
 
     async def reformat_jd_description(self, jd_data: Dict[str, Any]) -> str:
         """
@@ -351,7 +354,7 @@ Be specific and extract actual values mentioned in the job description. If a fie
         Takes existing JD data and reformats the description with proper structure.
         """
         if not self.is_available():
-            return self._mock_reformat_description(jd_data)
+            raise Exception("AI service is not configured. Please check OpenAI API key.")
 
         # Build context from JD data
         title = jd_data.get("title", "")

@@ -210,6 +210,7 @@ class JDService:
             allow_overqualified=data.allow_overqualified,
             creation_stage=data.creation_stage or "create",
             creation_method=data.creation_method or "manual",
+            status=data.status if hasattr(data, 'status') and data.status else "draft",
         )
         # First, add and flush the JD to ensure it exists in database
         self.db.add(jd)
@@ -324,6 +325,11 @@ class JDService:
 
         # Handle locations separately - it's a relationship, not a column
         new_locations = update_data.pop('locations', None)
+
+        # Don't allow status to be changed via update - use dedicated endpoints (publish, archive, disable)
+        # This prevents accidental status reset after publish
+        if 'status' in update_data and jd.status == 'published':
+            update_data.pop('status', None)
 
         for key, value in update_data.items():
             if hasattr(jd, key):
@@ -466,38 +472,55 @@ class JDService:
         return jd_list, total
 
     async def publish_jd(self, jd_id: UUID, tenant_id: UUID, user_id: UUID) -> Optional[Dict[str, Any]]:
-        jd = await self.get_jd_by_id(jd_id, tenant_id)
-        if not jd:
+        from sqlalchemy import text
+
+        # First, update the status directly using raw SQL - this is the most reliable approach
+        result = await self.db.execute(
+            text("UPDATE job_descriptions SET status = 'published', published_at = NOW() WHERE id = :jd_id RETURNING id, status"),
+            {"jd_id": str(jd_id)}
+        )
+        row = result.fetchone()
+
+        if not row:
             return None
 
-        jd.status = "published"
-        jd.published_at = datetime.utcnow()
-
-        # Get locations for version snapshot
-        locations = await self._get_jd_locations(jd.id)
-        locations_snapshot = [
-            {
-                "id": str(loc.id),
-                "location": loc.location,
-                "city": loc.city,
-                "state": loc.state,
-                "country": loc.country,
-                "radius_km": loc.radius_km,
-                "is_required": loc.is_required,
-                "is_primary": loc.is_primary,
-            }
-            for loc in locations
-        ]
-
-        # Create version snapshot (optional - skip if table doesn't exist)
-        try:
-            await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
-        except Exception as e:
-            # Log but don't fail publish if versioning fails (table may not exist)
-            print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
-
-        jd_dict = self._jd_to_dict(jd, locations)
+        # Commit the update immediately
         await self.db.commit()
+
+        # Now fetch the updated JD for response
+        jd = await self.get_jd_by_id(jd_id, tenant_id)
+        if not jd:
+            # JD was updated but couldn't be fetched - return minimal response
+            return {"id": str(jd_id), "status": "published"}
+
+        # Get locations for response
+        locations = await self._get_jd_locations(jd.id)
+        jd_dict = self._jd_to_dict(jd, locations)
+
+        # Create version snapshot (optional - don't fail if it errors)
+        try:
+            locations_snapshot = [
+                {
+                    "id": str(loc.id),
+                    "location": loc.location,
+                    "city": loc.city,
+                    "state": loc.state,
+                    "country": loc.country,
+                    "radius_km": loc.radius_km,
+                    "is_required": loc.is_required,
+                    "is_primary": loc.is_primary,
+                }
+                for loc in locations
+            ]
+            await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
+            await self.db.commit()
+        except Exception as e:
+            print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
+            try:
+                await self.db.rollback()
+            except:
+                pass
+
         return jd_dict
 
     async def get_published_jds_for_downstream(

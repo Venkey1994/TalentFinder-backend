@@ -686,6 +686,11 @@ async def publish_job_description(
     try:
         from app.services.usage_tracking import track_usage_external
 
+        # Convert datetime to string for JSON serialization
+        published_at = jd.get("published_at") if isinstance(jd, dict) else None
+        if published_at:
+            published_at = str(published_at)
+
         await track_usage_external(
             api_key=str(current_user.tenant_id),
             quota_type="max_jobs",
@@ -695,7 +700,7 @@ async def publish_job_description(
             metadata={
                 "jd_title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
                 "user_id": str(current_user.id),
-                "published_at": jd.get("published_at") if isinstance(jd, dict) else None,
+                "published_at": published_at,
             },
             tenant_id=str(current_user.tenant_id),
         )

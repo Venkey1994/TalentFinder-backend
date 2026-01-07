@@ -88,6 +88,7 @@ MIGRATION_TABLES = {
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
             tenant_id UUID,
             created_by UUID REFERENCES users(id),
+            job_id VARCHAR(20),
             title VARCHAR(500) NOT NULL,
             description TEXT,
             department VARCHAR(255),
@@ -140,6 +141,8 @@ MIGRATION_TABLES = {
             city VARCHAR(100),
             state VARCHAR(100),
             country VARCHAR(100),
+            radius_km INTEGER,
+            is_required BOOLEAN DEFAULT FALSE,
             is_primary BOOLEAN DEFAULT FALSE,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -161,6 +164,23 @@ MIGRATION_TABLES = {
             resume_count INTEGER DEFAULT 0,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "audit_logs": """
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            user_id UUID,
+            action VARCHAR(100) NOT NULL,
+            entity_type VARCHAR(50),
+            entity_id UUID,
+            details JSONB DEFAULT '{}',
+            ip_address VARCHAR(50),
+            user_agent TEXT,
+            units_consumed INTEGER DEFAULT 0,
+            unit_type VARCHAR(50),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
 
@@ -854,6 +874,7 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_resumes_job_description_id ON resumes(job_description_id)",
     "CREATE INDEX IF NOT EXISTS idx_job_descriptions_status ON job_descriptions(status)",
     "CREATE INDEX IF NOT EXISTS idx_job_descriptions_created_by ON job_descriptions(created_by)",
+    "CREATE INDEX IF NOT EXISTS idx_job_descriptions_job_id ON job_descriptions(job_id)",
     "CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)",
     "CREATE INDEX IF NOT EXISTS idx_assessments_job_description_id ON assessments(job_description_id)",
     "CREATE INDEX IF NOT EXISTS idx_assessment_submissions_assessment_id ON assessment_submissions(assessment_id)",
