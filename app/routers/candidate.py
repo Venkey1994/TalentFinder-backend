@@ -1041,17 +1041,20 @@ async def _generate_questions_background(
                     test_cases = question.get("test_cases")
 
                     # For coding questions: extract from first visible test case if needed
-                    if question.get("question_type") == "coding" and test_cases:
-                        # Find first non-hidden test case for sample
-                        visible_test = next(
-                            (tc for tc in test_cases if not tc.get("is_hidden", False)),
-                            test_cases[0] if test_cases else None
-                        )
-                        if visible_test:
-                            if not sample_input:
-                                sample_input = visible_test.get("input", "")
-                            if not sample_output:
-                                sample_output = visible_test.get("expected_output", "")
+                    if question.get("question_type") == "coding" and test_cases and isinstance(test_cases, list) and len(test_cases) > 0:
+                        try:
+                            # Find first non-hidden test case for sample
+                            visible_test = next(
+                                (tc for tc in test_cases if isinstance(tc, dict) and not tc.get("is_hidden", False)),
+                                test_cases[0] if isinstance(test_cases[0], dict) else None
+                            )
+                            if visible_test and isinstance(visible_test, dict):
+                                if not sample_input:
+                                    sample_input = visible_test.get("input", "")
+                                if not sample_output:
+                                    sample_output = visible_test.get("expected_output", "")
+                        except Exception as tc_error:
+                            print(f"[BACKGROUND] Warning: Failed to extract test case data: {tc_error}")
 
                     quiz_ans = AssessmentQuizAns(
                         id=uuid_module.UUID(question.get("question_id")) if question.get("question_id") else uuid_module.uuid4(),
@@ -1609,7 +1612,7 @@ async def start_assessment(token: str, request: Request):
             attempt.current_round_order = 1
             attempt.current_question_index = 0
             attempt.last_heartbeat = datetime.utcnow()
-            attempt.ip_address = request.client.host
+            attempt.ip_address = request.client.host if request.client else None
             attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
 
             # Update invitation status
@@ -1651,17 +1654,20 @@ async def start_assessment(token: str, request: Request):
                         test_cases = question.get("test_cases")
 
                         # For coding questions: extract from first visible test case if needed
-                        if question.get("question_type") == "coding" and test_cases:
-                            # Find first non-hidden test case for sample
-                            visible_test = next(
-                                (tc for tc in test_cases if not tc.get("is_hidden", False)),
-                                test_cases[0] if test_cases else None
-                            )
-                            if visible_test:
-                                if not sample_input:
-                                    sample_input = visible_test.get("input", "")
-                                if not sample_output:
-                                    sample_output = visible_test.get("expected_output", "")
+                        if question.get("question_type") == "coding" and test_cases and isinstance(test_cases, list) and len(test_cases) > 0:
+                            try:
+                                # Find first non-hidden test case for sample
+                                visible_test = next(
+                                    (tc for tc in test_cases if isinstance(tc, dict) and not tc.get("is_hidden", False)),
+                                    test_cases[0] if isinstance(test_cases[0], dict) else None
+                                )
+                                if visible_test and isinstance(visible_test, dict):
+                                    if not sample_input:
+                                        sample_input = visible_test.get("input", "")
+                                    if not sample_output:
+                                        sample_output = visible_test.get("expected_output", "")
+                            except Exception as tc_error:
+                                print(f"[CANDIDATE] Warning: Failed to extract test case data: {tc_error}")
 
                         quiz_ans = AssessmentQuizAns(
                             id=uuid_module.UUID(question.get("question_id")) if question.get("question_id") else uuid_module.uuid4(),
