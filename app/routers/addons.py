@@ -67,74 +67,53 @@ async def proxy_to_external_api(
 @router.get("/free-trial")
 async def get_free_trial_settings():
     """
-    Get free trial settings.
+    Get free trial settings from Admin API only - no fallback.
     Returns trial days, features, and what's included.
-    Uses local fallback when external API unavailable.
     """
-    # Try external API first
-    if EXTERNAL_API_URL:
-        try:
-            result = await proxy_to_external_api(
-                method="GET",
-                endpoint="/public/settings/free-trial",
-            )
-            return result
-        except Exception as e:
-            print(f"[FREE-TRIAL] External API failed, using local fallback: {e}")
+    if not EXTERNAL_API_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin API URL not configured"
+        )
 
-    # Local fallback
-    return {
-        "status": "success",
-        "data": {
-            "trial_days": 14,
-            "features": {
-                "MAX_JOBS": 5,
-                "MAX_SEATS": 2,
-                "ASSESSMENTS": 10,
-                "AI_INTERVIEW": 10,
-                "RESUME_UPLOAD": 100,
-                "RESUME_SCORING": 100,
-                "TOTAL_RESUME_STORAGE": 500,
-            },
-            "trial_includes": [
-                "14 Days Free",
-                "100 Resume Uploads",
-                "AI Resume Scoring",
-                "10 AI Assessments"
-            ]
-        }
-    }
+    try:
+        result = await proxy_to_external_api(
+            method="GET",
+            endpoint="/public/settings/free-trial",
+        )
+        return result
+    except Exception as e:
+        print(f"[FREE-TRIAL] External API error: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to fetch free trial settings from Admin API: {str(e)}"
+        )
 
 
 @router.get("/plan-settings")
 async def get_plan_settings():
     """
-    Get plan settings.
+    Get plan settings from Admin API only - no fallback.
     Returns yearly discount percentage and database per tenant monthly price.
-    Uses local fallback when external API unavailable.
     """
-    # Try external API first
-    if EXTERNAL_API_URL:
-        try:
-            result = await proxy_to_external_api(
-                method="GET",
-                endpoint="/admin/settings/plan-settings",
-            )
-            return result
-        except Exception as e:
-            print(f"[PLAN-SETTINGS] External API failed, using local fallback: {e}")
+    if not EXTERNAL_API_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin API URL not configured"
+        )
 
-    # Local fallback
-    return {
-        "status": "success",
-        "data": {
-            "yearlyDiscountPercentage": 20,
-            "databasePerTenantMonthlyPrice": 500,
-            "trialDays": 14,
-            "updatedAt": None,
-            "updatedBy": None
-        }
-    }
+    try:
+        result = await proxy_to_external_api(
+            method="GET",
+            endpoint="/admin/settings/plan-settings",
+        )
+        return result
+    except Exception as e:
+        print(f"[PLAN-SETTINGS] External API error: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to fetch plan settings from Admin API: {str(e)}"
+        )
 
 
 @router.get("")

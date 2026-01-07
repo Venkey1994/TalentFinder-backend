@@ -105,13 +105,21 @@ class ResumeParserService:
         """
         Extract text from PDF file using pdfplumber.
         Based on location.py PDF extraction.
+
+        Raises:
+            ValueError: If PDF is corrupted, password-protected, or unreadable
         """
         if not PDF_SUPPORT:
-            return ""
+            raise ValueError("PDF parsing library not available")
 
         text = ""
         try:
             with pdfplumber.open(BytesIO(file_content)) as pdf:
+                # Check if PDF is encrypted/password-protected
+                if hasattr(pdf, 'metadata') and pdf.metadata:
+                    # Some encrypted PDFs can be detected here
+                    pass
+
                 for page in pdf.pages:
                     page_text = page.extract_text()
                     if page_text:
@@ -126,7 +134,22 @@ class ResumeParserService:
                                 if row_text.strip():
                                     text += row_text + "\n"
         except Exception as e:
-            print(f"Error extracting PDF text: {e}")
+            error_msg = str(e).lower()
+            print(f"[PDF-PARSER] Error extracting PDF: {e}")
+
+            # Detect specific error types
+            if any(keyword in error_msg for keyword in ['password', 'encrypted', 'decrypt', 'locked']):
+                raise ValueError("PDF is password-protected. Please upload an unlocked version.")
+            elif any(keyword in error_msg for keyword in ['corrupt', 'damaged', 'invalid', 'malformed', 'eof marker', 'bad pdf']):
+                raise ValueError("PDF file is corrupted or damaged. Please check the file and re-upload.")
+            elif 'not a pdf' in error_msg or 'invalid pdf' in error_msg:
+                raise ValueError("File is not a valid PDF or has incorrect extension.")
+            else:
+                raise ValueError(f"Unable to read PDF file: {str(e)[:100]}")
+
+        # Check if we extracted any text
+        if not text.strip():
+            raise ValueError("PDF contains no extractable text. The file may be image-only or corrupted.")
 
         return text.strip()
 
@@ -134,9 +157,12 @@ class ResumeParserService:
         """
         Extract text from DOCX file using python-docx.
         Based on location.py DOCX extraction.
+
+        Raises:
+            ValueError: If DOCX is corrupted or unreadable
         """
         if not DOCX_SUPPORT:
-            return ""
+            raise ValueError("DOCX parsing library not available")
 
         text = ""
         try:
@@ -154,7 +180,20 @@ class ResumeParserService:
                     if row_text:
                         text += row_text + "\n"
         except Exception as e:
-            print(f"Error extracting DOCX text: {e}")
+            error_msg = str(e).lower()
+            print(f"[DOCX-PARSER] Error extracting DOCX: {e}")
+
+            # Detect specific error types
+            if any(keyword in error_msg for keyword in ['bad zipfile', 'zipfile', 'zip', 'corrupt']):
+                raise ValueError("DOCX file is corrupted or damaged. DOCX files are ZIP archives - this one appears broken.")
+            elif any(keyword in error_msg for keyword in ['not a zip', 'invalid']):
+                raise ValueError("File is not a valid DOCX or has incorrect extension.")
+            else:
+                raise ValueError(f"Unable to read DOCX file: {str(e)[:100]}")
+
+        # Check if we extracted any text
+        if not text.strip():
+            raise ValueError("DOCX contains no extractable text. The file may be empty or corrupted.")
 
         return text.strip()
 
@@ -259,7 +298,12 @@ class ResumeParserService:
         return text
 
     def extract_text(self, file_content: bytes, filename: str) -> str:
-        """Extract text from file based on extension"""
+        """
+        Extract text from file based on extension.
+
+        Raises:
+            ValueError: If file is corrupted, unreadable, or contains no text
+        """
         filename_lower = filename.lower()
         text = ""
 
@@ -269,9 +313,32 @@ class ResumeParserService:
             text = self.extract_text_from_docx(file_content)
         elif filename_lower.endswith('.doc'):
             text = self.extract_text_from_doc(file_content, filename)
+        elif filename_lower.endswith('.txt'):
+            try:
+                text = file_content.decode('utf-8', errors='ignore')
+            except Exception as e:
+                raise ValueError(f"Unable to read TXT file: {str(e)[:100]}")
+        elif filename_lower.endswith('.rtf'):
+            # RTF files - basic text extraction
+            try:
+                text = file_content.decode('utf-8', errors='ignore')
+                # Remove RTF control codes (basic cleanup)
+                import re
+                text = re.sub(r'\\[a-z]+\d*\s?', '', text)
+                text = re.sub(r'[{}]', '', text)
+            except Exception as e:
+                raise ValueError(f"Unable to read RTF file: {str(e)[:100]}")
+        else:
+            raise ValueError(f"Unsupported file extension: {filename_lower}")
 
         # Sanitize to remove null bytes and invalid characters
-        return self._sanitize_text(text)
+        sanitized = self._sanitize_text(text)
+
+        # Final check - ensure we have some actual content
+        if not sanitized or len(sanitized.strip()) < 10:
+            raise ValueError("File contains insufficient text content (less than 10 characters). The file may be empty, image-only, or corrupted.")
+
+        return sanitized
 
     async def parse_resume_with_ai(self, text: str) -> ParsedResume:
         """

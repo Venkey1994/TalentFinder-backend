@@ -370,7 +370,19 @@ async def upload_single_resume(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "RU",
+                "quota_name": "Resume Upload",
+                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     # Read file content
@@ -383,8 +395,32 @@ async def upload_single_resume(
     from app.services.resume_parser import get_resume_parser
     import hashlib
     parser = get_resume_parser()
-    parsed_resume = await parser.parse_resume(file_content, file.filename)
-    candidate_email = (parsed_resume.email or "").strip().lower() if parsed_resume else ""
+
+    try:
+        parsed_resume = await parser.parse_resume(file_content, file.filename)
+        candidate_email = (parsed_resume.email or "").strip().lower() if parsed_resume else ""
+    except ValueError as e:
+        # File is corrupted, password-protected, or unreadable
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "FILE_CORRUPTED",
+                "message": str(e),
+                "file_name": file.filename,
+                "suggestion": "Please check the file and try uploading again. Make sure the file is not corrupted, password-protected, or damaged."
+            }
+        )
+    except Exception as e:
+        # Generic parsing error
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "PARSING_FAILED",
+                "message": f"Failed to parse resume file: {str(e)[:200]}",
+                "file_name": file.filename,
+                "suggestion": "The file format may be unsupported or the content may be unreadable."
+            }
+        )
 
     # Compute file hash for exact duplicate detection
     file_hash = hashlib.sha256(file_content).hexdigest()
@@ -622,7 +658,19 @@ async def upload_bulk_resumes(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "RU",
+                "quota_name": "Resume Upload",
+                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     # Check if remaining quota is enough for valid files
@@ -630,7 +678,21 @@ async def upload_bulk_resumes(
     if remaining < len(valid_files):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Insufficient Resume Upload quota. Need {len(valid_files)} units (from {len(files)} files, {len(validation_errors)} rejected), only {remaining} remaining."
+            detail={
+                "error": "QUOTA_INSUFFICIENT",
+                "quota_type": "RU",
+                "quota_name": "Resume Upload",
+                "message": f"Insufficient Resume Upload quota for bulk upload. You need {len(valid_files)} units (from {len(files)} total files, {len(validation_errors)} rejected), but only {remaining} remaining.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": remaining,
+                "required": len(valid_files),
+                "rejected_count": len(validation_errors),
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to upload more resumes.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     resume_service = ResumeService(db)
@@ -909,7 +971,19 @@ async def resolve_duplicate_and_upload(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "RU",
+                "quota_name": "Resume Upload",
+                "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     # Read file content

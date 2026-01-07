@@ -461,7 +461,19 @@ async def create_job_description(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Job creation quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "max_jobs",
+                "quota_name": "Job Creation",
+                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to create more job descriptions.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     print(f"[DEBUG] Creating JD in tenant database: {current_user.database_name}")
@@ -561,7 +573,19 @@ async def generate_job_description(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Job creation quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "max_jobs",
+                "quota_name": "Job Creation",
+                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to create more job descriptions.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     print(f"[DEBUG] /generate endpoint called by user: {current_user.email}")

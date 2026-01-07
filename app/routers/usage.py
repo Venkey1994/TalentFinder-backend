@@ -664,7 +664,18 @@ async def get_quota_status(
                 if not trial_start and created_at:
                     trial_start = created_at
                 if not trial_end and trial_start:
-                    trial_end = trial_start + timedelta(days=14)
+                    # Fetch trial days from Admin API
+                    trial_days = 14  # Default fallback
+                    try:
+                        if ADMIN_API_URL:
+                            async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
+                                response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial")
+                                if response.status_code == 200:
+                                    trial_data = response.json()
+                                    trial_days = trial_data.get("data", {}).get("trial_days", 14)
+                    except Exception as e:
+                        print(f"[USAGE] Could not fetch trial days from Admin API: {e}, using default")
+                    trial_end = trial_start + timedelta(days=trial_days)
 
                 print(f"[USAGE] Using local fallback for tenant {tenant_id}, plan: {plan_name}")
 

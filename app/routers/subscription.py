@@ -44,207 +44,44 @@ router = APIRouter()
 async def get_public_plans():
     """
     Get list of available plans (public endpoint - no auth required).
-    Returns local hardcoded plans as fallback when external API unavailable.
+    Fetches data only from Admin API - no fallback.
     """
-    # First try external API
-    if ADMIN_API_URL:
-        try:
-            async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
-                response = await client.get(f"{ADMIN_API_URL}/public/plans")
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin API URL not configured"
+        )
 
-                if response.status_code == 200:
-                    data = response.json()
-                    return {
-                        "status": "success",
-                        "data": data.get("data", data)
-                    }
-        except Exception as e:
-            print(f"[PLANS] External API failed, using local fallback: {e}")
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(f"{ADMIN_API_URL}/public/plans")
 
-    # Local fallback plans
-    local_plans = [
-        {
-            "id": 1,
-            "plan_name": "Free Trial",
-            "plan_slug": "free-trial",
-            "plan_tier": "TRIAL",
-            "description": "14-day free trial with limited features",
-            "billing_period": "MONTHLY",
-            "base_price": 0,
-            "monthly_price": 0,
-            "currency": "INR",
-            "is_active": True,
-            "is_public": True,
-            "is_featured": False,
-            "display_order": 0,
-            "trial_period_days": 14,
-            "included_seats": 2,
-            "features": [
-                {"id": "1", "feature_key": "resume_upload", "feature_name": "Resume Upload", "is_enabled": True, "feature_category": "core"},
-                {"id": "2", "feature_key": "resume_scoring", "feature_name": "AI Resume Scoring", "is_enabled": True, "feature_category": "core"},
-                {"id": "3", "feature_key": "job_posting", "feature_name": "Job Postings", "is_enabled": True, "feature_category": "core"},
-            ],
-            "quotas": {
-                "RU": 100,
-                "RS": 100,
-                "AS": 10,
-                "AIU": 10,
-                "max_jobs": 5,
-                "max_seats": 2,
-                "storage_gb": 5,
-                "total_resume_storage": 500,
-            }
-        },
-        {
-            "id": 2,
-            "plan_name": "Starter",
-            "plan_slug": "starter",
-            "plan_tier": "STARTER",
-            "description": "Perfect for small teams and startups",
-            "billing_period": "ANNUAL",
-            "base_price": 4999,
-            "monthly_price": 4999,
-            "currency": "INR",
-            "is_active": True,
-            "is_public": True,
-            "is_featured": False,
-            "display_order": 1,
-            "trial_period_days": 14,
-            "included_seats": 5,
-            "features": [
-                {"id": "1", "feature_key": "resume_upload", "feature_name": "Resume Upload", "is_enabled": True, "feature_category": "core"},
-                {"id": "2", "feature_key": "resume_scoring", "feature_name": "AI Resume Scoring", "is_enabled": True, "feature_category": "core"},
-                {"id": "3", "feature_key": "job_posting", "feature_name": "Unlimited Job Postings", "is_enabled": True, "feature_category": "core"},
-                {"id": "4", "feature_key": "assessments", "feature_name": "AI Assessments", "is_enabled": True, "feature_category": "ai"},
-                {"id": "5", "feature_key": "email_support", "feature_name": "Email Support", "is_enabled": True, "feature_category": "support"},
-            ],
-            "quotas": {
-                "RU": 500,
-                "RS": 500,
-                "AS": 50,
-                "AIU": 25,
-                "max_jobs": 25,
-                "max_seats": 5,
-                "storage_gb": 25,
-                "total_resume_storage": 2500,
-            }
-        },
-        {
-            "id": 3,
-            "plan_name": "Professional",
-            "plan_slug": "professional",
-            "plan_tier": "PROFESSIONAL",
-            "description": "For growing businesses with advanced needs",
-            "billing_period": "ANNUAL",
-            "base_price": 9999,
-            "monthly_price": 9999,
-            "currency": "INR",
-            "is_active": True,
-            "is_public": True,
-            "is_featured": True,
-            "display_order": 2,
-            "trial_period_days": 14,
-            "included_seats": 15,
-            "features": [
-                {"id": "1", "feature_key": "resume_upload", "feature_name": "Unlimited Resume Upload", "is_enabled": True, "feature_category": "core"},
-                {"id": "2", "feature_key": "resume_scoring", "feature_name": "AI Resume Scoring", "is_enabled": True, "feature_category": "core"},
-                {"id": "3", "feature_key": "job_posting", "feature_name": "Unlimited Job Postings", "is_enabled": True, "feature_category": "core"},
-                {"id": "4", "feature_key": "assessments", "feature_name": "AI Assessments", "is_enabled": True, "feature_category": "ai"},
-                {"id": "5", "feature_key": "ai_interviews", "feature_name": "AI Video Interviews", "is_enabled": True, "feature_category": "ai"},
-                {"id": "6", "feature_key": "analytics", "feature_name": "Advanced Analytics", "is_enabled": True, "feature_category": "analytics"},
-                {"id": "7", "feature_key": "priority_support", "feature_name": "Priority Support", "is_enabled": True, "feature_category": "support"},
-            ],
-            "quotas": {
-                "RU": 2000,
-                "RS": 2000,
-                "AS": 200,
-                "AIU": 100,
-                "max_jobs": 100,
-                "max_seats": 15,
-                "storage_gb": 100,
-                "total_resume_storage": 10000,
-            }
-        },
-        {
-            "id": 4,
-            "plan_name": "Enterprise",
-            "plan_slug": "enterprise",
-            "plan_tier": "ENTERPRISE",
-            "description": "Custom solutions for large organizations",
-            "billing_period": "ANNUAL",
-            "base_price": 0,
-            "monthly_price": 0,
-            "currency": "INR",
-            "is_active": True,
-            "is_public": True,
-            "is_featured": False,
-            "display_order": 3,
-            "trial_period_days": 0,
-            "included_seats": 50,
-            "features": [
-                {"id": "1", "feature_key": "unlimited", "feature_name": "Unlimited Everything", "is_enabled": True, "feature_category": "core"},
-                {"id": "2", "feature_key": "sso", "feature_name": "SSO & SAML Integration", "is_enabled": True, "feature_category": "security"},
-                {"id": "3", "feature_key": "api_access", "feature_name": "Full API Access", "is_enabled": True, "feature_category": "integration"},
-                {"id": "4", "feature_key": "custom_integrations", "feature_name": "Custom Integrations", "is_enabled": True, "feature_category": "integration"},
-                {"id": "5", "feature_key": "dedicated_support", "feature_name": "Dedicated Account Manager", "is_enabled": True, "feature_category": "support"},
-                {"id": "6", "feature_key": "sla", "feature_name": "99.9% SLA Guarantee", "is_enabled": True, "feature_category": "support"},
-            ],
-            "quotas": {
-                "RU": 10000,
-                "RS": 10000,
-                "AS": 1000,
-                "AIU": 500,
-                "max_jobs": 500,
-                "max_seats": 50,
-                "storage_gb": 500,
-                "total_resume_storage": 50000,
-            }
-        },
-        {
-            "id": 5,
-            "plan_name": "Custom",
-            "plan_slug": "custom",
-            "plan_tier": "CUSTOM",
-            "description": "Tailored solutions with custom quotas and pricing for unique requirements",
-            "billing_period": "ANNUAL",
-            "base_price": 0,
-            "monthly_price": 0,
-            "currency": "INR",
-            "is_active": True,
-            "is_public": True,
-            "is_featured": False,
-            "display_order": 4,
-            "trial_period_days": 0,
-            "included_seats": 100,
-            "contact_sales": True,
-            "features": [
-                {"id": "1", "feature_key": "unlimited", "feature_name": "Unlimited Everything", "is_enabled": True, "feature_category": "core"},
-                {"id": "2", "feature_key": "sso", "feature_name": "SSO & SAML Integration", "is_enabled": True, "feature_category": "security"},
-                {"id": "3", "feature_key": "api_access", "feature_name": "Full API Access", "is_enabled": True, "feature_category": "integration"},
-                {"id": "4", "feature_key": "custom_integrations", "feature_name": "Custom Integrations", "is_enabled": True, "feature_category": "integration"},
-                {"id": "5", "feature_key": "dedicated_support", "feature_name": "Dedicated Account Manager", "is_enabled": True, "feature_category": "support"},
-                {"id": "6", "feature_key": "sla", "feature_name": "99.9% SLA Guarantee", "is_enabled": True, "feature_category": "support"},
-                {"id": "7", "feature_key": "custom_quotas", "feature_name": "Custom Quotas & Limits", "is_enabled": True, "feature_category": "core"},
-                {"id": "8", "feature_key": "white_label", "feature_name": "White Label Options", "is_enabled": True, "feature_category": "branding"},
-                {"id": "9", "feature_key": "on_premise", "feature_name": "On-Premise Deployment Option", "is_enabled": True, "feature_category": "deployment"},
-            ],
-            "quotas": {
-                "RU": -1,
-                "RS": -1,
-                "AS": -1,
-                "AIU": -1,
-                "max_jobs": -1,
-                "max_seats": 100,
-                "storage_gb": -1,
-                "total_resume_storage": -1,
-            }
-        }
-    ]
-
-    return {
-        "status": "success",
-        "data": local_plans
-    }
+            if response.status_code == 200:
+                data = response.json()
+                return {
+                    "status": "success",
+                    "data": data.get("data", data)
+                }
+            else:
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=f"Admin API returned error: {response.status_code}"
+                )
+    except httpx.TimeoutException:
+        raise HTTPException(
+            status_code=504,
+            detail="Admin API request timed out"
+        )
+    except httpx.RequestError as e:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to connect to Admin API: {str(e)}"
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to fetch plans: {str(e)}"
+        )
 
 
 @router.get("/public/free-trial")
@@ -295,8 +132,9 @@ async def get_free_trial_settings(
                     else:
                         trial_end_date = trial_end
                     days_remaining = max(0, (trial_end_date - datetime.utcnow().date()).days)
-                except:
-                    days_remaining = 14
+                except Exception as e:
+                    print(f"[QUOTA-STATUS] Error calculating trial days remaining: {e}")
+                    days_remaining = 0
 
             return {
                 "status": "success",
@@ -764,69 +602,63 @@ async def select_plan(
         except Exception as e:
             print(f"[SELECT-PLAN] Could not check company_settings: {e}")
 
-        # Get plan details - try external API first, then local fallback
+        # Get plan details from Admin API only - no fallback
         plan_data = None
 
-        # Try to fetch from external API
-        if ADMIN_API_URL:
-            try:
-                async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
-                    response = await client.get(f"{ADMIN_API_URL}/public/plans")
-                    if response.status_code == 200:
-                        api_data = response.json()
-                        plans_list = api_data.get("data", api_data)
-                        for plan in plans_list:
-                            if plan.get("id") == request.plan_id:
-                                raw_quotas = plan.get("quotas", {})
-                                plan_data = {
-                                    "id": plan["id"],
-                                    "plan_name": plan.get("plan_name", "Unknown"),
-                                    "plan_tier": plan.get("plan_tier", "STANDARD"),
-                                    "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
-                                    "currency": plan.get("currency", "INR"),
-                                    "quotas": {
-                                        "RU": raw_quotas.get("RU", 100),
-                                        "RS": raw_quotas.get("RS", 100),
-                                        "AS": raw_quotas.get("AS", 10),
-                                        "AIU": raw_quotas.get("AIU", 10),
-                                        "max_jobs": raw_quotas.get("max_jobs", 10),
-                                        "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
-                                        "storage_gb": raw_quotas.get("storage_gb", 10),
-                                    }
+        if not ADMIN_API_URL:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin API URL not configured"
+            )
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                response = await client.get(f"{ADMIN_API_URL}/public/plans")
+                if response.status_code == 200:
+                    api_data = response.json()
+                    plans_list = api_data.get("data", api_data)
+                    for plan in plans_list:
+                        if plan.get("id") == request.plan_id:
+                            raw_quotas = plan.get("quotas", {})
+                            plan_data = {
+                                "id": plan["id"],
+                                "plan_name": plan.get("plan_name", "Unknown"),
+                                "plan_tier": plan.get("plan_tier", "STANDARD"),
+                                "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
+                                "currency": plan.get("currency", "INR"),
+                                "quotas": {
+                                    "RU": raw_quotas.get("RU", 100),
+                                    "RS": raw_quotas.get("RS", 100),
+                                    "AS": raw_quotas.get("AS", 10),
+                                    "AIU": raw_quotas.get("AIU", 10),
+                                    "max_jobs": raw_quotas.get("max_jobs", 10),
+                                    "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                    "storage_gb": raw_quotas.get("storage_gb", 10),
                                 }
-                                break
-            except Exception as e:
-                print(f"[SELECT-PLAN] External API error: {e}")
-
-        # Local fallback plans
-        if not plan_data:
-            local_plans = [
-                {"id": 1, "plan_name": "Free Trial", "plan_tier": "TRIAL", "base_price": 0, "currency": "INR",
-                 "quotas": {"RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5}},
-                {"id": 2, "plan_name": "Starter", "plan_tier": "STARTER", "base_price": 4999, "currency": "INR",
-                 "quotas": {"RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25}},
-                {"id": 3, "plan_name": "Professional", "plan_tier": "PROFESSIONAL", "base_price": 9999, "currency": "INR",
-                 "quotas": {"RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100}},
-                {"id": 4, "plan_name": "Enterprise", "plan_tier": "ENTERPRISE", "base_price": 24999, "currency": "INR",
-                 "quotas": {"RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500}},
-                # Additional IDs for external API plans
-                {"id": 20, "plan_name": "Starter", "plan_tier": "STARTER", "base_price": 4999, "currency": "INR",
-                 "quotas": {"RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25}},
-                {"id": 21, "plan_name": "Professional", "plan_tier": "PROFESSIONAL", "base_price": 9999, "currency": "INR",
-                 "quotas": {"RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100}},
-                {"id": 22, "plan_name": "Enterprise", "plan_tier": "ENTERPRISE", "base_price": 24999, "currency": "INR",
-                 "quotas": {"RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500}},
-                # Custom plan
-                {"id": 5, "plan_name": "Custom", "plan_tier": "CUSTOM", "base_price": 0, "currency": "INR",
-                 "quotas": {"RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1}},
-                {"id": 23, "plan_name": "Custom", "plan_tier": "CUSTOM", "base_price": 0, "currency": "INR",
-                 "quotas": {"RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1}},
-            ]
-
-            for plan in local_plans:
-                if plan["id"] == request.plan_id:
-                    plan_data = plan
-                    break
+                            }
+                            break
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Admin API returned error: {response.status_code}"
+                    )
+        except httpx.TimeoutException:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Admin API request timed out"
+            )
+        except httpx.RequestError as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Failed to connect to Admin API: {str(e)}"
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to fetch plan data: {str(e)}"
+            )
 
         if not plan_data:
             raise HTTPException(
@@ -1986,49 +1818,63 @@ async def upgrade_plan(
                 detail="Cannot modify another tenant's subscription"
             )
 
-        # Get plan details from local fallback or external API
+        # Get plan details from Admin API only - no fallback
         plan_data = None
         new_plan_id = request.new_plan_id
 
-        # Try external API first
-        if ADMIN_API_URL:
-            try:
-                async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
-                    response = await client.get(f"{ADMIN_API_URL}/public/plans")
-                    if response.status_code == 200:
-                        api_data = response.json()
-                        plans_list = api_data.get("data", api_data)
-                        for plan in plans_list:
-                            if plan.get("id") == new_plan_id:
-                                raw_quotas = plan.get("quotas", {})
-                                plan_data = {
-                                    "id": plan["id"],
-                                    "plan_name": plan.get("plan_name", "Unknown"),
-                                    "plan_tier": plan.get("plan_tier", "STANDARD"),
-                                    "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
-                                    "currency": plan.get("currency", "INR"),
-                                    "RU": raw_quotas.get("RU", 100),
-                                    "RS": raw_quotas.get("RS", 100),
-                                    "AS": raw_quotas.get("AS", 10),
-                                    "AIU": raw_quotas.get("AIU", 10),
-                                    "max_jobs": raw_quotas.get("max_jobs", 10),
-                                    "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
-                                    "storage_gb": raw_quotas.get("storage_gb", 10),
-                                }
-                                break
-            except Exception as e:
-                print(f"[PS05] External API error: {e}")
+        if not ADMIN_API_URL:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin API URL not configured"
+            )
 
-        # Local fallback
-        if not plan_data:
-            local_plans = {
-                1: {"plan_name": "Free Trial", "RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5, "base_price": 0},
-                2: {"plan_name": "Starter", "RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25, "base_price": 4999},
-                3: {"plan_name": "Professional", "RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100, "base_price": 9999},
-                4: {"plan_name": "Enterprise", "RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500, "base_price": 24999},
-                5: {"plan_name": "Custom", "RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1, "base_price": 0},
-            }
-            plan_data = local_plans.get(new_plan_id)
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                response = await client.get(f"{ADMIN_API_URL}/public/plans")
+                if response.status_code == 200:
+                    api_data = response.json()
+                    plans_list = api_data.get("data", api_data)
+                    for plan in plans_list:
+                        if plan.get("id") == new_plan_id:
+                            raw_quotas = plan.get("quotas", {})
+                            plan_data = {
+                                "id": plan["id"],
+                                "plan_name": plan.get("plan_name", "Unknown"),
+                                "plan_tier": plan.get("plan_tier", "STANDARD"),
+                                "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
+                                "currency": plan.get("currency", "INR"),
+                                "RU": raw_quotas.get("RU", 100),
+                                "RS": raw_quotas.get("RS", 100),
+                                "AS": raw_quotas.get("AS", 10),
+                                "AIU": raw_quotas.get("AIU", 10),
+                                "max_jobs": raw_quotas.get("max_jobs", 10),
+                                "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                "storage_gb": raw_quotas.get("storage_gb", 10),
+                            }
+                            break
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Admin API returned error: {response.status_code}"
+                    )
+        except httpx.TimeoutException:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Admin API request timed out"
+            )
+        except httpx.RequestError as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Failed to connect to Admin API: {str(e)}"
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"[PS05] External API error: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to fetch plan data: {str(e)}"
+            )
 
         if not plan_data:
             raise HTTPException(
@@ -2252,46 +2098,60 @@ async def downgrade_plan(
                 detail="Cannot modify another tenant's subscription"
             )
 
-        # Get plan details
+        # Get plan details from Admin API only - no fallback
         plan_data = None
         new_plan_id = request.new_plan_id
 
-        # Try external API first
-        if ADMIN_API_URL:
-            try:
-                async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
-                    response = await client.get(f"{ADMIN_API_URL}/public/plans")
-                    if response.status_code == 200:
-                        api_data = response.json()
-                        plans_list = api_data.get("data", api_data)
-                        for plan in plans_list:
-                            if plan.get("id") == new_plan_id:
-                                raw_quotas = plan.get("quotas", {})
-                                plan_data = {
-                                    "id": plan["id"],
-                                    "plan_name": plan.get("plan_name", "Unknown"),
-                                    "RU": raw_quotas.get("RU", 100),
-                                    "RS": raw_quotas.get("RS", 100),
-                                    "AS": raw_quotas.get("AS", 10),
-                                    "AIU": raw_quotas.get("AIU", 10),
-                                    "max_jobs": raw_quotas.get("max_jobs", 10),
-                                    "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
-                                    "storage_gb": raw_quotas.get("storage_gb", 10),
-                                }
-                                break
-            except Exception as e:
-                print(f"[PS06] External API error: {e}")
+        if not ADMIN_API_URL:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Admin API URL not configured"
+            )
 
-        # Local fallback
-        if not plan_data:
-            local_plans = {
-                1: {"plan_name": "Free Trial", "RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5},
-                2: {"plan_name": "Starter", "RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25},
-                3: {"plan_name": "Professional", "RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100},
-                4: {"plan_name": "Enterprise", "RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500},
-                5: {"plan_name": "Custom", "RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1},
-            }
-            plan_data = local_plans.get(new_plan_id)
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                response = await client.get(f"{ADMIN_API_URL}/public/plans")
+                if response.status_code == 200:
+                    api_data = response.json()
+                    plans_list = api_data.get("data", api_data)
+                    for plan in plans_list:
+                        if plan.get("id") == new_plan_id:
+                            raw_quotas = plan.get("quotas", {})
+                            plan_data = {
+                                "id": plan["id"],
+                                "plan_name": plan.get("plan_name", "Unknown"),
+                                "RU": raw_quotas.get("RU", 100),
+                                "RS": raw_quotas.get("RS", 100),
+                                "AS": raw_quotas.get("AS", 10),
+                                "AIU": raw_quotas.get("AIU", 10),
+                                "max_jobs": raw_quotas.get("max_jobs", 10),
+                                "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                "storage_gb": raw_quotas.get("storage_gb", 10),
+                            }
+                            break
+                else:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Admin API returned error: {response.status_code}"
+                    )
+        except httpx.TimeoutException:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Admin API request timed out"
+            )
+        except httpx.RequestError as e:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Failed to connect to Admin API: {str(e)}"
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"[PS06] External API error: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to fetch plan data: {str(e)}"
+            )
 
         if not plan_data:
             raise HTTPException(
