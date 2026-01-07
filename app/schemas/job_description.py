@@ -77,8 +77,8 @@ class LocationSchema(BaseModel):
 
 
 class JDCreate(BaseModel):
-    title: str = Field(..., min_length=2, max_length=255)
-    description: str = Field(..., min_length=10)
+    title: str = Field(..., min_length=1, max_length=255)
+    description: str = Field(default="", max_length=50000)  # Allow empty description for drafts
     department: Optional[str] = None
     location: Optional[str] = None
     employment_type: Optional[str] = None
@@ -115,6 +115,9 @@ class JDCreate(BaseModel):
     # Creation method (manual or ai_generated)
     creation_method: Optional[str] = "manual"  # manual, ai_generated
 
+    # Status (draft, published, archived, disabled)
+    status: Optional[str] = "draft"
+
     # Locations
     locations: List[LocationSchema] = []
 
@@ -126,7 +129,7 @@ class JDCreate(BaseModel):
 
 
 class JDUpdate(BaseModel):
-    title: Optional[str] = Field(None, min_length=2, max_length=255)
+    title: Optional[str] = Field(None, min_length=1, max_length=255)
     description: Optional[str] = None
     department: Optional[str] = None
     location: Optional[str] = None

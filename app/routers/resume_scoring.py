@@ -360,7 +360,19 @@ async def bulk_score_resumes(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Resume scoring quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "RS",
+                "quota_name": "Resume Scoring",
+                "message": f"Resume scoring quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available scoring credits.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue scoring resumes.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     # Check if remaining quota is enough for bulk scoring
@@ -405,8 +417,11 @@ async def bulk_score_resumes(
         user_id=current_user.id,
     )
 
-    # Track usage for each scored resume in tenant database
+    # Track usage for each scored resume in tenant database AND external API
+    from app.services.usage_tracking import track_usage_external
+
     for resume_id in request.resume_ids:
+        # Track locally
         await track_resume_scoring(
             db=db,
             tenant_id=current_user.tenant_id,
@@ -414,6 +429,23 @@ async def bulk_score_resumes(
             jd_id=str(request.jd_id),
             user_id=current_user.id,
         )
+
+        # Track to Admin API
+        try:
+            await track_usage_external(
+                api_key=str(current_user.tenant_id),
+                quota_type="RS",  # Resume Scoring quota
+                amount=1,
+                operation_type="resume_scoring",
+                resource_id=str(resume_id),
+                tenant_id=str(current_user.tenant_id),
+                metadata={
+                    "jd_id": str(request.jd_id),
+                }
+            )
+            print(f"[USAGE-SCORING] Tracked RS usage to Admin API for resume {resume_id}")
+        except Exception as e:
+            print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
 
     return result
 

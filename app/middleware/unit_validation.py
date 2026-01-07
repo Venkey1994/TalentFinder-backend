@@ -92,25 +92,36 @@ async def validate_unit_availability(
     Raises:
         UnitValidationError: If validation fails
     """
-    service = UnitPoolService(db)
+    # Use external Admin API for quota check (primary source of truth)
+    from app.services.usage_tracking import check_quota_external
 
-    # UN02 AC7: Tenant status enforcement
-    available, units, message = await service.check_availability(
-        tenant_id=tenant_id,
-        unit_type=unit_type,
-        units_required=units_required,
+    quota_result = await check_quota_external(
+        tenant_id=str(tenant_id),
+        quota_type=unit_type,
+        amount=units_required,
     )
 
+    # Check if quota is available from external API
+    available = quota_result.get("allowed", False) or quota_result.get("available", False)
+    units = quota_result.get("remaining", 0) or quota_result.get("total_remaining", 0)
+
+    # Handle unlimited quota (-1)
+    if units == -1:
+        return True, units, None
+
     if not available:
-        # Determine the reason for failure
-        if "suspended" in (message or "").lower():
+        # Determine the reason for failure from quota result
+        error_type = quota_result.get("error", "")
+        message = quota_result.get("message", "")
+
+        if "suspended" in (message or "").lower() or "SUSPENDED" in error_type:
             raise UnitValidationError(
                 unit_type=unit_type,
                 available=units,
                 required=units_required,
                 reason="TENANT_SUSPENDED",
             )
-        elif "expired" in (message or "").lower():
+        elif "expired" in (message or "").lower() or "EXPIRED" in error_type:
             raise UnitValidationError(
                 unit_type=unit_type,
                 available=units,

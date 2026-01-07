@@ -605,7 +605,19 @@ async def invite_candidate(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Assessment quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "AS",
+                "quota_name": "Assessment",
+                "message": f"Assessment quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available assessments.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue sending assessment invitations.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
@@ -665,7 +677,19 @@ async def bulk_invite_candidates(
     if not quota_check.get("allowed"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Assessment quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "AS",
+                "quota_name": "Assessment",
+                "message": f"Assessment quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available assessments.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue sending assessment invitations.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     # Also check if remaining quota is enough for bulk invite
@@ -673,7 +697,20 @@ async def bulk_invite_candidates(
     if remaining < len(request.candidates):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Insufficient Assessment quota. Need {len(request.candidates)} units, only {remaining} remaining."
+            detail={
+                "error": "QUOTA_INSUFFICIENT",
+                "quota_type": "AS",
+                "quota_name": "Assessment",
+                "message": f"Insufficient Assessment quota for bulk invite. You need {len(request.candidates)} units, but only {remaining} remaining.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": remaining,
+                "required": len(request.candidates),
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue sending assessment invitations.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
         )
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
@@ -1197,7 +1234,7 @@ async def complete_candidate_assessment(
         passed=result.passed,
     )
 
-    # Track assessment usage (legacy tracking)
+    # Track assessment usage (legacy local tracking)
     await track_assessment(
         db=db,
         tenant_id=assessment.tenant_id,
@@ -1205,6 +1242,30 @@ async def complete_candidate_assessment(
         assessment_type="online_assessment",
         candidate_id=str(getattr(attempt, 'candidate_email', 'unknown')),
     )
+
+    # Track to Admin API
+    if units_to_deduct > 0:
+        try:
+            from app.services.usage_tracking import track_usage_external
+            await track_usage_external(
+                api_key=str(assessment.tenant_id),
+                quota_type="AS",  # Assessment quota
+                amount=int(units_to_deduct),  # 0, 0.5, or 1 (Admin API may need int, will handle fractional separately)
+                operation_type="assessment_completion",
+                resource_id=str(attempt_id),
+                tenant_id=str(assessment.tenant_id),
+                metadata={
+                    "assessment_id": str(assessment.id),
+                    "candidate_email": getattr(attempt, 'candidate_email', 'unknown'),
+                    "completion_percentage": completion_percentage,
+                    "overall_score": float(result.overall_score) if result.overall_score else None,
+                    "passed": result.passed,
+                    "units_consumed": units_to_deduct,
+                }
+            )
+            print(f"[USAGE-ASSESSMENT] Tracked AS usage to Admin API: {units_to_deduct} units")
+        except Exception as e:
+            print(f"[USAGE-ASSESSMENT] Failed to track to Admin API: {e}")
 
     # Add completion info to response
     result_dict = {
