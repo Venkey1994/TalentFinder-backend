@@ -80,12 +80,31 @@ def process_resume_task(
         # Parse resume first to get email for duplicate check
         parsed = None
         candidate_email = None
+        parsing_error = None
         try:
             parser = get_resume_parser()
             parsed = parser.parse_resume_sync(file_content, file_name)
             candidate_email = parsed.email.lower() if parsed.email else None
+        except ValueError as e:
+            # Specific file corruption/validity errors
+            parsing_error = str(e)
+            print(f"[CELERY-RESUME] File validation error for {file_name}: {e}")
         except Exception as e:
+            # Generic parsing errors
+            parsing_error = f"Failed to parse resume: {str(e)[:200]}"
             print(f"[CELERY-RESUME] Pre-parse error for {file_name}: {e}")
+
+        # If there was a critical parsing error (file corrupted, etc.), mark as failed immediately
+        if parsing_error and not parsed:
+            # File is completely unreadable - don't create resume record
+            print(f"[CELERY-RESUME] Critical error for {file_name}: {parsing_error}")
+            update_batch_item(db, batch_item_id, "error", None, parsing_error)
+            update_batch_counts(db, batch_id)
+            try:
+                os.remove(file_path)
+            except:
+                pass
+            return {"status": "error", "error": parsing_error}
 
         # Check for existing resume by email (email-based duplicate detection)
         existing_by_email = None
@@ -152,7 +171,7 @@ def process_resume_task(
             existing_by_email.is_latest_version = False
 
         # Use already parsed data if available
-        if parsed:
+        if parsed and not parsing_error:
             resume.candidate_name = parsed.candidate_name
             resume.candidate_email = parsed.email
             resume.phone = parsed.phone
@@ -171,15 +190,26 @@ def process_resume_task(
             resume.experience_years = parsed.total_experience_years
             resume.notice_period = parsed.notice_period
             resume.is_valid_resume = parsed.is_valid_resume
-            resume.extracted_text = parser.extract_text(file_content, file_name)
-            resume.status = "parsed"
-            print(f"[CELERY-RESUME] Parsed: {file_name} -> {parsed.candidate_name} (v{version_number})")
-        else:
+
+            # Extract text - may raise ValueError for corrupted files
+            try:
+                resume.extracted_text = parser.extract_text(file_content, file_name)
+            except ValueError as e:
+                # File corruption detected during text extraction
+                parsing_error = str(e)
+                print(f"[CELERY-RESUME] Text extraction error for {file_name}: {e}")
+
+            if not parsing_error:
+                resume.status = "parsed"
+                print(f"[CELERY-RESUME] Parsed: {file_name} -> {parsed.candidate_name} (v{version_number})")
+
+        # Handle parsing errors with specific error messages
+        if parsing_error:
             resume.status = "error"
             db.commit()
-            update_batch_item(db, batch_item_id, "error", resume_id, "Failed to parse resume")
+            update_batch_item(db, batch_item_id, "error", resume_id, parsing_error)
             update_batch_counts(db, batch_id)
-            return {"status": "error", "error": "Failed to parse resume"}
+            return {"status": "error", "error": parsing_error}
 
         # Generate embedding
         if resume.status == "parsed":

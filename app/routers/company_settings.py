@@ -22,29 +22,21 @@ ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 async def get_free_trial_settings() -> dict:
-    """Fetch free trial settings from admin API"""
+    """Fetch free trial settings from Admin API - raises error if unavailable"""
+    if not ADMIN_API_URL:
+        raise Exception("Admin API URL not configured")
+
     try:
         async with httpx.AsyncClient() as client:
-            response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial", timeout=5.0)
+            response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial", timeout=10.0)
             if response.status_code == 200:
                 data = response.json()
                 return data.get("data", {})
+            else:
+                raise Exception(f"Admin API returned status {response.status_code}")
     except Exception as e:
-        print(f"[DEBUG] Failed to fetch free trial settings: {e}")
-
-    # Return defaults if API fails (matching admin API defaults)
-    return {
-        "trial_days": 14,
-        "features": {
-            "MAX_JOBS": 1,
-            "MAX_SEATS": 5,
-            "ASSESSMENTS": 5,
-            "AI_INTERVIEW": 2,
-            "RESUME_UPLOAD": 10,
-            "RESUME_SCORING": 10,
-            "TOTAL_RESUME_STORAGE": 5
-        }
-    }
+        print(f"[ERROR] Failed to fetch free trial settings from Admin API: {e}")
+        raise
 
 
 class CompanySettingsResponse(BaseModel):
