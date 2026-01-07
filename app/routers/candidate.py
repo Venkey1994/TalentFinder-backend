@@ -2380,13 +2380,38 @@ async def complete_assessment(token: str, request: Request):
                                 strengths = q_eval.get("strengths", [])
                                 improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
 
+                            # Get question_id and handle both UUID string and prefixed formats
+                            question_id_str = q_eval.get("question_id", "")
+                            # Remove any prefix like "q" from "q1", "q2" etc if present
+                            if question_id_str.startswith("q") and not "-" in question_id_str:
+                                # This is a prefixed ID like "q1", need to match by index
+                                print(f"[CANDIDATE] Warning: question_id '{question_id_str}' is not a UUID")
+                                continue
+
+                            try:
+                                from uuid import UUID
+                                question_uuid = UUID(question_id_str) if isinstance(question_id_str, str) else question_id_str
+                            except (ValueError, TypeError):
+                                print(f"[CANDIDATE] Warning: Invalid question_id format: {question_id_str}")
+                                continue
+
+                            # Calculate points_earned from score and question points
+                            score_percent = q_eval.get("score", 0) or 0
+                            # Find the question to get its points value
+                            matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+                            if matching_q:
+                                q_points = matching_q.points or 10
+                                points_earned = (score_percent / 100) * q_points
+                            else:
+                                points_earned = q_eval.get("points_earned", 0)
+
                             await db.execute(
                                 update(AssessmentQuizAns)
-                                .where(AssessmentQuizAns.id == q_eval.get("question_id"))
+                                .where(AssessmentQuizAns.id == question_uuid)
                                 .values(
-                                    score=q_eval.get("score"),
-                                    points_earned=q_eval.get("points_earned"),
-                                    is_correct=q_eval.get("is_correct"),
+                                    score=score_percent,
+                                    points_earned=points_earned,
+                                    is_correct=q_eval.get("is_correct", score_percent >= 50),
                                     feedback=feedback_text,
                                     strengths=strengths,
                                     improvements=improvements,
@@ -2394,6 +2419,7 @@ async def complete_assessment(token: str, request: Request):
                                     status="scored",
                                 )
                             )
+                            print(f"[CANDIDATE] Updated question {question_uuid}: score={score_percent}%, points={points_earned}")
 
                         # Update attempt with final scores
                         attempt.overall_score = scoring_result.get("overall_score", 0)
@@ -2440,17 +2466,31 @@ async def complete_assessment(token: str, request: Request):
                                     q_is_correct = True
                                     q_earned = q_points
                                     round_stats[rt]["correct"] += 1
-                        # For text/behavioral questions, give partial credit if answered
+                        # For text/behavioral questions - NO partial credit without proper evaluation
+                        # Text answers need intelligent evaluation, not just "attempted" credit
                         elif q.candidate_answer_text:
-                            q_earned = q_points * 0.5  # 50% for attempting
-                        # For coding questions, give partial credit if code submitted
+                            q_earned = 0  # Cannot score text answers without evaluation
+                        # For coding questions - NO partial credit without proper evaluation
                         elif q.question_type == 'coding' and q.candidate_code_submission:
-                            q_earned = q_points * 0.5  # 50% for attempting
+                            q_earned = 0  # Cannot score code without evaluation
 
                         earned_points += q_earned
                         round_stats[rt]["earned_points"] += q_earned
 
                         # Update individual question with scores
+                        # Generate appropriate feedback based on question type and correctness
+                        if q.question_type in ['single_choice', 'multiple_choice']:
+                            if q_is_correct:
+                                q_feedback = "Correct answer selected."
+                            elif q.candidate_selected_options:
+                                q_feedback = "Incorrect answer selected."
+                            else:
+                                q_feedback = "No answer provided."
+                        elif q.question_type == 'coding':
+                            q_feedback = "Code submission requires manual review." if q.candidate_code_submission else "No code submitted."
+                        else:
+                            q_feedback = "Response requires manual review." if q.candidate_answer_text else "No response provided."
+
                         await db.execute(
                             update(AssessmentQuizAns)
                             .where(AssessmentQuizAns.id == q.id)
@@ -2458,7 +2498,7 @@ async def complete_assessment(token: str, request: Request):
                                 score=q_earned,
                                 points_earned=q_earned,
                                 is_correct=q_is_correct,
-                                feedback="Evaluated using basic scoring." if q_earned > 0 else "No answer provided or incorrect.",
+                                feedback=q_feedback,
                                 scored_at=datetime.utcnow(),
                                 status="scored",
                             )
@@ -2495,13 +2535,13 @@ async def complete_assessment(token: str, request: Request):
                         passing_threshold=60,
                         round_scores=round_scores_list,
                         candidate_insights={
-                            "summary": "Results calculated using basic scoring due to AI evaluation unavailability.",
-                            "strengths": [],
-                            "improvement_areas": [],
+                            "summary": "MCQ questions have been automatically scored. Text and coding responses require manual review for complete evaluation.",
+                            "strengths": ["Completed the assessment within the time limit."],
+                            "improvement_areas": ["Detailed feedback will be available after manual review."],
                         },
                         hiring_recommendation="pending_review",
-                        recommendation_reason="AI scoring was unavailable. Manual review recommended.",
-                        summary=f"Basic score: {fallback_score}%. AI scoring failed - manual review recommended.",
+                        recommendation_reason="MCQ questions scored automatically. Text and coding responses pending review.",
+                        summary=f"Preliminary score: {fallback_score}%. Full evaluation pending.",
                         total_time_taken_seconds=attempt.time_spent_seconds,
                     )
                     db.add(fallback_result)
@@ -2598,10 +2638,12 @@ async def get_result(token: str, request: Request):
             assessment_result = result_query.scalar_one_or_none()
 
             if not assessment_result:
-                # Results not yet generated
+                # Results not yet generated - return explicit null values so frontend can detect
                 return {
                     "status": "processing",
                     "message": "Results are being calculated. Please check back shortly.",
+                    "overall_score": None,  # Explicit null for frontend detection
+                    "candidate_name": None,
                 }
 
             # Get assessment info

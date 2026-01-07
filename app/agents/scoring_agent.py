@@ -399,23 +399,33 @@ Always reference specific parts of the candidate's response:
 3. **Provide Constructive Feedback** - Every improvement area should include how to improve
 4. **Consider Partial Credit** - Partially correct answers deserve partial scores
 5. **Flag Suspicious Patterns** - Note if answers seem copy-pasted or AI-generated
-6. **Never Give 0 for Attempted Answers** - Unless completely wrong/irrelevant or skipped
+6. **Give 0 for Non-Answers** - "I don't know", "no idea", "not sure", empty, or completely irrelevant responses get ZERO score
 7. **Consider Context** - Time pressure, question difficulty affect expectations
 8. **Generate Actionable Insights** - Feedback should help hiring team make decisions
 9. **ALWAYS Return Valid JSON** - No markdown, no code blocks, just pure JSON
 10. **Be Fair but Honest** - Don't inflate weak answers or deflate strong ones
+11. **Strict MCQ Scoring** - Wrong MCQ answers get 0, correct gets full points, no partial credit for single choice
 
 ---
 
-# Handling Edge Cases
+# Handling Edge Cases - CRITICAL
 
-- **Empty/Skipped Answer**: Score 0, note "Question skipped by candidate"
-- **"I don't know" Response**: Score 0, note "Candidate acknowledged lack of knowledge"
-- **Irrelevant Answer**: Score 1-2 max, explain why it doesn't address the question
-- **Partial Answer**: Score proportionally, note what was missing
-- **Excellent but Brief**: Can score high if all criteria met despite brevity
-- **Long but Shallow**: Penalize verbosity without substance
-- **Duplicate Questions**: Evaluate only the first occurrence, skip duplicates
+**IMPORTANT: These responses MUST receive a score of 0:**
+- Empty/Skipped/Blank answers
+- "I don't know" / "I have no idea" / "Not sure" / "No experience with this"
+- Single word answers like "Yes" / "No" without explanation
+- Completely irrelevant answers that don't address the question at all
+- Copy-paste of the question itself
+- Gibberish or random text
+
+**Score Guidelines for Edge Cases:**
+- **Empty/Skipped Answer**: Score 0, feedback: "No response provided"
+- **"I don't know" type Response**: Score 0, feedback: "Candidate indicated lack of knowledge"
+- **Irrelevant/Off-topic Answer**: Score 0-5 max, explain why it doesn't address the question
+- **Partial Answer**: Score proportionally (20-60%), note what was missing
+- **Excellent but Brief**: Can score 70-90% if all key points covered despite brevity
+- **Long but Shallow**: Score 30-50%, penalize verbosity without substance
+- **Wrong MCQ Answer**: Score 0 for single choice, partial for multiple choice based on correct selections
 """
 
 
@@ -455,17 +465,21 @@ class ScoringAgent:
         self,
         assessment_config: Dict[str, Any],
         questions_with_answers: Dict[str, Any],
+        max_retries: int = 3,
     ) -> Dict[str, Any]:
         """
-        Evaluate all candidate responses and generate scores.
+        Evaluate all candidate responses and generate scores with retry mechanism.
 
         Args:
             assessment_config: Assessment configuration with passing threshold and experience level
             questions_with_answers: All questions with candidate answers
+            max_retries: Maximum number of retry attempts (default 3)
 
         Returns:
             Complete evaluation results with scores, feedback, and recommendations
         """
+        import asyncio
+
         prompt = self._build_prompt(assessment_config, questions_with_answers)
 
         # Debug logging
@@ -478,21 +492,102 @@ class ScoringAgent:
             print(f"[SCORING_AGENT] Q{i+1} ({q.get('round_type', 'unknown')}): {q.get('question_text', 'N/A')[:50]}...")
             print(f"[SCORING_AGENT]   Answer preview: {(ans.get('text_response') or str(ans.get('selected_options', '')) or 'None')[:60]}")
 
-        try:
-            print(f"[SCORING_AGENT] Calling OpenAI agent for evaluation...")
-            response = self.agent.run(prompt)
-            print(f"[SCORING_AGENT] Got response, length: {len(response.content)} chars")
-            print(f"[SCORING_AGENT] Response preview: {response.content[:300]}...")
+        last_error = None
+        for attempt in range(max_retries):
+            try:
+                print(f"[SCORING_AGENT] Attempt {attempt + 1}/{max_retries}: Calling evaluation agent...")
 
-            result = self._parse_response(response.content)
-            print(f"[SCORING_AGENT] Parsed result - Overall score: {result.get('overall_score', 'N/A')}, Pass status: {result.get('pass_status', 'N/A')}")
-            return result
+                # Use async run if available, otherwise use sync run
+                try:
+                    response = await self.agent.arun(prompt)
+                except AttributeError:
+                    # Fallback to sync run if async not available
+                    response = await asyncio.to_thread(self.agent.run, prompt)
 
-        except Exception as e:
-            print(f"[SCORING_AGENT] Error evaluating assessment: {e}")
-            import traceback
-            traceback.print_exc()
-            raise
+                print(f"[SCORING_AGENT] Got response, length: {len(response.content)} chars")
+                print(f"[SCORING_AGENT] Response preview: {response.content[:300]}...")
+
+                result = self._parse_response(response.content)
+
+                # Validate required fields are present and valid
+                result = self._validate_and_fix_result(result, assessment_config, questions_with_answers)
+
+                print(f"[SCORING_AGENT] Parsed result - Overall score: {result.get('overall_score', 'N/A')}, Pass status: {result.get('pass_status', 'N/A')}")
+                return result
+
+            except json.JSONDecodeError as e:
+                last_error = e
+                print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - JSON parsing error: {e}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(1)  # Wait before retry
+            except Exception as e:
+                last_error = e
+                print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - Error: {e}")
+                import traceback
+                traceback.print_exc()
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2)  # Wait before retry
+
+        # All retries failed
+        print(f"[SCORING_AGENT] All {max_retries} attempts failed. Last error: {last_error}")
+        raise last_error or Exception("Scoring failed after all retries")
+
+    def _validate_and_fix_result(
+        self,
+        result: Dict[str, Any],
+        assessment_config: Dict[str, Any],
+        questions_with_answers: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Validate and fix the scoring result to ensure all required fields are present."""
+        passing_threshold = assessment_config.get('passing_score_percent', 60)
+        questions = questions_with_answers.get('questions', [])
+
+        # Ensure overall_score is valid
+        if result.get('overall_score') is None or not isinstance(result.get('overall_score'), (int, float)):
+            print("[SCORING_AGENT] WARNING: overall_score is invalid, calculating from round_scores")
+            # Try to calculate from round_scores
+            round_scores = result.get('round_scores', [])
+            if round_scores:
+                result['overall_score'] = sum(rs.get('weighted_score', 0) for rs in round_scores)
+            else:
+                result['overall_score'] = 0
+
+        # Ensure pass_status is valid
+        if result.get('pass_status') not in ['passed', 'failed']:
+            result['pass_status'] = 'passed' if result['overall_score'] >= passing_threshold else 'failed'
+
+        # Ensure passing_threshold is set
+        if result.get('passing_threshold') is None:
+            result['passing_threshold'] = passing_threshold
+
+        # Ensure question_evaluations exists and has entries for all questions
+        if not result.get('question_evaluations'):
+            result['question_evaluations'] = []
+
+        # Ensure candidate_insights exists
+        if not result.get('candidate_insights'):
+            result['candidate_insights'] = {
+                'strengths': [],
+                'improvement_areas': [],
+                'skill_assessment': {},
+                'summary': 'Evaluation completed.'
+            }
+
+        # Ensure hiring_recommendation is valid
+        valid_recommendations = ['strong_yes', 'yes', 'maybe', 'no', 'strong_no']
+        if result.get('hiring_recommendation') not in valid_recommendations:
+            if result['overall_score'] >= 80:
+                result['hiring_recommendation'] = 'yes'
+            elif result['overall_score'] >= 60:
+                result['hiring_recommendation'] = 'maybe'
+            else:
+                result['hiring_recommendation'] = 'no'
+
+        # Ensure round_scores exists
+        if not result.get('round_scores'):
+            result['round_scores'] = []
+
+        return result
 
     def _build_prompt(
         self,

@@ -102,6 +102,7 @@ class AssessmentResponse(BaseModel):
 
     class Config:
         from_attributes = True
+        use_enum_values = True  # Serialize enums as their values (strings)
 
 
 class AssessmentListResponse(BaseModel):
@@ -146,6 +147,7 @@ class InvitationResponse(BaseModel):
 
     class Config:
         from_attributes = True
+        use_enum_values = True  # Serialize enums as their values (strings)
 
 
 class InvitationListResponse(BaseModel):
@@ -327,6 +329,7 @@ class AuditLogResponse(BaseModel):
 
     class Config:
         from_attributes = True
+        use_enum_values = True  # Serialize enums as their values (strings)
 
 
 class AuditTrailListResponse(BaseModel):

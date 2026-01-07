@@ -486,37 +486,41 @@ class AssessmentService:
         await self.db.commit()
         return attempt
 
-    async def _generate_questions(self, assessment: Assessment) -> List[dict]:
-        """Generate questions using LLM (placeholder)"""
-        questions = []
-
-        if assessment.hr_enabled:
-            questions.append({
-                "section": "hr",
-                "type": "text",
-                "text": "Describe a challenging situation you faced at work and how you handled it.",
-                "max_score": 10,
-            })
-
-        if assessment.technical_enabled:
-            questions.append({
-                "section": "technical",
-                "type": "mcq",
-                "text": "What is the time complexity of binary search?",
-                "options": ["O(1)", "O(log n)", "O(n)", "O(n log n)"],
-                "correct_answer": "O(log n)",
-                "max_score": 10,
-            })
-
-        if assessment.coding_enabled:
-            questions.append({
-                "section": "coding",
-                "type": "code",
-                "text": "Write a function to reverse a string.",
-                "max_score": 20,
-            })
-
-        return questions
+    # NOTE: Legacy placeholder method - NOT USED in production
+    # Real question generation uses QuestionGeneratorAgent in app/agents/question_generator.py
+    # Kept for reference in case fallback is needed later
+    #
+    # async def _generate_questions(self, assessment: Assessment) -> List[dict]:
+    #     """Generate questions using LLM (placeholder)"""
+    #     questions = []
+    #
+    #     if assessment.hr_enabled:
+    #         questions.append({
+    #             "section": "hr",
+    #             "type": "text",
+    #             "text": "Describe a challenging situation you faced at work and how you handled it.",
+    #             "max_score": 10,
+    #         })
+    #
+    #     if assessment.technical_enabled:
+    #         questions.append({
+    #             "section": "technical",
+    #             "type": "mcq",
+    #             "text": "What is the time complexity of binary search?",
+    #             "options": ["O(1)", "O(log n)", "O(n)", "O(n log n)"],
+    #             "correct_answer": "O(log n)",
+    #             "max_score": 10,
+    #         })
+    #
+    #     if assessment.coding_enabled:
+    #         questions.append({
+    #             "section": "coding",
+    #             "type": "code",
+    #             "text": "Write a function to reverse a string.",
+    #             "max_score": 20,
+    #         })
+    #
+    #     return questions
 
     async def submit_answer(
         self, question_id: UUID, answer: str
