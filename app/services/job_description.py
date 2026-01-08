@@ -1288,3 +1288,72 @@ class JDService:
             jd_list.append(jd_dict)
 
         return jd_list, total
+
+    async def get_usage_status(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
+        """
+        Get usage status for a JD to determine if it can be edited/republished.
+
+        Returns counts for:
+        - resume_scoring_count: Number of resumes scored against this JD
+        - assessment_count: Number of assessments created for this JD
+        - ai_match_count: Number of AI talent matches for this JD
+        - can_edit: Whether JD can be edited (no usage in any module)
+        - can_republish: Whether JD can be republished
+        """
+        from sqlalchemy import text
+
+        # First check if JD exists
+        if self.skip_tenant_filter:
+            query = select(JobDescription).where(JobDescription.id == jd_id)
+        else:
+            query = select(JobDescription).where(
+                JobDescription.id == jd_id,
+                JobDescription.tenant_id == tenant_id
+            )
+
+        result = await self.db.execute(query)
+        jd = result.scalar_one_or_none()
+
+        if not jd:
+            return None
+
+        # Count resume scores for this JD
+        resume_scoring_count = 0
+        try:
+            result = await self.db.execute(
+                text("SELECT COUNT(*) FROM resume_scores WHERE jd_id = :jd_id"),
+                {"jd_id": jd_id}
+            )
+            resume_scoring_count = result.scalar() or 0
+        except Exception:
+            pass
+
+        # Count assessments for this JD
+        assessment_count = 0
+        try:
+            result = await self.db.execute(
+                text("SELECT COUNT(*) FROM assessments WHERE jd_id = :jd_id"),
+                {"jd_id": jd_id}
+            )
+            assessment_count = result.scalar() or 0
+        except Exception:
+            pass
+
+        # AI match count (placeholder - implement when ai_matches table exists)
+        ai_match_count = 0
+
+        # Determine editability
+        total_usage = resume_scoring_count + assessment_count + ai_match_count
+        can_edit = total_usage == 0
+        can_republish = jd.status in ['published', 'disabled']
+
+        return {
+            "jd_id": str(jd_id),
+            "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
+            "resume_scoring_count": resume_scoring_count,
+            "assessment_count": assessment_count,
+            "ai_match_count": ai_match_count,
+            "total_usage": total_usage,
+            "can_edit": can_edit,
+            "can_republish": can_republish,
+        }

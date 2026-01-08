@@ -708,86 +708,58 @@ async def upload_bulk_resumes(
     upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
     os.makedirs(upload_dir, exist_ok=True)
 
-    # Check for duplicates based on email only
-    from app.services.resume_parser import get_resume_parser
-    parser = get_resume_parser()
-    files_to_process = []
-    duplicate_files = []
-
+    # Queue all files to Celery IMMEDIATELY - no parsing here
+    # Celery will handle parsing, duplicate detection, and processing
     for file in valid_files:
         # Read file content
         file_content = await file.read()
 
-        # Parse resume to extract email for duplicate check
-        parsed_resume = await parser.parse_resume(file_content, file.filename)
-        candidate_email = (parsed_resume.email or "").strip().lower() if parsed_resume else ""
-
-        # Check for duplicate based on email only
-        is_duplicate = False
-        if candidate_email:
-            existing = await resume_service.check_duplicate_by_email(
-                tenant_id=current_user.tenant_id,
-                email=candidate_email,
+        # Quick check for empty file only
+        if not file_content or len(file_content) == 0:
+            batch_item = ResumeUploadItem(
+                batch_id=batch.id,
+                file_name=file.filename,
+                status="error",
+                error_message="Empty file - no content to process",
             )
-            if existing:
-                is_duplicate = True
-                duplicate_files.append({
-                    "file_name": file.filename,
-                    "email": candidate_email,
-                    "existing_candidate": existing.candidate_name,
-                    "existing_id": str(existing.id),
-                })
+            db.add(batch_item)
+            print(f"[BULK-UPLOAD] Empty file skipped: {file.filename}")
+            continue
 
-        # Only add to processing queue if not duplicate
-        if not is_duplicate:
-            file_hash = hashlib.sha256(file_content).hexdigest()
-            files_to_process.append({
-                "file": file,
-                "content": file_content,
-                "hash": file_hash,
-            })
-
-    # Save files and queue Celery tasks for all files
-    for file_data in files_to_process:
-        file_content = file_data["content"]
-        original_file = file_data["file"]
-
-        # Generate unique file path
-        file_ext = os.path.splitext(original_file.filename)[1]
+        # Save file to disk immediately
+        file_ext = os.path.splitext(file.filename)[1]
         unique_name = f"{uuid4()}{file_ext}"
         file_path = os.path.join(upload_dir, unique_name)
 
-        # Save file to disk
         async with aiofiles.open(file_path, "wb") as f:
             await f.write(file_content)
 
-        # Create batch item record
+        # Create batch item with "pending" status
         batch_item = ResumeUploadItem(
             batch_id=batch.id,
-            file_name=original_file.filename,
-            status="processing",
+            file_name=file.filename,
+            status="pending",
         )
         db.add(batch_item)
         await db.flush()
 
-        # Queue Celery task
+        # Queue Celery task immediately - Celery does all the heavy work
         process_resume_task.delay(
             batch_id=str(batch.id),
             batch_item_id=str(batch_item.id),
             tenant_id=str(current_user.tenant_id),
             user_id=str(current_user.id),
             file_path=file_path,
-            file_name=original_file.filename,
+            file_name=file.filename,
             folder_id=str(folder_id) if folder_id else None,
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
             store_in_internal_db=True,
         )
 
-        print(f"[BULK-UPLOAD] Queued task for: {original_file.filename} (batch: {batch.id})")
+        print(f"[BULK-UPLOAD] Queued: {file.filename}")
 
-    # Duplicate checking is disabled - all files are processed
-    # (Duplicate check removed as per line 616 comment)
+    # All files queued - batch.pending is set from total_files
 
     # AC7: Log successful upload attempts for valid files
     for result in all_validation_results:
@@ -806,17 +778,14 @@ async def upload_bulk_resumes(
 
     await db.commit()
 
-    print(f"[BULK-UPLOAD] Batch {batch.id} created with {len(files_to_process)} files queued for processing")
+    print(f"[BULK-UPLOAD] Batch {batch.id} created: {len(valid_files)} files queued to Celery")
     print(f"[BULK-UPLOAD] Validation: {len(valid_files)} valid, {len(validation_errors)} rejected")
 
     # AC5 & AC6: Add validation errors to batch object for user feedback
-    # Store validation_errors in batch object for reference (if batch model supports it)
-    # For now, we'll log it to console and return in custom response
     if validation_errors:
         batch.errors += len(validation_errors)
 
     # Return batch status with validation error summary
-    # Note: batch object already has required fields (id, status, total_files, etc.)
     return batch
 
 
@@ -860,6 +829,8 @@ async def list_upload_batches(
                     "file_name": item.file_name,
                     "status": item.status,
                     "error_message": item.error_message,
+                    "candidate_name": item.candidate_name if hasattr(item, 'candidate_name') else None,
+                    "resume_id": str(item.resume_id) if hasattr(item, 'resume_id') and item.resume_id else None,
                 }
                 for item in items
             ],
@@ -868,14 +839,14 @@ async def list_upload_batches(
     return {"batches": result}
 
 
-@router.get("/upload/batch/{batch_id}", response_model=UploadBatchResponse)
+@router.get("/upload/batch/{batch_id}")
 async def get_upload_batch_status(
     batch_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Get the status of a bulk upload batch.
+    Get the status of a bulk upload batch with individual file statuses.
     """
     resume_service = ResumeService(db)
     batch = await resume_service.get_batch_status(
@@ -889,7 +860,33 @@ async def get_upload_batch_status(
             detail="Batch not found",
         )
 
-    return batch
+    # Get individual items with their statuses
+    items = await resume_service.get_batch_items(batch_id)
+
+    return {
+        "id": str(batch.id),
+        "batch_name": batch.batch_name,
+        "total_files": batch.total_files,
+        "completed": batch.completed,
+        "pending": batch.pending,
+        "duplicates": batch.duplicates,
+        "versions": batch.versions,
+        "errors": batch.errors,
+        "status": batch.status,
+        "created_at": batch.created_at.isoformat() if batch.created_at else None,
+        "completed_at": batch.completed_at.isoformat() if batch.completed_at else None,
+        "items": [
+            {
+                "id": str(item.id),
+                "file_name": item.file_name,
+                "status": item.status,
+                "error_message": item.error_message,
+                "candidate_name": item.candidate_name if hasattr(item, 'candidate_name') else None,
+                "resume_id": str(item.resume_id) if hasattr(item, 'resume_id') and item.resume_id else None,
+            }
+            for item in items
+        ],
+    }
 
 
 @router.post("/upload/resolve-duplicate")
