@@ -49,7 +49,7 @@ async def init_db():
         AITalentMatchSession, AITalentMatchResult,
         ResumeScore, BulkScoringJob, BulkScoringItem,
         Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuizAns, AssessmentResult,
-        AuditLog, EmailVerification,
+        AuditLog, EmailVerification, PendingRegistration,
         TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog, UnitPoolSummary,  # UN01
     )
 

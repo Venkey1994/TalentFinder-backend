@@ -1,0 +1,24 @@
+"""
+Password Reset Rate Limit Model
+Tracks password reset attempts to prevent abuse
+"""
+from sqlalchemy import Column, String, Integer, DateTime
+from sqlalchemy.dialects.postgresql import UUID
+from datetime import datetime
+import uuid
+
+from app.database import Base
+
+
+class PasswordResetRateLimit(Base):
+    __tablename__ = "password_reset_rate_limits"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    email = Column(String(255), nullable=False, index=True)
+    attempts = Column(Integer, default=0)
+    window_start = Column(DateTime, nullable=False)
+    last_attempt_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    def __repr__(self):
+        return f"<PasswordResetRateLimit {self.email} attempts={self.attempts}>"
