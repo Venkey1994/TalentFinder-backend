@@ -70,6 +70,10 @@ def process_resume_task(
     try:
         db = get_sync_session(database_name, schema_name)
 
+        # Mark as processing immediately
+        update_batch_item(db, batch_item_id, "processing")
+        print(f"[CELERY-RESUME] Started processing: {file_name}")
+
         # Read file content
         with open(file_path, 'rb') as f:
             file_content = f.read()
@@ -124,7 +128,8 @@ def process_resume_task(
                     # Exact duplicate - reject
                     print(f"[CELERY-RESUME] Exact duplicate detected: {file_name} (email: {candidate_email})")
                     update_batch_item(db, batch_item_id, "duplicate", existing_by_email.id,
-                                      f"Duplicate resume detected. This resume already exists.")
+                                      f"Duplicate resume detected. This resume already exists.",
+                                      candidate_name=existing_by_email.candidate_name)
                     update_batch_counts(db, batch_id)
                     try:
                         os.remove(file_path)
@@ -207,7 +212,8 @@ def process_resume_task(
         if parsing_error:
             resume.status = "error"
             db.commit()
-            update_batch_item(db, batch_item_id, "error", resume_id, parsing_error)
+            update_batch_item(db, batch_item_id, "error", resume_id, parsing_error,
+                              candidate_name=resume.candidate_name if resume.candidate_name else None)
             update_batch_counts(db, batch_id)
             return {"status": "error", "error": parsing_error}
 
@@ -244,7 +250,8 @@ def process_resume_task(
 
         # Update batch item status - use "versioned" for new versions
         item_status = "versioned" if is_new_version else "completed"
-        update_batch_item(db, batch_item_id, item_status, resume_id)
+        update_batch_item(db, batch_item_id, item_status, resume_id,
+                          candidate_name=resume.candidate_name)
         update_batch_counts(db, batch_id)
 
         # Track usage via external API
@@ -304,16 +311,21 @@ def update_batch_item(
     status: str,
     resume_id: Optional[UUID] = None,
     error_message: Optional[str] = None,
+    candidate_name: Optional[str] = None,
 ):
     """Update a batch item's status"""
+    values = {
+        "status": status,
+        "resume_id": resume_id,
+        "error_message": error_message,
+    }
+    if candidate_name:
+        values["candidate_name"] = candidate_name
+
     db.execute(
         update(ResumeUploadItem)
         .where(ResumeUploadItem.id == UUID(batch_item_id))
-        .values(
-            status=status,
-            resume_id=resume_id,
-            error_message=error_message,
-        )
+        .values(**values)
     )
     db.commit()
 

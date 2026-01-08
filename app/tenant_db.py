@@ -14,7 +14,7 @@ from app.config import settings
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 3  # Bumped to 3 for job_id column in job_descriptions
+SCHEMA_VERSION = 4  # Bumped to 4 for is_latest_version column in resumes
 
 
 class TenantDatabaseManager:
@@ -1109,6 +1109,7 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE',
             f'ALTER TABLE "{schema_name}".resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE',
             f'ALTER TABLE "{schema_name}".resumes ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT \'manual_upload\'',
+            f'ALTER TABLE "{schema_name}".resumes ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE',
             # job_descriptions table
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS tenant_id UUID',
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS job_id VARCHAR(20)',
