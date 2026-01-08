@@ -230,9 +230,33 @@ class AssessmentService:
     async def create_assessment(
         self, tenant_id: UUID, user_id: UUID, data
     ) -> Assessment:
+        # Fetch the full JD to capture metadata snapshot
+        from app.models.job_description import JobDescription
+        jd_result = await self.db.execute(
+            select(JobDescription).where(JobDescription.id == data.jd_id)
+        )
+        jd = jd_result.scalar_one_or_none()
+
+        # Extract JD metadata for snapshot
+        jd_version = jd.current_version if jd and hasattr(jd, 'current_version') and jd.current_version else 1
+        jd_experience_level = self._determine_experience_level(jd) if jd else None
+        jd_complexity = self._determine_complexity(jd) if jd else None
+        jd_primary_domain = jd.industry_type if jd else None
+        jd_skill_depth = jd.must_have_skills if jd else []
+        jd_coding_required = jd.coding_required if jd else False
+        jd_supported_languages = jd.supported_languages if jd else []
+
         assessment = Assessment(
             tenant_id=tenant_id,
             jd_id=data.jd_id,
+            jd_version=jd_version,  # Store the JD version at time of assessment creation
+            # JD Metadata Snapshot
+            jd_experience_level=jd_experience_level,
+            jd_complexity=jd_complexity,
+            jd_primary_domain=jd_primary_domain,
+            jd_skill_depth=jd_skill_depth or [],
+            jd_coding_required=jd_coding_required,
+            jd_supported_languages=jd_supported_languages or [],
             created_by=user_id,
             title=data.title,
             description=data.description,
@@ -253,6 +277,79 @@ class AssessmentService:
         await self.db.flush()
         await self.db.commit()
         return assessment
+
+    def _determine_experience_level(self, jd) -> str:
+        """Determine experience level from JD metadata."""
+        # First check job_level if available
+        if jd.job_level:
+            level_map = {
+                'entry': 'junior',
+                'junior': 'junior',
+                'mid': 'mid',
+                'mid-level': 'mid',
+                'senior': 'senior',
+                'lead': 'lead',
+                'principal': 'expert',
+                'staff': 'expert',
+                'expert': 'expert',
+            }
+            return level_map.get(jd.job_level.lower(), 'mid')
+
+        # Otherwise derive from experience years
+        if jd.experience_min is not None:
+            if jd.experience_min <= 1:
+                return 'junior'
+            elif jd.experience_min <= 3:
+                return 'mid'
+            elif jd.experience_min <= 6:
+                return 'senior'
+            elif jd.experience_min <= 10:
+                return 'lead'
+            else:
+                return 'expert'
+
+        return 'mid'  # Default
+
+    def _determine_complexity(self, jd) -> str:
+        """Determine job complexity from JD metadata."""
+        complexity_score = 0
+
+        # Factor 1: Number of must-have skills
+        if jd.must_have_skills:
+            skill_count = len(jd.must_have_skills)
+            if skill_count > 10:
+                complexity_score += 3
+            elif skill_count > 5:
+                complexity_score += 2
+            else:
+                complexity_score += 1
+
+        # Factor 2: Experience requirements
+        if jd.experience_min is not None:
+            if jd.experience_min >= 8:
+                complexity_score += 3
+            elif jd.experience_min >= 5:
+                complexity_score += 2
+            elif jd.experience_min >= 2:
+                complexity_score += 1
+
+        # Factor 3: Coding requirement
+        if jd.coding_required:
+            complexity_score += 1
+
+        # Factor 4: Certifications
+        if jd.certifications and len(jd.certifications) > 0:
+            complexity_score += 1
+
+        # Map score to complexity level
+        if complexity_score >= 7:
+            return 'expert'
+        elif complexity_score >= 5:
+            return 'high'
+        elif complexity_score >= 3:
+            return 'medium'
+        else:
+            return 'low'
 
     async def update_assessment(
         self, assessment_id: UUID, tenant_id: UUID, data

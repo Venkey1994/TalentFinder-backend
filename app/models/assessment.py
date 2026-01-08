@@ -142,7 +142,18 @@ class Assessment(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
     jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="CASCADE"), nullable=False)
+    jd_version = Column(Integer, default=1)  # Tracks which JD version was used when assessment was created
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+
+    # JD Metadata Snapshot - captured at assessment creation time
+    # These fields store the JD's metadata at the time of assessment creation
+    # so even if JD is modified later, assessment retains original context
+    jd_experience_level = Column(String(50))  # junior, mid, senior, lead, expert
+    jd_complexity = Column(String(50))  # low, medium, high, expert
+    jd_primary_domain = Column(String(100))  # Primary industry/domain
+    jd_skill_depth = Column(JSONB, default=[])  # Snapshot of must-have skills
+    jd_coding_required = Column(Boolean, default=False)  # Whether coding was required
+    jd_supported_languages = Column(JSONB, default=[])  # Snapshot of supported languages
 
     title = Column(String(255), nullable=False)
     description = Column(Text)

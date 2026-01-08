@@ -118,6 +118,7 @@ MIGRATION_TABLES = {
             status VARCHAR(50) DEFAULT 'draft',
             creation_stage VARCHAR(20) DEFAULT 'create',
             published_at TIMESTAMP,
+            current_version INTEGER DEFAULT 1,
             requirements TEXT,
             responsibilities TEXT,
             qualifications TEXT,
@@ -277,6 +278,13 @@ MIGRATION_TABLES = {
             description TEXT,
             instructions TEXT,
             job_description_id UUID REFERENCES job_descriptions(id) ON DELETE SET NULL,
+            jd_version INTEGER DEFAULT 1,
+            jd_experience_level VARCHAR(50),
+            jd_complexity VARCHAR(50),
+            jd_primary_domain VARCHAR(100),
+            jd_skill_depth JSONB DEFAULT '[]',
+            jd_coding_required BOOLEAN DEFAULT FALSE,
+            jd_supported_languages JSONB DEFAULT '[]',
             assessment_type VARCHAR(100) DEFAULT 'technical',
             difficulty_level VARCHAR(50) DEFAULT 'medium',
             duration_minutes INTEGER DEFAULT 60,
@@ -733,6 +741,13 @@ MIGRATION_TABLES = {
             state VARCHAR(100),
             country VARCHAR(100),
             zip_code VARCHAR(20),
+            -- Assessment Topic Settings
+            assessment_hr_enabled BOOLEAN DEFAULT TRUE,
+            assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational',
+            assessment_technical_enabled BOOLEAN DEFAULT TRUE,
+            assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored',
+            assessment_coding_enabled BOOLEAN DEFAULT TRUE,
+            assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -1351,15 +1366,47 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE;
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS creation_method VARCHAR(50) DEFAULT 'manual';
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS current_version INTEGER DEFAULT 1;
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;
                 """
                 await conn.execute(text(alter_jd_sql))
 
+                # Combined ALTER statements for assessments table
+                alter_assessments_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50);
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_complexity VARCHAR(50);
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_primary_domain VARCHAR(100);
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_skill_depth JSONB DEFAULT '[]';
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_coding_required BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_supported_languages JSONB DEFAULT '[]';
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_assessments_sql))
+
+                # Combined ALTER statements for company_settings table
+                alter_company_settings_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational';
+                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored';
+                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored';
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_company_settings_sql))
+
             results.append(TableInfo(
                 name="column_updates",
                 status="created",
-                message="Added new columns to resumes and job_descriptions tables"
+                message="Added new columns to resumes, job_descriptions, assessments, and company_settings tables"
             ))
             print(f"[MIGRATION] Column updates complete")
         except Exception as e:

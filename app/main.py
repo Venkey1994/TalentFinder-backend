@@ -41,6 +41,7 @@ from app.routers import (
     unit_pool,
     candidate,
     proctoring,
+    sql_executor,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -150,6 +151,7 @@ app.include_router(billing_manager.router, prefix="/api/v1/billing-access", tags
 app.include_router(viewer.router, prefix="/api/v1", tags=["Viewer Dashboard (RBAC05)"])
 app.include_router(unit_pool.router, prefix="/api/v1/unit-pool", tags=["Unit Pool (UN01)"])
 app.include_router(candidate.router, prefix="/api/v1/candidate", tags=["Candidate Assessment (Public)"])
+app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
 
 
 # ---------------------------
