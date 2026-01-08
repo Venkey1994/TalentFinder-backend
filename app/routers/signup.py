@@ -26,15 +26,17 @@ from app.services.provisioning import ProvisioningService
 from app.services.auth import AuthService
 from app.services.email import send_otp_email_db, verify_otp_db
 from app.config import settings
+from app.models.pending_registration import PendingRegistration
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-# Temporary storage for pending registrations (use Redis in production)
-pending_registrations: dict[str, dict] = {}
+# DEPRECATED: In-memory storage - now using database (pending_registrations table)
+# pending_registrations: dict[str, dict] = {}
 
 # Valid plan IDs for PS01 compliance
 # Plans: Free Trial (1), Starter (2), Professional (3), Enterprise (4), Custom (5)
+# Note: This is kept for backward compatibility, but validation now accepts any positive integer
 VALID_PLAN_IDS = {1, 2, 3, 4, 5}
 PLAN_NAMES = {
     1: "Free Trial",
@@ -45,19 +47,40 @@ PLAN_NAMES = {
 }
 
 
-def validate_plan_id(plan_id: Optional[int]) -> Tuple[bool, str, int]:
+async def validate_plan_id(plan_id: Optional[int], db: AsyncSession) -> Tuple[bool, str, int]:
     """
     Validate plan ID selection (PS01 Requirement).
     Returns (is_valid, message, validated_plan_id)
+    Now validates against actual plans in database.
     """
     if plan_id is None:
         # Default to Free Trial if no plan selected
         return True, "Defaulting to Free Trial plan", 1
 
-    if plan_id not in VALID_PLAN_IDS:
-        return False, f"Invalid plan ID: {plan_id}. Valid plans are: {', '.join(PLAN_NAMES.values())}", 0
+    # Allow any positive integer plan ID (will be validated against database later)
+    if not isinstance(plan_id, int) or plan_id <= 0:
+        return False, f"Invalid plan ID: {plan_id}. Plan ID must be a positive integer.", 0
 
-    return True, f"Selected plan: {PLAN_NAMES.get(plan_id)}", plan_id
+    # Check if plan exists in database
+    from sqlalchemy import select, text
+    try:
+        result = await db.execute(
+            text("SELECT id, plan_name FROM plans WHERE id = :plan_id AND is_active = true"),
+            {"plan_id": plan_id}
+        )
+        plan = result.fetchone()
+
+        if plan:
+            plan_name = plan.plan_name if plan.plan_name else "Unknown Plan"
+            return True, f"Selected plan: {plan_name}", plan_id
+        else:
+            # Plan doesn't exist, default to Free Trial
+            logger.warning(f"Plan ID {plan_id} not found in database, defaulting to Free Trial")
+            return True, "Plan not found, defaulting to Free Trial", 1
+    except Exception as e:
+        logger.error(f"Error validating plan ID {plan_id}: {e}")
+        # On error, allow signup with Free Trial
+        return True, "Plan validation error, defaulting to Free Trial", 1
 
 
 class SignupPayload(BaseModel):
@@ -156,22 +179,35 @@ async def register_tenant(
 
     logger.info(f"Registration request from IP: {client_ip} for email: {payload.email}")
 
-    # Store registration data temporarily (in-memory for now, consider Redis for production)
-    pending_registrations[email_lower] = {
-        "company_name": payload.company_name,
-        "subdomain": payload.subdomain,
-        "email": payload.email,
-        "full_name": payload.full_name,
-        "phone_number": payload.phone_number,
-        "password": payload.password,
-        "terms_accepted": payload.terms_accepted,
-        "privacy_accepted": payload.privacy_accepted,
-        "plan_id": payload.plan_id,
-        "payment_method_id": payload.payment_method_id,
-        "ip_address": client_ip,
-        "user_agent": user_agent,
-        "created_at": datetime.utcnow().isoformat(),
-    }
+    # Store registration data in database (survives backend restarts)
+    from sqlalchemy import select, delete
+
+    # Delete any existing pending registration for this email
+    await db.execute(
+        delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    await db.commit()
+
+    # Create new pending registration
+    pending_reg = PendingRegistration(
+        email=email_lower,
+        company_name=payload.company_name,
+        subdomain=payload.subdomain,
+        full_name=payload.full_name,
+        phone_number=payload.phone_number,
+        password=payload.password,
+        terms_accepted=payload.terms_accepted,
+        privacy_accepted=payload.privacy_accepted,
+        plan_id=str(payload.plan_id) if payload.plan_id else None,
+        payment_method_id=payload.payment_method_id,
+        ip_address=client_ip,
+        user_agent=user_agent,
+        expires_at=datetime.utcnow() + timedelta(hours=24),
+    )
+    db.add(pending_reg)
+    await db.commit()
+
+    logger.info(f"Stored pending registration in database for {email_lower}")
 
     # Get request info for tracking
     ip_address = client_ip
@@ -186,8 +222,12 @@ async def register_tenant(
     )
 
     if not success:
-        # Clean up pending registration
-        pending_registrations.pop(email_lower, None)
+        # Clean up pending registration from database
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to send verification email: {message}"
@@ -223,13 +263,30 @@ async def verify_email(
             detail=message
         )
 
-    # Check if we have pending registration data
-    registration_data = pending_registrations.get(email_lower)
+    # Check if we have pending registration data in database
+    from sqlalchemy import select
+    result = await db.execute(
+        select(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    registration_data = result.scalar_one_or_none()
 
     if not registration_data:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Registration data not found. Please register again."
+        )
+
+    # Check if registration data has expired
+    if registration_data.is_expired():
+        # Clean up expired registration
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data has expired. Please register again."
         )
 
     logger.info(f"Email verified successfully for {request.email}")
@@ -253,14 +310,30 @@ async def resend_verification(
     """
     email_lower = request.email.lower()
 
-    # Check if there's a pending registration
-    if email_lower not in pending_registrations:
+    # Check if there's a pending registration in database
+    from sqlalchemy import select
+    result = await db.execute(
+        select(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    registration_data = result.scalar_one_or_none()
+
+    if not registration_data:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No pending registration found for this email. Please register first."
         )
 
-    registration_data = pending_registrations[email_lower]
+    # Check if registration data has expired
+    if registration_data.is_expired():
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data has expired. Please register again."
+        )
 
     # Get request info for tracking
     ip_address = req.client.host if req.client else None
@@ -270,7 +343,7 @@ async def resend_verification(
     success, message = await send_otp_email_db(
         db=db,
         email=request.email,
-        full_name=registration_data.get("full_name", ""),
+        full_name=registration_data.full_name or "",
         ip_address=ip_address,
         user_agent=user_agent,
     )
@@ -352,8 +425,12 @@ async def complete_registration(
                 detail="Email not verified. Please verify your email first."
             )
 
-    # Get pending registration data
-    registration_data = pending_registrations.get(email_lower)
+    # Get pending registration data from database
+    from sqlalchemy import select
+    result = await db.execute(
+        select(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    registration_data = result.scalar_one_or_none()
 
     if not registration_data:
         raise HTTPException(
@@ -361,35 +438,47 @@ async def complete_registration(
             detail="Registration data not found. Please register again."
         )
 
+    # Check if registration data has expired
+    if registration_data.is_expired():
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data has expired. Please register again."
+        )
+
     # Forward to upstream TalentFlow API to complete registration
     target_url = f"{settings.ADMIN_API_URL}/signup/public-register"
 
     try:
         # Use stored IP from registration, fallback to current IP
-        registration_ip = registration_data.get("ip_address", client_ip)
-        registration_user_agent = registration_data.get("user_agent", user_agent)
+        registration_ip = registration_data.ip_address or client_ip
+        registration_user_agent = registration_data.user_agent or user_agent
 
         # Prepare payload for upstream TalentFlow API with IP address
         # Use password from request_body if provided (frontend sends actual password)
         # Otherwise fallback to registration_data (for backwards compatibility)
-        actual_password = request_body.password if request_body.password else registration_data["password"]
-        actual_full_name = request_body.full_name if request_body.full_name else registration_data["full_name"]
-        actual_company_name = request_body.company_name if request_body.company_name else registration_data["company_name"]
-        actual_phone = request_body.phone_number if request_body.phone_number else registration_data.get("phone_number")
+        actual_password = request_body.password if request_body.password else registration_data.password
+        actual_full_name = request_body.full_name if request_body.full_name else registration_data.full_name
+        actual_company_name = request_body.company_name if request_body.company_name else registration_data.company_name
+        actual_phone = request_body.phone_number if request_body.phone_number else registration_data.phone_number
 
         # Generate subdomain from ACTUAL company name (the current value, not stored value)
         import re
         subdomain = re.sub(r'[^a-z0-9]', '', actual_company_name.lower())[:20]
         if len(subdomain) < 3:
             # Fallback: use email domain
-            email_domain = registration_data["email"].split('@')[1].split('.')[0]
+            email_domain = registration_data.email.split('@')[1].split('.')[0]
             subdomain = re.sub(r'[^a-z0-9]', '', email_domain.lower())[:20]
         if len(subdomain) < 3:
             subdomain = "tenant"  # Final fallback
 
         # Use selected plan_id from registration, default to 1 (free trial)
         # Validate plan ID (PS01 Requirement - Access Restriction Before Plan Selection)
-        selected_plan_id = registration_data.get("plan_id")
+        selected_plan_id = registration_data.plan_id
         if selected_plan_id:
             try:
                 selected_plan_id = int(selected_plan_id)
@@ -397,7 +486,7 @@ async def complete_registration(
                 selected_plan_id = 1
 
         # Validate the plan ID
-        is_valid, validation_msg, selected_plan_id = validate_plan_id(selected_plan_id)
+        is_valid, validation_msg, selected_plan_id = await validate_plan_id(selected_plan_id, db)
         if not is_valid:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -408,11 +497,11 @@ async def complete_registration(
         payload_dict = {
             "company_name": actual_company_name,
             "subdomain": subdomain,
-            "email": registration_data["email"],
+            "email": registration_data.email,
             "full_name": actual_full_name,
             "password": actual_password,
-            "terms_accepted": registration_data["terms_accepted"],
-            "privacy_accepted": registration_data["privacy_accepted"],
+            "terms_accepted": registration_data.terms_accepted,
+            "privacy_accepted": registration_data.privacy_accepted,
             "ip_address": registration_ip,
             "user_agent": registration_user_agent,
             "plan_id": selected_plan_id,
@@ -422,7 +511,7 @@ async def complete_registration(
         if actual_phone:
             payload_dict["phone_number"] = actual_phone
 
-        logger.info(f"Completing registration for {registration_data['email']} from IP {client_ip}")
+        logger.info(f"Completing registration for {registration_data.email} from IP {client_ip}")
         logger.info(f"Calling external API: {target_url}")
         logger.info(f"Payload: {payload_dict}")
         print(f"\n[DEBUG] Calling external API: {target_url}")
@@ -487,8 +576,8 @@ async def complete_registration(
                     admin_result = await copy_tenant_admin_to_users(
                         database_name=tenant_row[0],
                         schema_name=tenant_row[1],
-                        admin_email=tenant_row[2] or registration_data["email"],
-                        admin_name=tenant_row[3] or registration_data["full_name"],
+                        admin_email=tenant_row[2] or registration_data.email,
+                        admin_name=tenant_row[3] or registration_data.full_name,
                         password_hash=tenant_row[4],
                     )
                     logger.info(f"Admin copy result: {admin_result.status} - {admin_result.message}")
@@ -506,26 +595,31 @@ async def complete_registration(
             # Don't fail the registration if admin copy fails
 
         # Clean up pending registration ONLY after successful registration
-        pending_registrations.pop(email_lower, None)
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        logger.info(f"Cleaned up pending registration for {email_lower}")
 
         # Return success with tokens if available
         try:
             data = response.json()
             return {
                 "message": "Account created successfully",
-                "email": registration_data["email"],
-                "full_name": registration_data["full_name"],
+                "email": registration_data.email,
+                "full_name": registration_data.full_name,
                 "tenant_id": data.get("data", {}).get("tenant_id") or data.get("tenant_id"),
-                "subdomain": registration_data["subdomain"],
+                "subdomain": registration_data.subdomain,
                 "access_token": data.get("access_token"),
                 "refresh_token": data.get("refresh_token"),
             }
         except:
             return {
                 "message": "Account created successfully",
-                "email": registration_data["email"],
-                "full_name": registration_data["full_name"],
-                "subdomain": registration_data["subdomain"],
+                "email": registration_data.email,
+                "full_name": registration_data.full_name,
+                "subdomain": registration_data.subdomain,
             }
 
     except httpx.RequestError as exc:
@@ -572,7 +666,7 @@ async def public_register_tenant(
     logger.info(f"Public registration for {payload.email} from IP: {client_ip}")
 
     # Validate plan ID (PS01 Requirement - Access Restriction Before Plan Selection)
-    is_valid, validation_message, validated_plan_id = validate_plan_id(payload.plan_id)
+    is_valid, validation_message, validated_plan_id = await validate_plan_id(payload.plan_id, db)
     if not is_valid:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

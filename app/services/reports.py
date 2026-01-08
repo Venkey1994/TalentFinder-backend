@@ -19,7 +19,7 @@ class ReportService:
         self.db = db
 
     async def get_dashboard_stats(self, tenant_id: UUID) -> dict:
-        """Get dashboard overview statistics"""
+        """Get dashboard overview statistics with recent activity"""
         # Active JDs
         jd_count = await self.db.execute(
             select(func.count())
@@ -31,6 +31,25 @@ class ReportService:
         )
         active_jds = jd_count.scalar() or 0
 
+        # Total JDs
+        total_jd_count = await self.db.execute(
+            select(func.count())
+            .select_from(JobDescription)
+            .where(JobDescription.tenant_id == tenant_id)
+        )
+        total_jds = total_jd_count.scalar() or 0
+
+        # Draft JDs
+        draft_jd_count = await self.db.execute(
+            select(func.count())
+            .select_from(JobDescription)
+            .where(
+                JobDescription.tenant_id == tenant_id,
+                JobDescription.status == "draft",
+            )
+        )
+        draft_jds = draft_jd_count.scalar() or 0
+
         # Total Resumes
         resume_count = await self.db.execute(
             select(func.count())
@@ -39,6 +58,18 @@ class ReportService:
         )
         total_resumes = resume_count.scalar() or 0
 
+        # Resumes this week
+        week_ago = datetime.utcnow() - timedelta(days=7)
+        resume_week_count = await self.db.execute(
+            select(func.count())
+            .select_from(Resume)
+            .where(
+                Resume.tenant_id == tenant_id,
+                Resume.created_at >= week_ago
+            )
+        )
+        resumes_this_week = resume_week_count.scalar() or 0
+
         # Scored Resumes
         score_count = await self.db.execute(
             select(func.count())
@@ -46,6 +77,11 @@ class ReportService:
             .where(ResumeScore.tenant_id == tenant_id)
         )
         scored_resumes = score_count.scalar() or 0
+
+        # Total users (count from audit logs to avoid tenant DB access)
+        # For simplicity, we'll use a placeholder or fetch from tenant metadata
+        total_users = 0
+        active_users = 0
 
         # Active Assessments
         assessment_count = await self.db.execute(
@@ -70,13 +106,175 @@ class ReportService:
         )
         completed_assessments = completed_count.scalar() or 0
 
+        # Recent Activity from Audit Logs
+        recent_activity = await self._get_recent_activity(tenant_id, limit=10)
+
+        # JD Recent Activity
+        jd_recent_activity = await self._get_jd_recent_activity(tenant_id, limit=5)
+
+        # Subscription Units - placeholder for now
+        # This should be fetched from usage service
+        subscription_units = None
+
         return {
-            "active_jds": active_jds,
-            "total_resumes": total_resumes,
-            "scored_resumes": scored_resumes,
-            "active_assessments": active_assessments,
-            "completed_assessments": completed_assessments,
+            "stats": {
+                "total_resumes": total_resumes,
+                "resumes_this_week": resumes_this_week,
+                "total_jds": total_jds,
+                "active_jds": active_jds,
+                "draft_jds": draft_jds,
+                "my_jds": 0,  # Requires user context
+                "total_users": total_users,
+                "active_users": active_users,
+                "total_scorings": scored_resumes,
+                "total_assessments": completed_assessments,
+            },
+            "recent_activity": recent_activity,
+            "jd_recent_activity": jd_recent_activity,
+            "subscription_units": subscription_units,
         }
+
+    async def _get_recent_activity(self, tenant_id: UUID, limit: int = 10) -> List[dict]:
+        """Get recent activity from audit logs"""
+        # Query audit logs - use actual table structure
+        query = select(
+            AuditLog.id,
+            AuditLog.action,
+            AuditLog.resource_type,
+            AuditLog.resource_id,
+            AuditLog.admin_email,
+            AuditLog.details,
+            AuditLog.created_at,
+        ).where(
+            AuditLog.tenant_id == tenant_id
+        ).order_by(
+            AuditLog.created_at.desc()
+        ).limit(limit)
+
+        result = await self.db.execute(query)
+        rows = result.fetchall()
+
+        activities = []
+        for row in rows:
+            # Calculate time ago
+            time_diff = datetime.utcnow() - row.created_at
+            if time_diff.days > 0:
+                time_ago = f"{time_diff.days}d ago"
+            elif time_diff.seconds >= 3600:
+                time_ago = f"{time_diff.seconds // 3600}h ago"
+            elif time_diff.seconds >= 60:
+                time_ago = f"{time_diff.seconds // 60}m ago"
+            else:
+                time_ago = "Just now"
+
+            # Format action display
+            action_display = self._format_action_display(str(row.action))
+
+            # Extract user name from admin_email or details
+            user_name = None
+            if row.admin_email:
+                user_name = row.admin_email.split('@')[0].replace('.', ' ').title()
+            elif row.details and isinstance(row.details, dict):
+                user_name = row.details.get('user_name') or row.details.get('email', 'System')
+
+            activities.append({
+                "id": str(row.id),
+                "action": str(row.action),
+                "action_display": action_display,
+                "user_name": user_name or "System",
+                "entity_type": row.resource_type,
+                "entity_id": row.resource_id,
+                "details": row.details,
+                "time_ago": time_ago,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            })
+
+        return activities
+
+    async def _get_jd_recent_activity(self, tenant_id: UUID, limit: int = 5) -> List[dict]:
+        """Get recent JD-related activity"""
+        # JD-specific actions - check what actions exist in your audit logs
+        jd_actions = [
+            "JD_CREATE", "JD_UPDATE", "JD_DELETE",
+            "JD_PUBLISH", "JD_ARCHIVE", "JD_STATUS_CHANGE"
+        ]
+
+        # Query with left join to get JD title if available
+        query = (
+            select(
+                AuditLog.id,
+                AuditLog.action,
+                AuditLog.resource_id,
+                AuditLog.admin_email,
+                AuditLog.details,
+                AuditLog.created_at,
+                JobDescription.title.label("jd_title")
+            )
+            .outerjoin(
+                JobDescription,
+                and_(
+                    AuditLog.resource_type == "job_description",
+                    func.cast(AuditLog.resource_id, UUID) == JobDescription.id
+                )
+            )
+            .where(
+                and_(
+                    AuditLog.tenant_id == tenant_id,
+                    AuditLog.resource_type == "job_description"
+                )
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(limit)
+        )
+
+        result = await self.db.execute(query)
+        rows = result.fetchall()
+
+        activities = []
+        for row in rows:
+            # Calculate time ago
+            time_diff = datetime.utcnow() - row.created_at
+            if time_diff.days > 0:
+                time_ago = f"{time_diff.days}d ago"
+            elif time_diff.seconds >= 3600:
+                time_ago = f"{time_diff.seconds // 3600}h ago"
+            elif time_diff.seconds >= 60:
+                time_ago = f"{time_diff.seconds // 60}m ago"
+            else:
+                time_ago = "Just now"
+
+            # Format action display
+            action_display = self._format_action_display(str(row.action))
+
+            # Extract user name from admin_email
+            user_name = None
+            if row.admin_email:
+                user_name = row.admin_email.split('@')[0].replace('.', ' ').title()
+            elif row.details and isinstance(row.details, dict):
+                user_name = row.details.get('user_name') or row.details.get('email', 'System')
+
+            # Get JD title from join or details
+            jd_title = row.jd_title
+            if not jd_title and row.details and isinstance(row.details, dict):
+                jd_title = row.details.get('title') or row.details.get('jd_title')
+
+            activities.append({
+                "id": str(row.id),
+                "jd_id": row.resource_id,
+                "jd_title": jd_title or "Untitled JD",
+                "action": str(row.action),
+                "action_display": action_display,
+                "user_name": user_name or "System",
+                "time_ago": time_ago,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            })
+
+        return activities
+
+    def _format_action_display(self, action: str) -> str:
+        """Format action string for display"""
+        # Convert snake_case to Title Case
+        return action.replace("_", " ").title()
 
     async def get_analytics(
         self,

@@ -17,6 +17,12 @@ class AuditAction(str, enum.Enum):
     LOGIN_FAILED = "login_failed"
     PASSWORD_CHANGE = "password_change"
     PASSWORD_RESET = "password_reset"
+    PASSWORD_RESET_REQUESTED = "password_reset_requested"
+    PASSWORD_RESET_OTP_SENT = "password_reset_otp_sent"
+    PASSWORD_RESET_OTP_VERIFIED = "password_reset_otp_verified"
+    PASSWORD_RESET_COMPLETED = "password_reset_completed"
+    PASSWORD_RESET_FAILED = "password_reset_failed"
+    PASSWORD_RESET_RATE_LIMITED = "password_reset_rate_limited"
 
     # Tenant Signup & Plan Selection (PS01)
     TENANT_SIGNUP = "tenant_signup"

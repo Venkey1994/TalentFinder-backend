@@ -219,6 +219,20 @@ class AuthService:
 
         # Step 1: Find tenant by admin_email (for tenant admins)
         tenant = await self.get_tenant_by_admin_email(email)
+        is_tenant_admin_login = False
+
+        # If found as tenant admin AND has password set, authenticate as tenant admin
+        if tenant and tenant.password:
+            print(f"[DEBUG] Login - Found tenant admin with password: {email}")
+            print(f"[DEBUG] Login - Authenticating against tenants.password")
+
+            # Verify password against tenant.password
+            if not self.verify_password(password, tenant.password):
+                print(f"[DEBUG] Login - Tenant admin password mismatch")
+                return None
+
+            print(f"[DEBUG] Login - Tenant admin authenticated successfully")
+            is_tenant_admin_login = True
 
         if not tenant:
             print(f"[DEBUG] Login - No tenant admin found for email: {email}, searching all tenants...")
@@ -251,24 +265,40 @@ class AuthService:
                     except Exception as e:
                         print(f"[DEBUG] Login - Error setting search_path: {e}")
 
-                # Detect the correct password column name
-                pwd_column = await self._detect_password_column(tenant_db, tenant.schema_name)
-                print(f"[DEBUG] Login - Using password column: {pwd_column}")
-
-                # Query user with detected password column
+                # Query user (with or without password depending on tenant admin status)
                 user_row = None
                 try:
-                    sql = text(f"""
-                        SELECT id, email, {pwd_column} as password_hash, full_name, avatar_url, phone,
-                               role, permissions, is_active, last_login, created_at
-                        FROM users
-                        WHERE email = :email AND is_active = true
-                        LIMIT 1
-                    """)
-                    result = await tenant_db.execute(sql, {"email": email})
-                    user_row = result.fetchone()
-                    if user_row:
-                        print(f"[DEBUG] Login - Found user in {tenant.database_name}.{tenant.schema_name or 'public'}")
+                    # For tenant admins, we just need user info (already authenticated)
+                    # For regular users, we need password to verify
+                    if is_tenant_admin_login:
+                        # Tenant admin - just get user info
+                        sql = text(f"""
+                            SELECT id, email, full_name, avatar_url, phone,
+                                   role, permissions, is_active, last_login, created_at
+                            FROM users
+                            WHERE email = :email AND is_active = true
+                            LIMIT 1
+                        """)
+                        result = await tenant_db.execute(sql, {"email": email})
+                        user_row = result.fetchone()
+                        if user_row:
+                            print(f"[DEBUG] Login - Found tenant admin user record in {tenant.database_name}.{tenant.schema_name or 'public'}")
+                    else:
+                        # Regular user - need to verify password
+                        pwd_column = await self._detect_password_column(tenant_db, tenant.schema_name)
+                        print(f"[DEBUG] Login - Using password column: {pwd_column}")
+
+                        sql = text(f"""
+                            SELECT id, email, {pwd_column} as password_hash, full_name, avatar_url, phone,
+                                   role, permissions, is_active, last_login, created_at
+                            FROM users
+                            WHERE email = :email AND is_active = true
+                            LIMIT 1
+                        """)
+                        result = await tenant_db.execute(sql, {"email": email})
+                        user_row = result.fetchone()
+                        if user_row:
+                            print(f"[DEBUG] Login - Found user in {tenant.database_name}.{tenant.schema_name or 'public'}")
                 except Exception as e:
                     print(f"[DEBUG] Login - Query error: {e}")
                     await tenant_db.rollback()
@@ -277,20 +307,46 @@ class AuthService:
                     print(f"[DEBUG] Login - User not found in users table")
                     return None
 
-                # Verify password
-                stored_password = user_row[2]
-                if not stored_password:
-                    print(f"[DEBUG] Login - No password stored for user")
-                    return None
+                # Verify password (skip if already authenticated as tenant admin)
+                if not is_tenant_admin_login:
+                    stored_password = user_row[2]
+                    if not stored_password:
+                        print(f"[DEBUG] Login - No password stored for user")
+                        return None
 
-                if not self.verify_password(password, stored_password):
-                    print(f"[DEBUG] Login - Password mismatch")
-                    return None
+                    if not self.verify_password(password, stored_password):
+                        print(f"[DEBUG] Login - Password mismatch")
+                        return None
 
-                print(f"[DEBUG] Login - User authenticated successfully")
+                    print(f"[DEBUG] Login - User authenticated successfully")
+
+                # Parse user data based on login type (indices differ due to password column)
+                if is_tenant_admin_login:
+                    # Tenant admin: id, email, full_name, avatar_url, phone, role, permissions, is_active, last_login, created_at
+                    user_id = user_row[0]
+                    user_email = user_row[1]
+                    user_full_name = user_row[2]
+                    user_avatar_url = user_row[3]
+                    user_phone = user_row[4]
+                    user_role = user_row[5]
+                    user_permissions = user_row[6]
+                    user_is_active = user_row[7]
+                    user_last_login = user_row[8]
+                    user_created_at = user_row[9]
+                else:
+                    # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, permissions, is_active, last_login, created_at
+                    user_id = user_row[0]
+                    user_email = user_row[1]
+                    user_full_name = user_row[3]
+                    user_avatar_url = user_row[4]
+                    user_phone = user_row[5]
+                    user_role = user_row[6]
+                    user_permissions = user_row[7]
+                    user_is_active = user_row[8]
+                    user_last_login = user_row[9]
+                    user_created_at = user_row[10]
 
                 # Create tokens with schema info for proper isolation
-                user_id = user_row[0]
                 access_token = self.create_access_token(
                     user_id,
                     tenant.id,
@@ -321,12 +377,12 @@ class AuthService:
                     pass
 
                 # Parse permissions
-                perms = user_row[7] if user_row[7] else {}
+                perms = user_permissions if user_permissions else {}
                 if isinstance(perms, str):
                     perms = json.loads(perms)
 
                 # Map role
-                role_str = (user_row[6] or 'recruiter').lower()
+                role_str = (user_role or 'recruiter').lower()
                 if role_str == "admin":
                     role_str = "tenant_admin"
                 elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
@@ -336,12 +392,12 @@ class AuthService:
                     user=UserResponse(
                         id=user_id,
                         tenant_id=tenant.id,
-                        email=user_row[1],
-                        name=user_row[3] or user_row[1],
+                        email=user_email,
+                        name=user_full_name or user_email,
                         role=role_str,
-                        phone=user_row[5],
-                        avatar_url=user_row[4],
-                        is_active=user_row[8],
+                        phone=user_phone,
+                        avatar_url=user_avatar_url,
+                        is_active=user_is_active,
                         permissions=PermissionsResponse(
                             can_create_jd=perms.get('can_create_jd', False),
                             can_manage_jd=perms.get('can_manage_jd', False),
@@ -353,8 +409,8 @@ class AuthService:
                             can_manage_settings=perms.get('can_manage_settings', False),
                             can_manage_users=perms.get('can_manage_users', False),
                         ),
-                        last_login=user_row[9],
-                        created_at=user_row[10],
+                        last_login=user_last_login,
+                        created_at=user_created_at,
                     ),
                     tenant_name=tenant.display_name or tenant.name,
                     tokens=TokenResponse(
