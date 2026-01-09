@@ -864,6 +864,38 @@ MIGRATION_TABLES = {
             processed_at TIMESTAMP
         )
     """,
+
+    # Email Verifications Table (for signup and password reset OTPs)
+    "email_verifications": """
+        CREATE TABLE IF NOT EXISTS email_verifications (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            email VARCHAR(255) NOT NULL,
+            otp_code VARCHAR(10) NOT NULL,
+            verification_type VARCHAR(20) DEFAULT 'signup' NOT NULL,
+            attempts INTEGER DEFAULT 0,
+            max_attempts INTEGER DEFAULT 5,
+            is_verified BOOLEAN DEFAULT FALSE,
+            is_expired BOOLEAN DEFAULT FALSE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP NOT NULL,
+            verified_at TIMESTAMP,
+            full_name VARCHAR(255),
+            ip_address VARCHAR(50),
+            user_agent VARCHAR(500)
+        )
+    """,
+
+    # Password Reset Rate Limits Table
+    "password_reset_rate_limits": """
+        CREATE TABLE IF NOT EXISTS password_reset_rate_limits (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            email VARCHAR(255) NOT NULL,
+            attempts INTEGER DEFAULT 0,
+            window_start TIMESTAMP NOT NULL,
+            last_attempt_at TIMESTAMP NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -953,6 +985,13 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_quiz_ans_status ON assessment_quiz_ans(attempt_id, status)",
     # Assessment results indexes
     "CREATE INDEX IF NOT EXISTS idx_results_attempt_id ON assessment_results(attempt_id)",
+    # Email verification indexes
+    "CREATE INDEX IF NOT EXISTS idx_email_verifications_email ON email_verifications(email)",
+    "CREATE INDEX IF NOT EXISTS idx_email_verifications_type ON email_verifications(verification_type)",
+    "CREATE INDEX IF NOT EXISTS idx_email_verifications_created ON email_verifications(created_at)",
+    # Password reset rate limits indexes
+    "CREATE INDEX IF NOT EXISTS idx_password_reset_rate_limits_email ON password_reset_rate_limits(email)",
+    "CREATE INDEX IF NOT EXISTS idx_password_reset_rate_limits_created ON password_reset_rate_limits(created_at)",
 ]
 
 
@@ -1047,14 +1086,23 @@ ON CONFLICT (code) DO NOTHING
 """
 
 MASTER_EDUCATION_LEVELS_SEED = """
+-- First delete old education levels
+DELETE FROM master_education_levels WHERE code IN ('high_school', 'phd', 'any');
+-- Update existing ones
+UPDATE master_education_levels SET label = 'Diploma', level = 1, sort_order = 1 WHERE code = 'diploma';
+UPDATE master_education_levels SET label = 'Associate Degree', level = 2, sort_order = 2 WHERE code = 'associate';
+UPDATE master_education_levels SET label = 'Bachelor''s Degree', level = 3, sort_order = 3 WHERE code = 'bachelors';
+UPDATE master_education_levels SET label = 'Master''s Degree', level = 4, sort_order = 4 WHERE code = 'masters';
+-- Insert new ones
 INSERT INTO master_education_levels (code, label, level, sort_order) VALUES
-('high_school', 'High School', 1, 1),
+('diploma', 'Diploma', 1, 1),
 ('associate', 'Associate Degree', 2, 2),
 ('bachelors', 'Bachelor''s Degree', 3, 3),
 ('masters', 'Master''s Degree', 4, 4),
-('phd', 'PhD', 5, 5),
-('any', 'Any', 0, 6)
-ON CONFLICT (code) DO NOTHING
+('doctorate', 'Doctorate', 5, 5),
+('none', 'No Formal Education', 0, 6),
+('others', 'Others', 0, 7)
+ON CONFLICT (code) DO UPDATE SET label = EXCLUDED.label, level = EXCLUDED.level, sort_order = EXCLUDED.sort_order
 """
 
 MASTER_INDUSTRY_TYPES_SEED = """
@@ -2637,7 +2685,7 @@ async def seed_master_data(database_name: str, schema_name: Optional[str] = None
                 results.append(TableInfo(
                     name="master_education_levels_seed",
                     status="created",
-                    message="6 default education levels seeded"
+                    message="7 default education levels seeded"
                 ))
             except Exception as e:
                 results.append(TableInfo(
