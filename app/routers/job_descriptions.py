@@ -15,6 +15,10 @@ from app.schemas.job_description import (
     JDGenerateRequest,
     JDGenerateResponse,
     JDExtractedParams,
+    # JD Generation schemas
+    JDGeneratedOutput,
+    JDGenerateTextRequest,
+    JDFormattedResponse,
     # JD01: Pre-flight validation schemas
     JDAccessCheckResponse,
     SubscriptionValidation,
@@ -522,8 +526,43 @@ async def extract_params_from_text(
     Extract parameters from JD text using LLM.
     Used for manual JD creation to analyze the description.
     """
+    print(f"[JD EXTRACT] Received extraction request, JD length: {len(request.description)} chars")
     jd_service = JDService(db, isolation_type=current_user.isolation_type)
-    return await jd_service.extract_parameters(request.description)
+    result = await jd_service.extract_parameters(request.description)
+    print(f"[JD EXTRACT] Extraction complete - Skills: {len(result.get('must_have_skills', []))}, Experience: {result.get('experience_min')}-{result.get('experience_max')}, Industry: {result.get('industry_type')}")
+    return result
+
+
+@router.post("/generate-jd-text", response_model=JDGeneratedOutput)
+async def generate_jd_text(
+    request: JDGenerateTextRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Generate formatted, professional job description from raw text using LLM.
+    Matches Odoo's generate_job_description_new() approach.
+    """
+    print(f"[JD GENERATE] Received generation request for '{request.job_title}', JD length: {len(request.jd_text)} chars")
+    jd_service = JDService(db, isolation_type=current_user.isolation_type)
+    result = await jd_service.generate_formatted_jd(request.job_title, request.jd_text)
+    print(f"[JD GENERATE] Generation complete for '{request.job_title}'")
+    return result
+
+
+@router.post("/format-generated-jd", response_model=JDFormattedResponse)
+async def format_generated_jd(
+    data: JDGeneratedOutput,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Format generated JD data into HTML string.
+    Matches Odoo's formatting approach in ai_jd_generated_next_button_function().
+    """
+    jd_service = JDService(db, isolation_type=current_user.isolation_type)
+    formatted_html = jd_service.format_generated_jd(data.dict())
+    return {"formatted_jd": formatted_html}
 
 
 @router.post("/{jd_id}/extract-params", response_model=JDExtractedParams)

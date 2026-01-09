@@ -173,17 +173,19 @@ async def log_blocked_access_audit(
         }
 
         # Use raw SQL with explicit public schema to avoid ORM issues
+        # Include category column which is NOT NULL in the database
         await db.execute(
             text("""
                 INSERT INTO public.audit_logs
-                (id, tenant_id, user_id, action, entity_type, entity_id, details, ip_address, user_agent, created_at)
-                VALUES (:id, :tenant_id, :user_id, :action, :entity_type, :entity_id, CAST(:details AS jsonb), :ip_address, :user_agent, :created_at)
+                (id, tenant_id, user_id, action, category, entity_type, entity_id, details, ip_address, user_agent, created_at)
+                VALUES (:id, :tenant_id, :user_id, :action, :category, :entity_type, :entity_id, CAST(:details AS jsonb), :ip_address, :user_agent, :created_at)
             """),
             {
                 "id": uuid_module.uuid4(),
                 "tenant_id": tenant_id,
                 "user_id": user_id,
                 "action": audit_action,
+                "category": "security",
                 "entity_type": "tenant",
                 "entity_id": tenant_id,
                 "details": json.dumps(details),
