@@ -27,8 +27,9 @@ def get_sync_session(database_name: str, schema_name: str = None) -> Session:
 
     # Set search_path to tenant schema if provided
     if schema_name:
-        session.execute(text(f"SET search_path TO {schema_name}, public"))
+        session.execute(text(f'SET search_path TO "{schema_name}", public'))
         session.commit()
+        print(f"[CELERY] Set search_path to: {schema_name}")
 
     return session
 
@@ -314,6 +315,17 @@ def update_batch_item(
     candidate_name: Optional[str] = None,
 ):
     """Update a batch item's status"""
+    # Verify search_path before update
+    result = db.execute(text("SHOW search_path"))
+    current_path = result.scalar()
+    print(f"[CELERY-DEBUG] Current search_path before update: {current_path}")
+
+    # Check if resume exists
+    if resume_id:
+        result = db.execute(text(f"SELECT id FROM resumes WHERE id = '{resume_id}'"))
+        exists = result.fetchone()
+        print(f"[CELERY-DEBUG] Resume {resume_id} exists in current schema: {exists is not None}")
+
     values = {
         "status": status,
         "resume_id": resume_id,

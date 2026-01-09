@@ -1080,13 +1080,25 @@ async def move_resume_to_folder(
 @router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_resume(
     resume_id: UUID,
+    request: Request,
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
-    Delete a resume.
+    Delete a resume permanently.
+
+    **Warning:** This action is irreversible. The resume and all associated data will be permanently deleted.
+
+    **Audit Logging:** Captures Tenant ID, User ID, Resume ID, action, and timestamp.
     """
     resume_service = ResumeService(db)
+
+    # Get resume details before deletion for audit log
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    resume_name = resume.candidate_name if resume else "Unknown"
+    resume_email = resume.candidate_email if resume else None
+
     success = await resume_service.delete_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
@@ -1098,6 +1110,29 @@ async def delete_resume(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resume not found or cannot be deleted",
         )
+
+    # Audit logging for resume deletion
+    from app.services.audit import AuditService
+    from app.models.audit import AuditAction
+
+    audit_service = AuditService(db)
+    await audit_service.log_audit_event(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action=AuditAction.RESUME_DELETE,
+        resource_type="resume",
+        resource_id=str(resume_id),
+        details={
+            "resume_id": str(resume_id),
+            "candidate_name": resume_name,
+            "candidate_email": resume_email,
+            "deleted_by": current_user.email,
+            "deletion_type": "permanent",
+            "warning_acknowledged": True,
+        },
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.commit()
 
 
 @router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])
