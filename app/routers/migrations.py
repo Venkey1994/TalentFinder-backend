@@ -911,6 +911,44 @@ MIGRATION_TABLES = {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    # Scoring Batches Table (for tracking async bulk resume scoring via Celery)
+    "scoring_batches": """
+        CREATE TABLE IF NOT EXISTS scoring_batches (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            user_id UUID NOT NULL,
+            jd_id UUID NOT NULL,
+            jd_title VARCHAR(500),
+            total_resumes INTEGER DEFAULT 0,
+            queued INTEGER DEFAULT 0,
+            processing INTEGER DEFAULT 0,
+            completed INTEGER DEFAULT 0,
+            failed INTEGER DEFAULT 0,
+            status VARCHAR(50) DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            started_at TIMESTAMP,
+            completed_at TIMESTAMP
+        )
+    """,
+
+    # Scoring Batch Items Table (for tracking individual resume scoring in a batch)
+    "scoring_batch_items": """
+        CREATE TABLE IF NOT EXISTS scoring_batch_items (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            batch_id UUID NOT NULL,
+            resume_id UUID NOT NULL,
+            candidate_name VARCHAR(500),
+            status VARCHAR(50) DEFAULT 'queued',
+            score_id UUID,
+            overall_score INTEGER,
+            error_message TEXT,
+            celery_task_id VARCHAR(255),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            started_at TIMESTAMP,
+            completed_at TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -1007,6 +1045,14 @@ MIGRATION_INDEXES = [
     # Password reset rate limits indexes
     "CREATE INDEX IF NOT EXISTS idx_password_reset_rate_limits_email ON password_reset_rate_limits(email)",
     "CREATE INDEX IF NOT EXISTS idx_password_reset_rate_limits_created ON password_reset_rate_limits(created_at)",
+    # Scoring batches indexes (for async bulk scoring via Celery)
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_tenant_id ON scoring_batches(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_jd_id ON scoring_batches(jd_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_status ON scoring_batches(status)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_created_at ON scoring_batches(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch_id ON scoring_batch_items(batch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume_id ON scoring_batch_items(resume_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON scoring_batch_items(status)",
 ]
 
 
@@ -1090,14 +1136,22 @@ RBAC_SEED_ROLE_PERMISSIONS = [
 
 # Master Data Seed
 MASTER_EXPERIENCE_LEVELS_SEED = """
-INSERT INTO master_experience_levels (code, label, min_years, max_years, sort_order) VALUES
-('0-1', '0-1 years', 0, 1, 1),
-('1-3', '1-3 years', 1, 3, 2),
-('3-5', '3-5 years', 3, 5, 3),
-('5-7', '5-7 years', 5, 7, 4),
-('7-10', '7-10 years', 7, 10, 5),
-('10+', '10+ years', 10, NULL, 6)
-ON CONFLICT (code) DO NOTHING
+-- Delete old experience levels
+DELETE FROM master_experience_levels;
+-- Insert new experience levels with is_active = true
+INSERT INTO master_experience_levels (code, label, min_years, max_years, sort_order, is_active) VALUES
+('entry', 'Entry Level (0-2 Years)', 0, 2, 1, true),
+('junior', 'Junior Level (2-4 Years)', 2, 4, 2, true),
+('mid', 'Mid Level (5-7 Years)', 5, 7, 3, true),
+('senior', 'Senior Level (7-10 Years)', 7, 10, 4, true),
+('architect', 'Architect Level (10+ Years, System Architecture-focused)', 10, NULL, 5, true),
+('management', 'Management Level (10+ Years, Leadership & Strategic Planning-focused)', 10, NULL, 6, true)
+ON CONFLICT (code) DO UPDATE SET
+  label = EXCLUDED.label,
+  min_years = EXCLUDED.min_years,
+  max_years = EXCLUDED.max_years,
+  sort_order = EXCLUDED.sort_order,
+  is_active = true
 """
 
 MASTER_EDUCATION_LEVELS_SEED = """
@@ -3488,6 +3542,119 @@ async def fix_all_schema_issues_all_tenants(
     return {
         "success": error_count == 0,
         "message": f"Applied schema fixes to {success_count} tenants, {error_count} errors",
+        "total_tenants": len(tenants),
+        "results": results
+    }
+
+
+# SQL statements for creating scoring batch tables (separate statements for asyncpg)
+SCORING_BATCH_TABLE_STATEMENTS = [
+    # Scoring Batches Table
+    """CREATE TABLE IF NOT EXISTS scoring_batches (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID NOT NULL,
+        user_id UUID NOT NULL,
+        jd_id UUID NOT NULL,
+        jd_title VARCHAR(500),
+        total_resumes INTEGER DEFAULT 0,
+        queued INTEGER DEFAULT 0,
+        processing INTEGER DEFAULT 0,
+        completed INTEGER DEFAULT 0,
+        failed INTEGER DEFAULT 0,
+        status VARCHAR(50) DEFAULT 'pending',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        started_at TIMESTAMP,
+        completed_at TIMESTAMP
+    )""",
+    # Scoring Batch Items Table
+    """CREATE TABLE IF NOT EXISTS scoring_batch_items (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        batch_id UUID NOT NULL,
+        resume_id UUID NOT NULL,
+        candidate_name VARCHAR(500),
+        status VARCHAR(50) DEFAULT 'queued',
+        score_id UUID,
+        overall_score INTEGER,
+        error_message TEXT,
+        celery_task_id VARCHAR(255),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        started_at TIMESTAMP,
+        completed_at TIMESTAMP
+    )""",
+    # Indexes
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_tenant_id ON scoring_batches(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_jd_id ON scoring_batches(jd_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_status ON scoring_batches(status)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_created_at ON scoring_batches(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch_id ON scoring_batch_items(batch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume_id ON scoring_batch_items(resume_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON scoring_batch_items(status)",
+]
+
+
+@router.post("/add-scoring-batch-tables")
+async def add_scoring_batch_tables_all_tenants(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add scoring_batches and scoring_batch_items tables to ALL tenant databases.
+    This is needed for Celery-based async bulk resume scoring.
+
+    Example: POST /api/v1/migrations/add-scoring-batch-tables
+    """
+    # Get all tenants
+    result = await db.execute(
+        text("SELECT id, database_name, schema_name, isolation_type, name FROM tenants")
+    )
+    tenants = result.fetchall()
+
+    if not tenants:
+        return {"success": True, "message": "No tenants found", "results": []}
+
+    results = []
+
+    for tenant in tenants:
+        tenant_id, database_name, schema_name, isolation_type, tenant_name = tenant
+
+        try:
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+
+            async with engine.begin() as conn:
+                # Set search path for schema-based isolation
+                if isolation_type == 'SCHEMA' and schema_name:
+                    await conn.execute(text(f"SET search_path TO {schema_name}, public"))
+
+                # Execute each statement separately (asyncpg doesn't support multiple commands)
+                for stmt in SCORING_BATCH_TABLE_STATEMENTS:
+                    await conn.execute(text(stmt))
+
+            await engine.dispose()
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "success",
+                "tables_created": ["scoring_batches", "scoring_batch_items"]
+            })
+
+        except Exception as e:
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "error",
+                "error": str(e)[:200]
+            })
+
+    success_count = len([r for r in results if r.get("status") == "success"])
+    error_count = len([r for r in results if r.get("status") == "error"])
+
+    return {
+        "success": error_count == 0,
+        "message": f"Added scoring batch tables to {success_count} tenants, {error_count} errors",
         "total_tenants": len(tenants),
         "results": results
     }

@@ -16,7 +16,7 @@ celery_app = Celery(
     "talentflow",
     broker=broker_url,
     backend=backend_url,
-    include=["app.tasks.resume_tasks"],
+    include=["app.tasks.resume_tasks", "app.tasks.scoring_tasks"],
 )
 
 # Celery configuration

@@ -268,26 +268,37 @@ class ExtractedLocation(BaseModel):
 
 
 class JDExtractedParams(BaseModel):
-    """LLM extracted parameters from JD"""
+    """LLM extracted parameters from JD - matches Odoo extraction approach"""
     must_have_skills: List[str] = []
     nice_to_have_skills: List[str] = []
+    must_have_comments: List[str] = []
+    nice_to_have_comments: List[str] = []
     education_requirements: Optional[dict] = None
+    education_mandatory: bool = False  # Whether education is a strict requirement
     certifications: List[str] = []
     experience_min: Optional[int] = None
     experience_max: Optional[int] = None
     experience_level: Optional[str] = None  # entry, junior, mid, senior, architect, management
+    experience_mandatory: bool = False  # Whether experience is a strict requirement
     domain_keywords: List[str] = []
     job_level: Optional[str] = None
     industry_type: Optional[str] = None
+    industry_mandatory: bool = False  # Whether industry experience is a strict requirement
     coding_required: bool = False
     suggested_languages: List[str] = []
-    # New fields for extraction
+    # Location and salary fields
     locations: List[ExtractedLocation] = []
     salary_min: Optional[int] = None
     salary_max: Optional[int] = None
     salary_currency: Optional[str] = "INR"
     compensation_type: Optional[str] = "yearly"  # yearly, monthly, hourly, daily
-    must_have_comments: List[str] = []
+    # Additional Odoo-style fields
+    work_mode: Optional[str] = None  # onsite, hybrid, remote
+    job_type: Optional[str] = None  # full_time, part_time, contract, permanent, internship, temporary
+    job_summary: Optional[str] = None  # Executive summary of the role
+    why_join_us: Optional[str] = None  # Company/role value proposition
+    key_responsibilities: List[str] = []  # Main job duties/tasks
+    personal_attributes: Optional[str] = None  # Required soft skills/traits
 
     @field_validator('salary_currency', mode='before')
     @classmethod
@@ -301,7 +312,7 @@ class JDExtractedParams(BaseModel):
         """Default to yearly if None"""
         return v if v else "yearly"
 
-    @field_validator('suggested_languages', 'must_have_skills', 'nice_to_have_skills', 'certifications', 'domain_keywords', 'locations', 'must_have_comments', mode='before')
+    @field_validator('suggested_languages', 'must_have_skills', 'nice_to_have_skills', 'certifications', 'domain_keywords', 'locations', 'must_have_comments', 'nice_to_have_comments', 'key_responsibilities', mode='before')
     @classmethod
     def parse_list_fields(cls, v):
         """Ensure list fields never return None"""

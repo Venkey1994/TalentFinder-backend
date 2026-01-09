@@ -262,73 +262,99 @@ We are looking for a talented **{title}** to join our growing team. In this role
         }
 
     async def extract_jd_params(self, jd_text: str) -> Dict[str, Any]:
-        """Extract parameters from a job description using GPT"""
+        """
+        Extract parameters from a job description using GPT.
+        Matches Odoo extraction approach with structured response and low temperature.
+        """
         if not self.is_available():
             raise Exception("AI service is not configured. Please check OpenAI API key.")
 
-        prompt = f"""Analyze the following job description and extract key parameters:
+        prompt = f"""You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation.
+
+Analyze the following job description and extract key parameters:
 
 Job Description:
 {jd_text}
 
 Extract and return in this exact JSON format:
 {{
+    "job_summary": "Brief executive summary of the role (2-3 sentences)",
     "must_have_skills": ["skill1", "skill2", "skill3"],
     "nice_to_have_skills": ["skill1", "skill2"],
+    "must_have_comments": ["Special mentions, licenses, conditions, domain requirements"],
+    "nice_to_have_comments": ["Optional preferences or nice-to-have conditions"],
+    "key_responsibilities": ["Main job duty 1", "Main job duty 2"],
     "education_requirements": {{
         "degree": "diploma/bachelors/masters/associate/doctorate/none/others",
         "field": "Computer Science or relevant field"
     }},
+    "education_mandatory": true,
     "experience_level": "entry/junior/mid/senior/architect/management",
-    "certifications": ["cert1", "cert2"],
     "experience_min": 2,
     "experience_max": 5,
+    "experience_mandatory": true,
+    "certifications": ["cert1", "cert2"],
     "domain_keywords": ["keyword1", "keyword2", "keyword3"],
     "job_level": "junior/mid/senior/lead/executive",
-    "industry_type": "Technology/Finance/Healthcare/Manufacturing/Retail/Education/Real Estate/Consulting/Media/Other",
+    "industry_type": "technology/finance/healthcare/manufacturing/retail/education/real_estate/consulting/media/agriculture/automotive/banking/construction/energy/entertainment/food_and_beverage/government/hospitality/insurance/legal/logistics/marketing/mining/non_profit/pharmaceuticals/telecommunications/transportation/utilities/others",
+    "industry_mandatory": false,
+    "work_mode": "onsite/hybrid/remote",
+    "job_type": "full_time/part_time/contract/permanent/internship/temporary",
     "coding_required": true,
     "suggested_languages": ["Python", "JavaScript"],
     "locations": [
         {{"city": "City Name", "state": "State/Province", "country": "Country"}}
     ],
-    "salary_min": 50000,
-    "salary_max": 80000,
+    "salary_min": null,
+    "salary_max": null,
     "salary_currency": "INR",
     "compensation_type": "yearly/monthly/hourly/daily",
-    "must_have_comments": [
-        "Extract ALL 'must have' or 'required' conditions from the JD"
-    ]
+    "why_join_us": "Value proposition for candidates",
+    "personal_attributes": "Required soft skills and traits"
 }}
 
 EXTRACTION RULES:
-1. For locations: Extract any city/location mentioned. If "Remote" is mentioned, include {{"city": "Remote"}}
-2. For salary: Extract salary range if mentioned. Convert to numeric values (e.g., "50K-80K" = 50000-80000, "5 LPA" = 500000, "₹10,000" = 10000)
-3. For compensation_type: Determine if salary is yearly, monthly, hourly based on context. Default to "yearly" if unclear.
-4. For must_have_comments: CRITICAL - Extract ALL mandatory requirements and conditions from the JD. Look for phrases like "must have", "required", "mandatory", "essential", "necessary". Include:
-   - Domain knowledge requirements (e.g., "Must know healthcare domain", "Banking experience required")
-   - Industry experience requirements (e.g., "E-commerce background mandatory")
-   - Specific technology/tool mandates (e.g., "Must have worked with SAP")
-   - Work authorization/visa requirements
-   - Relocation/travel requirements
-   - Notice period requirements
-   - Any condition that uses words like "must", "required", "mandatory", "essential"
-   - Extract the EXACT phrase from the JD as a comment
-5. CRITICAL - For experience_min and experience_max: ALWAYS extract years of experience as integers.
-   - Look for patterns like "3-5 years", "5+ years", "minimum 3 years", "at least 2 years", "2 to 4 years experience"
+
+1. SKILLS CLASSIFICATION:
+   - must_have_skills: Core, mandatory technical competencies ONLY. These are skills explicitly stated as "required", "must have", or "essential"
+   - nice_to_have_skills: Advantageous but not essential skills. Skills mentioned as "preferred", "nice to have", "bonus", "plus"
+   - DEDUPLICATION: No skill should appear in multiple sections. No repetition within sections.
+   - Certifications should be returned in the skills list, not in a separate field
+
+2. COMMENTS EXTRACTION:
+   - must_have_comments: Extract ALL mandatory conditions like domain knowledge, industry experience, visa/work authorization, relocation requirements, notice period. Use EXACT phrases from the JD.
+   - nice_to_have_comments: Extract optional preferences that aren't strict requirements
+
+3. MANDATORY FLAGS - Set to true/false based on JD language:
+   - experience_mandatory: true if JD uses "required", "must have", "mandatory" for experience. false if "preferred" or not mentioned
+   - education_mandatory: true if specific degree is strictly required. false if "or equivalent", "preferred", or flexible
+   - industry_mandatory: true if specific industry experience is explicitly required. false otherwise
+
+4. EXPERIENCE EXTRACTION (CRITICAL - NEVER RETURN NULL):
+   - ALWAYS extract experience_min, experience_max, and experience_level - these fields are REQUIRED
+   - Look for patterns: "3-5 years", "5+ years", "minimum 3 years", "at least 2 years", "2 to 4 years"
    - "3-5 years" = experience_min: 3, experience_max: 5
    - "5+ years" or "5 years or more" = experience_min: 5, experience_max: 10
    - "minimum 3 years" or "at least 3 years" = experience_min: 3, experience_max: 5
-   - If only one number mentioned like "3 years experience" = experience_min: 3, experience_max: 5
-   - If experience level words used without numbers: entry/fresher=0-2, junior=2-4, mid=4-6, senior=6-10
-   - NEVER return null for experience - always provide reasonable estimates based on job level/title
-6. For experience_level: Map to one of these exact values based on years mentioned:
-   - "entry" = 0-2 years (Entry Level)
-   - "junior" = 2-4 years (Junior Level)
-   - "mid" = 5-7 years (Mid Level)
-   - "senior" = 7-10 years (Senior Level)
-   - "architect" = 10+ years with system/architecture focus
-   - "management" = 10+ years with leadership/management focus
-7. For education: Map to one of these exact values:
+   - Single number like "3 years experience" = experience_min: 3, experience_max: 5
+   - If NO explicit years mentioned, INFER from job level/title:
+     * fresher/entry/graduate roles = experience_min: 0, experience_max: 2
+     * junior/associate roles = experience_min: 2, experience_max: 4
+     * mid/intermediate roles = experience_min: 5, experience_max: 7
+     * senior/lead roles = experience_min: 7, experience_max: 10
+     * architect/principal roles = experience_min: 10, experience_max: 15
+     * manager/director roles = experience_min: 10, experience_max: 15
+   - If still unclear, use DEFAULT: experience_min: 2, experience_max: 5, experience_level: "mid"
+
+5. EXPERIENCE LEVEL MAPPING (based on years - ALWAYS SET THIS):
+   - "entry" = 0-2 years (fresher, entry-level, no experience required)
+   - "junior" = 2-4 years
+   - "mid" = 5-7 years (DEFAULT if unclear)
+   - "senior" = 7-10 years
+   - "architect" = 10+ years with system design/architecture keywords
+   - "management" = 10+ years with leadership/strategic planning keywords
+
+6. EDUCATION MAPPING:
    - "diploma" = Diploma
    - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
    - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
@@ -336,48 +362,80 @@ EXTRACTION RULES:
    - "doctorate" = Doctorate / PhD / Ph.D
    - "none" = No formal education required
    - "others" = Any other education
-8. For industry_type: Identify the industry sector the job belongs to
 
-Be specific and extract actual values mentioned in the job description. For experience_min and experience_max, ALWAYS provide integer values (never null). For other fields, use null or empty array if not mentioned."""
+7. INDUSTRY TYPE - Use one of these exact keys:
+   technology, finance, healthcare, manufacturing, retail, education, real_estate, consulting, media, agriculture, automotive, banking, construction, energy, entertainment, food_and_beverage, government, hospitality, insurance, legal, logistics, marketing, mining, non_profit, pharmaceuticals, telecommunications, transportation, utilities, others
+
+8. WORK MODE & JOB TYPE:
+   - work_mode: "onsite" (office/in-person), "hybrid" (mix), "remote" (work from home/anywhere)
+   - job_type: "full_time", "part_time", "contract", "permanent", "internship", "temporary"
+
+9. SALARY PARSING:
+   - ONLY extract salary if explicitly mentioned in the JD
+   - If NO salary mentioned, return salary_min: null, salary_max: null
+   - Convert formats: "50K" = 50000, "5 LPA" = 500000, "₹10,000" = 10000
+   - Format as integers without currency symbols
+   - Extract range: "50k-100k" becomes salary_min: 50000, salary_max: 100000
+
+10. LOCATIONS:
+    - Extract any city/location mentioned
+    - If "Remote" is mentioned, include {{"city": "Remote"}}
+
+IMPORTANT: Be precise and extract actual values from the job description.
+- experience_min, experience_max, experience_level: NEVER return null - always provide values (use defaults if not found)
+- Other fields: Return null or empty array if not mentioned in the JD."""
 
         try:
+            # Use temperature 0.15 for deterministic, factual extraction (matches Odoo approach)
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
                 messages=[
-                    {"role": "system", "content": "You are an expert at analyzing job descriptions and extracting structured data from them."},
+                    {"role": "system", "content": "You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation. Be precise and factual."},
                     {"role": "user", "content": prompt}
                 ],
                 response_format={"type": "json_object"},
-                temperature=0.3,
+                temperature=0.15,  # Low temperature for consistency (Odoo uses 0.15)
             )
             result = json.loads(response.choices[0].message.content)
 
             # Log full extraction result for debugging
             print(f"[TalentFlow] JD Extraction raw result: {result}")
 
-            # Ensure must_have_skills is a list
-            if not isinstance(result.get('must_have_skills'), list):
-                result['must_have_skills'] = []
+            # === ENSURE LIST FIELDS ARE LISTS ===
+            list_fields = ['must_have_skills', 'nice_to_have_skills', 'must_have_comments',
+                          'nice_to_have_comments', 'key_responsibilities', 'certifications',
+                          'domain_keywords', 'suggested_languages', 'locations']
+            for field in list_fields:
+                if not isinstance(result.get(field), list):
+                    result[field] = []
 
-            # Ensure nice_to_have_skills is a list
-            if not isinstance(result.get('nice_to_have_skills'), list):
-                result['nice_to_have_skills'] = []
+            # === ENSURE BOOLEAN MANDATORY FLAGS ===
+            # Convert string "True"/"False" to boolean (Odoo returns strings)
+            for flag in ['experience_mandatory', 'education_mandatory', 'industry_mandatory']:
+                val = result.get(flag)
+                if isinstance(val, str):
+                    result[flag] = val.lower() == 'true'
+                elif val is None:
+                    result[flag] = False
 
-            # Ensure must_have_comments is a list
-            if not isinstance(result.get('must_have_comments'), list):
-                result['must_have_comments'] = []
-
-            # Ensure education_requirements has degree
+            # === EDUCATION REQUIREMENTS ===
             if result.get('education_requirements') is None:
                 result['education_requirements'] = {'degree': 'bachelors', 'field': ''}
             elif isinstance(result.get('education_requirements'), dict):
                 if not result['education_requirements'].get('degree'):
                     result['education_requirements']['degree'] = 'bachelors'
 
-            # Ensure industry_type is set
+            # === INDUSTRY TYPE ===
             if not result.get('industry_type'):
                 result['industry_type'] = 'technology'
 
+            # === WORK MODE & JOB TYPE DEFAULTS ===
+            if not result.get('work_mode'):
+                result['work_mode'] = 'onsite'
+            if not result.get('job_type'):
+                result['job_type'] = 'full_time'
+
+            # === EXPERIENCE CONVERSION ===
             # Convert experience_min/max to integers if they're strings
             if result.get('experience_min') is not None:
                 try:
@@ -391,31 +449,60 @@ Be specific and extract actual values mentioned in the job description. For expe
                 except (ValueError, TypeError):
                     result['experience_max'] = None
 
-            # Ensure experience values are set
+            # Ensure experience values are set - infer from level if needed
             if result.get('experience_min') is None and result.get('experience_max') is None:
-                # Try to infer from experience_level
-                level = (result.get('experience_level') or '').lower()
+                level = (result.get('experience_level') or '').lower().replace('_', '').replace('-', '').replace(' ', '')
                 level_map = {
                     'entry': (0, 2),
+                    'entrylevel': (0, 2),
                     'fresher': (0, 1),
-                    'junior': (1, 3),
-                    'mid': (3, 5),
-                    'senior': (5, 8),
+                    'junior': (2, 4),
+                    'juniorlevel': (2, 4),
+                    'mid': (5, 7),
+                    'midlevel': (5, 7),
+                    'senior': (7, 10),
+                    'seniorlevel': (7, 10),
                     'lead': (7, 10),
                     'architect': (10, 15),
-                    'management': (8, 15),
+                    'architectlevel': (10, 15),
+                    'management': (10, 15),
+                    'managementlevel': (10, 15),
                     'principal': (10, 15),
                 }
                 if level in level_map:
                     result['experience_min'], result['experience_max'] = level_map[level]
                     print(f"[TalentFlow] Inferred experience from level '{level}': {result['experience_min']}-{result['experience_max']}")
                 else:
-                    # Default fallback based on job title analysis
-                    result['experience_min'] = 2
-                    result['experience_max'] = 5
-                    print(f"[TalentFlow] Using default experience: 2-5")
+                    # Try to find partial match
+                    matched = False
+                    for key, values in level_map.items():
+                        if key in level or level in key:
+                            result['experience_min'], result['experience_max'] = values
+                            print(f"[TalentFlow] Partial match experience from level '{level}' -> '{key}': {result['experience_min']}-{result['experience_max']}")
+                            matched = True
+                            break
+                    if not matched:
+                        result['experience_min'] = 2
+                        result['experience_max'] = 5
+                        result['experience_level'] = 'mid'  # Set default level too
+                        print(f"[TalentFlow] Using default experience: 2-5, level: mid")
 
-            print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, education: {result.get('education_requirements')}, industry: {result.get('industry_type')}")
+            # Ensure experience_level is set based on experience_min if not already set
+            if not result.get('experience_level') and result.get('experience_min') is not None:
+                exp_min = result['experience_min']
+                if exp_min >= 10:
+                    result['experience_level'] = 'senior'  # Could be architect/management but default to senior
+                elif exp_min >= 7:
+                    result['experience_level'] = 'senior'
+                elif exp_min >= 5:
+                    result['experience_level'] = 'mid'
+                elif exp_min >= 2:
+                    result['experience_level'] = 'junior'
+                else:
+                    result['experience_level'] = 'entry'
+                print(f"[TalentFlow] Set experience_level from min: {result['experience_level']}")
+
+            print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
             return result
         except Exception as e:
