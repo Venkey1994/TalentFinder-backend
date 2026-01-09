@@ -3658,3 +3658,298 @@ async def add_scoring_batch_tables_all_tenants(
         "total_tenants": len(tenants),
         "results": results
     }
+
+
+# ============================================================
+# AUDIT ACTION ENUM MIGRATION
+# ============================================================
+
+# New audit action values that need to be added to the auditaction enum
+# These were added for PS04, PS05, PS06, and RBAC features
+NEW_AUDIT_ACTION_VALUES = [
+    # Tenant Status Enforcement (PS04)
+    "access_blocked_suspended",
+    "access_blocked_expired",
+    "access_blocked_inactive",
+    # Plan Upgrade Handling (PS05)
+    "plan_upgrade",
+    "plan_upgrade_immediate",
+    "plan_upgrade_failed",
+    "resource_limits_increased",
+    "upgrade_notification_sent",
+    # Downgrade Read-Only Enforcement (PS06)
+    "plan_downgrade",
+    "read_only_mode_enabled",
+    "read_only_mode_disabled",
+    "action_blocked_read_only",
+    "upload_blocked_read_only",
+    "usage_compliance_check",
+    "usage_violation_detected",
+    "compliance_restored",
+    "downgrade_notification_sent",
+    # User Limit Enforcement (RBAC01)
+    "user_limit_exceeded",
+    "user_limit_approaching",
+    "user_limit_notification_sent",
+    "user_count_check",
+    # Tenant Admin Role Configuration (RBAC02)
+    "tenant_admin_assigned",
+    "tenant_admin_revoked",
+    "tenant_admin_role_configured",
+    "last_admin_revoke_blocked",
+    "feature_access_granted",
+    "feature_access_revoked",
+    "feature_access_blocked_plan",
+    "team_created",
+    "team_updated",
+    "team_deleted",
+    "team_members_added",
+    "team_member_removed",
+    "team_creation_blocked_plan",
+    "unit_visibility_accessed",
+    "billing_visibility_accessed",
+    "role_assignment_changed",
+    # Billing Manager Role (RBAC03)
+    "billing_manager_assigned",
+    "billing_manager_revoked",
+    "billing_data_accessed",
+    "invoice_viewed",
+    "subscription_details_viewed",
+    "usage_summary_viewed",
+    "billing_operation_blocked",
+    "operational_action_blocked",
+    "billing_permission_granted",
+    # Standard User Role (RBAC04)
+    "standard_user_created",
+    "standard_user_permission_granted",
+    "standard_user_permission_revoked",
+    "standard_user_access_denied",
+    "standard_user_role_assigned",
+    "feature_access_denied",
+    "explicit_permission_required",
+    # Viewer Role (RBAC05)
+    "viewer_role_assigned",
+    "viewer_role_revoked",
+    "viewer_dashboard_accessed",
+    "viewer_report_accessed",
+    "viewer_analytics_viewed",
+    "viewer_action_blocked",
+    "viewer_modification_blocked",
+    "viewer_download_blocked",
+    "viewer_permission_expansion_blocked",
+    "viewer_export_blocked",
+    # User-Level Feature Permission Assignment (RBAC06)
+    "feature_flag_assigned",
+    "feature_flag_revoked",
+    "feature_flag_bulk_update",
+    "feature_flag_blocked_plan",
+    "feature_flag_blocked_tenant_status",
+    "feature_access_check",
+    "feature_access_denied_flag",
+    "feature_access_denied_plan",
+    "feature_flags_viewed",
+    "user_feature_permissions_updated",
+    # Mandatory Permission Dependency Enforcement (RBAC07)
+    "dependency_auto_enabled",
+    "dependency_revoke_blocked",
+    "dependency_validation_failed",
+    "dependency_plan_check_failed",
+    "dependency_matrix_applied",
+    "parent_permission_enabled",
+    "dependent_permissions_enabled",
+    "dependency_chain_resolved",
+]
+
+
+@router.post("/add-audit-action-enum-values")
+async def add_audit_action_enum_values(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add new audit action enum values to the auditaction PostgreSQL enum type.
+    This is needed for PS04, PS05, PS06 and RBAC features.
+
+    The migration adds values IF NOT EXISTS (safe to run multiple times).
+    NOTE: ALTER TYPE ... ADD VALUE cannot run inside a transaction, so we use
+    autocommit mode with raw connection.
+
+    Example: POST /api/v1/migrations/add-audit-action-enum-values
+    """
+    errors = []
+
+    try:
+        # First check if the enum type exists
+        check_result = await db.execute(
+            text("SELECT 1 FROM pg_type WHERE typname = 'auditaction'")
+        )
+        if not check_result.fetchone():
+            return {
+                "success": True,
+                "message": "auditaction enum type does not exist (table uses VARCHAR)",
+                "values_added": []
+            }
+
+        # Get existing enum values
+        existing_result = await db.execute(
+            text("SELECT enumlabel FROM pg_enum WHERE enumtypid = 'auditaction'::regtype")
+        )
+        existing_values = {row[0] for row in existing_result.fetchall()}
+
+        values_to_add = [v for v in NEW_AUDIT_ACTION_VALUES if v not in existing_values]
+        values_skipped = [v for v in NEW_AUDIT_ACTION_VALUES if v in existing_values]
+
+        if not values_to_add:
+            return {
+                "success": True,
+                "message": f"All {len(values_skipped)} audit action values already exist",
+                "values_added": [],
+                "values_skipped": values_skipped,
+                "errors": []
+            }
+
+        # Use raw asyncpg connection for ALTER TYPE statements
+        # ALTER TYPE ... ADD VALUE cannot run inside a transaction
+        import asyncpg
+
+        conn = await asyncpg.connect(
+            user=settings.DATABASE_USER,
+            password=settings.DATABASE_PASSWORD,
+            host=settings.DATABASE_HOST,
+            port=int(settings.DATABASE_PORT),
+            database=settings.DATABASE_NAME
+        )
+
+        values_added = []
+
+        try:
+            for value in values_to_add:
+                try:
+                    # Each ALTER TYPE runs in its own implicit transaction (autocommit)
+                    await conn.execute(
+                        f"ALTER TYPE auditaction ADD VALUE IF NOT EXISTS '{value}'"
+                    )
+                    values_added.append(value)
+                except Exception as e:
+                    errors.append({"value": value, "status": "error", "error": str(e)[:100]})
+        finally:
+            await conn.close()
+
+        return {
+            "success": len(errors) == 0,
+            "message": f"Added {len(values_added)} new audit action values, {len(values_skipped)} already existed",
+            "values_added": values_added,
+            "values_skipped": values_skipped,
+            "errors": errors
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"Failed to add audit action enum values: {str(e)}",
+            "error": str(e)
+        }
+
+
+# ============================================================
+# AUDIT CATEGORY ENUM MIGRATION
+# ============================================================
+
+# New audit category values that need to be added to the auditcategory enum
+# These are needed for security-related audit logging (PS04)
+NEW_AUDIT_CATEGORY_VALUES = [
+    "security",
+    "authentication",
+    "authorization",
+    "data_access",
+    "system",
+    "compliance",
+]
+
+
+@router.post("/add-audit-category-enum-values")
+async def add_audit_category_enum_values(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add new audit category enum values to the auditcategory PostgreSQL enum type.
+    This is needed for PS04 security-related audit logging.
+
+    The migration adds values IF NOT EXISTS (safe to run multiple times).
+    NOTE: ALTER TYPE ... ADD VALUE cannot run inside a transaction, so we use
+    autocommit mode with raw connection.
+
+    Example: POST /api/v1/migrations/add-audit-category-enum-values
+    """
+    errors = []
+
+    try:
+        # First check if the enum type exists
+        check_result = await db.execute(
+            text("SELECT 1 FROM pg_type WHERE typname = 'auditcategory'")
+        )
+        if not check_result.fetchone():
+            return {
+                "success": True,
+                "message": "auditcategory enum type does not exist (table uses VARCHAR)",
+                "values_added": []
+            }
+
+        # Get existing enum values
+        existing_result = await db.execute(
+            text("SELECT enumlabel FROM pg_enum WHERE enumtypid = 'auditcategory'::regtype")
+        )
+        existing_values = {row[0] for row in existing_result.fetchall()}
+
+        values_to_add = [v for v in NEW_AUDIT_CATEGORY_VALUES if v not in existing_values]
+        values_skipped = [v for v in NEW_AUDIT_CATEGORY_VALUES if v in existing_values]
+
+        if not values_to_add:
+            return {
+                "success": True,
+                "message": f"All {len(values_skipped)} audit category values already exist",
+                "values_added": [],
+                "values_skipped": values_skipped,
+                "errors": []
+            }
+
+        # Use raw asyncpg connection for ALTER TYPE statements
+        # ALTER TYPE ... ADD VALUE cannot run inside a transaction
+        import asyncpg
+
+        conn = await asyncpg.connect(
+            user=settings.DATABASE_USER,
+            password=settings.DATABASE_PASSWORD,
+            host=settings.DATABASE_HOST,
+            port=int(settings.DATABASE_PORT),
+            database=settings.DATABASE_NAME
+        )
+
+        values_added = []
+
+        try:
+            for value in values_to_add:
+                try:
+                    # Each ALTER TYPE runs in its own implicit transaction (autocommit)
+                    await conn.execute(
+                        f"ALTER TYPE auditcategory ADD VALUE IF NOT EXISTS '{value}'"
+                    )
+                    values_added.append(value)
+                except Exception as e:
+                    errors.append({"value": value, "status": "error", "error": str(e)[:100]})
+        finally:
+            await conn.close()
+
+        return {
+            "success": len(errors) == 0,
+            "message": f"Added {len(values_added)} new audit category values, {len(values_skipped)} already existed",
+            "values_added": values_added,
+            "values_skipped": values_skipped,
+            "errors": errors
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"Failed to add audit category enum values: {str(e)}",
+            "error": str(e)
+        }
