@@ -156,6 +156,8 @@ class AuditAction(str, enum.Enum):
     TEAM_CREATED = "team_created"
     TEAM_UPDATED = "team_updated"
     TEAM_DELETED = "team_deleted"
+    TEAM_MEMBERS_ADDED = "team_members_added"
+    TEAM_MEMBER_REMOVED = "team_member_removed"
     TEAM_CREATION_BLOCKED_PLAN = "team_creation_blocked_plan"
     UNIT_VISIBILITY_ACCESSED = "unit_visibility_accessed"
     BILLING_VISIBILITY_ACCESSED = "billing_visibility_accessed"

@@ -37,6 +37,7 @@ from app.models.unit_pool import (
     UnitAdjustmentLog,
     UnitPoolSummary,
 )
+from app.models.team import Team
 
 __all__ = [
     # Tenant
@@ -98,4 +99,6 @@ __all__ = [
     "UnitConsumptionLog",
     "UnitAdjustmentLog",
     "UnitPoolSummary",
+    # Teams
+    "Team",
 ]
