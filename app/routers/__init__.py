@@ -23,6 +23,7 @@ from app.routers import (
     addons,
     tenant_lifecycle,
     unit_pool,
+    teams,
 )
 
 __all__ = [
@@ -47,4 +48,5 @@ __all__ = [
     "addons",
     "tenant_lifecycle",
     "unit_pool",
+    "teams",
 ]

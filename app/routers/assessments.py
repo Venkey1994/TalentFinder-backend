@@ -4,7 +4,7 @@ Assessment Router
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
@@ -39,7 +39,7 @@ from app.schemas.assessment import (
 )
 from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, require_assessment_access
 from app.models.user import User
 from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus
 
@@ -51,7 +51,7 @@ router = APIRouter()
 # 1. Stats Summary API (Must be before /{assessment_id} route)
 @router.get("/stats", response_model=AssessmentStatsResponse)
 async def get_assessment_stats(
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -68,6 +68,149 @@ async def get_assessment_stats(
     return AssessmentStatsResponse(**stats)
 
 
+# ==================== TOPIC SETTINGS ENDPOINTS ====================
+
+from pydantic import BaseModel
+
+class TopicSettingsResponse(BaseModel):
+    """Response model for assessment topic settings"""
+    hr_enabled: bool = True
+    hr_scoring_type: str = "informational"  # "informational" or "scored"
+    technical_enabled: bool = True
+    technical_scoring_type: str = "scored"
+    coding_enabled: bool = True
+    coding_scoring_type: str = "scored"
+
+class TopicSettingsUpdate(BaseModel):
+    """Update model for assessment topic settings"""
+    hr_enabled: Optional[bool] = None
+    hr_scoring_type: Optional[str] = None
+    technical_enabled: Optional[bool] = None
+    technical_scoring_type: Optional[str] = None
+    coding_enabled: Optional[bool] = None
+    coding_scoring_type: Optional[str] = None
+
+
+@router.get("/settings/topics", response_model=TopicSettingsResponse)
+async def get_topic_settings(
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get assessment topic settings for the tenant.
+    These settings control which topics are available when creating assessments.
+    """
+    try:
+        # First, ensure the columns exist (add them if missing)
+        await db.execute(text("""
+            DO $$
+            BEGIN
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored';
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+        """))
+        await db.commit()
+    except Exception as e:
+        print(f"[TOPICS] Could not add columns (may already exist): {e}")
+        await db.rollback()
+
+    try:
+        # Try to get existing settings from company_settings table
+        result = await db.execute(
+            text("""
+                SELECT assessment_hr_enabled, assessment_hr_scoring_type,
+                       assessment_technical_enabled, assessment_technical_scoring_type,
+                       assessment_coding_enabled, assessment_coding_scoring_type
+                FROM company_settings
+                WHERE tenant_id = :tenant_id
+            """),
+            {"tenant_id": str(current_user.tenant_id)}
+        )
+        row = result.fetchone()
+
+        if row and row[0] is not None:
+            return TopicSettingsResponse(
+                hr_enabled=row[0] if row[0] is not None else True,
+                hr_scoring_type=row[1] or "informational",
+                technical_enabled=row[2] if row[2] is not None else True,
+                technical_scoring_type=row[3] or "scored",
+                coding_enabled=row[4] if row[4] is not None else True,
+                coding_scoring_type=row[5] or "scored",
+            )
+    except Exception as e:
+        print(f"[TOPICS] Error fetching settings: {e}")
+
+    # Return defaults if no settings exist or columns missing
+    return TopicSettingsResponse()
+
+
+@router.put("/settings/topics", response_model=TopicSettingsResponse)
+async def update_topic_settings(
+    settings_update: TopicSettingsUpdate,
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Update assessment topic settings for the tenant.
+    Controls which topics are available when creating assessments.
+    """
+    try:
+        # First, ensure the columns exist (add them if missing)
+        await db.execute(text("""
+            DO $$
+            BEGIN
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored';
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+        """))
+        await db.commit()
+    except Exception as e:
+        print(f"[TOPICS] Could not add columns (may already exist): {e}")
+        await db.rollback()
+
+    # Build the update query dynamically based on what fields are provided
+    update_fields = []
+    params = {"tenant_id": str(current_user.tenant_id)}
+
+    if settings_update.hr_enabled is not None:
+        update_fields.append("assessment_hr_enabled = :hr_enabled")
+        params["hr_enabled"] = settings_update.hr_enabled
+    if settings_update.hr_scoring_type is not None:
+        update_fields.append("assessment_hr_scoring_type = :hr_scoring_type")
+        params["hr_scoring_type"] = settings_update.hr_scoring_type
+    if settings_update.technical_enabled is not None:
+        update_fields.append("assessment_technical_enabled = :technical_enabled")
+        params["technical_enabled"] = settings_update.technical_enabled
+    if settings_update.technical_scoring_type is not None:
+        update_fields.append("assessment_technical_scoring_type = :technical_scoring_type")
+        params["technical_scoring_type"] = settings_update.technical_scoring_type
+    if settings_update.coding_enabled is not None:
+        update_fields.append("assessment_coding_enabled = :coding_enabled")
+        params["coding_enabled"] = settings_update.coding_enabled
+    if settings_update.coding_scoring_type is not None:
+        update_fields.append("assessment_coding_scoring_type = :coding_scoring_type")
+        params["coding_scoring_type"] = settings_update.coding_scoring_type
+
+    if update_fields:
+        update_fields.append("updated_at = NOW()")
+        update_query = f"UPDATE company_settings SET {', '.join(update_fields)} WHERE tenant_id = :tenant_id"
+        await db.execute(text(update_query), params)
+        await db.commit()
+
+    # Return the updated settings
+    return await get_topic_settings(current_user, db)
+
+
 # 4. Audit Trail API (Must be before /{assessment_id} route)
 @router.get("/audit-trail", response_model=AuditTrailListResponse)
 async def get_audit_trail(
@@ -79,7 +222,7 @@ async def get_audit_trail(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -119,7 +262,7 @@ async def get_audit_trail(
 async def request_refund(
     invitation_id: UUID,
     request: RefundRequestCreate,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -219,7 +362,7 @@ async def list_assessments(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -249,7 +392,7 @@ async def list_assessments(
 @router.get("/{assessment_id}", response_model=AssessmentResponse)
 async def get_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -757,7 +900,7 @@ async def list_invitations(
     status: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -820,7 +963,7 @@ async def list_assessment_results(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -934,7 +1077,7 @@ async def export_assessment_results(
     assessment_id: UUID,
     format: ExportFormat = Query(ExportFormat.CSV),
     include_details: bool = Query(False),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """

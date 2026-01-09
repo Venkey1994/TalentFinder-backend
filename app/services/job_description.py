@@ -474,10 +474,13 @@ class JDService:
     async def publish_jd(self, jd_id: UUID, tenant_id: UUID, user_id: UUID) -> Optional[Dict[str, Any]]:
         from sqlalchemy import text
 
-        # First, update the status directly using raw SQL - this is the most reliable approach
+        # Get the next version number for this JD
+        next_version = await self._get_next_version_number(jd_id)
+
+        # First, update the status and version directly using raw SQL - this is the most reliable approach
         result = await self.db.execute(
-            text("UPDATE job_descriptions SET status = 'published', published_at = NOW() WHERE id = :jd_id RETURNING id, status"),
-            {"jd_id": str(jd_id)}
+            text("UPDATE job_descriptions SET status = 'published', published_at = NOW(), current_version = :version WHERE id = :jd_id RETURNING id, status"),
+            {"jd_id": str(jd_id), "version": next_version}
         )
         row = result.fetchone()
 
@@ -570,6 +573,7 @@ class JDService:
             ]
             await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
             await self.db.commit()
+            print(f"[JD PUBLISH] Created version {next_version} for JD {jd_id}")
         except Exception as e:
             print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
             try:
@@ -1160,9 +1164,13 @@ class JDService:
         if usage["is_used"]:
             raise ValueError("Cannot republish a JD that has been used in modules. Please create a new JD instead.")
 
-        # Update status and timestamp
+        # Get the next version number
+        next_version = await self._get_next_version_number(jd_id)
+
+        # Update status, timestamp, and version
         jd.status = "published"
         jd.published_at = datetime.utcnow()
+        jd.current_version = next_version
 
         # Get locations for version snapshot
         locations = await self._get_jd_locations(jd.id)
@@ -1183,6 +1191,7 @@ class JDService:
         # Create new version snapshot
         try:
             await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
+            print(f"[JD REPUBLISH] Created version {next_version} for JD {jd_id}")
         except Exception as e:
             print(f"[JD REPUBLISH] Warning: Failed to create version snapshot: {e}")
 

@@ -2,7 +2,7 @@
 Company Settings Model
 Stores tenant's subscription and plan information in their isolated database
 """
-from sqlalchemy import Column, String, DateTime, Integer, Enum as SQLEnum, Text, Numeric, ForeignKey
+from sqlalchemy import Column, String, DateTime, Integer, Enum as SQLEnum, Text, Numeric, ForeignKey, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
 import uuid
@@ -133,6 +133,14 @@ class CompanySettings(TenantBase):
     state = Column(String(100), nullable=True)
     country = Column(String(100), nullable=True)
     zip_code = Column(String(20), nullable=True)
+
+    # Assessment Topic Settings
+    assessment_hr_enabled = Column(Boolean, default=True)
+    assessment_hr_scoring_type = Column(String(50), default="informational")  # "informational" or "scored"
+    assessment_technical_enabled = Column(Boolean, default=True)
+    assessment_technical_scoring_type = Column(String(50), default="scored")
+    assessment_coding_enabled = Column(Boolean, default=True)
+    assessment_coding_scoring_type = Column(String(50), default="scored")
 
     # Timestamps
     created_at = Column(DateTime, default=datetime.utcnow)

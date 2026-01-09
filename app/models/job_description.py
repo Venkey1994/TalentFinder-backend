@@ -87,6 +87,7 @@ class JobDescription(Base):
     status = Column(String(50), default="draft")
     creation_stage = Column(String(20), default="create")  # create, extract, review - tracks where user left off for drafts
     published_at = Column(DateTime)
+    current_version = Column(Integer, default=1)  # Tracks current published version number
 
     # Vector embedding for AI Talent Match (requires pgvector extension)
     # embedding = Column(Vector(1536))

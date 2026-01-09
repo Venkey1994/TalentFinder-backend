@@ -182,15 +182,22 @@ Your thinking process:
    - NEVER use MCQ for behavioral assessment
 
 2. For the Technical round:
-   - Consider the role: Does it need quick factual knowledge or deep understanding?
+   - **CRITICAL: Technical Round is for KNOWLEDGE ASSESSMENT, not code writing!**
    - MCQ works well for: Testing breadth of knowledge, specific facts, quick validation
-   - Text/short-answer works well for: Testing depth, reasoning ability, explanation skills
-   - Decide the mix based on what the role actually needs
+   - Text questions should ask to EXPLAIN, DESCRIBE, COMPARE - NOT to write code!
+   - Good Technical text questions: "Explain how X works", "Describe the difference between X and Y", "What are the best practices for X?"
+   - **NEVER put "write code", "implement", "create a function" questions in Technical Round!**
+   - Any question asking candidate to write actual code → MUST go to Coding Round
 
 3. For the Coding round (if applicable):
+   - **This is the ONLY round where candidates write actual code!**
+   - Questions like "Write a function...", "Implement...", "Create a program..." go HERE
    - Analyze the JD to determine the most relevant programming language
    - Choose problems that match the actual work described in the JD
    - Set appropriate complexity based on experience level
+   - These questions get a CODE EDITOR (not text area)
+
+**REMEMBER: If a question asks to write/implement code → Coding Round. If it asks to explain/describe → Technical Round.**
 
 ---
 
@@ -354,6 +361,11 @@ Return ONLY valid JSON:
 8. Does my total question count make sense for the duration?
 9. Does average time per question seem reasonable (2-3 min average)?
 10. Is my JSON valid and complete?
+
+### CRITICAL - Round Placement Check:
+11. **Are ALL "write code/implement/create function" questions in the Coding Round?**
+12. **Does the Technical Round contain ONLY MCQ and conceptual/explanation text questions?**
+13. **Did I accidentally put any coding questions in Technical Round? If yes → MOVE them to Coding Round!**
 
 ### Intelligence Check:
 - Would a human expert agree with my coding decision?

@@ -336,11 +336,14 @@ async def validate_token_and_get_context(token: str, request: Request):
 
 # ==================== BACKGROUND SCORING ====================
 
-async def run_background_scoring(scoring_info: dict):
+async def run_background_scoring_legacy(scoring_info: dict):
     """
-    Run scoring agent in background after assessment completion.
+    Run scoring agent in background after assessment completion (legacy version).
     This allows the candidate to see 'Assessment Completed' immediately
     while scoring happens asynchronously.
+
+    NOTE: This is the legacy version that takes a dict. The newer version
+    with individual parameters is defined later in this file.
     """
     import traceback
 
@@ -2145,7 +2148,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     "isolation_type": isolation_type,
                 }
                 # Schedule background scoring task
-                asyncio.create_task(run_background_scoring(scoring_info))
+                asyncio.create_task(run_background_scoring_legacy(scoring_info))
 
             # Build response
             next_q_response = None
@@ -2235,10 +2238,224 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
         raise HTTPException(status_code=500, detail=str(e))
 
 
+async def run_background_scoring(
+    attempt_id: UUID,
+    invitation_id: UUID,
+    assessment_id: UUID,
+    tenant_db_name: str,
+    tenant_schema: Optional[str],
+    tenant_host: Optional[str],
+    tenant_port: Optional[int],
+    isolation_type: str,
+    task_retry: int = 0,
+    max_task_retries: int = 1,  # Only 1 task retry (2 total attempts) to minimize API costs
+):
+    """
+    Background task to run scoring agent and save results.
+    This runs independently of the HTTP request with its own database session.
+
+    For production - Cost-optimized retry strategy:
+    - Agent level: 3 attempts (2 retries) per task attempt
+    - Task level: 2 attempts (1 retry)
+    - Total worst case: 3 × 2 = 6 API calls max
+    - No fallback scoring - we need accurate AI scores only
+    """
+    import traceback
+
+    print(f"[BACKGROUND_SCORING] Starting background scoring for attempt {attempt_id} (task attempt {task_retry + 1}/{max_task_retries + 1})")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            tenant_port,
+            isolation_type,
+        ) as db:
+            # Get attempt with invitation eagerly loaded
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .options(joinedload(AssessmentAttempt.invitation))
+                .where(AssessmentAttempt.id == attempt_id)
+            )
+            attempt = attempt_result.unique().scalar_one_or_none()
+
+            if not attempt:
+                print(f"[BACKGROUND_SCORING] Attempt {attempt_id} not found")
+                return
+
+            # Get all questions with answers for this attempt
+            questions_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(AssessmentQuizAns.attempt_id == attempt_id)
+                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+            )
+            quiz_answers = questions_result.scalars().all()
+
+            if not quiz_answers:
+                print(f"[BACKGROUND_SCORING] No quiz answers found for attempt {attempt_id}")
+                return
+
+            # Get assessment for config (eagerly load JD for scoring)
+            assessment_result = await db.execute(
+                select(Assessment)
+                .options(joinedload(Assessment.job_description))
+                .where(Assessment.id == assessment_id)
+            )
+            assessment = assessment_result.unique().scalar_one_or_none()
+
+            if not assessment:
+                print(f"[BACKGROUND_SCORING] Assessment {assessment_id} not found")
+                return
+
+            # Build inputs for scoring agent
+            scoring_input = build_scoring_input(attempt, quiz_answers)
+            assessment_config = build_assessment_config_for_scoring(assessment)
+
+            print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
+
+            # Run scoring agent
+            scoring_agent = ScoringAgent()
+            scoring_result = await scoring_agent.evaluate_assessment(
+                assessment_config, scoring_input
+            )
+
+            print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
+
+            # Store results in database
+            result_record = AssessmentResult(
+                attempt_id=attempt.id,
+                overall_score=scoring_result.get("overall_score", 0),
+                pass_status=scoring_result.get("pass_status", "failed"),
+                passing_threshold=scoring_result.get("passing_threshold", 60),
+                round_scores=scoring_result.get("round_scores", []),
+                candidate_insights=scoring_result.get("candidate_insights"),
+                skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
+                hiring_recommendation=scoring_result.get("hiring_recommendation"),
+                recommendation_reason=scoring_result.get("recommendation_reason"),
+                summary=scoring_result.get("candidate_insights", {}).get("summary"),
+                total_time_taken_seconds=scoring_result.get("time_analysis", {}).get("total_time_taken_seconds"),
+                average_time_per_question=scoring_result.get("time_analysis", {}).get("average_time_per_question"),
+                time_management_rating=scoring_result.get("time_analysis", {}).get("time_management_rating"),
+            )
+
+            # Extract round scores
+            for round_score in scoring_result.get("round_scores", []):
+                if round_score.get("round_type") == "hr":
+                    result_record.hr_score = round_score.get("raw_score")
+                    result_record.hr_weightage = round_score.get("weightage_percent")
+                    result_record.hr_questions_total = round_score.get("questions_total")
+                    result_record.hr_questions_correct = round_score.get("questions_correct")
+                elif round_score.get("round_type") == "technical":
+                    result_record.technical_score = round_score.get("raw_score")
+                    result_record.technical_weightage = round_score.get("weightage_percent")
+                    result_record.technical_questions_total = round_score.get("questions_total")
+                    result_record.technical_questions_correct = round_score.get("questions_correct")
+                elif round_score.get("round_type") == "coding":
+                    result_record.coding_score = round_score.get("raw_score")
+                    result_record.coding_weightage = round_score.get("weightage_percent")
+                    result_record.coding_questions_total = round_score.get("questions_total")
+
+            db.add(result_record)
+
+            # Update individual question scores
+            for q_eval in scoring_result.get("question_evaluations", []):
+                # Handle feedback - could be string or object
+                feedback_data = q_eval.get("feedback", "")
+                if isinstance(feedback_data, dict):
+                    feedback_text = feedback_data.get("summary", "")
+                    strengths = feedback_data.get("strengths", [])
+                    improvements = feedback_data.get("improvements", [])
+                else:
+                    feedback_text = str(feedback_data) if feedback_data else ""
+                    strengths = q_eval.get("strengths", [])
+                    improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
+
+                # Get question_id and handle both UUID string and prefixed formats
+                question_id_str = q_eval.get("question_id", "")
+                # Remove any prefix like "q" from "q1", "q2" etc if present
+                if question_id_str.startswith("q") and not "-" in question_id_str:
+                    # This is a prefixed ID like "q1", need to match by index
+                    print(f"[BACKGROUND_SCORING] Warning: question_id '{question_id_str}' is not a UUID")
+                    continue
+
+                try:
+                    from uuid import UUID as UUIDType
+                    question_uuid = UUIDType(question_id_str) if isinstance(question_id_str, str) else question_id_str
+                except (ValueError, TypeError):
+                    print(f"[BACKGROUND_SCORING] Warning: Invalid question_id format: {question_id_str}")
+                    continue
+
+                # Calculate points_earned from score and question points
+                score_percent = q_eval.get("score", 0) or 0
+                # Find the question to get its points value
+                matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+                if matching_q:
+                    q_points = matching_q.points or 10
+                    points_earned = (score_percent / 100) * q_points
+                else:
+                    points_earned = q_eval.get("points_earned", 0)
+
+                await db.execute(
+                    update(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.id == question_uuid)
+                    .values(
+                        score=score_percent,
+                        points_earned=points_earned,
+                        is_correct=q_eval.get("is_correct", score_percent >= 50),
+                        feedback=feedback_text,
+                        strengths=strengths,
+                        improvements=improvements,
+                        scored_at=datetime.utcnow(),
+                        status="scored",
+                    )
+                )
+                print(f"[BACKGROUND_SCORING] Updated question {question_uuid}: score={score_percent}%")
+
+            # Update attempt with final scores
+            attempt.overall_score = scoring_result.get("overall_score", 0)
+            attempt.passed = scoring_result.get("pass_status") == "passed"
+            attempt.ai_evaluation = scoring_result
+
+            await db.commit()
+            print(f"[BACKGROUND_SCORING] ✅ Scoring results stored for attempt {attempt_id}")
+
+    except Exception as scoring_error:
+        print(f"[BACKGROUND_SCORING] ❌ Scoring failed: {scoring_error}")
+        traceback.print_exc()
+
+        # Retry the entire task if we haven't exceeded max retries
+        if task_retry < max_task_retries:
+            wait_time = (task_retry + 1) * 10  # Progressive backoff: 10s, 20s, 30s
+            print(f"[BACKGROUND_SCORING] Will retry in {wait_time} seconds (attempt {task_retry + 2}/{max_task_retries + 1})")
+            await asyncio.sleep(wait_time)
+
+            # Retry the entire scoring task
+            await run_background_scoring(
+                attempt_id=attempt_id,
+                invitation_id=invitation_id,
+                assessment_id=assessment_id,
+                tenant_db_name=tenant_db_name,
+                tenant_schema=tenant_schema,
+                tenant_host=tenant_host,
+                tenant_port=tenant_port,
+                isolation_type=isolation_type,
+                task_retry=task_retry + 1,
+                max_task_retries=max_task_retries,
+            )
+        else:
+            # All retries exhausted - log for manual intervention
+            print(f"[BACKGROUND_SCORING] ❌❌❌ CRITICAL: All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
+            print(f"[BACKGROUND_SCORING] Error: {scoring_error}")
+            print(f"[BACKGROUND_SCORING] Manual intervention required - candidate is waiting for results")
+            # Note: Results will remain in "processing" state until manually fixed or re-triggered
+
+
 @router.post("/assessment/{token}/complete")
 async def complete_assessment(token: str, request: Request):
     """
-    Complete the assessment and trigger scoring.
+    Complete the assessment and trigger background scoring.
+    Returns immediately; scoring happens asynchronously.
     """
     print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT CALLED for token: {token} ==========")
     tenant_db_name = request.query_params.get("db")
@@ -2296,280 +2513,32 @@ async def complete_assessment(token: str, request: Request):
 
             await db.commit()
 
-            # Trigger Scoring Agent
-            scoring_result = None
-            try:
-                print(f"[CANDIDATE] Triggering Scoring Agent for attempt {attempt.id}")
+            # Start background scoring task
+            # The HTTP request returns immediately; scoring runs asynchronously
+            print(f"[CANDIDATE] Starting background scoring for attempt {attempt.id}")
 
-                # Get all questions with answers for this attempt
-                questions_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
-                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+            asyncio.create_task(
+                run_background_scoring(
+                    attempt_id=attempt.id,
+                    invitation_id=invitation.id,
+                    assessment_id=invitation.assessment_id,
+                    tenant_db_name=tenant_db_name,
+                    tenant_schema=tenant_schema,
+                    tenant_host=tenant_host,
+                    tenant_port=int(tenant_port) if tenant_port else None,
+                    isolation_type=isolation_type,
                 )
-                quiz_answers = questions_result.scalars().all()
-
-                if quiz_answers:
-                    # Get assessment for config (eagerly load JD for scoring)
-                    assessment_result = await db.execute(
-                        select(Assessment)
-                        .options(joinedload(Assessment.jd))
-                        .where(Assessment.id == invitation.assessment_id)
-                    )
-                    assessment = assessment_result.unique().scalar_one_or_none()
-
-                    if assessment:
-                        # Build inputs for scoring agent
-                        scoring_input = build_scoring_input(attempt, quiz_answers)
-                        assessment_config = build_assessment_config_for_scoring(assessment)
-
-                        # Run scoring agent
-                        scoring_agent = ScoringAgent()
-                        scoring_result = await scoring_agent.evaluate_assessment(
-                            assessment_config, scoring_input
-                        )
-
-                        print(f"[CANDIDATE] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
-
-                        # Store results in database
-                        result_record = AssessmentResult(
-                            attempt_id=attempt.id,
-                            overall_score=scoring_result.get("overall_score", 0),
-                            pass_status=scoring_result.get("pass_status", "failed"),
-                            passing_threshold=scoring_result.get("passing_threshold", 60),
-                            round_scores=scoring_result.get("round_scores", []),
-                            candidate_insights=scoring_result.get("candidate_insights"),
-                            skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
-                            hiring_recommendation=scoring_result.get("hiring_recommendation"),
-                            recommendation_reason=scoring_result.get("recommendation_reason"),
-                            summary=scoring_result.get("candidate_insights", {}).get("summary"),
-                            total_time_taken_seconds=scoring_result.get("time_analysis", {}).get("total_time_taken_seconds"),
-                            average_time_per_question=scoring_result.get("time_analysis", {}).get("average_time_per_question"),
-                            time_management_rating=scoring_result.get("time_analysis", {}).get("time_management_rating"),
-                        )
-
-                        # Extract round scores
-                        for round_score in scoring_result.get("round_scores", []):
-                            if round_score.get("round_type") == "hr":
-                                result_record.hr_score = round_score.get("raw_score")
-                                result_record.hr_weightage = round_score.get("weightage_percent")
-                                result_record.hr_questions_total = round_score.get("questions_total")
-                                result_record.hr_questions_correct = round_score.get("questions_correct")
-                            elif round_score.get("round_type") == "technical":
-                                result_record.technical_score = round_score.get("raw_score")
-                                result_record.technical_weightage = round_score.get("weightage_percent")
-                                result_record.technical_questions_total = round_score.get("questions_total")
-                                result_record.technical_questions_correct = round_score.get("questions_correct")
-                            elif round_score.get("round_type") == "coding":
-                                result_record.coding_score = round_score.get("raw_score")
-                                result_record.coding_weightage = round_score.get("weightage_percent")
-                                result_record.coding_questions_total = round_score.get("questions_total")
-
-                        db.add(result_record)
-
-                        # Update individual question scores
-                        for q_eval in scoring_result.get("question_evaluations", []):
-                            # Handle feedback - could be string or object
-                            feedback_data = q_eval.get("feedback", "")
-                            if isinstance(feedback_data, dict):
-                                feedback_text = feedback_data.get("summary", "")
-                                strengths = feedback_data.get("strengths", [])
-                                improvements = feedback_data.get("improvements", [])
-                            else:
-                                feedback_text = str(feedback_data) if feedback_data else ""
-                                strengths = q_eval.get("strengths", [])
-                                improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
-
-                            # Get question_id and handle both UUID string and prefixed formats
-                            question_id_str = q_eval.get("question_id", "")
-                            # Remove any prefix like "q" from "q1", "q2" etc if present
-                            if question_id_str.startswith("q") and not "-" in question_id_str:
-                                # This is a prefixed ID like "q1", need to match by index
-                                print(f"[CANDIDATE] Warning: question_id '{question_id_str}' is not a UUID")
-                                continue
-
-                            try:
-                                from uuid import UUID
-                                question_uuid = UUID(question_id_str) if isinstance(question_id_str, str) else question_id_str
-                            except (ValueError, TypeError):
-                                print(f"[CANDIDATE] Warning: Invalid question_id format: {question_id_str}")
-                                continue
-
-                            # Calculate points_earned from score and question points
-                            score_percent = q_eval.get("score", 0) or 0
-                            # Find the question to get its points value
-                            matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
-                            if matching_q:
-                                q_points = matching_q.points or 10
-                                points_earned = (score_percent / 100) * q_points
-                            else:
-                                points_earned = q_eval.get("points_earned", 0)
-
-                            await db.execute(
-                                update(AssessmentQuizAns)
-                                .where(AssessmentQuizAns.id == question_uuid)
-                                .values(
-                                    score=score_percent,
-                                    points_earned=points_earned,
-                                    is_correct=q_eval.get("is_correct", score_percent >= 50),
-                                    feedback=feedback_text,
-                                    strengths=strengths,
-                                    improvements=improvements,
-                                    scored_at=datetime.utcnow(),
-                                    status="scored",
-                                )
-                            )
-                            print(f"[CANDIDATE] Updated question {question_uuid}: score={score_percent}%, points={points_earned}")
-
-                        # Update attempt with final scores
-                        attempt.overall_score = scoring_result.get("overall_score", 0)
-                        attempt.passed = scoring_result.get("pass_status") == "passed"
-                        attempt.ai_evaluation = scoring_result
-
-                        await db.commit()
-                        print(f"[CANDIDATE] Scoring results stored for attempt {attempt.id}")
-
-            except Exception as scoring_error:
-                import traceback
-                print(f"[CANDIDATE] Scoring failed: {scoring_error}")
-                traceback.print_exc()
-
-                # Create fallback results when AI scoring fails
-                print(f"[CANDIDATE] Creating fallback results for attempt {attempt.id}")
-                try:
-                    # Calculate basic scores from answers and track per-round stats
-                    total_questions = len(quiz_answers) if quiz_answers else 0
-                    total_points = 0
-                    earned_points = 0
-
-                    # Track stats per round
-                    round_stats = {}  # {round_type: {total: 0, correct: 0, total_points: 0, earned_points: 0}}
-
-                    for q in quiz_answers:
-                        q_points = q.points or 10
-                        total_points += q_points
-                        q_earned = 0
-                        q_is_correct = False
-
-                        # Initialize round stats if needed
-                        rt = q.round_type or "unknown"
-                        if rt not in round_stats:
-                            round_stats[rt] = {"total": 0, "correct": 0, "total_points": 0, "earned_points": 0}
-                        round_stats[rt]["total"] += 1
-                        round_stats[rt]["total_points"] += q_points
-
-                        # Check if MCQ and answered correctly
-                        if q.question_type in ['single_choice', 'multiple_choice']:
-                            if q.candidate_selected_options and q.correct_answer:
-                                correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
-                                if set(q.candidate_selected_options) == set(correct_ans):
-                                    q_is_correct = True
-                                    q_earned = q_points
-                                    round_stats[rt]["correct"] += 1
-                        # For text/behavioral questions - NO partial credit without proper evaluation
-                        # Text answers need intelligent evaluation, not just "attempted" credit
-                        elif q.candidate_answer_text:
-                            q_earned = 0  # Cannot score text answers without evaluation
-                        # For coding questions - NO partial credit without proper evaluation
-                        elif q.question_type == 'coding' and q.candidate_code_submission:
-                            q_earned = 0  # Cannot score code without evaluation
-
-                        earned_points += q_earned
-                        round_stats[rt]["earned_points"] += q_earned
-
-                        # Update individual question with scores
-                        # Generate appropriate feedback based on question type and correctness
-                        if q.question_type in ['single_choice', 'multiple_choice']:
-                            if q_is_correct:
-                                q_feedback = "Correct answer selected."
-                            elif q.candidate_selected_options:
-                                q_feedback = "Incorrect answer selected."
-                            else:
-                                q_feedback = "No answer provided."
-                        elif q.question_type == 'coding':
-                            q_feedback = "Code submission requires manual review." if q.candidate_code_submission else "No code submitted."
-                        else:
-                            q_feedback = "Response requires manual review." if q.candidate_answer_text else "No response provided."
-
-                        await db.execute(
-                            update(AssessmentQuizAns)
-                            .where(AssessmentQuizAns.id == q.id)
-                            .values(
-                                score=q_earned,
-                                points_earned=q_earned,
-                                is_correct=q_is_correct,
-                                feedback=q_feedback,
-                                scored_at=datetime.utcnow(),
-                                status="scored",
-                            )
-                        )
-
-                    fallback_score = round((earned_points / total_points * 100) if total_points > 0 else 0, 1)
-                    pass_status = "passed" if fallback_score >= 60 else "failed"
-
-                    # Build round_scores array
-                    round_scores_list = []
-                    weightage_map = {
-                        "hr": assessment.hr_percentage if assessment else 30,
-                        "technical": assessment.technical_percentage if assessment else 40,
-                        "coding": assessment.coding_percentage if assessment else 30,
-                    }
-
-                    for rt, stats in round_stats.items():
-                        raw_score = (stats["earned_points"] / stats["total_points"] * 100) if stats["total_points"] > 0 else 0
-                        weightage = weightage_map.get(rt, 30)
-                        round_scores_list.append({
-                            "round_type": rt,
-                            "raw_score": round(raw_score, 1),
-                            "weighted_score": round(raw_score * weightage / 100, 1),
-                            "questions_total": stats["total"],
-                            "questions_correct": stats["correct"],
-                            "weightage_percent": weightage,
-                        })
-
-                    # Create fallback result record
-                    fallback_result = AssessmentResult(
-                        attempt_id=attempt.id,
-                        overall_score=fallback_score,
-                        pass_status=pass_status,
-                        passing_threshold=60,
-                        round_scores=round_scores_list,
-                        candidate_insights={
-                            "summary": "MCQ questions have been automatically scored. Text and coding responses require manual review for complete evaluation.",
-                            "strengths": ["Completed the assessment within the time limit."],
-                            "improvement_areas": ["Detailed feedback will be available after manual review."],
-                        },
-                        hiring_recommendation="pending_review",
-                        recommendation_reason="MCQ questions scored automatically. Text and coding responses pending review.",
-                        summary=f"Preliminary score: {fallback_score}%. Full evaluation pending.",
-                        total_time_taken_seconds=attempt.time_spent_seconds,
-                    )
-                    db.add(fallback_result)
-
-                    # Update attempt
-                    attempt.overall_score = fallback_score
-                    attempt.passed = pass_status == "passed"
-
-                    await db.commit()
-                    print(f"[CANDIDATE] Fallback results stored: {fallback_score}% with {len(round_scores_list)} rounds")
-
-                    scoring_result = {
-                        "overall_score": fallback_score,
-                        "pass_status": pass_status,
-                    }
-                except Exception as fallback_error:
-                    print(f"[CANDIDATE] Even fallback scoring failed: {fallback_error}")
-                    traceback.print_exc()
+            )
 
             return {
                 "success": True,
-                "message": "Assessment completed successfully",
+                "message": "Assessment completed successfully. Scoring in progress.",
                 "attempt_id": str(attempt.id),
                 "completed_at": attempt.completed_at.isoformat(),
                 "time_spent_minutes": attempt.time_spent_seconds // 60 if attempt.time_spent_seconds else 0,
-                "scoring_complete": scoring_result is not None,
-                "overall_score": scoring_result.get("overall_score") if scoring_result else None,
-                "pass_status": scoring_result.get("pass_status") if scoring_result else None,
+                "scoring_complete": False,  # Scoring is async, will be ready later
+                "overall_score": None,
+                "pass_status": None,
             }
 
     except HTTPException:
@@ -3236,3 +3205,95 @@ async def cleanup_stale_attempts():
     except Exception as e:
         print(f"[CLEANUP] Error during cleanup: {e}")
         return {"success": False, "error": str(e)}
+
+
+@router.post("/admin/retry-scoring/{attempt_id}")
+async def retry_scoring(attempt_id: str, request: Request):
+    """
+    Admin endpoint to manually re-trigger scoring for a failed attempt.
+    Use this when scoring has failed and needs to be retried.
+
+    This is for production use when automatic retries have been exhausted.
+    """
+    print(f"[ADMIN] Manual scoring retry requested for attempt {attempt_id}")
+
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        raise HTTPException(status_code=400, detail="Missing tenant database parameters")
+
+    try:
+        attempt_uuid = UUID(attempt_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid attempt_id format")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Get attempt with invitation
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .options(joinedload(AssessmentAttempt.invitation))
+                .where(AssessmentAttempt.id == attempt_uuid)
+            )
+            attempt = attempt_result.unique().scalar_one_or_none()
+
+            if not attempt:
+                raise HTTPException(status_code=404, detail="Attempt not found")
+
+            if not attempt.invitation:
+                raise HTTPException(status_code=400, detail="Attempt has no associated invitation")
+
+            # Check if results already exist
+            result_check = await db.execute(
+                select(AssessmentResult)
+                .where(AssessmentResult.attempt_id == attempt_uuid)
+            )
+            existing_result = result_check.scalar_one_or_none()
+
+            if existing_result:
+                return {
+                    "success": False,
+                    "message": "Results already exist for this attempt",
+                    "overall_score": existing_result.overall_score,
+                    "pass_status": existing_result.pass_status,
+                }
+
+            # Start background scoring task
+            print(f"[ADMIN] Starting manual scoring retry for attempt {attempt_id}")
+
+            asyncio.create_task(
+                run_background_scoring(
+                    attempt_id=attempt.id,
+                    invitation_id=attempt.invitation.id,
+                    assessment_id=attempt.invitation.assessment_id,
+                    tenant_db_name=tenant_db_name,
+                    tenant_schema=tenant_schema,
+                    tenant_host=tenant_host,
+                    tenant_port=int(tenant_port) if tenant_port else None,
+                    isolation_type=isolation_type,
+                    task_retry=0,  # Reset retry counter
+                    max_task_retries=1,  # Cost-optimized: 2 task attempts max
+                )
+            )
+
+            return {
+                "success": True,
+                "message": "Scoring retry initiated. Check back shortly for results.",
+                "attempt_id": str(attempt_id),
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[ADMIN] Error retrying scoring: {e}")
+        raise HTTPException(status_code=500, detail=str(e))

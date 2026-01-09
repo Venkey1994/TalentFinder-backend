@@ -766,6 +766,48 @@ def require_billing_manager(
     return current_user
 
 
+# ==========================================
+# ASSESSMENT ACCESS CONTROL
+# ==========================================
+
+class AssessmentAccessDeniedException(HTTPException):
+    """Exception raised when non-recruiter/admin tries to access assessments"""
+    def __init__(self, role: str):
+        detail = {
+            "error": "ASSESSMENT_ACCESS_DENIED",
+            "message": "You do not have permission to access assessments.",
+            "role": role,
+            "allowed_roles": ["tenant_admin", "recruiter"],
+            "action_required": "Contact your Tenant Admin to request Recruiter access for assessment management.",
+        }
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+            headers={"X-Assessment-Access-Denied": "true"}
+        )
+
+
+def require_assessment_access(
+    current_user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """
+    Dependency to require assessment access - only Recruiter and Tenant Admin.
+    Blocks Viewer, Billing Manager, and Standard User roles from accessing assessments.
+    """
+    # Tenant admin always has access
+    if current_user.is_tenant_admin:
+        return current_user
+
+    role = (current_user.role or "").lower()
+
+    # Allow tenant_admin and recruiter roles
+    if role in ["tenant_admin", "admin", "recruiter"]:
+        return current_user
+
+    # Block all other roles
+    raise AssessmentAccessDeniedException(role=role)
+
+
 def block_billing_manager_operation(operation: str):
     """
     Dependency factory to block Billing Manager from performing operational actions (RBAC03).

@@ -11,6 +11,7 @@ Combines:
 - Actionable feedback with specific examples
 """
 import json
+import asyncio
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 from decimal import Decimal
@@ -22,6 +23,9 @@ import os
 openai_key = os.getenv("OPENAI_API_KEY")
 
 from app.config import settings
+
+# Timeout for OpenAI API calls (in seconds)
+SCORING_TIMEOUT_SECONDS = 180  # 3 minutes max for scoring - production needs reliability
 
 
 SCORING_AGENT_INSTRUCTIONS = """
@@ -465,7 +469,7 @@ class ScoringAgent:
         self,
         assessment_config: Dict[str, Any],
         questions_with_answers: Dict[str, Any],
-        max_retries: int = 3,
+        max_retries: int = 2,  # Only 2 retries (3 total attempts) to minimize API costs
     ) -> Dict[str, Any]:
         """
         Evaluate all candidate responses and generate scores with retry mechanism.
@@ -497,12 +501,22 @@ class ScoringAgent:
             try:
                 print(f"[SCORING_AGENT] Attempt {attempt + 1}/{max_retries}: Calling evaluation agent...")
 
-                # Use async run if available, otherwise use sync run
+                # Call the agent with timeout to prevent hanging
+                async def call_agent():
+                    try:
+                        # Try async run first
+                        return await self.agent.arun(prompt)
+                    except AttributeError:
+                        # Fallback to sync run if async not available
+                        return await asyncio.to_thread(self.agent.run, prompt)
+
                 try:
-                    response = await self.agent.arun(prompt)
-                except AttributeError:
-                    # Fallback to sync run if async not available
-                    response = await asyncio.to_thread(self.agent.run, prompt)
+                    response = await asyncio.wait_for(
+                        call_agent(),
+                        timeout=SCORING_TIMEOUT_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    raise TimeoutError(f"Scoring agent timed out after {SCORING_TIMEOUT_SECONDS} seconds")
 
                 print(f"[SCORING_AGENT] Got response, length: {len(response.content)} chars")
                 print(f"[SCORING_AGENT] Response preview: {response.content[:300]}...")
@@ -520,6 +534,11 @@ class ScoringAgent:
                 print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - JSON parsing error: {e}")
                 if attempt < max_retries - 1:
                     await asyncio.sleep(1)  # Wait before retry
+            except TimeoutError as e:
+                last_error = e
+                print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - Timeout: {e}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2)  # Wait before retry
             except Exception as e:
                 last_error = e
                 print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - Error: {e}")
