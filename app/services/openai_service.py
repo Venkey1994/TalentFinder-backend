@@ -313,14 +313,22 @@ EXTRACTION RULES:
    - Notice period requirements
    - Any condition that uses words like "must", "required", "mandatory", "essential"
    - Extract the EXACT phrase from the JD as a comment
-5. For experience_level: Map to one of these exact values based on years mentioned:
+5. CRITICAL - For experience_min and experience_max: ALWAYS extract years of experience as integers.
+   - Look for patterns like "3-5 years", "5+ years", "minimum 3 years", "at least 2 years", "2 to 4 years experience"
+   - "3-5 years" = experience_min: 3, experience_max: 5
+   - "5+ years" or "5 years or more" = experience_min: 5, experience_max: 10
+   - "minimum 3 years" or "at least 3 years" = experience_min: 3, experience_max: 5
+   - If only one number mentioned like "3 years experience" = experience_min: 3, experience_max: 5
+   - If experience level words used without numbers: entry/fresher=0-2, junior=2-4, mid=4-6, senior=6-10
+   - NEVER return null for experience - always provide reasonable estimates based on job level/title
+6. For experience_level: Map to one of these exact values based on years mentioned:
    - "entry" = 0-2 years (Entry Level)
    - "junior" = 2-4 years (Junior Level)
    - "mid" = 5-7 years (Mid Level)
    - "senior" = 7-10 years (Senior Level)
    - "architect" = 10+ years with system/architecture focus
    - "management" = 10+ years with leadership/management focus
-6. For education: Map to one of these exact values:
+7. For education: Map to one of these exact values:
    - "diploma" = Diploma
    - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
    - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
@@ -328,9 +336,9 @@ EXTRACTION RULES:
    - "doctorate" = Doctorate / PhD / Ph.D
    - "none" = No formal education required
    - "others" = Any other education
-7. For industry_type: Identify the industry sector the job belongs to
+8. For industry_type: Identify the industry sector the job belongs to
 
-Be specific and extract actual values mentioned in the job description. If a field is not mentioned, use null or empty array."""
+Be specific and extract actual values mentioned in the job description. For experience_min and experience_max, ALWAYS provide integer values (never null). For other fields, use null or empty array if not mentioned."""
 
         try:
             response = await self.async_client.chat.completions.create(
@@ -342,7 +350,74 @@ Be specific and extract actual values mentioned in the job description. If a fie
                 response_format={"type": "json_object"},
                 temperature=0.3,
             )
-            return json.loads(response.choices[0].message.content)
+            result = json.loads(response.choices[0].message.content)
+
+            # Log full extraction result for debugging
+            print(f"[TalentFlow] JD Extraction raw result: {result}")
+
+            # Ensure must_have_skills is a list
+            if not isinstance(result.get('must_have_skills'), list):
+                result['must_have_skills'] = []
+
+            # Ensure nice_to_have_skills is a list
+            if not isinstance(result.get('nice_to_have_skills'), list):
+                result['nice_to_have_skills'] = []
+
+            # Ensure must_have_comments is a list
+            if not isinstance(result.get('must_have_comments'), list):
+                result['must_have_comments'] = []
+
+            # Ensure education_requirements has degree
+            if result.get('education_requirements') is None:
+                result['education_requirements'] = {'degree': 'bachelors', 'field': ''}
+            elif isinstance(result.get('education_requirements'), dict):
+                if not result['education_requirements'].get('degree'):
+                    result['education_requirements']['degree'] = 'bachelors'
+
+            # Ensure industry_type is set
+            if not result.get('industry_type'):
+                result['industry_type'] = 'technology'
+
+            # Convert experience_min/max to integers if they're strings
+            if result.get('experience_min') is not None:
+                try:
+                    result['experience_min'] = int(result['experience_min'])
+                except (ValueError, TypeError):
+                    result['experience_min'] = None
+
+            if result.get('experience_max') is not None:
+                try:
+                    result['experience_max'] = int(result['experience_max'])
+                except (ValueError, TypeError):
+                    result['experience_max'] = None
+
+            # Ensure experience values are set
+            if result.get('experience_min') is None and result.get('experience_max') is None:
+                # Try to infer from experience_level
+                level = (result.get('experience_level') or '').lower()
+                level_map = {
+                    'entry': (0, 2),
+                    'fresher': (0, 1),
+                    'junior': (1, 3),
+                    'mid': (3, 5),
+                    'senior': (5, 8),
+                    'lead': (7, 10),
+                    'architect': (10, 15),
+                    'management': (8, 15),
+                    'principal': (10, 15),
+                }
+                if level in level_map:
+                    result['experience_min'], result['experience_max'] = level_map[level]
+                    print(f"[TalentFlow] Inferred experience from level '{level}': {result['experience_min']}-{result['experience_max']}")
+                else:
+                    # Default fallback based on job title analysis
+                    result['experience_min'] = 2
+                    result['experience_max'] = 5
+                    print(f"[TalentFlow] Using default experience: 2-5")
+
+            print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, education: {result.get('education_requirements')}, industry: {result.get('industry_type')}")
+
+            return result
         except Exception as e:
             print(f"OpenAI error: {e}")
             # Raise the error instead of returning mock data

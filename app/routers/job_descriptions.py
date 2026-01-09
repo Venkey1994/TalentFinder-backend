@@ -388,19 +388,30 @@ async def list_job_descriptions(
         page_size=page_size,
     )
 
-    # Get count of resumes with embeddings (potential AI match candidates)
-    try:
-        result = await tenant_db.execute(
-            text("SELECT COUNT(*) FROM resumes WHERE is_active = true AND embedding IS NOT NULL")
-        )
-        applicants_count = result.scalar() or 0
-    except Exception:
-        applicants_count = 0
+    # Get applicants count per JD from resume_scores table
+    jd_ids = [str(jd.id) for jd in items]
+    applicants_counts = {}
+    if jd_ids:
+        try:
+            result = await tenant_db.execute(
+                text("""
+                    SELECT job_description_id, COUNT(DISTINCT resume_id) as count
+                    FROM resume_scores
+                    WHERE job_description_id = ANY(:jd_ids)
+                    GROUP BY job_description_id
+                """),
+                {"jd_ids": jd_ids}
+            )
+            for row in result.fetchall():
+                applicants_counts[str(row[0])] = row[1]
+        except Exception as e:
+            print(f"[JD] Error getting applicants counts: {e}")
 
     # Get user names for all JDs
     items_dicts = []
     for jd in items:
         created_by_name = await jd_service._get_user_name(jd.created_by) if jd.created_by else None
+        applicants_count = applicants_counts.get(str(jd.id), 0)
         items_dicts.append(jd_service._jd_to_dict(jd, [], applicants_count=applicants_count, created_by_name=created_by_name))
 
     # Calculate total pages
