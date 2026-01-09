@@ -14,6 +14,7 @@ from app.models.team import Team, team_members
 from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.tenant_admin import TenantAdminService
 from pydantic import BaseModel, Field
 
 router = APIRouter()
@@ -341,6 +342,16 @@ async def create_team(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only tenant administrators can create teams"
+            )
+
+        # RBAC02 Task #15: Validate team limit enforcement
+        tenant_admin_service = TenantAdminService(tenant_db, landlord_db)
+        is_valid, error_message = await tenant_admin_service.validate_team_creation(current_user.tenant_id)
+
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=error_message
             )
 
         # Validate team lead is in member list if provided
