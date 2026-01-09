@@ -4,6 +4,7 @@ Handles immediate plan upgrades with resource limit increases.
 
 Key Features:
 - Immediate resource increase on upgrade (resume storage, seats, unit quantities)
+- Unit pool adjustment (RS, AS, AIU) with automatic replenishment
 - Uninterrupted feature access during upgrade
 - Billing & plan metadata update with notifications
 - Audit logging with before/after comparison
@@ -18,6 +19,7 @@ import json
 import logging
 
 from app.config import settings
+from app.services.unit_pool import UnitPoolService
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +130,74 @@ class PlanUpgradeService:
                 except Exception as cs_err:
                     logger.error(f"[PS05] Warning: Could not update company_settings: {cs_err}")
                     # Continue - main tenant update succeeded
+
+            # Step 5.5: IMMEDIATE UPDATE - Adjust unit pools (PS05 Critical Fix)
+            try:
+                unit_pool_service = UnitPoolService(self.db)
+
+                # Calculate unit increases for RS, AS, AIU
+                old_rs = previous_limits.get("max_resume_searches", 0)
+                old_as = previous_limits.get("max_assessments", 0)
+                old_aiu = previous_limits.get("max_ai_interviews", 0)
+
+                new_rs = new_limits.get("max_resume_searches", 0)
+                new_as = new_limits.get("max_assessments", 0)
+                new_aiu = new_limits.get("max_ai_interviews", 0)
+
+                # Adjust Resume Scoring units if increased
+                if new_rs > old_rs:
+                    increase_amount = new_rs - old_rs
+                    await unit_pool_service.adjust_units(
+                        tenant_id=tenant_id,
+                        unit_type="RS",
+                        adjustment_amount=increase_amount,
+                        action_type="REPLENISH",
+                        actor_id=upgraded_by,
+                        actor_email="system@talentflow.ai",
+                        reason=f"Plan upgrade: {previous_plan_name} -> {new_plan_name}",
+                        reference_type="plan_upgrade",
+                        reference_id=str(new_plan_id),
+                    )
+                    logger.info(f"[PS05] Increased RS units by {increase_amount} for tenant {tenant_id}")
+
+                # Adjust Assessment units if increased
+                if new_as > old_as:
+                    increase_amount = new_as - old_as
+                    await unit_pool_service.adjust_units(
+                        tenant_id=tenant_id,
+                        unit_type="AS",
+                        adjustment_amount=increase_amount,
+                        action_type="REPLENISH",
+                        actor_id=upgraded_by,
+                        actor_email="system@talentflow.ai",
+                        reason=f"Plan upgrade: {previous_plan_name} -> {new_plan_name}",
+                        reference_type="plan_upgrade",
+                        reference_id=str(new_plan_id),
+                    )
+                    logger.info(f"[PS05] Increased AS units by {increase_amount} for tenant {tenant_id}")
+
+                # Adjust AI Interview units if increased
+                if new_aiu > old_aiu:
+                    increase_amount = new_aiu - old_aiu
+                    await unit_pool_service.adjust_units(
+                        tenant_id=tenant_id,
+                        unit_type="AIU",
+                        adjustment_amount=increase_amount,
+                        action_type="REPLENISH",
+                        actor_id=upgraded_by,
+                        actor_email="system@talentflow.ai",
+                        reason=f"Plan upgrade: {previous_plan_name} -> {new_plan_name}",
+                        reference_type="plan_upgrade",
+                        reference_id=str(new_plan_id),
+                    )
+                    logger.info(f"[PS05] Increased AIU units by {increase_amount} for tenant {tenant_id}")
+
+                logger.info(f"[PS05] Successfully adjusted unit pools for tenant {tenant_id}")
+
+            except Exception as pool_err:
+                logger.error(f"[PS05] Failed to adjust unit pools: {pool_err}")
+                # Don't fail upgrade if unit pool adjustment fails
+                # Pools can be manually adjusted by super admin if needed
 
             # Step 6: Log upgrade audit with before/after comparison
             await self._log_upgrade_audit(

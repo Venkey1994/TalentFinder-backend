@@ -23,6 +23,7 @@ from app.dependencies import get_current_user, CurrentUser
 from app.database import get_db
 from app.services.usage_tracking import UsageTrackingService, QuotaType
 from app.services.provisioning import ProvisioningService
+from app.services.unit_pool import UnitPoolService
 from app.services.email import send_subscription_activation_email, send_activation_failure_alert
 from app.config import settings
 import logging
@@ -1200,6 +1201,50 @@ async def select_plan(
                 logger.info(f"[PS02] Sent activation email to {admin_email}")
         except Exception as email_err:
             logger.error(f"[PS02] Failed to send activation email: {email_err}")
+
+        # PS02: Initialize shared unit pools (RS, AS, AIU)
+        try:
+            unit_pool_service = UnitPoolService(db)
+
+            # Prepare unit allocation config from plan quotas
+            units_config = {
+                "RS": plan_data["quotas"]["RS"],  # Resume Scoring units
+                "AS": plan_data["quotas"]["AS"],  # Assessment units
+                "AIU": plan_data["quotas"]["AIU"],  # AI Interview units
+            }
+
+            # Call appropriate allocation method based on billing interval
+            if request.billing_interval == "MONTHLY":
+                pools = await unit_pool_service.allocate_monthly_units(
+                    tenant_id=UUID(tenant_id),
+                    plan_id=UUID(str(plan_id)) if hasattr(plan_id, '__str__') else UUID(str(request.plan_id)),
+                    plan_name=plan_data["plan_name"],
+                    units_config=units_config,
+                    billing_cycle_start=now,
+                    billing_cycle_end=plan_end,
+                    actor_id=None,  # System-initiated
+                    actor_email="system@talentflow.ai",
+                    is_renewal=False,
+                )
+                logger.info(f"[PS02] Initialized MONTHLY unit pools for tenant {tenant_id}: RS={units_config['RS']}, AS={units_config['AS']}, AIU={units_config['AIU']}")
+            else:  # ANNUAL
+                pools = await unit_pool_service.allocate_annual_units(
+                    tenant_id=UUID(tenant_id),
+                    plan_id=UUID(str(plan_id)) if hasattr(plan_id, '__str__') else UUID(str(request.plan_id)),
+                    plan_name=plan_data["plan_name"],
+                    units_config=units_config,
+                    billing_cycle_start=now,
+                    billing_cycle_end=plan_end,
+                    actor_id=None,  # System-initiated
+                    actor_email="system@talentflow.ai",
+                )
+                logger.info(f"[PS02] Initialized ANNUAL unit pools for tenant {tenant_id}: RS={units_config['RS']}, AS={units_config['AS']}, AIU={units_config['AIU']}")
+
+            logger.info(f"[PS02] Successfully initialized {len(pools)} unit pools for tenant {tenant_id}")
+        except Exception as pool_err:
+            logger.error(f"[PS02] Failed to initialize unit pools: {pool_err}")
+            # Don't fail the subscription activation if unit pool init fails
+            # This can be retried manually by super admin
 
         # Return Stripe-like response
         return {
