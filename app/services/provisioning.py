@@ -612,6 +612,7 @@ class ProvisioningService:
                         status VARCHAR(50) DEFAULT 'draft',
                         published_at TIMESTAMP,
                         applicants_count INTEGER DEFAULT 0,
+                        current_version INTEGER DEFAULT 1,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )

@@ -1049,3 +1049,191 @@ async def download_scorecard_pdf(
             "Content-Disposition": f'attachment; filename="{filename}"'
         }
     )
+
+
+# ==================== Async Bulk Scoring (Celery) ====================
+
+class AsyncBulkScoringRequest(BaseModel):
+    jd_id: UUID
+    resume_ids: List[UUID]
+
+
+@router.post("/bulk-async")
+async def start_bulk_scoring_async(
+    request: AsyncBulkScoringRequest,
+    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
+):
+    """
+    Start async bulk resume scoring via Celery.
+    Returns a batch ID that can be polled for status.
+    """
+    from app.models.scoring_batch import ScoringBatch, ScoringBatchItem
+    from app.tasks.scoring_tasks import score_resume_task
+    from app.services.job_description import JDService
+    from app.services.usage_tracking import check_quota_external
+    from uuid import uuid4
+
+    if not request.resume_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="At least one resume ID is required"
+        )
+
+    # Check quota before bulk scoring
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RS",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "RS",
+                "message": "Resume scoring quota exhausted.",
+            }
+        )
+
+    remaining = quota_check.get("remaining", 0)
+    if remaining < len(request.resume_ids):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Insufficient quota. Need {len(request.resume_ids)}, only {remaining} remaining."
+        )
+
+    # Get JD
+    jd_service = JDService(db, isolation_type=current_user.isolation_type)
+    jd = await jd_service.get_jd(request.jd_id, current_user.tenant_id)
+
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found"
+        )
+
+    # Get resumes for candidate names
+    from app.models.resume import Resume
+    from sqlalchemy import select
+
+    resume_query = select(Resume).where(Resume.id.in_(request.resume_ids))
+    resume_result = await db.execute(resume_query)
+    resumes = {str(r.id): r for r in resume_result.scalars().all()}
+
+    # Create batch record
+    batch = ScoringBatch(
+        id=uuid4(),
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        jd_id=request.jd_id,
+        jd_title=jd.title,
+        total_resumes=len(request.resume_ids),
+        queued=len(request.resume_ids),
+        status="pending",
+    )
+    db.add(batch)
+    await db.flush()
+
+    # Create batch items and queue Celery tasks
+    database_name = current_user.database_name
+    schema_name = current_user.schema_name if current_user.isolation_type == "SCHEMA" else None
+
+    for resume_id in request.resume_ids:
+        resume = resumes.get(str(resume_id))
+
+        item = ScoringBatchItem(
+            id=uuid4(),
+            batch_id=batch.id,
+            resume_id=resume_id,
+            candidate_name=resume.candidate_name if resume else None,
+            status="queued",
+        )
+        db.add(item)
+        await db.flush()
+
+        # Queue Celery task
+        task = score_resume_task.delay(
+            batch_id=str(batch.id),
+            batch_item_id=str(item.id),
+            resume_id=str(resume_id),
+            jd_id=str(request.jd_id),
+            tenant_id=str(current_user.tenant_id),
+            user_id=str(current_user.id),
+            database_name=database_name,
+            schema_name=schema_name,
+        )
+        item.celery_task_id = task.id
+
+    await db.commit()
+
+    return {
+        "batch_id": str(batch.id),
+        "jd_id": str(request.jd_id),
+        "jd_title": jd.title,
+        "total_resumes": len(request.resume_ids),
+        "status": "pending",
+        "message": "Scoring jobs queued successfully",
+    }
+
+
+@router.get("/batch/{batch_id}/status")
+async def get_batch_scoring_status(
+    batch_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get status of an async bulk scoring batch.
+    Poll this endpoint to track progress.
+    """
+    from app.models.scoring_batch import ScoringBatch, ScoringBatchItem
+    from sqlalchemy import select
+
+    # Get batch
+    batch_query = select(ScoringBatch).where(
+        ScoringBatch.id == batch_id,
+        ScoringBatch.tenant_id == current_user.tenant_id,
+    )
+    batch_result = await db.execute(batch_query)
+    batch = batch_result.scalar_one_or_none()
+
+    if not batch:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Batch not found"
+        )
+
+    # Get items
+    items_query = select(ScoringBatchItem).where(
+        ScoringBatchItem.batch_id == batch_id
+    ).order_by(ScoringBatchItem.created_at)
+    items_result = await db.execute(items_query)
+    items = items_result.scalars().all()
+
+    return {
+        "batch_id": str(batch.id),
+        "jd_id": str(batch.jd_id),
+        "jd_title": batch.jd_title,
+        "status": batch.status,
+        "total": batch.total_resumes,
+        "queued": batch.queued,
+        "processing": batch.processing,
+        "completed": batch.completed,
+        "failed": batch.failed,
+        "created_at": batch.created_at.isoformat() if batch.created_at else None,
+        "started_at": batch.started_at.isoformat() if batch.started_at else None,
+        "completed_at": batch.completed_at.isoformat() if batch.completed_at else None,
+        "items": [
+            {
+                "resume_id": str(item.resume_id),
+                "candidate_name": item.candidate_name,
+                "status": item.status,
+                "score_id": str(item.score_id) if item.score_id else None,
+                "overall_score": item.overall_score,
+                "error_message": item.error_message,
+            }
+            for item in items
+        ],
+    }

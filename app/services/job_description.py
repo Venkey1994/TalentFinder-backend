@@ -312,8 +312,17 @@ class JDService:
         if not jd:
             return None
 
-        # AC3: Check if JD has been used in any module
-        if check_usage and jd.status == "published":
+        update_data = data.model_dump(exclude_unset=True)
+
+        # Check if this is just a status change to disabled/archived (should always be allowed)
+        is_status_only_change = (
+            'status' in update_data and
+            update_data.get('status') in ['disabled', 'archived'] and
+            len([k for k in update_data.keys() if k not in ['status', 'locations']]) <= 1
+        )
+
+        # AC3: Check if JD has been used in any module (skip for disable/archive)
+        if check_usage and jd.status == "published" and not is_status_only_change:
             usage = await self.check_jd_usage(jd_id)
             if usage["is_used"]:
                 raise ValueError(
@@ -321,15 +330,16 @@ class JDService:
                     "Please create a new JD to make changes."
                 )
 
-        update_data = data.model_dump(exclude_unset=True)
-
         # Handle locations separately - it's a relationship, not a column
         new_locations = update_data.pop('locations', None)
 
-        # Don't allow status to be changed via update - use dedicated endpoints (publish, archive, disable)
+        # Don't allow arbitrary status changes via update, but allow disable/archive
         # This prevents accidental status reset after publish
         if 'status' in update_data and jd.status == 'published':
-            update_data.pop('status', None)
+            new_status = update_data.get('status')
+            # Only allow changing to disabled or archived
+            if new_status not in ['disabled', 'archived']:
+                update_data.pop('status', None)
 
         for key, value in update_data.items():
             if hasattr(jd, key):
@@ -1001,20 +1011,33 @@ class JDService:
         from app.models.ai_talent_match import AITalentMatchSession
 
         # Count usage in each module
-        resume_scores_count = await self.db.execute(
-            select(func.count(ResumeScore.id)).where(ResumeScore.job_description_id == jd_id)
-        )
-        resume_scores_count = resume_scores_count.scalar() or 0
+        resume_scores_count = 0
+        assessments_count = 0
+        ai_match_count = 0
 
-        assessments_count = await self.db.execute(
-            select(func.count(Assessment.id)).where(Assessment.jd_id == jd_id)
-        )
-        assessments_count = assessments_count.scalar() or 0
+        try:
+            result = await self.db.execute(
+                select(func.count(ResumeScore.id)).where(ResumeScore.job_description_id == jd_id)
+            )
+            resume_scores_count = result.scalar() or 0
+        except Exception:
+            pass  # Table may not exist
 
-        ai_match_count = await self.db.execute(
-            select(func.count(AITalentMatchSession.id)).where(AITalentMatchSession.jd_id == jd_id)
-        )
-        ai_match_count = ai_match_count.scalar() or 0
+        try:
+            result = await self.db.execute(
+                select(func.count(Assessment.id)).where(Assessment.jd_id == jd_id)
+            )
+            assessments_count = result.scalar() or 0
+        except Exception:
+            pass  # Table may not exist
+
+        try:
+            result = await self.db.execute(
+                select(func.count(AITalentMatchSession.id)).where(AITalentMatchSession.jd_id == jd_id)
+            )
+            ai_match_count = result.scalar() or 0
+        except Exception:
+            pass  # Table may not exist
 
         total_usage = resume_scores_count + assessments_count + ai_match_count
         is_used = total_usage > 0
