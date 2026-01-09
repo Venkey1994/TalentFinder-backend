@@ -11,10 +11,11 @@ from sqlalchemy import text
 from contextlib import asynccontextmanager
 
 from app.config import settings
+from app.utils.master_data_seeder import seed_master_data_in_schema, seed_master_data_in_database
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 4  # Bumped to 4 for is_latest_version column in resumes
+SCHEMA_VERSION = 5  # Bumped to 5 for is_latest_version in resumes and current_version in job_descriptions
 
 
 class TenantDatabaseManager:
@@ -92,6 +93,7 @@ class TenantDatabaseManager:
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
                 tenant_id UUID,
                 jd_id UUID,
+                jd_version INTEGER DEFAULT 1,
                 created_by UUID,
                 title VARCHAR(255) NOT NULL,
                 description TEXT,
@@ -426,6 +428,76 @@ class TenantDatabaseManager:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS resume_upload_batches (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                uploaded_by UUID NOT NULL,
+                batch_name VARCHAR(255),
+                total_files INTEGER NOT NULL,
+                completed INTEGER DEFAULT 0,
+                pending INTEGER DEFAULT 0,
+                duplicates INTEGER DEFAULT 0,
+                versions INTEGER DEFAULT 0,
+                errors INTEGER DEFAULT 0,
+                source VARCHAR(50),
+                status VARCHAR(20) DEFAULT 'processing',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS resume_upload_items (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                batch_id UUID NOT NULL,
+                resume_id UUID,
+                file_name VARCHAR(255) NOT NULL,
+                status VARCHAR(20) DEFAULT 'pending',
+                error_message TEXT,
+                candidate_name VARCHAR(255),
+                existing_location TEXT,
+                version_info TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                processed_at TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS master_experience_levels (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE NOT NULL,
+                label VARCHAR(100) NOT NULL,
+                min_years INTEGER,
+                max_years INTEGER,
+                sort_order INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS master_education_levels (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE NOT NULL,
+                label VARCHAR(100) NOT NULL,
+                level INTEGER,
+                sort_order INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS master_industry_types (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE NOT NULL,
+                label VARCHAR(100) NOT NULL,
+                description TEXT,
+                sort_order INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
@@ -475,6 +547,7 @@ class TenantDatabaseManager:
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS source VARCHAR(50) DEFAULT 'manual_upload'",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS languages JSONB DEFAULT '[]'",
+            "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_latest_version BOOLEAN DEFAULT TRUE",
             # folders table
             "ALTER TABLE folders ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE folders ADD COLUMN IF NOT EXISTS created_by UUID",
@@ -494,9 +567,11 @@ class TenantDatabaseManager:
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT '[]'",
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(50)",
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100)",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS current_version INTEGER DEFAULT 1",
             # assessments table
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_id UUID",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT '[]'",
@@ -633,6 +708,14 @@ class TenantDatabaseManager:
 
                 print(f"[AUTO-MIGRATION] Applied {success_count} column updates to {database_name}")
 
+            # Seed master data in a SEPARATE transaction after migration completes
+            try:
+                async with engine.begin() as conn2:
+                    await seed_master_data_in_database(conn2)
+            except Exception as seed_error:
+                # Don't fail migration if seeding fails - just log it
+                print(f"[MASTER-DATA] Failed to seed master data (non-fatal): {seed_error}")
+
             # Mark as migrated
             cls._migrated_databases.add(cache_key)
             return True
@@ -725,6 +808,7 @@ class TenantDatabaseManager:
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
                 tenant_id UUID,
                 jd_id UUID,
+                jd_version INTEGER DEFAULT 1,
                 created_by UUID,
                 title VARCHAR(255) NOT NULL,
                 description TEXT,
@@ -1032,6 +1116,76 @@ class TenantDatabaseManager:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".resume_upload_batches (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                uploaded_by UUID NOT NULL,
+                batch_name VARCHAR(255),
+                total_files INTEGER NOT NULL,
+                completed INTEGER DEFAULT 0,
+                pending INTEGER DEFAULT 0,
+                duplicates INTEGER DEFAULT 0,
+                versions INTEGER DEFAULT 0,
+                errors INTEGER DEFAULT 0,
+                source VARCHAR(50),
+                status VARCHAR(20) DEFAULT 'processing',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".resume_upload_items (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                batch_id UUID NOT NULL,
+                resume_id UUID,
+                file_name VARCHAR(255) NOT NULL,
+                status VARCHAR(20) DEFAULT 'pending',
+                error_message TEXT,
+                candidate_name VARCHAR(255),
+                existing_location TEXT,
+                version_info TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                processed_at TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".master_experience_levels (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE NOT NULL,
+                label VARCHAR(100) NOT NULL,
+                min_years INTEGER,
+                max_years INTEGER,
+                sort_order INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".master_education_levels (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE NOT NULL,
+                label VARCHAR(100) NOT NULL,
+                level INTEGER,
+                sort_order INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".master_industry_types (
+                id SERIAL PRIMARY KEY,
+                code VARCHAR(50) UNIQUE NOT NULL,
+                label VARCHAR(100) NOT NULL,
+                description TEXT,
+                sort_order INTEGER DEFAULT 0,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
@@ -1125,9 +1279,11 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS domain_keywords JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(50)',
             f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100)',
+            f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS current_version INTEGER DEFAULT 1',
             # assessments table
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS tenant_id UUID',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_id UUID',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT \'[]\'',
@@ -1203,6 +1359,14 @@ class TenantDatabaseManager:
 
                 if alter_success > 0:
                     print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
+
+            # Seed master data in a SEPARATE transaction after migration completes
+            try:
+                async with engine.begin() as conn2:
+                    await seed_master_data_in_schema(conn2, schema_name)
+            except Exception as seed_error:
+                # Don't fail migration if seeding fails - just log it
+                print(f"[MASTER-DATA] Failed to seed master data (non-fatal): {seed_error}")
 
             # Mark as migrated
             cls._migrated_databases.add(cache_key)

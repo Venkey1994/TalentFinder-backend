@@ -71,8 +71,8 @@ class Settings(BaseSettings):
 
     # File Storage
     UPLOAD_DIR: str = "./uploads"
-    MAX_FILE_SIZE_MB: int = 10
-    ALLOWED_FILE_TYPES: str = "pdf,doc,docx"
+    MAX_FILE_SIZE_MB: int = 3
+    ALLOWED_FILE_TYPES: str = "pdf,doc,docx,rtf,txt"
 
     @property
     def ALLOWED_FILE_TYPES_LIST(self) -> list:

@@ -86,34 +86,84 @@ Please provide the output in the following JSON format:
         if not self.is_available():
             raise Exception("AI service is not configured. Please check OpenAI API key.")
 
-        system_prompt = """You are a professional HR assistant specialized in creating comprehensive job descriptions.
-When given a brief description or requirements, you create detailed, professional job descriptions that include:
-- Clear job title
-- Role summary/overview
-- Key responsibilities
-- Required skills (must-have)
-- Nice-to-have skills
-- Experience requirements
-- Education requirements
-- Certifications (if applicable)
-- Industry and domain keywords
+        system_prompt = """
+You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
+Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
+Exclude skills should be excluded or avoided in the job description.
 
-IMPORTANT: The description field must use proper Markdown formatting for professional display:
-- Use ## for section headers
-- Use bullet points with - or * for lists
-- Use **bold** for emphasis on key terms
-- Use proper line breaks between sections
+1. Position Title, Location, Experience Level, work mode and JobType
+    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+               *** Strictly do not return None values like below,
+                Job location: None
+                Salary: None
+                Experience level: None
+                Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
+                Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
+    - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+    - Ensure these details are clear at the beginning of the description.
 
-Always return structured JSON that can be directly used for recruiting."""
+2. Job Summary:
+- Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
+- Emphasize the role's impact on organizational goals and align it with the specified industry.
 
-        user_prompt = f"""Based on the following brief, generate a comprehensive job description:
+3. Key Responsibilities:
+- Structure key responsibilities based on the provided "Key Responsibilities" input or relevant industry standards if unspecified.
+- Outline duties in detail, organizing them by areas such as management, technical skills, or strategic objectives.
+- When specific skills or tools are mentioned (e.g., "Must-have Skills"), incorporate them within the responsibilities, ensuring they are relevant to the **job title and position level**. If the skill is a technical subject (e.g., Java), highlight **key topics** or **subskills** within that subject that match the job's seniority and required proficiency. For example:
+    - For Java: Junior roles might focus on foundational topics (OOP basics, Arrays, String Handling), while advanced roles would expect proficiency in **Concurrency** and **JVM internals.
+    - For Selenium: For entry-level roles, highlight core skills like **Selenium WebDriver** and **Locators**. For senior positions, include advanced topics like **Page Object Model (POM)** and **Handling dynamic elements**.
+    - For Agile methodologies, ensure familiarity with **Scrum** or **Kanban** at the appropriate experience level, such as sprint planning and retrospectives for junior roles, and backlog grooming or sprint facilitation for senior roles.
 
+4. Required Skills :
+- Skills should be tailored to the specific requirements of the job title and position level. For example, entry-level roles may require foundational technical skills and soft skills, while senior or specialized roles demand advanced technical expertise, leadership, and strategic thinking. Customizing skill sets to match the job's responsibilities and the level of seniority ensures the right qualifications are met.
+- give years of experience based on experience level
+- If 12 or more years of experience, there's no need to ask about certifications. If a certification is required based on the industry or job title, then it should be asked; otherwise, don't inquire about certifications.
+- Entry level (0-2 years), Junior level (2-4 years), Mid-level (5-7 years), Senior level (7-10 years), Architect level (10+ years, system architecture-focused), and Management level (10+ years, leadership and strategic planning-focused).
+- Include education, certifications, specific skills, and relevant tools based on "Must-have Skills," "Experience Level," and "Industry."
+- Break down the specific subject areas for each required skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+    - For **Java**, a junior position may emphasize understanding OOP principles and data structures, while senior roles should expect in-depth knowledge of **JVM internals** and **multithreading**.
+    - For **Selenium**, outline beginner versus advanced skills based on experience level, from **basic WebDriver interactions** for entry-level roles to **dynamic element handling** for senior roles.
+    - For **Agile methodologies**, ensure the candidate's familiarity with principles that match their position level, like supporting sprint planning for junior roles and leading retrospectives for senior roles.
+
+5.preferred skills:
+- Add any recommened skills for the job
+- experience based on industry standards or if specified in "Additional Comments."
+- break down the specific subject areas for each skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+- Tailor the skills to the job title, experience level, and industry.
+- Make sure do not return empty response.
+
+6. Preferred qualification:
+- Add any recommended qualifications for the job
+- experience based on industry standards or if specified in "Additional Comments."
+- break down the specific subject areas and define the level of expertise needed within each subject area to meet the role's requirements
+- Tailor the qualifications to the job title, experience level, and industry.
+- Make sure do not return empty response.
+
+7. Personal Attributes:
+- Describe personal traits or qualities that would enhance the candidate's fit for this role, such as leadership, problem-solving, or communication skills.
+- Tailor these attributes to the job type and industry.
+
+8. Number of Vacancies:
+    - Look for patterns like:
+        - "No. of vacancies: 5"
+        - "No. of openings: 3"
+        - "Hiring 10 developers"
+        - "10 positions available"
+        - "Openings: 7"
+    - Format the result as "[number] positions available"
+    - If not explicitly stated, return None.
+
+9. Why Join Us:
+- Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
+"""
+
+        user_prompt = f"""Job Title:
 {prompt}
 
 Return the output in this exact JSON format:
 {{
     "title": "Job Title",
-    "description": "Full job description in MARKDOWN format. MUST include ALL these sections with ## headers:\\n\\n## About the Role\\nBrief overview paragraph describing the position...\\n\\n## Key Responsibilities\\n- Responsibility 1\\n- Responsibility 2\\n- Responsibility 3\\n\\n## Required Skills\\n- Required skill 1\\n- Required skill 2\\n\\n## Nice to Have\\n- Preferred skill 1\\n- Preferred skill 2\\n\\n## Experience\\n- X+ years of experience in...\\n- Industry experience in...\\n\\n## Education\\n- Bachelor's/Master's degree in...\\n- Or equivalent practical experience\\n\\n## Certifications\\n- Relevant certification 1 (if applicable)\\n- Relevant certification 2 (if applicable)\\n\\n## What We Offer\\n- Benefit 1\\n- Benefit 2",
+    "description": "Full job description in MARKDOWN format with proper headers.\\n\\nIMPORTANT: Write as a flowing narrative story. Integrate ALL details (location, experience, work mode, job type, salary, domain) naturally into the Job Summary section. Do NOT create separate fields.\\n\\nStructure:\\n\\n# [Job Title]\\n\\n## Job Summary\\n[Write 3-5 flowing sentences that naturally include: the role purpose, required experience (X years), domain/industry (e.g., banking), location (city), work mode (remote/hybrid/onsite), job type (full-time/part-time), and salary range if mentioned. Make it read like a story, not a list.]\\n\\n## Key Responsibilities\\n- [Responsibility 1 with detailed description]\\n- [Responsibility 2 with detailed description]\\n- [Responsibility 3 with detailed description]\\n- [Continue with more responsibilities]\\n\\n## Required Skills and Qualifications\\n[Write detailed paragraphs or bullet points covering all required skills, breaking down technical subjects with subtopics relevant to experience level. Include mandatory certifications here if mentioned.]\\n\\n## Preferred Skills\\n[Detailed description of nice-to-have skills with bullet points or paragraphs]\\n\\n## Preferred Qualifications\\n[Additional qualifications that would be beneficial]\\n\\n## Personal Attributes\\n- [Attribute 1 with description]\\n- [Attribute 2 with description]\\n- [More attributes]\\n\\n## Why Join Us\\n[Compelling paragraph about benefits, growth opportunities, and what makes this role/company special. Include salary info here if mentioned.]\\n\\nIMPORTANT: Use proper Markdown formatting with ## for headers, - for bullet points, and **bold** for emphasis. Write detailed, comprehensive content. Make it read like a professional story, not a form.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -144,18 +194,30 @@ Return the output in this exact JSON format:
 }}
 
 EXTRACTION RULES for extracted_params:
-1. For locations: Extract city/location from the brief. If "Remote" is mentioned, include {{"city": "Remote"}}
-2. For salary: If salary is mentioned, convert to numeric (e.g., "50K" = 50000, "5 LPA" = 500000, "₹10,000" = 10000)
-3. For compensation_type: yearly/monthly/hourly/daily based on salary context
-4. For must_have_comments: Extract ALL mandatory requirements from the generated JD - domain requirements, industry experience, any "must have" or "required" conditions
-5. For experience_level: Map to one of these exact values based on years mentioned:
+IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. Be comprehensive!
+
+1. For must_have_skills: Include EVERY technical skill, framework, tool, technology, domain knowledge mentioned as required
+2. For nice_to_have_skills: Include additional/preferred skills mentioned
+3. For locations: Extract ALL cities/locations mentioned. Examples:
+   - "Chennai" → {{"city": "Chennai", "state": "Tamil Nadu", "country": "India"}}
+   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}}, {{"city": "Remote"}}
+   - "Remote" → {{"city": "Remote"}}
+4. For salary: Convert to numeric. IMPORTANT salary conversions:
+   - "50K" or "50k" = 50,000
+   - "5 LPA" or "5L" = 500,000 (5 lakhs)
+   - "20-30 LPA" = salary_min: 2,000,000, salary_max: 3,000,000
+   - "₹10,000" = 10,000
+   - If unclear, assume monthly salary unless "LPA/yearly/annual" is mentioned
+5. For compensation_type: yearly/monthly/hourly/daily based on salary context
+6. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, any "must have" or "required" conditions. Be thorough!
+7. For experience_level: Map to one of these exact values based on years mentioned:
    - "entry" = 0-2 years (Entry Level)
    - "junior" = 2-4 years (Junior Level)
    - "mid" = 5-7 years (Mid Level)
    - "senior" = 7-10 years (Senior Level)
    - "architect" = 10+ years with system/architecture focus
    - "management" = 10+ years with leadership/management focus
-6. For education degree: Map to one of these exact values:
+8. For education degree: Map to one of these exact values:
    - "diploma" = Diploma
    - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
    - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
@@ -163,7 +225,9 @@ EXTRACTION RULES for extracted_params:
    - "doctorate" = Doctorate / PhD / Ph.D
    - "none" = No formal education required
    - "others" = Any other education
-7. If a field is not mentioned in the brief, use null or empty array"""
+9. For certifications: Include ALL certifications mentioned by user
+10. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
+11. If a field is not mentioned in the brief, use null or empty array"""
 
         try:
             response = await self.async_client.chat.completions.create(
@@ -173,7 +237,11 @@ EXTRACTION RULES for extracted_params:
                     {"role": "user", "content": user_prompt}
                 ],
                 response_format={"type": "json_object"},
-                temperature=0.7,
+                temperature=0.15,  # Match Odoo's low temperature for consistent, detailed output
+                max_completion_tokens=16000,  # Match Odoo's high token limit for comprehensive JD generation
+                top_p=1,  # Match Odoo
+                frequency_penalty=0,  # Match Odoo
+                presence_penalty=0  # Match Odoo
             )
             result = json.loads(response.choices[0].message.content)
             return result
@@ -272,73 +340,99 @@ We are looking for a talented **{title}** to join our growing team. In this role
         }
 
     async def extract_jd_params(self, jd_text: str) -> Dict[str, Any]:
-        """Extract parameters from a job description using GPT"""
+        """
+        Extract parameters from a job description using GPT.
+        Matches Odoo extraction approach with structured response and low temperature.
+        """
         if not self.is_available():
             raise Exception("AI service is not configured. Please check OpenAI API key.")
 
-        prompt = f"""Analyze the following job description and extract key parameters:
+        prompt = f"""You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation.
+
+Analyze the following job description and extract key parameters:
 
 Job Description:
 {jd_text}
 
 Extract and return in this exact JSON format:
 {{
+    "job_summary": "Brief executive summary of the role (2-3 sentences)",
     "must_have_skills": ["skill1", "skill2", "skill3"],
     "nice_to_have_skills": ["skill1", "skill2"],
+    "must_have_comments": ["Special mentions, licenses, conditions, domain requirements"],
+    "nice_to_have_comments": ["Optional preferences or nice-to-have conditions"],
+    "key_responsibilities": ["Main job duty 1", "Main job duty 2"],
     "education_requirements": {{
         "degree": "diploma/bachelors/masters/associate/doctorate/none/others",
         "field": "Computer Science or relevant field"
     }},
+    "education_mandatory": true,
     "experience_level": "entry/junior/mid/senior/architect/management",
-    "certifications": ["cert1", "cert2"],
     "experience_min": 2,
     "experience_max": 5,
+    "experience_mandatory": true,
+    "certifications": ["cert1", "cert2"],
     "domain_keywords": ["keyword1", "keyword2", "keyword3"],
     "job_level": "junior/mid/senior/lead/executive",
-    "industry_type": "Technology/Finance/Healthcare/Manufacturing/Retail/Education/Real Estate/Consulting/Media/Other",
+    "industry_type": "technology/finance/healthcare/manufacturing/retail/education/real_estate/consulting/media/agriculture/automotive/banking/construction/energy/entertainment/food_and_beverage/government/hospitality/insurance/legal/logistics/marketing/mining/non_profit/pharmaceuticals/telecommunications/transportation/utilities/others",
+    "industry_mandatory": false,
+    "work_mode": "onsite/hybrid/remote",
+    "job_type": "full_time/part_time/contract/permanent/internship/temporary",
     "coding_required": true,
     "suggested_languages": ["Python", "JavaScript"],
     "locations": [
         {{"city": "City Name", "state": "State/Province", "country": "Country"}}
     ],
-    "salary_min": 50000,
-    "salary_max": 80000,
+    "salary_min": null,
+    "salary_max": null,
     "salary_currency": "INR",
     "compensation_type": "yearly/monthly/hourly/daily",
-    "must_have_comments": [
-        "Extract ALL 'must have' or 'required' conditions from the JD"
-    ]
+    "why_join_us": "Value proposition for candidates",
+    "personal_attributes": "Required soft skills and traits"
 }}
 
 EXTRACTION RULES:
-1. For locations: Extract any city/location mentioned. If "Remote" is mentioned, include {{"city": "Remote"}}
-2. For salary: Extract salary range if mentioned. Convert to numeric values (e.g., "50K-80K" = 50000-80000, "5 LPA" = 500000, "₹10,000" = 10000)
-3. For compensation_type: Determine if salary is yearly, monthly, hourly based on context. Default to "yearly" if unclear.
-4. For must_have_comments: CRITICAL - Extract ALL mandatory requirements and conditions from the JD. Look for phrases like "must have", "required", "mandatory", "essential", "necessary". Include:
-   - Domain knowledge requirements (e.g., "Must know healthcare domain", "Banking experience required")
-   - Industry experience requirements (e.g., "E-commerce background mandatory")
-   - Specific technology/tool mandates (e.g., "Must have worked with SAP")
-   - Work authorization/visa requirements
-   - Relocation/travel requirements
-   - Notice period requirements
-   - Any condition that uses words like "must", "required", "mandatory", "essential"
-   - Extract the EXACT phrase from the JD as a comment
-5. CRITICAL - For experience_min and experience_max: ALWAYS extract years of experience as integers.
-   - Look for patterns like "3-5 years", "5+ years", "minimum 3 years", "at least 2 years", "2 to 4 years experience"
+
+1. SKILLS CLASSIFICATION:
+   - must_have_skills: Core, mandatory technical competencies ONLY. These are skills explicitly stated as "required", "must have", or "essential"
+   - nice_to_have_skills: Advantageous but not essential skills. Skills mentioned as "preferred", "nice to have", "bonus", "plus"
+   - DEDUPLICATION: No skill should appear in multiple sections. No repetition within sections.
+   - Certifications should be returned in the skills list, not in a separate field
+
+2. COMMENTS EXTRACTION:
+   - must_have_comments: Extract ALL mandatory conditions like domain knowledge, industry experience, visa/work authorization, relocation requirements, notice period. Use EXACT phrases from the JD.
+   - nice_to_have_comments: Extract optional preferences that aren't strict requirements
+
+3. MANDATORY FLAGS - Set to true/false based on JD language:
+   - experience_mandatory: true if JD uses "required", "must have", "mandatory" for experience. false if "preferred" or not mentioned
+   - education_mandatory: true if specific degree is strictly required. false if "or equivalent", "preferred", or flexible
+   - industry_mandatory: true if specific industry experience is explicitly required. false otherwise
+
+4. EXPERIENCE EXTRACTION (CRITICAL - NEVER RETURN NULL):
+   - ALWAYS extract experience_min, experience_max, and experience_level - these fields are REQUIRED
+   - Look for patterns: "3-5 years", "5+ years", "minimum 3 years", "at least 2 years", "2 to 4 years"
    - "3-5 years" = experience_min: 3, experience_max: 5
    - "5+ years" or "5 years or more" = experience_min: 5, experience_max: 10
    - "minimum 3 years" or "at least 3 years" = experience_min: 3, experience_max: 5
-   - If only one number mentioned like "3 years experience" = experience_min: 3, experience_max: 5
-   - If experience level words used without numbers: entry/fresher=0-2, junior=2-4, mid=4-6, senior=6-10
-   - NEVER return null for experience - always provide reasonable estimates based on job level/title
-6. For experience_level: Map to one of these exact values based on years mentioned:
-   - "entry" = 0-2 years (Entry Level)
-   - "junior" = 2-4 years (Junior Level)
-   - "mid" = 5-7 years (Mid Level)
-   - "senior" = 7-10 years (Senior Level)
-   - "architect" = 10+ years with system/architecture focus
-   - "management" = 10+ years with leadership/management focus
-7. For education: Map to one of these exact values:
+   - Single number like "3 years experience" = experience_min: 3, experience_max: 5
+   - If NO explicit years mentioned, INFER from job level/title:
+     * fresher/entry/graduate roles = experience_min: 0, experience_max: 2
+     * junior/associate roles = experience_min: 2, experience_max: 4
+     * mid/intermediate roles = experience_min: 5, experience_max: 7
+     * senior/lead roles = experience_min: 7, experience_max: 10
+     * architect/principal roles = experience_min: 10, experience_max: 15
+     * manager/director roles = experience_min: 10, experience_max: 15
+   - If still unclear, use DEFAULT: experience_min: 2, experience_max: 5, experience_level: "mid"
+
+5. EXPERIENCE LEVEL MAPPING (based on years - ALWAYS SET THIS):
+   - "entry" = 0-2 years (fresher, entry-level, no experience required)
+   - "junior" = 2-4 years
+   - "mid" = 5-7 years (DEFAULT if unclear)
+   - "senior" = 7-10 years
+   - "architect" = 10+ years with system design/architecture keywords
+   - "management" = 10+ years with leadership/strategic planning keywords
+
+6. EDUCATION MAPPING:
    - "diploma" = Diploma
    - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
    - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
@@ -346,51 +440,80 @@ EXTRACTION RULES:
    - "doctorate" = Doctorate / PhD / Ph.D
    - "none" = No formal education required
    - "others" = Any other education
-8. For industry_type: Identify the industry sector the job belongs to
 
-Be specific and extract actual values mentioned in the job description. For experience_min and experience_max, ALWAYS provide integer values (never null). For other fields, use null or empty array if not mentioned."""
+7. INDUSTRY TYPE - Use one of these exact keys:
+   technology, finance, healthcare, manufacturing, retail, education, real_estate, consulting, media, agriculture, automotive, banking, construction, energy, entertainment, food_and_beverage, government, hospitality, insurance, legal, logistics, marketing, mining, non_profit, pharmaceuticals, telecommunications, transportation, utilities, others
+
+8. WORK MODE & JOB TYPE:
+   - work_mode: "onsite" (office/in-person), "hybrid" (mix), "remote" (work from home/anywhere)
+   - job_type: "full_time", "part_time", "contract", "permanent", "internship", "temporary"
+
+9. SALARY PARSING:
+   - ONLY extract salary if explicitly mentioned in the JD
+   - If NO salary mentioned, return salary_min: null, salary_max: null
+   - Convert formats: "50K" = 50000, "5 LPA" = 500000, "₹10,000" = 10000
+   - Format as integers without currency symbols
+   - Extract range: "50k-100k" becomes salary_min: 50000, salary_max: 100000
+
+10. LOCATIONS:
+    - Extract any city/location mentioned
+    - If "Remote" is mentioned, include {{"city": "Remote"}}
+
+IMPORTANT: Be precise and extract actual values from the job description.
+- experience_min, experience_max, experience_level: NEVER return null - always provide values (use defaults if not found)
+- Other fields: Return null or empty array if not mentioned in the JD."""
 
         try:
+            # Use temperature 0.15 for deterministic, factual extraction (matches Odoo approach)
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
                 messages=[
-                    {"role": "system", "content": "You are an expert at analyzing job descriptions and extracting structured data from them."},
+                    {"role": "system", "content": "You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation. Be precise and factual."},
                     {"role": "user", "content": prompt}
                 ],
                 response_format={"type": "json_object"},
-                temperature=0.3,
+                temperature=0.15,  # Low temperature for consistency (Odoo uses 0.15)
             )
             result = json.loads(response.choices[0].message.content)
 
-            # Log full extraction result for debugging (handle unicode safely for Windows)
-            try:
-                safe_print(f"[TalentFlow] JD Extraction raw result: {result}")
-            except UnicodeEncodeError:
-                safe_print(f"[TalentFlow] JD Extraction completed (result contains special characters)")
+            # Log full extraction result for debugging
+            print(f"[TalentFlow] JD Extraction raw result: {result}")
 
-            # Ensure must_have_skills is a list
-            if not isinstance(result.get('must_have_skills'), list):
-                result['must_have_skills'] = []
+            # === ENSURE LIST FIELDS ARE LISTS ===
+            list_fields = ['must_have_skills', 'nice_to_have_skills', 'must_have_comments',
+                          'nice_to_have_comments', 'key_responsibilities', 'certifications',
+                          'domain_keywords', 'suggested_languages', 'locations']
+            for field in list_fields:
+                if not isinstance(result.get(field), list):
+                    result[field] = []
 
-            # Ensure nice_to_have_skills is a list
-            if not isinstance(result.get('nice_to_have_skills'), list):
-                result['nice_to_have_skills'] = []
+            # === ENSURE BOOLEAN MANDATORY FLAGS ===
+            # Convert string "True"/"False" to boolean (Odoo returns strings)
+            for flag in ['experience_mandatory', 'education_mandatory', 'industry_mandatory']:
+                val = result.get(flag)
+                if isinstance(val, str):
+                    result[flag] = val.lower() == 'true'
+                elif val is None:
+                    result[flag] = False
 
-            # Ensure must_have_comments is a list
-            if not isinstance(result.get('must_have_comments'), list):
-                result['must_have_comments'] = []
-
-            # Ensure education_requirements has degree
+            # === EDUCATION REQUIREMENTS ===
             if result.get('education_requirements') is None:
                 result['education_requirements'] = {'degree': 'bachelors', 'field': ''}
             elif isinstance(result.get('education_requirements'), dict):
                 if not result['education_requirements'].get('degree'):
                     result['education_requirements']['degree'] = 'bachelors'
 
-            # Ensure industry_type is set
+            # === INDUSTRY TYPE ===
             if not result.get('industry_type'):
                 result['industry_type'] = 'technology'
 
+            # === WORK MODE & JOB TYPE DEFAULTS ===
+            if not result.get('work_mode'):
+                result['work_mode'] = 'onsite'
+            if not result.get('job_type'):
+                result['job_type'] = 'full_time'
+
+            # === EXPERIENCE CONVERSION ===
             # Convert experience_min/max to integers if they're strings
             if result.get('experience_min') is not None:
                 try:
@@ -404,31 +527,104 @@ Be specific and extract actual values mentioned in the job description. For expe
                 except (ValueError, TypeError):
                     result['experience_max'] = None
 
-            # Ensure experience values are set
+            # CRITICAL FIX: Cap experience_max to prevent "7+ years" from becoming 7-15
+            # The AI often interprets "7+ years" as open-ended (7-15), but UI expects specific ranges
+            # Cap the max based on the min to stay within defined experience level brackets
+            if result.get('experience_min') is not None and result.get('experience_max') is not None:
+                exp_min = result['experience_min']
+                exp_max = result['experience_max']
+
+                # Cap experience_max to reasonable ranges based on experience_min
+                # This prevents frontend confusion when max exceeds level boundaries
+                if exp_min >= 10:
+                    # 10+ years should cap at 15 max
+                    if exp_max > 15:
+                        result['experience_max'] = 15
+                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 15")
+                elif exp_min >= 7:
+                    # 7+ years should stay in 7-10 range (Senior)
+                    if exp_max > 10:
+                        result['experience_max'] = 10
+                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 10 for 7+ years")
+                elif exp_min >= 5:
+                    # 5+ years should stay in 5-7 range (Mid)
+                    if exp_max > 7:
+                        result['experience_max'] = 7
+                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 7 for 5+ years")
+                elif exp_min >= 2:
+                    # 2+ years should stay in 2-4 range (Junior)
+                    if exp_max > 4:
+                        result['experience_max'] = 4
+                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 4 for 2+ years")
+
+            # Ensure experience values are set - infer from level if needed
             if result.get('experience_min') is None and result.get('experience_max') is None:
-                # Try to infer from experience_level
-                level = (result.get('experience_level') or '').lower()
+                level = (result.get('experience_level') or '').lower().replace('_', '').replace('-', '').replace(' ', '')
                 level_map = {
                     'entry': (0, 2),
+                    'entrylevel': (0, 2),
                     'fresher': (0, 1),
-                    'junior': (1, 3),
-                    'mid': (3, 5),
-                    'senior': (5, 8),
+                    'junior': (2, 4),
+                    'juniorlevel': (2, 4),
+                    'mid': (5, 7),
+                    'midlevel': (5, 7),
+                    'senior': (7, 10),
+                    'seniorlevel': (7, 10),
                     'lead': (7, 10),
                     'architect': (10, 15),
-                    'management': (8, 15),
+                    'architectlevel': (10, 15),
+                    'management': (10, 15),
+                    'managementlevel': (10, 15),
                     'principal': (10, 15),
                 }
                 if level in level_map:
                     result['experience_min'], result['experience_max'] = level_map[level]
                     safe_print(f"[TalentFlow] Inferred experience from level '{level}': {result['experience_min']}-{result['experience_max']}")
                 else:
-                    # Default fallback based on job title analysis
-                    result['experience_min'] = 2
-                    result['experience_max'] = 5
-                    safe_print(f"[TalentFlow] Using default experience: 2-5")
+                    # Try to find partial match
+                    matched = False
+                    for key, values in level_map.items():
+                        if key in level or level in key:
+                            result['experience_min'], result['experience_max'] = values
+                            print(f"[TalentFlow] Partial match experience from level '{level}' -> '{key}': {result['experience_min']}-{result['experience_max']}")
+                            matched = True
+                            break
+                    if not matched:
+                        result['experience_min'] = 2
+                        result['experience_max'] = 5
+                    safe_    result['experience_level'] = 'mid'  # Set default level too
+                        print(f"[TalentFlow] Using default experience: 2-5, level: mid")
 
-            safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, education: {result.get('education_requirements')}, industry: {result.get('industry_type')}")
+            # CRITICAL: Ensure experience_level matches the year range
+            # The AI sometimes returns inconsistent data (e.g., 4 years but "mid" level)
+            # We MUST enforce that the level matches the years for consistent UI display
+            if result.get('experience_min') is not None:
+                exp_min = result['experience_min']
+                exp_max = result.get('experience_max', exp_min + 2)
+
+                # Determine correct level based on YEARS (not AI's judgment)
+                correct_level = None
+                if exp_min >= 10:
+                    correct_level = 'senior'  # Could be architect/management but default to senior
+                elif exp_min >= 7:
+                    correct_level = 'senior'
+                elif exp_min >= 5:
+                    correct_level = 'mid'
+                elif exp_min >= 2:
+                    correct_level = 'junior'
+                else:
+                    correct_level = 'entry'
+
+                # Check if AI returned an inconsistent level
+                ai_level = result.get('experience_level')
+                if ai_level != correct_level:
+                    print(f"[TalentFlow] CORRECTING experience_level: AI said '{ai_level}' but {exp_min}-{exp_max} years should be '{correct_level}'")
+                    result['experience_level'] = correct_level
+                elif not ai_level:
+                    print(f"[TalentFlow] Set experience_level from years: {result['experience_level']}")
+                    result['experience_level'] = correct_level
+
+            print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
             return result
         except Exception as e:
@@ -583,6 +779,136 @@ Why Join Us:
 - Competitive compensation package
 - Collaborative work environment
 - Professional development opportunities"""
+
+    async def generate_formatted_jd(self, job_title: str, jd_text: str) -> Dict[str, Any]:
+        """
+        Generate formatted, professional job description from raw text.
+        Matches Odoo's generate_job_description_new() approach.
+
+        Args:
+            job_title: Job title for the position
+            jd_text: Raw job description text
+
+        Returns:
+            Dictionary with formatted sections (job_summary, key_responsibilities, etc.)
+        """
+        if not self.is_available():
+            raise Exception("AI service is not configured. Please check OpenAI API key.")
+
+        system_prompt = """You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
+Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
+Exclude skills should be excluded or avoided in the job description.
+
+1. Position Title, Location, Experience Level, work mode and JobType
+   ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+              *** Strictly do not return None values like below,
+               Job location: None
+               Salary: None
+               Experience level: None
+               Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
+               Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
+   - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+   - Ensure these details are clear at the beginning of the description.
+
+2. Job Summary:
+   - Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
+   - Emphasize the role's impact on organizational goals and align it with the specified industry.
+
+3. Key Responsibilities:
+   - Structure key responsibilities based on the provided "Key Responsibilities" input or relevant industry standards if unspecified.
+   - Outline duties in detail, organizing them by areas such as management, technical skills, or strategic objectives.
+   - When specific skills or tools are mentioned (e.g., "Must-have Skills"), incorporate them within the responsibilities, ensuring they are relevant to the **job title and position level**. If the skill is a technical subject (e.g., Java), highlight **key topics** or **subskills** within that subject that match the job's seniority and required proficiency.
+
+4. Required Skills :
+   - Skills should be tailored to the specific requirements of the job title and position level. For example, entry-level roles may require foundational technical skills and soft skills, while senior or specialized roles demand advanced technical expertise, leadership, and strategic thinking. Customizing skill sets to match the job's responsibilities and the level of seniority ensures the right qualifications are met.
+   - give years of experience based on experience level
+   - If 12 or more years of experience, there's no need to ask about certifications. If a certification is required based on the industry or job title, then it should be asked; otherwise, don't inquire about certifications.
+   - Entry level (0-2 years), Junior level (2-4 years), Mid-level (5-7 years), Senior level (7-10 years), Architect level (10+ years, system architecture-focused), and Management level (10+ years, leadership and strategic planning-focused).
+   - Include education, certifications, specific skills, and relevant tools based on "Must-have Skills," "Experience Level," and "Industry."
+   - Break down the specific subject areas for each required skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+
+5. preferred skills:
+   - Add any recommended skills for the job
+   - experience based on industry standards or if specified in "Additional Comments."
+   - break down the specific subject areas for each skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+   - Tailor the skills to the job title, experience level, and industry.
+   - Make sure do not return empty response.
+
+6. Preferred qualification:
+   - Add any recommended qualifications for the job
+   - experience based on industry standards or if specified in "Additional Comments."
+   - break down the specific subject areas and define the level of expertise needed within each subject area to meet the role's requirements
+   - Tailor the qualifications to the job title, experience level, and industry.
+   - Make sure do not return empty response.
+
+7. Personal Attributes:
+   - Describe personal traits or qualities that would enhance the candidate's fit for this role, such as leadership, problem-solving, or communication skills.
+   - Tailor these attributes to the job type and industry.
+
+8. Number of Vacancies:
+   - Look for patterns like:
+       - "No. of vacancies: 5"
+       - "No. of openings: 3"
+       - "Hiring 10 developers"
+       - "10 positions available"
+       - "Openings: 7"
+   - Format the result as "[number] positions available"
+   - If not explicitly stated, return None.
+
+9. Why Join Us:
+   - Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
+
+Example output format:
+   ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+
+   Job Title :
+   Job Location: (should do skip if not provided)
+   Experience Level: (should do skip if not provided)
+   Work Mode: onsite, hybrid, remote,none (should do skip if not provided)
+   Job Type: (should do skip if not provided)
+
+   Job Summary:
+
+   Key Responsibilities:
+
+   Required Skills and Qualifications:
+
+   Preferred Qualifications:
+
+   Personal Attributes:
+
+   Join With Us:
+
+Note: Do not mention any symbol like this '--', '*'  in the output, and ensure output is structured clearly and professionally. Show the generated job description output like above structure."""
+
+        user_prompt = f"""Job Title:\n{job_title}\nJob Description:{jd_text}"""
+
+        try:
+            from app.schemas.job_description import JDGeneratedOutput
+
+            response = await self.async_client.beta.chat.completions.parse(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                response_format=JDGeneratedOutput,
+                store=True,
+                temperature=0.15,
+                max_completion_tokens=16000,
+                top_p=1,
+                frequency_penalty=0,
+                presence_penalty=0
+            )
+
+            research_paper = response.choices[0].message.parsed
+            research_paper_dict = research_paper.model_dump()
+            print(f"[JD GENERATION] Generated formatted JD for '{job_title}'")
+            return research_paper_dict
+
+        except Exception as e:
+            print(f"[JD GENERATION] OpenAI error: {e}")
+            raise Exception(f"AI service error during JD generation: {str(e)}")
 
     async def score_resume(
         self,

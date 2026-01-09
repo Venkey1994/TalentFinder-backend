@@ -321,8 +321,17 @@ class JDService:
         if not jd:
             return None
 
-        # AC3: Check if JD has been used in any module
-        if check_usage and jd.status == "published":
+        update_data = data.model_dump(exclude_unset=True)
+
+        # Check if this is just a status change to disabled/archived (should always be allowed)
+        is_status_only_change = (
+            'status' in update_data and
+            update_data.get('status') in ['disabled', 'archived'] and
+            len([k for k in update_data.keys() if k not in ['status', 'locations']]) <= 1
+        )
+
+        # AC3: Check if JD has been used in any module (skip for disable/archive)
+        if check_usage and jd.status == "published" and not is_status_only_change:
             usage = await self.check_jd_usage(jd_id)
             if usage["is_used"]:
                 raise ValueError(
@@ -330,15 +339,16 @@ class JDService:
                     "Please create a new JD to make changes."
                 )
 
-        update_data = data.model_dump(exclude_unset=True)
-
         # Handle locations separately - it's a relationship, not a column
         new_locations = update_data.pop('locations', None)
 
-        # Don't allow status to be changed via update - use dedicated endpoints (publish, archive, disable)
+        # Don't allow arbitrary status changes via update, but allow disable/archive
         # This prevents accidental status reset after publish
         if 'status' in update_data and jd.status == 'published':
-            update_data.pop('status', None)
+            new_status = update_data.get('status')
+            # Only allow changing to disabled or archived
+            if new_status not in ['disabled', 'archived']:
+                update_data.pop('status', None)
 
         for key, value in update_data.items():
             if hasattr(jd, key):
@@ -748,6 +758,8 @@ class JDService:
 
     async def get_version_history(self, jd_id: UUID, tenant_id: UUID) -> List[Dict[str, Any]]:
         """Get version history for a JD."""
+        import asyncio
+
         query = select(JDVersion).where(JDVersion.jd_id == jd_id)
         if not self.skip_tenant_filter:
             query = query.where(JDVersion.tenant_id == tenant_id)
@@ -756,7 +768,9 @@ class JDService:
         result = await self.db.execute(query)
         versions = result.scalars().all()
 
-        return [self._version_to_dict(v) for v in versions]
+        # Convert all versions to dict with user details and IST timezone
+        version_dicts = await asyncio.gather(*[self._version_to_dict(v) for v in versions])
+        return list(version_dicts)
 
     async def get_version_by_number(
         self, jd_id: UUID, tenant_id: UUID, version_number: int
@@ -775,7 +789,7 @@ class JDService:
         if not version:
             return None
 
-        return self._version_to_dict(version)
+        return await self._version_to_dict(version)
 
     async def get_version_by_id(
         self, version_id: UUID, tenant_id: UUID
@@ -791,17 +805,29 @@ class JDService:
         if not version:
             return None
 
-        return self._version_to_dict(version)
+        return await self._version_to_dict(version)
 
-    def _version_to_dict(self, version: JDVersion) -> Dict[str, Any]:
-        """Convert JDVersion ORM object to dictionary."""
+    async def _version_to_dict(self, version: JDVersion) -> Dict[str, Any]:
+        """Convert JDVersion ORM object to dictionary with user details and IST timezone."""
+        from datetime import timedelta
+
+        # Get user name
+        published_by_name = await self._get_user_name(version.published_by) if version.published_by else None
+
+        # Convert UTC to IST (UTC+5:30)
+        published_at_ist = None
+        if version.published_at:
+            published_at_ist = version.published_at + timedelta(hours=5, minutes=30)
+
         return {
             "id": version.id,
             "jd_id": version.jd_id,
             "tenant_id": version.tenant_id,
             "version_number": version.version_number,
             "published_by": version.published_by,
-            "published_at": version.published_at,
+            "published_by_name": published_by_name,
+            "published_at": version.published_at,  # Original UTC time
+            "published_at_ist": published_at_ist,  # IST time for UI display
             "title": version.title,
             "description": version.description,
             "department": version.department,
@@ -987,6 +1013,50 @@ class JDService:
         from app.services.openai_service import openai_service
         return await openai_service.extract_jd_params(description)
 
+    async def generate_formatted_jd(self, job_title: str, jd_text: str) -> dict:
+        """
+        Generate formatted, professional job description from raw text.
+        Matches Odoo's generate_job_description_new() approach.
+
+        Args:
+            job_title: Job title for the position
+            jd_text: Raw job description text
+
+        Returns:
+            Dictionary with formatted sections (job_summary, key_responsibilities, etc.)
+        """
+        from app.services.openai_service import openai_service
+        return await openai_service.generate_formatted_jd(job_title, jd_text)
+
+    def format_generated_jd(self, data: Dict[str, Any]) -> str:
+        """
+        Format generated JD data into HTML string.
+        Matches Odoo's formatting in ai_jd_generated_next_button_function().
+
+        Args:
+            data: Dictionary from generate_formatted_jd()
+
+        Returns:
+            HTML-formatted job description string
+        """
+        result = ""
+
+        for key, value in data.items():
+            if not value:
+                continue
+
+            formatted_key = key.replace('_', ' ').title()
+
+            # Short fields on one line (matches Odoo's approach)
+            if key in ["job_title", "job_location", "work_mode", "job_type", "experience_level", "salary", "no_of_vacancy"]:
+                result += f"<strong>{formatted_key}:</strong> {value}<br/><br/>"
+            # Long fields with heading and indented content
+            else:
+                result += f"<strong>{formatted_key}:</strong><br/>"
+                result += f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{value}<br/><br/>"
+
+        return result
+
     async def extract_params(self, jd_id: UUID, tenant_id: UUID) -> Optional[dict]:
         """
         Extract parameters from JD using OpenAI
@@ -1010,20 +1080,33 @@ class JDService:
         from app.models.ai_talent_match import AITalentMatchSession
 
         # Count usage in each module
-        resume_scores_count = await self.db.execute(
-            select(func.count(ResumeScore.id)).where(ResumeScore.job_description_id == jd_id)
-        )
-        resume_scores_count = resume_scores_count.scalar() or 0
+        resume_scores_count = 0
+        assessments_count = 0
+        ai_match_count = 0
 
-        assessments_count = await self.db.execute(
-            select(func.count(Assessment.id)).where(Assessment.jd_id == jd_id)
-        )
-        assessments_count = assessments_count.scalar() or 0
+        try:
+            result = await self.db.execute(
+                select(func.count(ResumeScore.id)).where(ResumeScore.job_description_id == jd_id)
+            )
+            resume_scores_count = result.scalar() or 0
+        except Exception:
+            pass  # Table may not exist
 
-        ai_match_count = await self.db.execute(
-            select(func.count(AITalentMatchSession.id)).where(AITalentMatchSession.jd_id == jd_id)
-        )
-        ai_match_count = ai_match_count.scalar() or 0
+        try:
+            result = await self.db.execute(
+                select(func.count(Assessment.id)).where(Assessment.jd_id == jd_id)
+            )
+            assessments_count = result.scalar() or 0
+        except Exception:
+            pass  # Table may not exist
+
+        try:
+            result = await self.db.execute(
+                select(func.count(AITalentMatchSession.id)).where(AITalentMatchSession.jd_id == jd_id)
+            )
+            ai_match_count = result.scalar() or 0
+        except Exception:
+            pass  # Table may not exist
 
         total_usage = resume_scores_count + assessments_count + ai_match_count
         is_used = total_usage > 0

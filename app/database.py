@@ -250,6 +250,66 @@ async def init_db():
         except Exception as e:
             print(f"[MIGRATION] Warning during audit_logs columns check: {e}")
 
+        # Add is_latest_version column to resumes table
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Add is_latest_version column for resume versioning
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='resumes' AND column_name='is_latest_version') THEN
+                        ALTER TABLE resumes ADD COLUMN is_latest_version BOOLEAN DEFAULT TRUE;
+                        -- Update existing records to set is_latest_version to true
+                        UPDATE resumes SET is_latest_version = TRUE WHERE is_latest_version IS NULL;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured resumes.is_latest_version column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during resumes.is_latest_version column check: {e}")
+
+        # Add current_version column to job_descriptions table
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Check if job_descriptions table exists first
+                    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='job_descriptions') THEN
+                        -- Add current_version column for JD versioning
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='job_descriptions' AND column_name='current_version') THEN
+                            ALTER TABLE job_descriptions ADD COLUMN current_version INTEGER DEFAULT 1;
+                            -- Update existing records to set current_version to 1
+                            UPDATE job_descriptions SET current_version = 1 WHERE current_version IS NULL;
+                        END IF;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured job_descriptions.current_version column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during job_descriptions.current_version column check: {e}")
+
+        # Add jd_version column to assessments table
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Check if assessments table exists first
+                    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='assessments') THEN
+                        -- Add jd_version column for tracking which JD version was used
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_version') THEN
+                            ALTER TABLE assessments ADD COLUMN jd_version INTEGER DEFAULT 1;
+                            -- Update existing records to set jd_version to 1
+                            UPDATE assessments SET jd_version = 1 WHERE jd_version IS NULL;
+                        END IF;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured assessments.jd_version column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during assessments.jd_version column check: {e}")
+
         # AS-XX: Add missing assessments JD snapshot columns
         try:
             from sqlalchemy import text
