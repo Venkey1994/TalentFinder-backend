@@ -2,7 +2,7 @@
 Resume Upload File Validation Utilities
 
 Enforces file upload constraints:
-- Maximum file size: 10 MB
+- Maximum file size: 3 MB
 - Supported formats: PDF, DOC, DOCX, RTF, TXT
 """
 from typing import Dict, List, Optional, Tuple
@@ -11,8 +11,8 @@ import mimetypes
 
 
 # File validation constants
-MAX_FILE_SIZE_MB = 10
-MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024  # 10 MB in bytes
+MAX_FILE_SIZE_MB = 3
+MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024  # 3 MB in bytes
 
 SUPPORTED_FORMATS = {
     '.pdf': 'application/pdf',
