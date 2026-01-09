@@ -425,3 +425,36 @@ class JDAccessCheckResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+# ==========================================
+# JD GENERATION SCHEMAS (Odoo-style)
+# ==========================================
+
+class JDGeneratedOutput(BaseModel):
+    """Generated formatted job description - matches Odoo's JobDescriptionOutput"""
+    job_title: Optional[str] = None
+    job_summary: Optional[str] = None
+    job_location: Optional[str] = None
+    salary: Optional[str] = None
+    experience_level: Optional[str] = None
+    work_mode: Optional[str] = None  # onsite, hybrid, remote, none
+    job_type: Optional[str] = None   # full_time, part_time, permanent, contract, internship, temporary
+    required_skills_and_qualification: Optional[str] = None
+    preferred_skills: Optional[str] = None
+    preferred_qualification: Optional[str] = None
+    personal_attributes: Optional[str] = None
+    key_responsibilities: Optional[str] = None
+    why_join_us: Optional[str] = None
+    no_of_vacancy: Optional[int] = None
+
+
+class JDGenerateTextRequest(BaseModel):
+    """Request to generate formatted JD from raw text - matches Odoo's approach"""
+    job_title: str = Field(..., min_length=1, description="Job title for the position")
+    jd_text: str = Field(..., min_length=10, description="Raw job description text to format")
+
+
+class JDFormattedResponse(BaseModel):
+    """Response with formatted JD HTML"""
+    formatted_jd: str = Field(..., description="HTML-formatted job description")

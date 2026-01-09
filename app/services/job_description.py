@@ -749,6 +749,8 @@ class JDService:
 
     async def get_version_history(self, jd_id: UUID, tenant_id: UUID) -> List[Dict[str, Any]]:
         """Get version history for a JD."""
+        import asyncio
+
         query = select(JDVersion).where(JDVersion.jd_id == jd_id)
         if not self.skip_tenant_filter:
             query = query.where(JDVersion.tenant_id == tenant_id)
@@ -757,7 +759,9 @@ class JDService:
         result = await self.db.execute(query)
         versions = result.scalars().all()
 
-        return [self._version_to_dict(v) for v in versions]
+        # Convert all versions to dict with user details and IST timezone
+        version_dicts = await asyncio.gather(*[self._version_to_dict(v) for v in versions])
+        return list(version_dicts)
 
     async def get_version_by_number(
         self, jd_id: UUID, tenant_id: UUID, version_number: int
@@ -776,7 +780,7 @@ class JDService:
         if not version:
             return None
 
-        return self._version_to_dict(version)
+        return await self._version_to_dict(version)
 
     async def get_version_by_id(
         self, version_id: UUID, tenant_id: UUID
@@ -792,17 +796,29 @@ class JDService:
         if not version:
             return None
 
-        return self._version_to_dict(version)
+        return await self._version_to_dict(version)
 
-    def _version_to_dict(self, version: JDVersion) -> Dict[str, Any]:
-        """Convert JDVersion ORM object to dictionary."""
+    async def _version_to_dict(self, version: JDVersion) -> Dict[str, Any]:
+        """Convert JDVersion ORM object to dictionary with user details and IST timezone."""
+        from datetime import timedelta
+
+        # Get user name
+        published_by_name = await self._get_user_name(version.published_by) if version.published_by else None
+
+        # Convert UTC to IST (UTC+5:30)
+        published_at_ist = None
+        if version.published_at:
+            published_at_ist = version.published_at + timedelta(hours=5, minutes=30)
+
         return {
             "id": version.id,
             "jd_id": version.jd_id,
             "tenant_id": version.tenant_id,
             "version_number": version.version_number,
             "published_by": version.published_by,
-            "published_at": version.published_at,
+            "published_by_name": published_by_name,
+            "published_at": version.published_at,  # Original UTC time
+            "published_at_ist": published_at_ist,  # IST time for UI display
             "title": version.title,
             "description": version.description,
             "department": version.department,
@@ -987,6 +1003,50 @@ class JDService:
         """
         from app.services.openai_service import openai_service
         return await openai_service.extract_jd_params(description)
+
+    async def generate_formatted_jd(self, job_title: str, jd_text: str) -> dict:
+        """
+        Generate formatted, professional job description from raw text.
+        Matches Odoo's generate_job_description_new() approach.
+
+        Args:
+            job_title: Job title for the position
+            jd_text: Raw job description text
+
+        Returns:
+            Dictionary with formatted sections (job_summary, key_responsibilities, etc.)
+        """
+        from app.services.openai_service import openai_service
+        return await openai_service.generate_formatted_jd(job_title, jd_text)
+
+    def format_generated_jd(self, data: Dict[str, Any]) -> str:
+        """
+        Format generated JD data into HTML string.
+        Matches Odoo's formatting in ai_jd_generated_next_button_function().
+
+        Args:
+            data: Dictionary from generate_formatted_jd()
+
+        Returns:
+            HTML-formatted job description string
+        """
+        result = ""
+
+        for key, value in data.items():
+            if not value:
+                continue
+
+            formatted_key = key.replace('_', ' ').title()
+
+            # Short fields on one line (matches Odoo's approach)
+            if key in ["job_title", "job_location", "work_mode", "job_type", "experience_level", "salary", "no_of_vacancy"]:
+                result += f"<strong>{formatted_key}:</strong> {value}<br/><br/>"
+            # Long fields with heading and indented content
+            else:
+                result += f"<strong>{formatted_key}:</strong><br/>"
+                result += f"&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;{value}<br/><br/>"
+
+        return result
 
     async def extract_params(self, jd_id: UUID, tenant_id: UUID) -> Optional[dict]:
         """
