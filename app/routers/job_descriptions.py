@@ -388,19 +388,30 @@ async def list_job_descriptions(
         page_size=page_size,
     )
 
-    # Get count of resumes with embeddings (potential AI match candidates)
-    try:
-        result = await tenant_db.execute(
-            text("SELECT COUNT(*) FROM resumes WHERE is_active = true AND embedding IS NOT NULL")
-        )
-        applicants_count = result.scalar() or 0
-    except Exception:
-        applicants_count = 0
+    # Get applicants count per JD from resume_scores table
+    jd_ids = [str(jd.id) for jd in items]
+    applicants_counts = {}
+    if jd_ids:
+        try:
+            result = await tenant_db.execute(
+                text("""
+                    SELECT job_description_id, COUNT(DISTINCT resume_id) as count
+                    FROM resume_scores
+                    WHERE job_description_id = ANY(:jd_ids)
+                    GROUP BY job_description_id
+                """),
+                {"jd_ids": jd_ids}
+            )
+            for row in result.fetchall():
+                applicants_counts[str(row[0])] = row[1]
+        except Exception as e:
+            print(f"[JD] Error getting applicants counts: {e}")
 
     # Get user names for all JDs
     items_dicts = []
     for jd in items:
         created_by_name = await jd_service._get_user_name(jd.created_by) if jd.created_by else None
+        applicants_count = applicants_counts.get(str(jd.id), 0)
         items_dicts.append(jd_service._jd_to_dict(jd, [], applicants_count=applicants_count, created_by_name=created_by_name))
 
     # Calculate total pages
@@ -446,37 +457,11 @@ async def create_job_description(
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Create a new job description manually.
+    Create a new job description as draft.
     Saves to tenant's database.
-    **Consumes 1 Max Jobs quota (max_jobs)**
+    Note: Quota is only checked/consumed when publishing, not during draft creation.
     """
-    # Check quota before creating JD
-    from app.services.usage_tracking import check_quota_external
-
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="max_jobs",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "max_jobs",
-                "quota_name": "Job Creation",
-                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to create more job descriptions.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
-
-    print(f"[DEBUG] Creating JD in tenant database: {current_user.database_name}")
+    print(f"[DEBUG] Creating JD draft in tenant database: {current_user.database_name}")
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd_data = await jd_service.create_jd(
         tenant_id=current_user.tenant_id,
@@ -490,64 +475,6 @@ async def create_job_description(
             detail="Failed to create job description"
         )
 
-    # Track usage via external admin API AND local database
-    # jd_data is now a dictionary, not an ORM object
-    print(f"[USAGE-JD] ========== JD CREATION USAGE TRACKING ==========")
-    print(f"[USAGE-JD] JD ID: {jd_data['id']}")
-    print(f"[USAGE-JD] JD Title: {jd_data['title']}")
-    print(f"[USAGE-JD] Tenant ID: {current_user.tenant_id}")
-    print(f"[USAGE-JD] User ID: {current_user.id}")
-    print(f"[USAGE-JD] API Key: {current_user.api_key or 'NOT SET'}")
-
-    try:
-        from app.services.usage_tracking import track_usage_external, UsageTrackingService, QuotaType
-
-        # Call the external usage API
-        result = await track_usage_external(
-            api_key=str(current_user.tenant_id),
-            quota_type="max_jobs",  # Max Jobs quota for JD creation
-            amount=1,
-            operation_type="job_creation",
-            resource_id=str(jd_data['id']),
-            tenant_id=str(current_user.tenant_id),
-            metadata={
-                "job_title": jd_data['title'],
-                "department": jd_data.get('department', ''),
-            }
-        )
-
-        print(f"[USAGE-JD] API Response: {result}")
-        if result.get("status") == "success":
-            print(f"[USAGE-JD] SUCCESS - Usage recorded for JD creation (external)")
-        else:
-            print(f"[USAGE-JD] FAILED - {result.get('error', 'Unknown error')}")
-
-        # Also record locally for Recent Activity display
-        try:
-            service = UsageTrackingService(tenant_db)
-            await service.record_usage(
-                tenant_id=current_user.tenant_id,
-                quota_type=QuotaType.MAX_JOBS,
-                amount=1,
-                operation_type="JD Creation",
-                resource_id=str(jd_data['id']),
-                user_id=current_user.id,
-                metadata={
-                    "job_title": jd_data['title'],
-                    "department": jd_data.get('department', ''),
-                }
-            )
-            print(f"[USAGE-JD] SUCCESS - Usage recorded locally")
-        except Exception as local_e:
-            print(f"[USAGE-JD] Local recording failed: {local_e}")
-
-    except Exception as e:
-        print(f"[USAGE-JD] ERROR - Exception during usage tracking: {e}")
-        import traceback
-        traceback.print_exc()
-
-    print(f"[USAGE-JD] ================================================")
-
     return jd_data
 
 
@@ -560,34 +487,8 @@ async def generate_job_description(
     """
     Generate a job description using AI based on a prompt.
     Returns the generated JD and extracted parameters for review.
-    **Requires available max_jobs quota**
+    Note: Quota is only checked/consumed when publishing, not during generation.
     """
-    # Check quota before generating AI JD
-    from app.services.usage_tracking import check_quota_external
-
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="max_jobs",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "max_jobs",
-                "quota_name": "Job Creation",
-                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to create more job descriptions.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
-
     print(f"[DEBUG] /generate endpoint called by user: {current_user.email}")
     print(f"[DEBUG] Request prompt: {request.prompt[:50]}...")
     try:
@@ -693,10 +594,37 @@ async def publish_job_description(
     Publish a job description, making it available for scoring and assessments.
     Creates a version snapshot for audit trail.
     Records usage to external admin API.
+    **Requires available max_jobs quota**
 
     Note: JD description is reformatted by AI in the frontend BEFORE reaching this endpoint,
     so we publish the JD as-is without additional formatting.
     """
+    # Check quota before publishing
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="max_jobs",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "max_jobs",
+                "quota_name": "Job Creation",
+                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to publish more job descriptions.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
+        )
+
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id, current_user.id)
 

@@ -16,6 +16,7 @@ class EmailVerification(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email = Column(String(255), nullable=False, index=True)
     otp_code = Column(String(10), nullable=False)
+    verification_type = Column(String(20), default='signup', nullable=False, index=True)
 
     # Tracking
     attempts = Column(Integer, default=0)

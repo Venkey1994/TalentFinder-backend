@@ -490,11 +490,67 @@ class JDService:
         # Commit the update immediately
         await self.db.commit()
 
+        # Expire all cached objects so the next query fetches fresh data
+        self.db.expire_all()
+
         # Now fetch the updated JD for response
         jd = await self.get_jd_by_id(jd_id, tenant_id)
         if not jd:
-            # JD was updated but couldn't be fetched - return minimal response
-            return {"id": str(jd_id), "status": "published", "current_version": next_version}
+            # Try fetching without tenant filter as fallback
+            result = await self.db.execute(
+                text("""
+                    SELECT id, tenant_id, created_by, title, description, department, location,
+                           employment_type, remote_type, experience_min, experience_max,
+                           salary_min, salary_max, compensation_type, must_have_skills, nice_to_have_skills,
+                           education_requirements, industry_type, certifications, domain_keywords,
+                           assessment_guidance, internal_comments, must_have_comments,
+                           status, published_at, created_at, updated_at, is_disabled,
+                           creation_method, creation_stage, coding_required, supported_languages,
+                           allow_overqualified, job_level
+                    FROM job_descriptions WHERE id = :jd_id
+                """),
+                {"jd_id": str(jd_id)}
+            )
+            row = result.fetchone()
+            if row:
+                return {
+                    "id": str(row.id),
+                    "tenant_id": str(row.tenant_id) if row.tenant_id else None,
+                    "created_by": str(row.created_by) if row.created_by else None,
+                    "title": row.title,
+                    "description": row.description,
+                    "department": row.department,
+                    "location": row.location,
+                    "employment_type": row.employment_type,
+                    "remote_type": row.remote_type,
+                    "experience_min": row.experience_min,
+                    "experience_max": row.experience_max,
+                    "salary_min": row.salary_min,
+                    "salary_max": row.salary_max,
+                    "compensation_type": row.compensation_type,
+                    "must_have_skills": row.must_have_skills or [],
+                    "nice_to_have_skills": row.nice_to_have_skills or [],
+                    "education_requirements": row.education_requirements,
+                    "industry_type": row.industry_type,
+                    "certifications": row.certifications or [],
+                    "domain_keywords": row.domain_keywords or [],
+                    "assessment_guidance": row.assessment_guidance,
+                    "internal_comments": row.internal_comments,
+                    "must_have_comments": row.must_have_comments or [],
+                    "status": row.status,
+                    "published_at": row.published_at.isoformat() if row.published_at else None,
+                    "created_at": row.created_at.isoformat() if row.created_at else None,
+                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                    "is_disabled": row.is_disabled,
+                    "creation_method": row.creation_method,
+                    "creation_stage": row.creation_stage,
+                    "coding_required": row.coding_required,
+                    "supported_languages": row.supported_languages or [],
+                    "allow_overqualified": row.allow_overqualified,
+                    "job_level": row.job_level,
+                    "locations": [],
+                }
+            return None
 
         # Get locations for response
         locations = await self._get_jd_locations(jd.id)
@@ -1241,3 +1297,72 @@ class JDService:
             jd_list.append(jd_dict)
 
         return jd_list, total
+
+    async def get_usage_status(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
+        """
+        Get usage status for a JD to determine if it can be edited/republished.
+
+        Returns counts for:
+        - resume_scoring_count: Number of resumes scored against this JD
+        - assessment_count: Number of assessments created for this JD
+        - ai_match_count: Number of AI talent matches for this JD
+        - can_edit: Whether JD can be edited (no usage in any module)
+        - can_republish: Whether JD can be republished
+        """
+        from sqlalchemy import text
+
+        # First check if JD exists
+        if self.skip_tenant_filter:
+            query = select(JobDescription).where(JobDescription.id == jd_id)
+        else:
+            query = select(JobDescription).where(
+                JobDescription.id == jd_id,
+                JobDescription.tenant_id == tenant_id
+            )
+
+        result = await self.db.execute(query)
+        jd = result.scalar_one_or_none()
+
+        if not jd:
+            return None
+
+        # Count resume scores for this JD
+        resume_scoring_count = 0
+        try:
+            result = await self.db.execute(
+                text("SELECT COUNT(*) FROM resume_scores WHERE jd_id = :jd_id"),
+                {"jd_id": jd_id}
+            )
+            resume_scoring_count = result.scalar() or 0
+        except Exception:
+            pass
+
+        # Count assessments for this JD
+        assessment_count = 0
+        try:
+            result = await self.db.execute(
+                text("SELECT COUNT(*) FROM assessments WHERE jd_id = :jd_id"),
+                {"jd_id": jd_id}
+            )
+            assessment_count = result.scalar() or 0
+        except Exception:
+            pass
+
+        # AI match count (placeholder - implement when ai_matches table exists)
+        ai_match_count = 0
+
+        # Determine editability
+        total_usage = resume_scoring_count + assessment_count + ai_match_count
+        can_edit = total_usage == 0
+        can_republish = jd.status in ['published', 'disabled']
+
+        return {
+            "jd_id": str(jd_id),
+            "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
+            "resume_scoring_count": resume_scoring_count,
+            "assessment_count": assessment_count,
+            "ai_match_count": ai_match_count,
+            "total_usage": total_usage,
+            "can_edit": can_edit,
+            "can_republish": can_republish,
+        }

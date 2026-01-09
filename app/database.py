@@ -49,8 +49,9 @@ async def init_db():
         AITalentMatchSession, AITalentMatchResult,
         ResumeScore, BulkScoringJob, BulkScoringItem,
         Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuizAns, AssessmentResult,
-        AuditLog, EmailVerification,
+        AuditLog, EmailVerification, PendingRegistration,
         TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog, UnitPoolSummary,  # UN01
+        Team,  # Team Management
     )
 
     async with engine.begin() as conn:
@@ -120,3 +121,39 @@ async def init_db():
             print("[MIGRATION] Ensured all tenant lifecycle columns exist")
         except Exception as e:
             print(f"[MIGRATION] Warning during tenant columns check: {e}")
+
+        # Ensure audit_logs has required columns
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Add user_id column for audit logs
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='user_id') THEN
+                        ALTER TABLE audit_logs ADD COLUMN user_id UUID;
+                    END IF;
+
+                    -- Add entity_type and entity_id for audit logs
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='entity_type') THEN
+                        ALTER TABLE audit_logs DROP COLUMN IF EXISTS resource_type;
+                        ALTER TABLE audit_logs ADD COLUMN entity_type VARCHAR(50);
+                    END IF;
+
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='entity_id') THEN
+                        ALTER TABLE audit_logs DROP COLUMN IF EXISTS resource_id;
+                        ALTER TABLE audit_logs ADD COLUMN entity_id UUID;
+                    END IF;
+
+                    -- Add unit tracking columns
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='units_consumed') THEN
+                        ALTER TABLE audit_logs ADD COLUMN units_consumed INTEGER DEFAULT 0;
+                    END IF;
+
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='unit_type') THEN
+                        ALTER TABLE audit_logs ADD COLUMN unit_type VARCHAR(50);
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured all audit_logs columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during audit_logs columns check: {e}")

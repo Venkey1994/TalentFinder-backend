@@ -27,6 +27,7 @@ from app.models.assessment import (
 )
 from app.models.audit import AuditLog
 from app.models.email_verification import EmailVerification
+from app.models.pending_registration import PendingRegistration
 from app.models.unit_pool import (
     UnitType,
     UnitActionType,
@@ -36,6 +37,7 @@ from app.models.unit_pool import (
     UnitAdjustmentLog,
     UnitPoolSummary,
 )
+from app.models.team import Team
 
 __all__ = [
     # Tenant
@@ -87,6 +89,8 @@ __all__ = [
     "AuditLog",
     # Email Verification
     "EmailVerification",
+    # Pending Registration
+    "PendingRegistration",
     # Unit Pool (UN01)
     "UnitType",
     "UnitActionType",
@@ -95,4 +99,6 @@ __all__ = [
     "UnitConsumptionLog",
     "UnitAdjustmentLog",
     "UnitPoolSummary",
+    # Teams
+    "Team",
 ]

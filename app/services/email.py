@@ -341,6 +341,264 @@ async def verify_otp_db(
 
 
 # ============================================
+# Password Reset Email Functions
+# ============================================
+
+def send_password_reset_email(to_email: str, otp: str, full_name: str = "") -> Tuple[bool, str]:
+    """
+    Send password reset email with OTP code
+    Returns (success, message)
+    """
+    # Development mode: if SMTP not configured, log OTP instead of sending email
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning("=" * 60)
+        logger.warning("DEVELOPMENT MODE: SMTP not configured")
+        logger.warning(f"Password Reset for Email: {to_email}")
+        logger.warning(f"OTP Code: {otp}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("DEVELOPMENT MODE: SMTP not configured")
+        print(f"Password Reset for Email: {to_email}")
+        print(f"OTP Code: {otp}")
+        print("=" * 60 + "\n")
+        return True, "Password reset code generated (check console for OTP in dev mode)"
+
+    try:
+        # Create message
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = 'Reset Your TalentFlow Password'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        greeting = f"Hi {full_name}," if full_name else "Hi,"
+
+        # Plain text version
+        text_content = f"""
+{greeting}
+
+You requested to reset your password for your TalentFlow account.
+
+Your password reset verification code is: {otp}
+
+This code will expire in 10 minutes.
+
+If you didn't request this password reset, please ignore this email and consider changing your password for security.
+
+Best regards,
+The TalentFlow Team
+"""
+
+        # HTML version
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <!-- Header -->
+            <div style="background: linear-gradient(135deg, #2563EB 0%, #4338CA 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 28px; font-weight: 700;">TalentFlow</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9); font-size: 14px;">Recruitment Platform</p>
+            </div>
+
+            <!-- Content -->
+            <div style="padding: 40px 32px;">
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    {greeting}
+                </p>
+
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    You requested to reset your password for your TalentFlow account.
+                </p>
+
+                <p style="margin: 0 0 16px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    Your password reset verification code is:
+                </p>
+
+                <!-- OTP Code Box -->
+                <div style="background: linear-gradient(135deg, #FEF3C7 0%, #FDE68A 100%); border: 2px solid #F59E0B; border-radius: 12px; padding: 24px; text-align: center; margin-bottom: 24px;">
+                    <div style="font-size: 36px; font-weight: 700; letter-spacing: 8px; color: #92400E; font-family: monospace;">
+                        {otp}
+                    </div>
+                </div>
+
+                <p style="margin: 0 0 24px; color: #6B7280; font-size: 14px; line-height: 1.6;">
+                    This code will expire in <strong>10 minutes</strong>.
+                </p>
+
+                <!-- Security Notice -->
+                <div style="background-color: #FEF2F2; border-left: 4px solid #EF4444; padding: 16px; margin-bottom: 24px; border-radius: 8px;">
+                    <p style="margin: 0; color: #991B1B; font-size: 14px; line-height: 1.6;">
+                        <strong>Security Notice:</strong> If you didn't request this password reset, please ignore this email and consider changing your password for security.
+                    </p>
+                </div>
+            </div>
+
+            <!-- Footer -->
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
+                    &copy; 2025 TalentFlow. All rights reserved.
+                </p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        # Connect and send
+        logger.info(f"Connecting to SMTP server {settings.SMTP_HOST}:{settings.SMTP_PORT}")
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        logger.info(f"Password reset email sent to {to_email}")
+        return True, "Password reset email sent successfully"
+
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(f"SMTP authentication failed: {e}")
+        # Fall back to dev mode - log OTP to console
+        logger.warning("=" * 60)
+        logger.warning("SMTP AUTH FAILED - Falling back to dev mode")
+        logger.warning(f"Password Reset for Email: {to_email}")
+        logger.warning(f"OTP Code: {otp}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("SMTP AUTH FAILED - Falling back to dev mode")
+        print(f"Password Reset for Email: {to_email}")
+        print(f"OTP Code: {otp}")
+        print("=" * 60 + "\n")
+        return True, "Password reset code generated (check console - SMTP auth failed)"
+    except smtplib.SMTPException as e:
+        logger.error(f"SMTP error: {e}")
+        return False, f"Failed to send email: {str(e)}"
+    except Exception as e:
+        logger.error(f"Email send error: {e}")
+        return False, f"Failed to send email: {str(e)}"
+
+
+async def send_password_reset_otp(
+    db: AsyncSession,
+    email: str,
+    full_name: str = "",
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Generate OTP for password reset, store it in database, and send email.
+    Returns (success, message)
+    """
+    service = EmailVerificationService(db)
+
+    # Delete any existing password reset verifications for this email
+    await db.execute(
+        delete(EmailVerification).where(
+            EmailVerification.email == email.lower(),
+            EmailVerification.verification_type == 'password_reset',
+            EmailVerification.is_verified == False
+        )
+    )
+
+    # Generate OTP
+    otp = generate_otp()
+
+    # Create verification record with password_reset type
+    try:
+        verification = EmailVerification(
+            email=email.lower(),
+            otp_code=otp,
+            verification_type='password_reset',
+            full_name=full_name,
+            expires_at=datetime.utcnow() + timedelta(minutes=10),
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+
+        db.add(verification)
+        await db.commit()
+        await db.refresh(verification)
+
+        logger.info(f"Created password reset verification for {email.lower()}, expires in 10 min")
+    except Exception as e:
+        logger.error(f"Failed to create password reset verification record: {e}")
+        return False, f"Failed to create verification: {str(e)}"
+
+    # Send email
+    success, message = send_password_reset_email(email, otp, full_name)
+
+    if not success:
+        # Mark as expired if email failed
+        verification.is_expired = True
+        await db.commit()
+
+    return success, message
+
+
+async def verify_password_reset_otp(
+    db: AsyncSession,
+    email: str,
+    otp_code: str,
+) -> Tuple[bool, str]:
+    """
+    Verify OTP code for password reset.
+    Returns (success, message)
+    """
+    email_lower = email.lower()
+
+    # Find the password reset verification record
+    result = await db.execute(
+        select(EmailVerification).where(
+            EmailVerification.email == email_lower,
+            EmailVerification.verification_type == 'password_reset',
+            EmailVerification.is_verified == False,
+            EmailVerification.is_expired == False,
+        ).order_by(EmailVerification.created_at.desc())
+    )
+    verification = result.scalar_one_or_none()
+
+    if not verification:
+        return False, "No password reset code found. Please request a new code."
+
+    # Check if expired
+    if datetime.utcnow() > verification.expires_at:
+        verification.is_expired = True
+        await db.commit()
+        return False, "Verification code has expired. Please request a new code."
+
+    # Check attempt limit
+    if verification.attempts >= verification.max_attempts:
+        verification.is_expired = True
+        await db.commit()
+        return False, "Too many failed attempts. Please request a new code."
+
+    # Verify OTP
+    if verification.otp_code != otp_code:
+        verification.attempts += 1
+        await db.commit()
+        remaining = verification.max_attempts - verification.attempts
+        return False, f"Invalid verification code. {remaining} attempts remaining."
+
+    # Success - mark as verified
+    verification.is_verified = True
+    verification.verified_at = datetime.utcnow()
+    await db.commit()
+
+    logger.info(f"Password reset OTP verified successfully: {email_lower}")
+    return True, "OTP verified successfully"
+
+
+# ============================================
 # Legacy in-memory functions (for backward compatibility)
 # ============================================
 

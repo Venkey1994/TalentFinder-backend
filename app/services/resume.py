@@ -734,8 +734,9 @@ class ResumeService:
         self, resume_id: UUID, folder_id: Optional[UUID], user_id: UUID
     ) -> bool:
         """Move resume to a different folder"""
+        # Allow any user with permission to move resumes (not just the uploader)
         result = await self.db.execute(
-            select(Resume).where(Resume.id == resume_id, Resume.uploaded_by == user_id)
+            select(Resume).where(Resume.id == resume_id)
         )
         resume = result.scalar_one_or_none()
         if not resume:
