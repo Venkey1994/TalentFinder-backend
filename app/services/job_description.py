@@ -11,6 +11,15 @@ from app.models.job_description import JobDescription, JDLocation, JDVersion
 from app.schemas.job_description import JDCreate, JDUpdate, JDGenerateRequest
 
 
+def safe_print(message: str):
+    """Safely print message, handling Unicode encoding errors on Windows"""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        safe_message = message.encode('ascii', 'replace').decode('ascii')
+        print(safe_message)
+
+
 class JDService:
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
@@ -28,7 +37,7 @@ class JDService:
             row = result.fetchone()
             return row[0] if row else None
         except Exception as e:
-            print(f"Error getting user name: {e}")
+            safe_print(f"Error getting user name: {e}")
             return None
 
     async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
@@ -573,9 +582,9 @@ class JDService:
             ]
             await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
             await self.db.commit()
-            print(f"[JD PUBLISH] Created version {next_version} for JD {jd_id}")
+            safe_print(f"[JD PUBLISH] Created version {next_version} for JD {jd_id}")
         except Exception as e:
-            print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
+            safe_print(f"[JD PUBLISH] Warning: Failed to create version snapshot: {e}")
             try:
                 await self.db.rollback()
             except:
@@ -1191,9 +1200,9 @@ class JDService:
         # Create new version snapshot
         try:
             await self._create_version_snapshot(jd, tenant_id, user_id, locations_snapshot)
-            print(f"[JD REPUBLISH] Created version {next_version} for JD {jd_id}")
+            safe_print(f"[JD REPUBLISH] Created version {next_version} for JD {jd_id}")
         except Exception as e:
-            print(f"[JD REPUBLISH] Warning: Failed to create version snapshot: {e}")
+            safe_print(f"[JD REPUBLISH] Warning: Failed to create version snapshot: {e}")
 
         jd_dict = self._jd_to_dict(jd, locations)
         await self.db.commit()

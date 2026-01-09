@@ -6,6 +6,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
 
+
+def safe_print(message: str):
+    """Safely print message, handling Unicode encoding errors on Windows"""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        safe_message = message.encode('ascii', 'replace').decode('ascii')
+        print(safe_message)
+
+
 from app.database import get_db
 from app.schemas.job_description import (
     JDCreate,
@@ -220,7 +230,7 @@ async def check_jd_access_preconditions(
             units_all_sufficient = False
 
     except Exception as e:
-        print(f"[JD01] Error checking unit availability: {e}")
+        safe_print(f"[JD01] Error checking unit availability: {e}")
         # On error, allow access (fail-open for units check)
         rs_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         as_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
@@ -293,7 +303,7 @@ async def check_jd_access_preconditions(
                     warnings.append(f"Job quota running low: {job_remaining}/{job_limit} remaining")
 
     except Exception as e:
-        print(f"[JD01] Error checking job quota: {e}")
+        safe_print(f"[JD01] Error checking job quota: {e}")
         # On error, allow access (fail-open)
         job_quota_validation = JobQuotaValidation(
             passed=True,
@@ -323,9 +333,9 @@ async def check_jd_access_preconditions(
     )
 
     # Log the access check
-    print(f"[JD01] Access check for tenant {current_user.tenant_id}: passed={all_checks_passed}, can_create={can_create}")
+    safe_print(f"[JD01] Access check for tenant {current_user.tenant_id}: passed={all_checks_passed}, can_create={can_create}")
     if failed_checks:
-        print(f"[JD01] Failed checks: {failed_checks}")
+        safe_print(f"[JD01] Failed checks: {failed_checks}")
 
     return JDAccessCheckResponse(
         all_checks_passed=all_checks_passed,
@@ -405,7 +415,7 @@ async def list_job_descriptions(
             for row in result.fetchall():
                 applicants_counts[str(row[0])] = row[1]
         except Exception as e:
-            print(f"[JD] Error getting applicants counts: {e}")
+            safe_print(f"[JD] Error getting applicants counts: {e}")
 
     # Get user names for all JDs
     items_dicts = []
@@ -461,7 +471,7 @@ async def create_job_description(
     Saves to tenant's database.
     Note: Quota is only checked/consumed when publishing, not during draft creation.
     """
-    print(f"[DEBUG] Creating JD draft in tenant database: {current_user.database_name}")
+    safe_print(f"[DEBUG] Creating JD draft in tenant database: {current_user.database_name}")
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd_data = await jd_service.create_jd(
         tenant_id=current_user.tenant_id,
@@ -489,17 +499,27 @@ async def generate_job_description(
     Returns the generated JD and extracted parameters for review.
     Note: Quota is only checked/consumed when publishing, not during generation.
     """
-    print(f"[DEBUG] /generate endpoint called by user: {current_user.email}")
-    print(f"[DEBUG] Request prompt: {request.prompt[:50]}...")
+    safe_print(f"[DEBUG] /generate endpoint called by user: {current_user.email}")
+    try:
+        safe_print(f"[DEBUG] Request prompt: {request.prompt[:50]}...")
+    except UnicodeEncodeError:
+        safe_print(f"[DEBUG] Request prompt contains special characters...")
     try:
         jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
         result = await jd_service.generate_jd_with_ai(request.prompt)
-        print(f"[DEBUG] JD Generation result keys: {result.keys() if isinstance(result, dict) else type(result)}")
-        print(f"[DEBUG] Result: {result}")
+        safe_print(f"[DEBUG] JD Generation result keys: {result.keys() if isinstance(result, dict) else type(result)}")
+        # Handle unicode safely for Windows console
+        try:
+            safe_print(f"[DEBUG] Result: {result}")
+        except UnicodeEncodeError:
+            safe_print(f"[DEBUG] Result generated successfully (contains special characters)")
         return result
     except Exception as e:
         import traceback
-        print(f"[ERROR] JD Generation failed: {type(e).__name__}: {e}")
+        try:
+            safe_print(f"[ERROR] JD Generation failed: {type(e).__name__}: {e}")
+        except UnicodeEncodeError:
+            safe_print(f"[ERROR] JD Generation failed: {type(e).__name__}")
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -658,7 +678,7 @@ async def publish_job_description(
         )
     except Exception as e:
         # Log error but don't fail the publish operation
-        print(f"[PUBLISH] Failed to record usage to external API: {e}")
+        safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
     return jd
 

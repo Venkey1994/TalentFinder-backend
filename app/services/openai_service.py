@@ -7,6 +7,16 @@ from openai import AsyncOpenAI, OpenAI
 from app.config import settings
 
 
+def safe_print(message: str):
+    """Safely print message, handling Unicode encoding errors on Windows"""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        # Replace non-encodable characters with their unicode escape
+        safe_message = message.encode('ascii', 'replace').decode('ascii')
+        print(safe_message)
+
+
 class OpenAIService:
     def __init__(self):
         self.api_key = settings.OPENAI_API_KEY
@@ -67,7 +77,7 @@ Please provide the output in the following JSON format:
             result = json.loads(response.choices[0].message.content)
             return result
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
@@ -168,7 +178,7 @@ EXTRACTION RULES for extracted_params:
             result = json.loads(response.choices[0].message.content)
             return result
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
@@ -352,8 +362,11 @@ Be specific and extract actual values mentioned in the job description. For expe
             )
             result = json.loads(response.choices[0].message.content)
 
-            # Log full extraction result for debugging
-            print(f"[TalentFlow] JD Extraction raw result: {result}")
+            # Log full extraction result for debugging (handle unicode safely for Windows)
+            try:
+                safe_print(f"[TalentFlow] JD Extraction raw result: {result}")
+            except UnicodeEncodeError:
+                safe_print(f"[TalentFlow] JD Extraction completed (result contains special characters)")
 
             # Ensure must_have_skills is a list
             if not isinstance(result.get('must_have_skills'), list):
@@ -408,18 +421,18 @@ Be specific and extract actual values mentioned in the job description. For expe
                 }
                 if level in level_map:
                     result['experience_min'], result['experience_max'] = level_map[level]
-                    print(f"[TalentFlow] Inferred experience from level '{level}': {result['experience_min']}-{result['experience_max']}")
+                    safe_print(f"[TalentFlow] Inferred experience from level '{level}': {result['experience_min']}-{result['experience_max']}")
                 else:
                     # Default fallback based on job title analysis
                     result['experience_min'] = 2
                     result['experience_max'] = 5
-                    print(f"[TalentFlow] Using default experience: 2-5")
+                    safe_print(f"[TalentFlow] Using default experience: 2-5")
 
-            print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, education: {result.get('education_requirements')}, industry: {result.get('industry_type')}")
+            safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, education: {result.get('education_requirements')}, industry: {result.get('industry_type')}")
 
             return result
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
@@ -537,7 +550,7 @@ Now reformat the job description following this structure:"""
             formatted_description = response.choices[0].message.content.strip()
             return formatted_description
         except Exception as e:
-            print(f"[REFORMAT] OpenAI error: {e}")
+            safe_print(f"[REFORMAT] OpenAI error: {e}")
             return self._mock_reformat_description(jd_data)
 
     def _mock_reformat_description(self, jd_data: Dict[str, Any]) -> str:
@@ -797,7 +810,7 @@ SCORING CALCULATION:
 
             return result
         except Exception as e:
-            print(f"OpenAI error in score_resume: {e}")
+            safe_print(f"OpenAI error in score_resume: {e}")
             return self._mock_score_resume()
 
     async def generate_assessment_questions(
@@ -851,7 +864,7 @@ Return in JSON format:
             )
             return json.loads(response.choices[0].message.content)
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             return self._mock_assessment_questions()
 
     async def evaluate_answer(
@@ -894,7 +907,7 @@ Provide evaluation in JSON:
             )
             return json.loads(response.choices[0].message.content)
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             return {"score": max_score * 0.7, "feedback": "Answer evaluated"}
 
     async def parse_resume(self, resume_text: str) -> Dict[str, Any]:
@@ -935,7 +948,7 @@ Extract in JSON format:
             )
             return json.loads(response.choices[0].message.content)
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             return self._mock_parse_resume()
 
     # Mock methods for when OpenAI is not available

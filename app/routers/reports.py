@@ -1,8 +1,9 @@
 """
 Reports & Exports Router
 """
+from io import BytesIO
 from fastapi import APIRouter, Depends, HTTPException, status, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
@@ -124,29 +125,99 @@ async def export_jd_report(
 @router.get("/export/assessment/{assessment_id}")
 async def export_assessment_report(
     assessment_id: UUID,
-    format: str = Query("excel", description="excel or pdf"),
+    format: str = Query("pdf", description="pdf or excel"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Export assessment report with all results.
+    AS-25: Individual PDF report generation.
     """
     report_service = ReportService(db)
-    file_path = await report_service.export_assessment_report(
-        assessment_id=assessment_id,
-        tenant_id=current_user.tenant_id,
-        format=format,
-    )
 
-    if format == "pdf":
-        return FileResponse(
-            file_path,
-            media_type="application/pdf",
-            filename="assessment_report.pdf",
+    try:
+        pdf_bytes = await report_service.export_assessment_report(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            format=format,
         )
-    else:
-        return FileResponse(
-            file_path,
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            filename="assessment_report.xlsx",
+
+        if not pdf_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No data available for this assessment"
+            )
+
+        # Return PDF as streaming response
+        return StreamingResponse(
+            BytesIO(pdf_bytes),
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"attachment; filename=Assessment_Report_{assessment_id}.pdf"
+            }
+        )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e)
+        )
+    except Exception as e:
+        print(f"[REPORTS] Error generating PDF: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate PDF report"
+        )
+
+
+@router.post("/export/assessments/bulk")
+async def export_assessments_bulk(
+    assessment_ids: List[UUID],
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Export multiple assessment reports as a ZIP file.
+    AS-26: Bulk PDF report generation.
+    """
+    if not assessment_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No assessment IDs provided"
+        )
+
+    if len(assessment_ids) > 50:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Maximum 50 assessments can be exported at once"
+        )
+
+    report_service = ReportService(db)
+
+    try:
+        zip_bytes = await report_service.export_assessment_reports_bulk(
+            tenant_id=current_user.tenant_id,
+            assessment_ids=assessment_ids,
+        )
+
+        if not zip_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No data available for the selected assessments"
+            )
+
+        # Return ZIP as streaming response
+        return StreamingResponse(
+            BytesIO(zip_bytes),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f"attachment; filename=Assessment_Reports_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.zip"
+            }
+        )
+
+    except Exception as e:
+        print(f"[REPORTS] Error generating bulk PDF: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate bulk PDF reports"
         )

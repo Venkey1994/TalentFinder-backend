@@ -232,6 +232,8 @@ class AssessmentService:
     ) -> Assessment:
         # Fetch the full JD to capture metadata snapshot
         from app.models.job_description import JobDescription
+        from app.models.activity_log import ActivityLog
+
         jd_result = await self.db.execute(
             select(JobDescription).where(JobDescription.id == data.jd_id)
         )
@@ -275,6 +277,21 @@ class AssessmentService:
         )
         self.db.add(assessment)
         await self.db.flush()
+
+        # Log assessment creation for "total created" tracking (never decreases)
+        try:
+            activity_log = ActivityLog(
+                user_id=user_id,
+                action="assessment_created",
+                entity_type="assessment",
+                entity_id=assessment.id,
+                entity_name=assessment.title,
+                details={"jd_id": str(data.jd_id), "title": data.title}
+            )
+            self.db.add(activity_log)
+        except Exception as e:
+            print(f"[ASSESSMENT] Failed to log activity: {e}")
+
         await self.db.commit()
         return assessment
 
@@ -358,6 +375,13 @@ class AssessmentService:
         if not assessment:
             return None
 
+        # AS-07: Block editing of published assessments
+        if assessment.status == "published":
+            raise ValueError(
+                "Cannot edit a published assessment. "
+                "Please unpublish the assessment first or create a new one."
+            )
+
         # Handle both dict and Pydantic model
         update_data = data.model_dump(exclude_unset=True) if hasattr(data, 'model_dump') else data
         for key, value in update_data.items():
@@ -374,18 +398,87 @@ class AssessmentService:
         if not assessment:
             return None
 
+        # AS-07: Pre-publish validation
+        validation_errors = []
+
+        # 1. Check if already published
+        if assessment.status == "published":
+            raise ValueError("Assessment is already published")
+
+        # 2. Check if title is set
+        if not assessment.title or not assessment.title.strip():
+            validation_errors.append("Assessment title is required")
+
+        # 3. Check at least one section is enabled
+        if not (assessment.hr_enabled or assessment.technical_enabled or assessment.coding_enabled):
+            validation_errors.append("At least one assessment section (HR, Technical, or Coding) must be enabled")
+
+        # 4. Validate percentages sum to 100%
+        total_percentage = 0
+        if assessment.hr_enabled:
+            total_percentage += assessment.hr_percentage or 0
+        if assessment.technical_enabled:
+            total_percentage += assessment.technical_percentage or 0
+        if assessment.coding_enabled:
+            total_percentage += assessment.coding_percentage or 0
+
+        if total_percentage != 100:
+            validation_errors.append(
+                f"Section percentages must total 100%. Current total: {total_percentage}%"
+            )
+
+        # 5. Validate each enabled section has required configuration
+        if assessment.hr_enabled:
+            if not assessment.hr_percentage or assessment.hr_percentage <= 0:
+                validation_errors.append("HR section is enabled but has no percentage assigned")
+
+        if assessment.technical_enabled:
+            if not assessment.technical_percentage or assessment.technical_percentage <= 0:
+                validation_errors.append("Technical section is enabled but has no percentage assigned")
+
+        if assessment.coding_enabled:
+            if not assessment.coding_percentage or assessment.coding_percentage <= 0:
+                validation_errors.append("Coding section is enabled but has no percentage assigned")
+            if not assessment.coding_languages or len(assessment.coding_languages) == 0:
+                validation_errors.append("Coding section is enabled but no programming languages are selected")
+
+        # 6. Validate duration
+        if not assessment.duration_minutes or assessment.duration_minutes < 5:
+            validation_errors.append("Assessment duration must be at least 5 minutes")
+
+        # Raise all validation errors at once
+        if validation_errors:
+            raise ValueError("; ".join(validation_errors))
+
+        # Passed all validations - publish
         assessment.status = "published"
         assessment.published_at = datetime.utcnow()
         await self.db.commit()
         return assessment
 
     async def delete_assessment(
-        self, assessment_id: UUID, tenant_id: UUID
+        self, assessment_id: UUID, tenant_id: UUID, deleted_by: Optional[UUID] = None
     ) -> bool:
         """Delete an assessment and all related data."""
+        from app.models.activity_log import ActivityLog
+
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return False
+
+        # Log deletion BEFORE deleting (so we have access to assessment title)
+        try:
+            activity_log = ActivityLog(
+                user_id=deleted_by,
+                action="assessment_deleted",
+                entity_type="assessment",
+                entity_id=assessment_id,
+                entity_name=assessment.title,
+                details={"title": assessment.title, "status": str(assessment.status)}
+            )
+            self.db.add(activity_log)
+        except Exception as e:
+            print(f"[ASSESSMENT] Failed to log deletion: {e}")
 
         # Delete related records in correct order to avoid FK constraints
         # 1. Delete quiz answers (references attempts and assessments)
@@ -423,8 +516,38 @@ class AssessmentService:
         candidate_email: str,
         resume_id: Optional[UUID] = None,
         invited_by: Optional[UUID] = None,
+        allow_duplicate: bool = False,
     ) -> AssessmentInvitation:
         from app.services.email import send_assessment_invitation_email
+
+        # AS-19: Check for duplicate invitations
+        # Prevent inviting the same candidate to the same assessment twice
+        if not allow_duplicate:
+            existing_invitation = await self.db.execute(
+                select(AssessmentInvitation).where(
+                    and_(
+                        AssessmentInvitation.assessment_id == assessment_id,
+                        AssessmentInvitation.candidate_email == candidate_email.lower().strip(),
+                        AssessmentInvitation.tenant_id == tenant_id,
+                        # Only block if invitation is still active (not expired or failed)
+                        AssessmentInvitation.status.in_([
+                            InvitationStatus.PENDING,
+                            InvitationStatus.SENT,
+                            InvitationStatus.OPENED,
+                            InvitationStatus.STARTED,
+                            InvitationStatus.COMPLETED,
+                        ])
+                    )
+                )
+            )
+            # Use scalars().first() instead of scalar_one_or_none() to handle multiple existing invitations
+            existing = existing_invitation.scalars().first()
+            if existing:
+                raise ValueError(
+                    f"Candidate {candidate_email} has already been invited to this assessment. "
+                    f"Current status: {existing.status.value}. "
+                    f"Use 'allow_duplicate=True' to send another invitation."
+                )
 
         token = str(uuid4())
         expires_at = datetime.utcnow() + timedelta(days=7)
@@ -444,12 +567,13 @@ class AssessmentService:
         )
 
         # Create invitation with all fields set at once
+        # Normalize email to lowercase for consistent duplicate checking
         invitation = AssessmentInvitation(
             assessment_id=assessment_id,
             tenant_id=tenant_id,
             invited_by=invited_by,
             candidate_name=candidate_name,
-            candidate_email=candidate_email,
+            candidate_email=candidate_email.lower().strip(),
             resume_id=resume_id,
             invitation_token=token,
             invitation_link=invitation_link,
@@ -794,6 +918,8 @@ class AssessmentService:
     # 1. Stats Summary API
     async def get_stats(self, tenant_id: UUID) -> Dict[str, Any]:
         """Get dashboard statistics for assessments."""
+        from app.models.activity_log import ActivityLog
+
         try:
             # Assessment counts by status
             assessment_query = select(
@@ -808,6 +934,30 @@ class AssessmentService:
 
             assessment_result = await self.db.execute(assessment_query)
             assessment_stats = assessment_result.first()
+
+            # Count total ever created from activity logs (never decreases)
+            total_ever_created = 0
+            total_deleted = 0
+            try:
+                created_query = select(func.count(ActivityLog.id)).where(
+                    ActivityLog.action == "assessment_created",
+                    ActivityLog.entity_type == "assessment"
+                )
+                created_result = await self.db.execute(created_query)
+                total_ever_created = created_result.scalar() or 0
+
+                # Count total deleted from activity logs
+                deleted_query = select(func.count(ActivityLog.id)).where(
+                    ActivityLog.action == "assessment_deleted",
+                    ActivityLog.entity_type == "assessment"
+                )
+                deleted_result = await self.db.execute(deleted_query)
+                total_deleted = deleted_result.scalar() or 0
+            except Exception as e:
+                print(f"[STATS] Failed to get counts from activity logs: {e}")
+                # Fallback to current total if activity logs not available
+                total_ever_created = assessment_stats.total or 0
+                total_deleted = 0
 
             # Invitation stats (basic - without new columns that may not exist)
             invitation_query = select(
@@ -840,6 +990,8 @@ class AssessmentService:
 
             return {
                 "total_assessments": assessment_stats.total or 0,
+                "total_ever_created": total_ever_created,  # Never decreases (from activity logs)
+                "total_deleted": total_deleted,  # Never decreases (from activity logs)
                 "active_assessments": assessment_stats.active or 0,
                 "draft_assessments": assessment_stats.draft or 0,
                 "closed_assessments": assessment_stats.closed or 0,
@@ -858,6 +1010,8 @@ class AssessmentService:
             # Return empty stats on error
             return {
                 "total_assessments": 0,
+                "total_ever_created": 0,
+                "total_deleted": 0,
                 "active_assessments": 0,
                 "draft_assessments": 0,
                 "closed_assessments": 0,
