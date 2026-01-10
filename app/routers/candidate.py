@@ -10,7 +10,7 @@ from typing import Optional, List, Dict, Any
 from uuid import UUID
 import uuid as uuid_module
 from datetime import datetime, timedelta
-from sqlalchemy import select, update
+from sqlalchemy import select, update, or_
 from sqlalchemy.orm import joinedload
 import asyncio
 
@@ -2454,6 +2454,25 @@ async def run_background_scoring(
                 score_percent = q_eval.get("score", 0) or 0
                 # Find the question to get its points value
                 matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+
+                # Check for garbage/non-answers that should get 0 score
+                if matching_q:
+                    answer_text = (matching_q.candidate_answer_text or "").strip().lower()
+                    garbage_answers = [
+                        "no idea", "don't know", "dont know", "i don't know", "i dont know",
+                        "idk", "no clue", "not sure", "n/a", "na", "none", "nothing",
+                        "skip", "skipped", "pass", "no answer", "no response", "?", "..."
+                    ]
+                    # Force 0 score for garbage answers (text questions only)
+                    q_type = (matching_q.question_type or "").lower()
+                    if q_type in ("behavioral", "situational", "text") and (
+                        len(answer_text) < 10 or  # Very short answers
+                        answer_text in garbage_answers or
+                        any(answer_text.startswith(g) for g in garbage_answers)
+                    ):
+                        score_percent = 0
+                        print(f"[BACKGROUND_SCORING] Detected garbage answer, forcing score to 0: '{answer_text[:50]}'")
+
                 if matching_q:
                     q_points = matching_q.points or 10
                     points_earned = (score_percent / 100) * q_points
@@ -2625,9 +2644,106 @@ async def complete_assessment(token: str, request: Request):
 
             invitation.status = InvitationStatus.COMPLETED
             invitation.completed_at = datetime.utcnow()
-            invitation.unit_consumed = True
+
+            # Calculate completion percentage for unit deduction
+            total_questions = attempt.total_questions or 0
+
+            # Count answered questions (questions that have any answer)
+            answered_result = await db.execute(
+                select(AssessmentQuizAns).where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    or_(
+                        AssessmentQuizAns.candidate_answer.isnot(None),
+                        AssessmentQuizAns.selected_options.isnot(None),
+                        AssessmentQuizAns.code_submission.isnot(None),
+                    )
+                )
+            )
+            answered_questions = len(answered_result.scalars().all())
+
+            # Calculate completion percentage
+            completion_percentage = (answered_questions / total_questions * 100) if total_questions > 0 else 0
+
+            print(f"[UNIT] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
 
             await db.commit()
+
+            # UN04: Consume units from tenant's pool (landlord DB)
+            # Only deduct 0.5 units if 100% completed, otherwise 0 units
+            from app.middleware.unit_validation import determine_unit_deduction, consume_assessment_units, log_assessment_attempt
+            from app.database import AsyncSessionLocal
+            from app.services.usage_tracking import track_usage_external
+
+            units_to_deduct = determine_unit_deduction(completion_percentage)
+            print(f"[UNIT] Units to deduct: {units_to_deduct} AS")
+
+            if units_to_deduct > 0:
+                # Use landlord DB for unit consumption (unit pools are in landlord DB)
+                async with AsyncSessionLocal() as landlord_db:
+                    try:
+                        unit_consumed, remaining_units = await consume_assessment_units(
+                            db=landlord_db,
+                            tenant_id=invitation.tenant_id,
+                            user_id=invitation.created_by or invitation.tenant_id,  # Use created_by or tenant_id
+                            assessment_id=invitation.assessment_id,
+                            attempt_id=attempt.id,
+                            candidate_id=None,
+                            candidate_email=invitation.candidate_email,
+                            completion_percentage=completion_percentage,
+                            units_to_deduct=units_to_deduct,
+                        )
+
+                        if unit_consumed:
+                            invitation.unit_consumed = True
+                            await db.commit()
+                            print(f"[UNIT] Successfully consumed {units_to_deduct} AS units. Remaining: {remaining_units}")
+
+                            # UN04: Notify Admin API about unit consumption (sync with source of truth)
+                            try:
+                                external_result = await track_usage_external(
+                                    api_key=str(invitation.tenant_id),
+                                    quota_type="AS",
+                                    amount=1,  # Admin API tracks whole units, 0.5 units = 1 assessment completion
+                                    operation_type="assessment_completion",
+                                    resource_id=str(attempt.id),
+                                    tenant_id=str(invitation.tenant_id),
+                                    metadata={
+                                        "assessment_id": str(invitation.assessment_id),
+                                        "candidate_email": invitation.candidate_email,
+                                        "completion_percentage": completion_percentage,
+                                        "units_deducted": units_to_deduct,
+                                    }
+                                )
+                                if external_result.get("status") == "success":
+                                    print(f"[UNIT] Admin API notified of unit consumption")
+                                else:
+                                    print(f"[UNIT] Warning: Admin API notification failed: {external_result.get('error')}")
+                            except Exception as api_err:
+                                print(f"[UNIT] Warning: Could not notify Admin API: {api_err}")
+                        else:
+                            print(f"[UNIT] Warning: Failed to consume units (tenant may have insufficient units)")
+
+                        # Log the assessment attempt
+                        await log_assessment_attempt(
+                            db=landlord_db,
+                            tenant_id=invitation.tenant_id,
+                            user_id=invitation.created_by or invitation.tenant_id,
+                            assessment_id=invitation.assessment_id,
+                            attempt_id=attempt.id,
+                            candidate_id=None,
+                            candidate_email=invitation.candidate_email,
+                            assessment_status="COMPLETED",
+                            completion_percentage=completion_percentage,
+                            units_consumed=units_to_deduct if unit_consumed else 0,
+                        )
+
+                    except Exception as unit_error:
+                        print(f"[UNIT] Error during unit consumption: {unit_error}")
+                        # Don't fail the completion, just log the error
+            else:
+                print(f"[UNIT] No units deducted (completion: {completion_percentage}%)")
+                invitation.unit_consumed = False
+                await db.commit()
 
             # Start background scoring task
             # The HTTP request returns immediately; scoring runs asynchronously
@@ -2814,7 +2930,27 @@ async def get_result(token: str, request: Request):
                     total_points = sum(q.points or 10 for q in round_questions)
                     earned_points = sum(q.score or 0 for q in round_questions)
                     raw_score = (earned_points / total_points * 100) if total_points > 0 else 0
-                    correct_count = sum(1 for q in round_questions if (q.score or 0) >= (q.points or 10) * 0.5)
+                    # Count correct answers based on question type
+                    # MCQ: must be 100% correct (exact match)
+                    # Behavioral/Text: must score >= 70% to be considered "correct"
+                    # Coding: must score >= 60% (pass most test cases)
+                    def is_correct(q):
+                        score = q.score or 0
+                        points = q.points or 10
+                        q_type = (q.question_type or "").lower()
+                        if q_type in ("single_choice", "multiple_choice"):
+                            # MCQ must be exactly correct
+                            return score >= points * 0.99  # Allow tiny float errors
+                        elif q_type in ("behavioral", "situational", "text"):
+                            # Text questions need >= 70% to be "correct"
+                            return score >= points * 0.7
+                        elif q_type == "coding":
+                            # Coding needs >= 60%
+                            return score >= points * 0.6
+                        else:
+                            # Default: 70% threshold
+                            return score >= points * 0.7
+                    correct_count = sum(1 for q in round_questions if is_correct(q))
 
                     # Get weightage from assessment
                     if round_type == "hr":

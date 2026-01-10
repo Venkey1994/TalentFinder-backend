@@ -17,7 +17,8 @@ from app.utils.master_data_seeder import seed_master_data_in_schema, seed_master
 # This ensures existing tenants get new schema changes applied
 # v5: is_latest_version in resumes and current_version in job_descriptions
 # v6: assessment columns (tenant_id, jd_id, created_by, etc.) and proctoring_events table
-SCHEMA_VERSION = 6
+# v7: proctoring_settings table for tenant-level proctoring configuration
+SCHEMA_VERSION = 8  # Added audit_logs table
 
 
 class TenantDatabaseManager:
@@ -422,6 +423,22 @@ class TenantDatabaseManager:
                 reviewed_by UUID,
                 reviewed_at TIMESTAMP,
                 review_notes TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                user_id UUID,
+                action VARCHAR(100) NOT NULL,
+                entity_type VARCHAR(50),
+                entity_id UUID,
+                details JSONB DEFAULT '{}',
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                units_consumed INTEGER DEFAULT 0,
+                unit_type VARCHAR(50),
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
@@ -1026,6 +1043,40 @@ class TenantDatabaseManager:
                 reviewed_by UUID,
                 reviewed_at TIMESTAMP,
                 review_notes TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_settings (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL UNIQUE,
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
+                webcam_monitoring BOOLEAN DEFAULT TRUE,
+                screen_recording BOOLEAN DEFAULT TRUE,
+                tab_switch_detection BOOLEAN DEFAULT TRUE,
+                copy_paste_blocking BOOLEAN DEFAULT TRUE,
+                browser_lockdown BOOLEAN DEFAULT FALSE,
+                ai_cheating_prevention BOOLEAN DEFAULT TRUE,
+                max_tab_switches INTEGER DEFAULT 3,
+                max_violations_before_flag INTEGER DEFAULT 5,
+                recording_retention_days INTEGER DEFAULT 90,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".audit_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                user_id UUID,
+                action VARCHAR(100) NOT NULL,
+                entity_type VARCHAR(50),
+                entity_id UUID,
+                details JSONB DEFAULT '{{}}',
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                units_consumed INTEGER DEFAULT 0,
+                unit_type VARCHAR(50),
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
