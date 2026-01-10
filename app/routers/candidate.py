@@ -1521,8 +1521,8 @@ async def start_assessment(token: str, request: Request):
                     tenant_id=invitation.tenant_id,
                     user_id=None,  # Candidate has no user_id
                     action=AuditAction.ASSESSMENT_START,
-                    resource_type="assessment_attempt",
-                    resource_id=str(attempt.id),
+                    entity_type="assessment_attempt",
+                    entity_id=attempt.id,
                     details={
                         "assessment_id": str(invitation.assessment_id),
                         "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
@@ -2508,11 +2508,63 @@ async def run_background_scoring(
                 max_task_retries=max_task_retries,
             )
         else:
-            # All retries exhausted - log for manual intervention
+            # All retries exhausted - create fallback error result so candidate isn't stuck forever
             print(f"[BACKGROUND_SCORING] [CRITICAL] All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
             print(f"[BACKGROUND_SCORING] Error: {scoring_error}")
-            print(f"[BACKGROUND_SCORING] Manual intervention required - candidate is waiting for results")
-            # Note: Results will remain in "processing" state until manually fixed or re-triggered
+            print(f"[BACKGROUND_SCORING] Creating fallback error result...")
+
+            # Create a fallback result so the candidate can see something instead of waiting forever
+            try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    tenant_db_name,
+                    tenant_schema,
+                    tenant_host,
+                    tenant_port,
+                    isolation_type,
+                ) as db:
+                    # Check if result already exists
+                    existing_result = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    if existing_result.scalar_one_or_none():
+                        print(f"[BACKGROUND_SCORING] Result already exists for attempt {attempt_id}, skipping fallback")
+                        return
+
+                    # Create error result so candidate isn't stuck
+                    error_result = AssessmentResult(
+                        attempt_id=attempt_id,
+                        overall_score=0,
+                        pass_status="error",
+                        passing_threshold=70,
+                        round_scores=[],
+                        candidate_insights={
+                            "summary": "We encountered an issue while evaluating your responses. Our team has been notified and will review your submission manually.",
+                            "strengths": [],
+                            "improvement_areas": [],
+                            "error": str(scoring_error)[:500],
+                        },
+                        hiring_recommendation="pending_review",
+                        recommendation_reason="Automated scoring encountered an error. Manual review required.",
+                        summary="Scoring error - manual review required",
+                    )
+                    db.add(error_result)
+
+                    # Update attempt to show error state
+                    await db.execute(
+                        update(AssessmentAttempt)
+                        .where(AssessmentAttempt.id == attempt_id)
+                        .values(
+                            overall_score=0,
+                            passed=False,
+                            ai_evaluation={"error": str(scoring_error)[:500], "status": "scoring_failed"},
+                        )
+                    )
+
+                    await db.commit()
+                    print(f"[BACKGROUND_SCORING] Created fallback error result for attempt {attempt_id}")
+
+            except Exception as fallback_error:
+                print(f"[BACKGROUND_SCORING] Failed to create fallback result: {fallback_error}")
 
 
 @router.post("/assessment/{token}/complete")
@@ -2600,8 +2652,8 @@ async def complete_assessment(token: str, request: Request):
                 tenant_id=invitation.tenant_id,
                 user_id=None,  # Candidate has no user_id
                 action=AuditAction.ASSESSMENT_COMPLETE,
-                resource_type="assessment_attempt",
-                resource_id=str(attempt.id),
+                entity_type="assessment_attempt",
+                entity_id=attempt.id,
                 details={
                     "assessment_id": str(invitation.assessment_id),
                     "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
