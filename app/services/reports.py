@@ -6,11 +6,12 @@ from typing import Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
+from sqlalchemy.orm import joinedload
 
 from app.models.job_description import JobDescription
 from app.models.resume import Resume
 from app.models.resume_score import ResumeScore
-from app.models.assessment import Assessment, AssessmentInvitation, AssessmentAttempt
+from app.models.assessment import Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentResult
 from app.models.audit import AuditLog
 
 
@@ -446,6 +447,195 @@ class ReportService:
     async def export_assessment_report(
         self, tenant_id: UUID, assessment_id: UUID, format: str = "pdf"
     ) -> bytes:
-        """Export assessment report with results"""
-        # TODO: Implement export using reportlab
-        return b""
+        """Export assessment report with results - AS-25 Implementation"""
+        from io import BytesIO
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import letter, A4
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib.units import inch
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
+        from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+
+        # Fetch assessment data
+        assessment_result = await self.db.execute(
+            select(Assessment)
+            .options(joinedload(Assessment.jd))
+            .where(
+                Assessment.id == assessment_id,
+                Assessment.tenant_id == tenant_id
+            )
+        )
+        assessment = assessment_result.scalar_one_or_none()
+        if not assessment:
+            raise ValueError("Assessment not found")
+
+        # Fetch results
+        results_query = await self.db.execute(
+            select(AssessmentResult)
+            .join(AssessmentAttempt)
+            .join(AssessmentInvitation)
+            .where(AssessmentInvitation.assessment_id == assessment_id)
+        )
+        results = results_query.scalars().all()
+
+        # Create PDF
+        buffer = BytesIO()
+        doc = SimpleDocTemplate(buffer, pagesize=A4, topMargin=0.5*inch, bottomMargin=0.5*inch)
+        styles = getSampleStyleSheet()
+
+        # Custom styles
+        title_style = ParagraphStyle(
+            'CustomTitle',
+            parent=styles['Heading1'],
+            fontSize=18,
+            spaceAfter=20,
+            alignment=TA_CENTER,
+            textColor=colors.HexColor('#1a1a1a')
+        )
+        subtitle_style = ParagraphStyle(
+            'CustomSubtitle',
+            parent=styles['Normal'],
+            fontSize=12,
+            spaceAfter=10,
+            alignment=TA_CENTER,
+            textColor=colors.HexColor('#666666')
+        )
+        section_style = ParagraphStyle(
+            'SectionHeader',
+            parent=styles['Heading2'],
+            fontSize=14,
+            spaceBefore=15,
+            spaceAfter=10,
+            textColor=colors.HexColor('#333333')
+        )
+
+        elements = []
+
+        # Title
+        elements.append(Paragraph(f"Assessment Report: {assessment.title}", title_style))
+        if assessment.jd:
+            elements.append(Paragraph(f"Job Description: {assessment.jd.title}", subtitle_style))
+        elements.append(Paragraph(f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}", subtitle_style))
+        elements.append(Spacer(1, 20))
+
+        # Summary Statistics
+        elements.append(Paragraph("Summary Statistics", section_style))
+        total_candidates = len(results)
+        passed = sum(1 for r in results if r.passed)
+        failed = total_candidates - passed
+        avg_score = sum(r.overall_score or 0 for r in results) / total_candidates if total_candidates > 0 else 0
+
+        summary_data = [
+            ['Metric', 'Value'],
+            ['Total Candidates', str(total_candidates)],
+            ['Passed', str(passed)],
+            ['Failed', str(failed)],
+            ['Pass Rate', f"{(passed/total_candidates*100) if total_candidates > 0 else 0:.1f}%"],
+            ['Average Score', f"{avg_score:.1f}%"],
+        ]
+        summary_table = Table(summary_data, colWidths=[3*inch, 2*inch])
+        summary_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#333333')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, 0), 11),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#f5f5f5')),
+            ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#cccccc')),
+            ('FONTSIZE', (0, 1), (-1, -1), 10),
+            ('TOPPADDING', (0, 1), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 1), (-1, -1), 8),
+        ]))
+        elements.append(summary_table)
+        elements.append(Spacer(1, 20))
+
+        # Candidate Results
+        if results:
+            elements.append(Paragraph("Candidate Results", section_style))
+            results_data = [['Candidate', 'Score', 'Status', 'HR', 'Technical', 'Coding']]
+            for r in results:
+                # Get invitation for candidate name
+                inv_query = await self.db.execute(
+                    select(AssessmentInvitation)
+                    .join(AssessmentAttempt)
+                    .where(AssessmentAttempt.id == r.attempt_id)
+                )
+                inv = inv_query.scalar_one_or_none()
+                candidate_name = inv.candidate_name if inv else "Unknown"
+
+                results_data.append([
+                    candidate_name[:20],
+                    f"{r.overall_score:.1f}%",
+                    "PASS" if r.passed else "FAIL",
+                    f"{r.hr_score:.0f}%" if r.hr_score else "N/A",
+                    f"{r.technical_score:.0f}%" if r.technical_score else "N/A",
+                    f"{r.coding_score:.0f}%" if r.coding_score else "N/A",
+                ])
+
+            results_table = Table(results_data, colWidths=[1.5*inch, 0.8*inch, 0.7*inch, 0.8*inch, 0.9*inch, 0.8*inch])
+            results_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#333333')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('ALIGN', (0, 1), (0, -1), 'LEFT'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 9),
+                ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#cccccc')),
+                ('TOPPADDING', (0, 0), (-1, -1), 6),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f9f9f9')]),
+            ]))
+            elements.append(results_table)
+
+        # Build PDF
+        doc.build(elements)
+        pdf_bytes = buffer.getvalue()
+        buffer.close()
+
+        return pdf_bytes
+
+    async def export_assessment_reports_bulk(
+        self, tenant_id: UUID, assessment_ids: List[UUID]
+    ) -> bytes:
+        """Export multiple assessment reports as a ZIP file - AS-26 Implementation"""
+        import zipfile
+        from io import BytesIO
+
+        zip_buffer = BytesIO()
+
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            for assessment_id in assessment_ids:
+                try:
+                    # Generate individual PDF
+                    pdf_bytes = await self.export_assessment_report(tenant_id, assessment_id, "pdf")
+
+                    # Get assessment title for filename
+                    assessment_result = await self.db.execute(
+                        select(Assessment.title)
+                        .where(
+                            Assessment.id == assessment_id,
+                            Assessment.tenant_id == tenant_id
+                        )
+                    )
+                    title = assessment_result.scalar() or f"Assessment_{assessment_id}"
+
+                    # Sanitize filename
+                    safe_title = "".join(c if c.isalnum() or c in (' ', '-', '_') else '_' for c in title)
+                    filename = f"{safe_title}_Report.pdf"
+
+                    # Add to ZIP
+                    zip_file.writestr(filename, pdf_bytes)
+
+                except Exception as e:
+                    print(f"[REPORTS] Failed to generate PDF for assessment {assessment_id}: {e}")
+                    # Add error file to ZIP
+                    zip_file.writestr(
+                        f"Error_{assessment_id}.txt",
+                        f"Failed to generate report: {str(e)}"
+                    )
+
+        zip_bytes = zip_buffer.getvalue()
+        zip_buffer.close()
+
+        return zip_bytes

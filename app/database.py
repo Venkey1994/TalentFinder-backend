@@ -37,6 +37,98 @@ async def get_db() -> AsyncSession:
             await session.close()
 
 
+async def migrate_tenant_schemas():
+    """
+    Migrate all tenant schemas in the trial database.
+    This handles the multi-tenant schema isolation pattern.
+    """
+    from sqlalchemy import text
+
+    # Build tenant database URL (same host but different database)
+    tenant_db_url = settings.DATABASE_URL.replace('/talentflow_landlord', '/talentflow_trail')
+
+    try:
+        tenant_engine = create_async_engine(tenant_db_url, poolclass=NullPool)
+
+        async with tenant_engine.begin() as conn:
+            # Get all tenant schemas
+            result = await conn.execute(text("""
+                SELECT schema_name FROM information_schema.schemata
+                WHERE schema_name LIKE 'tenant_%'
+            """))
+            schemas = [row[0] for row in result.fetchall()]
+
+            if not schemas:
+                print("[MIGRATION] No tenant schemas found in trial database")
+                await tenant_engine.dispose()
+                return
+
+            print(f"[MIGRATION] Found {len(schemas)} tenant schemas to migrate")
+
+            # Columns to add to assessments table in each schema
+            assessment_columns = [
+                ('jd_id', 'UUID'),
+                ('jd_version', 'INTEGER DEFAULT 1'),
+                ('jd_experience_level', 'VARCHAR(50)'),
+                ('jd_complexity', 'VARCHAR(50)'),
+                ('jd_primary_domain', 'VARCHAR(100)'),
+                ('jd_skill_depth', "JSONB DEFAULT '[]'::jsonb"),
+                ('jd_coding_required', 'BOOLEAN DEFAULT FALSE'),
+                ('jd_supported_languages', "JSONB DEFAULT '[]'::jsonb"),
+                ('hr_enabled', 'BOOLEAN DEFAULT TRUE'),
+                ('hr_percentage', 'INTEGER DEFAULT 0'),
+                ('hr_topics', "JSONB DEFAULT '[]'::jsonb"),
+                ('technical_enabled', 'BOOLEAN DEFAULT TRUE'),
+                ('technical_percentage', 'INTEGER DEFAULT 0'),
+                ('technical_topics', "JSONB DEFAULT '[]'::jsonb"),
+                ('coding_enabled', 'BOOLEAN DEFAULT FALSE'),
+                ('coding_percentage', 'INTEGER DEFAULT 0'),
+                ('coding_topics', "JSONB DEFAULT '[]'::jsonb"),
+                ('coding_languages', "JSONB DEFAULT '[]'::jsonb"),
+                ('proctoring_enabled', 'BOOLEAN DEFAULT TRUE'),
+                ('published_at', 'TIMESTAMP'),
+            ]
+
+            for schema in schemas:
+                try:
+                    # Check if assessments table exists in this schema
+                    table_check = await conn.execute(text(f"""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = '{schema}' AND table_name = 'assessments'
+                    """))
+                    if not table_check.fetchone():
+                        continue
+
+                    # Add each column if it doesn't exist
+                    for col_name, col_type in assessment_columns:
+                        try:
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                            ))
+                        except Exception:
+                            pass
+
+                    # Copy job_description_id to jd_id if jd_id is null
+                    try:
+                        await conn.execute(text(f"""
+                            UPDATE {schema}.assessments
+                            SET jd_id = job_description_id
+                            WHERE jd_id IS NULL AND job_description_id IS NOT NULL
+                        """))
+                    except Exception:
+                        pass
+
+                except Exception as e:
+                    print(f"[MIGRATION] Warning migrating {schema}: {e}")
+
+            print("[MIGRATION] Tenant schema migrations complete")
+
+        await tenant_engine.dispose()
+
+    except Exception as e:
+        print(f"[MIGRATION] Warning during tenant schema migration: {e}")
+
+
 async def init_db():
     """
     Initialize database (create tables)
@@ -217,3 +309,52 @@ async def init_db():
             print("[MIGRATION] Ensured assessments.jd_version column exists")
         except Exception as e:
             print(f"[MIGRATION] Warning during assessments.jd_version column check: {e}")
+
+        # AS-XX: Add missing assessments JD snapshot columns
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- jd_version: Tracks which JD version was used when assessment was created
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_version') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_version INTEGER DEFAULT 1;
+                    END IF;
+
+                    -- jd_experience_level: junior, mid, senior, lead, expert
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_experience_level') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_experience_level VARCHAR(50);
+                    END IF;
+
+                    -- jd_complexity: low, medium, high, expert
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_complexity') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_complexity VARCHAR(50);
+                    END IF;
+
+                    -- jd_primary_domain: primary domain from JD
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_primary_domain') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_primary_domain VARCHAR(100);
+                    END IF;
+
+                    -- jd_skill_depth: JSONB for skill depth data
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_skill_depth') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_skill_depth JSONB DEFAULT '[]'::jsonb;
+                    END IF;
+
+                    -- jd_coding_required: whether JD requires coding
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_coding_required') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_coding_required BOOLEAN DEFAULT FALSE;
+                    END IF;
+
+                    -- jd_supported_languages: JSONB for supported programming languages
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_supported_languages') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_supported_languages JSONB DEFAULT '[]'::jsonb;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured all assessments JD snapshot columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during assessments columns check: {e}")
+
+    # AS-XX: Also migrate tenant database schemas (talentflow_trail)
+    await migrate_tenant_schemas()

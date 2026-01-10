@@ -274,31 +274,56 @@ MIGRATION_TABLES = {
     "assessments": """
         CREATE TABLE IF NOT EXISTS assessments (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            title VARCHAR(500) NOT NULL,
-            description TEXT,
-            instructions TEXT,
-            job_description_id UUID REFERENCES job_descriptions(id) ON DELETE SET NULL,
+            tenant_id UUID,
+            jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
             jd_version INTEGER DEFAULT 1,
+            created_by UUID REFERENCES users(id),
+
+            -- JD Metadata Snapshot
             jd_experience_level VARCHAR(50),
             jd_complexity VARCHAR(50),
             jd_primary_domain VARCHAR(100),
             jd_skill_depth JSONB DEFAULT '[]',
             jd_coding_required BOOLEAN DEFAULT FALSE,
             jd_supported_languages JSONB DEFAULT '[]',
+
+            title VARCHAR(500) NOT NULL,
+            description TEXT,
+            duration_minutes INTEGER DEFAULT 30,
+
+            -- Section Configuration
+            hr_enabled BOOLEAN DEFAULT TRUE,
+            hr_percentage INTEGER DEFAULT 0,
+            hr_topics JSONB DEFAULT '[]',
+            technical_enabled BOOLEAN DEFAULT TRUE,
+            technical_percentage INTEGER DEFAULT 0,
+            technical_topics JSONB DEFAULT '[]',
+            coding_enabled BOOLEAN DEFAULT FALSE,
+            coding_percentage INTEGER DEFAULT 0,
+            coding_topics JSONB DEFAULT '[]',
+            coding_languages JSONB DEFAULT '[]',
+
+            -- Proctoring
+            proctoring_enabled BOOLEAN DEFAULT TRUE,
+
+            -- Metadata
+            status VARCHAR(50) DEFAULT 'draft',
+            published_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+            -- Legacy columns for backward compatibility
+            instructions TEXT,
+            job_description_id UUID REFERENCES job_descriptions(id) ON DELETE SET NULL,
             assessment_type VARCHAR(100) DEFAULT 'technical',
             difficulty_level VARCHAR(50) DEFAULT 'medium',
-            duration_minutes INTEGER DEFAULT 60,
             passing_score INTEGER DEFAULT 70,
             max_attempts INTEGER DEFAULT 1,
             questions JSONB DEFAULT '[]',
             settings JSONB DEFAULT '{}',
-            status VARCHAR(50) DEFAULT 'draft',
             is_proctored BOOLEAN DEFAULT FALSE,
             randomize_questions BOOLEAN DEFAULT FALSE,
-            show_results BOOLEAN DEFAULT TRUE,
-            created_by UUID REFERENCES users(id),
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            show_results BOOLEAN DEFAULT TRUE
         )
     """,
 
@@ -394,6 +419,7 @@ MIGRATION_TABLES = {
             system_check_passed BOOLEAN DEFAULT FALSE,
             system_check_results JSONB DEFAULT '{}',
             auto_saved_at TIMESTAMP,
+            questions_generated_at TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )

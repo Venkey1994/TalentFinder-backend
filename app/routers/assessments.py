@@ -1,7 +1,7 @@
 """
 Assessment Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
@@ -11,6 +11,8 @@ from datetime import datetime
 import io
 
 from app.database import get_db
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.schemas.assessment import (
     AssessmentCreate,
     AssessmentUpdate,
@@ -584,13 +586,27 @@ async def update_assessment(
 ):
     """
     Update an assessment (only drafts can be updated).
+
+    AS-07: Published assessments cannot be edited.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    assessment = await assessment_service.update_assessment(
-        assessment_id=assessment_id,
-        tenant_id=current_user.tenant_id,
-        data=request,
-    )
+
+    try:
+        assessment = await assessment_service.update_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            data=request,
+        )
+    except ValueError as e:
+        # AS-07: Handle attempt to edit published assessment
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "ASSESSMENT_LOCKED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
 
     if not assessment:
         raise HTTPException(
@@ -647,12 +663,31 @@ async def publish_assessment(
 ):
     """
     Publish an assessment, making it available for invitations.
+
+    AS-07: Pre-publish validation ensures:
+    - Assessment has a title
+    - At least one section (HR, Technical, Coding) is enabled
+    - Section percentages total 100%
+    - Enabled sections have proper configuration
+    - Duration is at least 5 minutes
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    assessment = await assessment_service.publish_assessment(
-        assessment_id=assessment_id,
-        tenant_id=current_user.tenant_id,
-    )
+
+    try:
+        assessment = await assessment_service.publish_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+        )
+    except ValueError as e:
+        # AS-07: Handle pre-publish validation errors
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "PUBLISH_VALIDATION_FAILED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
 
     if not assessment:
         raise HTTPException(
@@ -729,6 +764,7 @@ async def delete_assessment(
 async def invite_candidate(
     assessment_id: UUID,
     request: InvitationCreate,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -770,11 +806,42 @@ async def invite_candidate(
     if not assessment:
         raise HTTPException(status_code=404, detail="Assessment not found")
 
-    invitation = await assessment_service.create_invitation(
-        assessment_id=assessment_id,
+    try:
+        invitation = await assessment_service.create_invitation(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            data=request,
+        )
+    except ValueError as e:
+        # AS-19: Handle duplicate invitation error
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "DUPLICATE_INVITATION",
+                "message": str(e),
+                "candidate_email": request.candidate_email,
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    # AS-27: Log audit trail for invitation
+    await log_audit(
+        db=db,
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        data=request,
+        action=AuditAction.ASSESSMENT_INVITE,
+        entity_type="assessment_invitation",
+        entity_id=invitation.id,
+        details={
+            "assessment_id": str(assessment_id),
+            "assessment_title": assessment.title,
+            "candidate_email": invitation.candidate_email,
+            "candidate_name": invitation.candidate_name,
+            "invitation_status": invitation.status.value if invitation.status else "pending",
+        },
+        ip_address=http_request.client.host if http_request.client else None,
+        user_agent=http_request.headers.get("user-agent"),
     )
 
     # Build proper response with assessment_title

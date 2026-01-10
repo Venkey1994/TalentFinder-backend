@@ -549,7 +549,7 @@ async def validate_before_action(
             "units_required": units_required,
             "units_available": available_units,
             "tenant_status": "ACTIVE",
-            "message": f"✓ Sufficient units available. You can proceed with {action_type}.",
+            "message": f"Sufficient units available. You can proceed with {action_type}.",
         }
 
     except HTTPException as e:

@@ -7,6 +7,16 @@ from openai import AsyncOpenAI, OpenAI
 from app.config import settings
 
 
+def safe_print(message: str):
+    """Safely print message, handling Unicode encoding errors on Windows"""
+    try:
+        print(message)
+    except UnicodeEncodeError:
+        # Replace non-encodable characters with their unicode escape
+        safe_message = message.encode('ascii', 'replace').decode('ascii')
+        print(safe_message)
+
+
 class OpenAIService:
     def __init__(self):
         self.api_key = settings.OPENAI_API_KEY
@@ -67,7 +77,7 @@ Please provide the output in the following JSON format:
             result = json.loads(response.choices[0].message.content)
             return result
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
@@ -236,7 +246,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             result = json.loads(response.choices[0].message.content)
             return result
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
@@ -467,7 +477,7 @@ IMPORTANT: Be precise and extract actual values from the job description.
             result = json.loads(response.choices[0].message.content)
 
             # Log full extraction result for debugging
-            print(f"[TalentFlow] JD Extraction raw result: {result}")
+            safe_print(f"[TalentFlow] JD Extraction raw result: {result}")
 
             # === ENSURE LIST FIELDS ARE LISTS ===
             list_fields = ['must_have_skills', 'nice_to_have_skills', 'must_have_comments',
@@ -530,22 +540,22 @@ IMPORTANT: Be precise and extract actual values from the job description.
                     # 10+ years should cap at 15 max
                     if exp_max > 15:
                         result['experience_max'] = 15
-                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 15")
+                        safe_print(f"[TalentFlow] Capped experience_max from {exp_max} to 15")
                 elif exp_min >= 7:
                     # 7+ years should stay in 7-10 range (Senior)
                     if exp_max > 10:
                         result['experience_max'] = 10
-                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 10 for 7+ years")
+                        safe_print(f"[TalentFlow] Capped experience_max from {exp_max} to 10 for 7+ years")
                 elif exp_min >= 5:
                     # 5+ years should stay in 5-7 range (Mid)
                     if exp_max > 7:
                         result['experience_max'] = 7
-                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 7 for 5+ years")
+                        safe_print(f"[TalentFlow] Capped experience_max from {exp_max} to 7 for 5+ years")
                 elif exp_min >= 2:
                     # 2+ years should stay in 2-4 range (Junior)
                     if exp_max > 4:
                         result['experience_max'] = 4
-                        print(f"[TalentFlow] Capped experience_max from {exp_max} to 4 for 2+ years")
+                        safe_print(f"[TalentFlow] Capped experience_max from {exp_max} to 4 for 2+ years")
 
             # Ensure experience values are set - infer from level if needed
             if result.get('experience_min') is None and result.get('experience_max') is None:
@@ -569,21 +579,21 @@ IMPORTANT: Be precise and extract actual values from the job description.
                 }
                 if level in level_map:
                     result['experience_min'], result['experience_max'] = level_map[level]
-                    print(f"[TalentFlow] Inferred experience from level '{level}': {result['experience_min']}-{result['experience_max']}")
+                    safe_print(f"[TalentFlow] Inferred experience from level '{level}': {result['experience_min']}-{result['experience_max']}")
                 else:
                     # Try to find partial match
                     matched = False
                     for key, values in level_map.items():
                         if key in level or level in key:
                             result['experience_min'], result['experience_max'] = values
-                            print(f"[TalentFlow] Partial match experience from level '{level}' -> '{key}': {result['experience_min']}-{result['experience_max']}")
+                            safe_print(f"[TalentFlow] Partial match experience from level '{level}' -> '{key}': {result['experience_min']}-{result['experience_max']}")
                             matched = True
                             break
                     if not matched:
                         result['experience_min'] = 2
                         result['experience_max'] = 5
                         result['experience_level'] = 'mid'  # Set default level too
-                        print(f"[TalentFlow] Using default experience: 2-5, level: mid")
+                        safe_print(f"[TalentFlow] Using default experience: 2-5, level: mid")
 
             # CRITICAL: Ensure experience_level matches the year range
             # The AI sometimes returns inconsistent data (e.g., 4 years but "mid" level)
@@ -608,17 +618,17 @@ IMPORTANT: Be precise and extract actual values from the job description.
                 # Check if AI returned an inconsistent level
                 ai_level = result.get('experience_level')
                 if ai_level != correct_level:
-                    print(f"[TalentFlow] CORRECTING experience_level: AI said '{ai_level}' but {exp_min}-{exp_max} years should be '{correct_level}'")
+                    safe_print(f"[TalentFlow] CORRECTING experience_level: AI said '{ai_level}' but {exp_min}-{exp_max} years should be '{correct_level}'")
                     result['experience_level'] = correct_level
                 elif not ai_level:
-                    print(f"[TalentFlow] Set experience_level from years: {result['experience_level']}")
+                    safe_print(f"[TalentFlow] Set experience_level from years: {result['experience_level']}")
                     result['experience_level'] = correct_level
 
-            print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
+            safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
             return result
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
@@ -736,7 +746,7 @@ Now reformat the job description following this structure:"""
             formatted_description = response.choices[0].message.content.strip()
             return formatted_description
         except Exception as e:
-            print(f"[REFORMAT] OpenAI error: {e}")
+            safe_print(f"[REFORMAT] OpenAI error: {e}")
             return self._mock_reformat_description(jd_data)
 
     def _mock_reformat_description(self, jd_data: Dict[str, Any]) -> str:
@@ -893,11 +903,11 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
 
             research_paper = response.choices[0].message.parsed
             research_paper_dict = research_paper.model_dump()
-            print(f"[JD GENERATION] Generated formatted JD for '{job_title}'")
+            safe_print(f"[JD GENERATION] Generated formatted JD for '{job_title}'")
             return research_paper_dict
 
         except Exception as e:
-            print(f"[JD GENERATION] OpenAI error: {e}")
+            safe_print(f"[JD GENERATION] OpenAI error: {e}")
             raise Exception(f"AI service error during JD generation: {str(e)}")
 
     async def score_resume(
@@ -1126,7 +1136,7 @@ SCORING CALCULATION:
 
             return result
         except Exception as e:
-            print(f"OpenAI error in score_resume: {e}")
+            safe_print(f"OpenAI error in score_resume: {e}")
             return self._mock_score_resume()
 
     async def generate_assessment_questions(
@@ -1180,7 +1190,7 @@ Return in JSON format:
             )
             return json.loads(response.choices[0].message.content)
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             return self._mock_assessment_questions()
 
     async def evaluate_answer(
@@ -1223,7 +1233,7 @@ Provide evaluation in JSON:
             )
             return json.loads(response.choices[0].message.content)
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             return {"score": max_score * 0.7, "feedback": "Answer evaluated"}
 
     async def parse_resume(self, resume_text: str) -> Dict[str, Any]:
@@ -1264,7 +1274,7 @@ Extract in JSON format:
             )
             return json.loads(response.choices[0].message.content)
         except Exception as e:
-            print(f"OpenAI error: {e}")
+            safe_print(f"OpenAI error: {e}")
             return self._mock_parse_resume()
 
     # Mock methods for when OpenAI is not available

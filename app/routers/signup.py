@@ -533,10 +533,10 @@ async def complete_registration(
                 error_data = response.json()
                 error_detail = error_data.get("detail", str(error_data))
                 logger.error(f"Upstream registration failed: status={response.status_code}, response={error_data}")
-                print(f"[DEBUG] ❌ UPSTREAM ERROR: status={response.status_code}, detail={error_detail}")
+                print(f"[DEBUG] [ERROR] UPSTREAM ERROR: status={response.status_code}, detail={error_detail}")
             except Exception as e:
                 logger.error(f"Upstream registration failed: status={response.status_code}, body={response.text}, parse_error={e}")
-                print(f"[DEBUG] ❌ UPSTREAM ERROR: status={response.status_code}, body={response.text}")
+                print(f"[DEBUG] [ERROR] UPSTREAM ERROR: status={response.status_code}, body={response.text}")
                 error_detail = response.text or "Registration failed"
             raise HTTPException(
                 status_code=response.status_code,
@@ -624,8 +624,8 @@ async def complete_registration(
 
     except httpx.RequestError as exc:
         import traceback
-        print(f"[DEBUG] ❌ HTTPX RequestError: {type(exc).__name__}: {exc}")
-        print(f"[DEBUG] ❌ Traceback: {traceback.format_exc()}")
+        print(f"[DEBUG] [ERROR] HTTPX RequestError: {type(exc).__name__}: {exc}")
+        print(f"[DEBUG] [ERROR] Traceback: {traceback.format_exc()}")
         logger.error(f"HTTPX RequestError during registration: {type(exc).__name__}: {exc}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
