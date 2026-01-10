@@ -316,7 +316,8 @@ async def log_scoring_attempt(
     error_message: Optional[str] = None,
     score_id: Optional[UUID] = None,
     overall_score: Optional[float] = None,
-):
+    audit_log_id: Optional[UUID] = None,
+) -> Optional[UUID]:
     """
     UN03 AC6: Audit logging for all resume scoring attempts
 
@@ -328,6 +329,7 @@ async def log_scoring_attempt(
     - Scoring status (SUCCESS / FAILED)
     - RS unit deducted (Yes / No)
     - Timestamp (auto-added by database)
+    - Audit Log ID (Feature-Level Unit Deduction Recording)
 
     Args:
         db: Database session
@@ -340,27 +342,35 @@ async def log_scoring_attempt(
         error_message: Optional error message if failed
         score_id: Optional score record ID
         overall_score: Optional overall score value
+        audit_log_id: Optional audit log entry ID for linkage
+
+    Returns:
+        The consumption log ID for audit association, or None if logging failed
     """
     try:
         from datetime import datetime
         from sqlalchemy import text
+        import uuid
 
-        # Insert audit log entry
+        consumption_log_id = uuid.uuid4()
+
+        # Insert audit log entry with overall_score and audit_log_id for Feature-Level Unit Deduction Recording
         await db.execute(
             text("""
                 INSERT INTO unit_consumption_logs (
                     id, tenant_id, unit_type, units_consumed, status,
                     user_id, entity_type, entity_id, entity_name,
                     job_description_id,
-                    failure_reason, created_at
+                    failure_reason, overall_score, audit_log_id, created_at
                 ) VALUES (
-                    gen_random_uuid(), :tenant_id, 'RS', :units_consumed, :status,
+                    :id, :tenant_id, 'RS', :units_consumed, :status,
                     :user_id, 'resume_scoring', :entity_id, :entity_name,
                     :job_description_id,
-                    :failure_reason, :created_at
+                    :failure_reason, :overall_score, :audit_log_id, :created_at
                 )
             """),
             {
+                "id": consumption_log_id,
                 "tenant_id": tenant_id,
                 "units_consumed": 1 if unit_consumed else 0,
                 "status": scoring_status,
@@ -369,16 +379,180 @@ async def log_scoring_attempt(
                 "entity_name": f"Resume {resume_id}",
                 "job_description_id": jd_id,
                 "failure_reason": error_message,
+                "overall_score": overall_score,
+                "audit_log_id": audit_log_id,
                 "created_at": datetime.utcnow(),
             }
         )
         await db.commit()
 
-        print(f"[UN03 AUDIT] Logged scoring attempt: {scoring_status}, Unit consumed: {unit_consumed}")
+        print(f"[UN03 AUDIT] Logged scoring attempt: {scoring_status}, Unit consumed: {unit_consumed}, Score: {overall_score}, LogID: {consumption_log_id}")
+        return consumption_log_id
 
     except Exception as e:
         print(f"[UN03 AUDIT ERROR] Failed to log scoring attempt: {str(e)}")
         # Don't fail the request if audit logging fails
+        return None
+
+
+# ==========================================
+# FAILED & ABANDONED ACTION LOGGING
+# ==========================================
+
+async def log_abandoned_action(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    unit_type: str,
+    entity_type: str,
+    entity_id: Optional[UUID] = None,
+    entity_name: Optional[str] = None,
+    reason: Optional[str] = None,
+    job_description_id: Optional[UUID] = None,
+    candidate_id: Optional[UUID] = None,
+) -> Optional[UUID]:
+    """
+    Failed & Abandoned Action Logging: Log abandoned actions with 0 units.
+
+    Called when a user abandons an action mid-process (e.g., closes browser,
+    navigates away, cancels operation).
+
+    Args:
+        db: Database session
+        tenant_id: Tenant UUID
+        user_id: User UUID
+        unit_type: Unit type (RS, AS, AIU)
+        entity_type: Entity type (resume_scoring, assessment_attempt, etc.)
+        entity_id: Optional entity UUID
+        entity_name: Optional entity name
+        reason: Optional reason for abandonment
+        job_description_id: Optional JD UUID (for RS)
+        candidate_id: Optional candidate UUID (for AS)
+
+    Returns:
+        The consumption log ID, or None if logging failed
+    """
+    try:
+        from datetime import datetime
+        from sqlalchemy import text
+        import uuid
+
+        consumption_log_id = uuid.uuid4()
+
+        await db.execute(
+            text("""
+                INSERT INTO unit_consumption_logs (
+                    id, tenant_id, unit_type, units_consumed, status,
+                    user_id, entity_type, entity_id, entity_name,
+                    job_description_id, candidate_id,
+                    failure_reason, created_at
+                ) VALUES (
+                    :id, :tenant_id, :unit_type, 0, 'ABANDONED',
+                    :user_id, :entity_type, :entity_id, :entity_name,
+                    :job_description_id, :candidate_id,
+                    :failure_reason, :created_at
+                )
+            """),
+            {
+                "id": consumption_log_id,
+                "tenant_id": tenant_id,
+                "unit_type": unit_type,
+                "user_id": user_id,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "entity_name": entity_name or f"{entity_type} {entity_id}",
+                "job_description_id": job_description_id,
+                "candidate_id": candidate_id,
+                "failure_reason": reason or "User abandoned action",
+                "created_at": datetime.utcnow(),
+            }
+        )
+        await db.commit()
+
+        print(f"[ABANDONED] Logged abandoned action: {unit_type}, Entity: {entity_type}, LogID: {consumption_log_id}")
+        return consumption_log_id
+
+    except Exception as e:
+        print(f"[ABANDONED ERROR] Failed to log abandoned action: {str(e)}")
+        return None
+
+
+async def log_interrupted_action(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    unit_type: str,
+    entity_type: str,
+    entity_id: Optional[UUID] = None,
+    entity_name: Optional[str] = None,
+    reason: Optional[str] = None,
+    job_description_id: Optional[UUID] = None,
+    candidate_id: Optional[UUID] = None,
+) -> Optional[UUID]:
+    """
+    Failed & Abandoned Action Logging: Log interrupted actions with 0 units.
+
+    Called when an action is interrupted due to connection loss, session timeout,
+    or system issues that prevent completion.
+
+    Args:
+        db: Database session
+        tenant_id: Tenant UUID
+        user_id: User UUID
+        unit_type: Unit type (RS, AS, AIU)
+        entity_type: Entity type (resume_scoring, assessment_attempt, etc.)
+        entity_id: Optional entity UUID
+        entity_name: Optional entity name
+        reason: Optional reason for interruption
+        job_description_id: Optional JD UUID (for RS)
+        candidate_id: Optional candidate UUID (for AS)
+
+    Returns:
+        The consumption log ID, or None if logging failed
+    """
+    try:
+        from datetime import datetime
+        from sqlalchemy import text
+        import uuid
+
+        consumption_log_id = uuid.uuid4()
+
+        await db.execute(
+            text("""
+                INSERT INTO unit_consumption_logs (
+                    id, tenant_id, unit_type, units_consumed, status,
+                    user_id, entity_type, entity_id, entity_name,
+                    job_description_id, candidate_id,
+                    failure_reason, created_at
+                ) VALUES (
+                    :id, :tenant_id, :unit_type, 0, 'INTERRUPTED',
+                    :user_id, :entity_type, :entity_id, :entity_name,
+                    :job_description_id, :candidate_id,
+                    :failure_reason, :created_at
+                )
+            """),
+            {
+                "id": consumption_log_id,
+                "tenant_id": tenant_id,
+                "unit_type": unit_type,
+                "user_id": user_id,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "entity_name": entity_name or f"{entity_type} {entity_id}",
+                "job_description_id": job_description_id,
+                "candidate_id": candidate_id,
+                "failure_reason": reason or "Action interrupted",
+                "created_at": datetime.utcnow(),
+            }
+        )
+        await db.commit()
+
+        print(f"[INTERRUPTED] Logged interrupted action: {unit_type}, Entity: {entity_type}, LogID: {consumption_log_id}")
+        return consumption_log_id
+
+    except Exception as e:
+        print(f"[INTERRUPTED ERROR] Failed to log interrupted action: {str(e)}")
+        return None
 
 
 # ==========================================
@@ -579,6 +753,74 @@ async def log_assessment_attempt(
 
     except Exception as e:
         print(f"[UN04 AUDIT ERROR] Failed to log assessment attempt: {str(e)}")
+        # Don't fail the request if audit logging fails
+
+
+async def log_scoring_log_access(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    action: str,
+    score_ids: list[UUID] = None,
+    filters: Optional[dict] = None,
+):
+    """
+    Resume Scoring Usage Logging: Audit logging for access to scoring logs.
+
+    Logs access to resume scoring logs including:
+    - Tenant ID
+    - User ID
+    - Action (VIEW, EXPORT, DOWNLOAD_PDF, BULK_DOWNLOAD)
+    - Score IDs accessed
+    - Timestamp
+
+    Args:
+        db: Database session
+        tenant_id: Tenant UUID
+        user_id: User UUID
+        action: Type of access (VIEW, EXPORT, DOWNLOAD_PDF, BULK_DOWNLOAD)
+        score_ids: List of score IDs being accessed
+        filters: Optional filters applied to the query
+    """
+    try:
+        from datetime import datetime
+        from sqlalchemy import text
+        import json
+
+        # Build details JSON
+        details = {
+            "action": action,
+            "score_ids": [str(sid) for sid in (score_ids or [])],
+            "score_count": len(score_ids) if score_ids else 0,
+            "filters": filters,
+        }
+
+        await db.execute(
+            text("""
+                INSERT INTO unit_adjustment_logs (
+                    id, tenant_id, unit_type, action_type, units_amount,
+                    balance_before, balance_after, actor_type, actor_id,
+                    reason, notes, reference_type, created_at
+                ) VALUES (
+                    gen_random_uuid(), :tenant_id, 'RS', 'DATA_ACCESS', 0,
+                    0, 0, 'USER', :user_id,
+                    :reason, :notes, 'scoring_log_access', :created_at
+                )
+            """),
+            {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "reason": f"Scoring log {action}",
+                "notes": json.dumps(details),
+                "created_at": datetime.utcnow(),
+            }
+        )
+        await db.commit()
+
+        print(f"[AUDIT] Logged scoring log access: {action}, User: {user_id}, Scores: {len(score_ids or [])}")
+
+    except Exception as e:
+        print(f"[AUDIT ERROR] Failed to log scoring log access: {str(e)}")
         # Don't fail the request if audit logging fails
 
 
