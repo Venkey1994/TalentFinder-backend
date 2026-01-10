@@ -25,7 +25,7 @@ openai_key = os.getenv("OPENAI_API_KEY")
 from app.config import settings
 
 # Timeout for OpenAI API calls (in seconds)
-SCORING_TIMEOUT_SECONDS = 180  # 3 minutes max for scoring - production needs reliability
+SCORING_TIMEOUT_SECONDS = 150  # 2.5 minutes max for scoring (API timeout is 2 min + buffer)
 
 
 SCORING_AGENT_INSTRUCTIONS = """
@@ -465,6 +465,7 @@ class ScoringAgent:
             model=OpenAIChat(
                 id="gpt-4o-mini",
                 api_key=api_key,
+                request_timeout=120.0,  # 2 minute timeout for API request
             ),
             instructions=SCORING_AGENT_INSTRUCTIONS,
             markdown=False,

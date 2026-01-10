@@ -604,6 +604,49 @@ async def run_background_scoring_legacy(scoring_info: dict):
             print(f"[SCORING] Even fallback scoring failed: {fallback_error}")
             traceback.print_exc()
 
+            # LAST RESORT: Create an error result so frontend doesn't hang forever
+            try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    scoring_info['tenant_db_name'],
+                    scoring_info['tenant_schema'],
+                    scoring_info['tenant_host'],
+                    int(scoring_info['tenant_port']) if scoring_info['tenant_port'] else None,
+                    scoring_info['isolation_type'],
+                ) as db:
+                    from uuid import UUID
+                    attempt_id = UUID(scoring_info['attempt_id'])
+
+                    # Check if result already exists
+                    existing_result = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    if existing_result.scalar_one_or_none():
+                        print(f"[SCORING] Result already exists for attempt {attempt_id}, skipping error result creation")
+                    else:
+                        # Create error result record
+                        error_result = AssessmentResult(
+                            attempt_id=attempt_id,
+                            overall_score=0,
+                            pass_status="failed",
+                            passing_threshold=60,
+                            round_scores=[],
+                            candidate_insights={
+                                "summary": "Scoring failed due to a technical error. Please contact support for manual review.",
+                                "strengths": [],
+                                "improvement_areas": [],
+                            },
+                            hiring_recommendation="pending_review",
+                            recommendation_reason=f"Scoring error: {str(fallback_error)[:200]}. Manual review required.",
+                            summary="Scoring error occurred. Manual review required.",
+                            total_time_taken_seconds=0,
+                        )
+                        db.add(error_result)
+                        await db.commit()
+                        print(f"[SCORING] Created error result for attempt {attempt_id} to prevent frontend hang")
+
+            except Exception as last_resort_error:
+                print(f"[SCORING] CRITICAL: Cannot create error result: {last_resort_error}")
+
 
 # ==================== API ENDPOINTS ====================
 

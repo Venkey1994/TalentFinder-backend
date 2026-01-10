@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 import traceback
+import asyncio
 
 from app.config import settings
 from app.database import init_db
@@ -47,11 +48,60 @@ from app.routers import (
 from app.tenant_middleware import TenantMiddleware
 
 
+async def run_auto_migrations_for_all_tenants():
+    """
+    Run migrations for all active tenants at startup.
+    This ensures all existing tenants have the latest table columns.
+    """
+    from app.database import AsyncSessionLocal
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+    from app.routers.migrations import run_migrations
+
+    print("[STARTUP] Starting auto-migration for all tenants...")
+
+    try:
+        async with AsyncSessionLocal() as db:
+            # Get all active tenants
+            result = await db.execute(
+                select(Tenant).where(Tenant.status == "ACTIVE")
+            )
+            tenants = result.scalars().all()
+
+            print(f"[STARTUP] Found {len(tenants)} active tenants to migrate")
+
+            migrated_count = 0
+            error_count = 0
+
+            for tenant in tenants:
+                try:
+                    db_name = tenant.database_name
+                    schema_name = tenant.schema_name if tenant.isolation_type == "SCHEMA" else None
+
+                    if db_name:
+                        await run_migrations(db_name, schema_name)
+                        migrated_count += 1
+                        print(f"[STARTUP] Migrated tenant: {tenant.subdomain} ({db_name}.{schema_name or 'public'})")
+                except Exception as e:
+                    error_count += 1
+                    print(f"[STARTUP] Migration failed for tenant {tenant.subdomain}: {e}")
+
+            print(f"[STARTUP] Auto-migration complete: {migrated_count} succeeded, {error_count} failed")
+
+    except Exception as e:
+        print(f"[STARTUP] Auto-migration error: {e}")
+        traceback.print_exc()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
     # Startup
     await init_db()
+
+    # Run auto-migrations for all tenants in background
+    asyncio.create_task(run_auto_migrations_for_all_tenants())
+
     yield
     # Shutdown logic (if needed)
     pass
