@@ -1077,7 +1077,7 @@ def send_activation_failure_alert(
         logger.error(f"Timestamp: {timestamp}")
         logger.error("=" * 60)
         print("\n" + "=" * 60)
-        print("⚠️ ACTIVATION FAILURE ALERT")
+        print("[WARNING] ACTIVATION FAILURE ALERT")
         print(f"Tenant: {tenant_id} ({company_name})")
         print(f"Failed Step: {failed_step}")
         print(f"Error: {error_message}")

@@ -280,14 +280,19 @@ Apply these deductions for specific issues:
 round_score = sum(question_scores) / total_possible_points * 100
 ```
 
-## Overall Score
+## Overall Score (IMPORTANT: HR Excluded from Pass/Fail)
 ```
-overall_score = sum(round_score * round_weightage / 100) for each round
+# HR round is for INSIGHT ONLY - not included in pass/fail determination
+# Overall score = weighted average of Technical + Coding rounds only
+overall_score = sum(round_score * round_weightage / 100) for Technical and Coding rounds only
+# Then normalize to 100% scale
 ```
 
+**CRITICAL: The HR round score should be reported separately but NOT included in the overall_score used for pass/fail determination. HR evaluates soft skills and cultural fit for hiring insight, but pass/fail is determined solely by Technical and Coding performance.**
+
 ## Pass/Fail Determination
-- **PASS**: overall_score >= passing_score_percent
-- **FAIL**: overall_score < passing_score_percent
+- **PASS**: overall_score (Technical + Coding only) >= passing_score_percent (default 70%)
+- **FAIL**: overall_score (Technical + Coding only) < passing_score_percent
 
 ---
 
@@ -558,20 +563,39 @@ class ScoringAgent:
         questions_with_answers: Dict[str, Any],
     ) -> Dict[str, Any]:
         """Validate and fix the scoring result to ensure all required fields are present."""
-        passing_threshold = assessment_config.get('passing_score_percent', 60)
+        passing_threshold = assessment_config.get('passing_score_percent', 70)
         questions = questions_with_answers.get('questions', [])
 
-        # Ensure overall_score is valid
-        if result.get('overall_score') is None or not isinstance(result.get('overall_score'), (int, float)):
-            print("[SCORING_AGENT] WARNING: overall_score is invalid, calculating from round_scores")
-            # Try to calculate from round_scores
-            round_scores = result.get('round_scores', [])
-            if round_scores:
-                result['overall_score'] = sum(rs.get('weighted_score', 0) for rs in round_scores)
-            else:
-                result['overall_score'] = 0
+        # IMPORTANT: Recalculate overall_score EXCLUDING HR round
+        # HR score is for insight only, not for pass/fail determination
+        round_scores = result.get('round_scores', [])
 
-        # Ensure pass_status is valid
+        # Calculate overall score excluding HR
+        non_hr_weighted_total = 0
+        non_hr_weightage_total = 0
+        hr_score = None
+
+        for rs in round_scores:
+            if rs.get('round_type') == 'hr':
+                hr_score = rs.get('raw_score', 0)
+                # Store HR score separately for insights
+                result['hr_round_score'] = hr_score
+            else:
+                # Only include Technical and Coding in overall score
+                non_hr_weighted_total += rs.get('weighted_score', 0)
+                non_hr_weightage_total += rs.get('weightage_percent', 0)
+
+        # Recalculate overall score based on non-HR rounds only
+        if non_hr_weightage_total > 0:
+            # Normalize the score to 100% scale (since HR is excluded)
+            result['overall_score'] = round((non_hr_weighted_total / non_hr_weightage_total) * 100, 2)
+        elif result.get('overall_score') is None or not isinstance(result.get('overall_score'), (int, float)):
+            print("[SCORING_AGENT] WARNING: overall_score is invalid and no non-HR rounds found")
+            result['overall_score'] = 0
+
+        print(f"[SCORING_AGENT] Score calculation: HR excluded from pass/fail. Non-HR weighted: {non_hr_weighted_total}, HR score (insight only): {hr_score}")
+
+        # Ensure pass_status is valid - based on non-HR score only
         if result.get('pass_status') not in ['passed', 'failed']:
             result['pass_status'] = 'passed' if result['overall_score'] >= passing_threshold else 'failed'
 
@@ -630,10 +654,13 @@ Please evaluate the following assessment and provide comprehensive scoring.
 **Instructions:**
 1. Evaluate each question according to the scoring rules for its type (HR, Technical MCQ, or Coding)
 2. Apply difficulty calibration based on the experience level: {assessment_config.get('experience_level', 'mid')}
-3. Calculate round scores and overall weighted score
-4. Determine pass/fail status based on passing threshold: {assessment_config.get('passing_score_percent', 60)}%
-5. Provide specific, actionable feedback with evidence from the answers
-6. Generate hiring recommendation with justification
+3. Calculate round scores for each round (HR, Technical, Coding)
+4. **IMPORTANT**: Calculate overall_score using ONLY Technical and Coding rounds - HR is for insight only
+5. Determine pass/fail status based on passing threshold: {assessment_config.get('passing_score_percent', 70)}% (Technical + Coding only)
+6. Provide specific, actionable feedback with evidence from the answers
+7. Generate hiring recommendation with justification (can consider HR insights here)
+
+**CRITICAL SCORING RULE**: The overall_score for pass/fail determination must EXCLUDE the HR round. HR scores are for hiring insights and soft skill evaluation only. Pass/fail is based purely on Technical and Coding performance.
 
 Return ONLY valid JSON matching the output format specified. No markdown, no code blocks, just pure JSON.
 """
@@ -726,13 +753,13 @@ def build_scoring_input(attempt, quiz_answers: List) -> Dict[str, Any]:
     }
 
 
-def build_assessment_config_for_scoring(assessment, passing_threshold: float = 60.0) -> Dict[str, Any]:
+def build_assessment_config_for_scoring(assessment, passing_threshold: float = 70.0) -> Dict[str, Any]:
     """
     Build assessment config for scoring from database model.
 
     Args:
         assessment: Assessment model instance
-        passing_threshold: Minimum score to pass (default 60%)
+        passing_threshold: Minimum score to pass (default 70%)
 
     Returns:
         Dictionary formatted for the scoring agent

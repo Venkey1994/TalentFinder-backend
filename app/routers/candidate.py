@@ -26,6 +26,8 @@ from app.models.assessment import (
 )
 from app.models.job_description import JobDescription
 from app.tenant_db import TenantDatabaseManager
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 # Import agents
 from app.agents.question_generator import (
@@ -1470,6 +1472,25 @@ async def start_assessment(token: str, request: Request):
                         previous_answer=None,
                     )
 
+                # AS-27: Log audit trail for assessment start
+                await log_audit(
+                    db=db,
+                    tenant_id=invitation.tenant_id,
+                    user_id=None,  # Candidate has no user_id
+                    action=AuditAction.ASSESSMENT_START,
+                    resource_type="assessment_attempt",
+                    resource_id=str(attempt.id),
+                    details={
+                        "assessment_id": str(invitation.assessment_id),
+                        "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+                        "candidate_email": invitation.candidate_email,
+                        "candidate_name": invitation.candidate_name,
+                        "total_questions": attempt.total_questions or 0,
+                    },
+                    ip_address=request.client.host if request.client else None,
+                    user_agent=request.headers.get("user-agent"),
+                )
+
                 return StartAssessmentResponse(
                     attempt_id=str(attempt.id),
                     started_at=attempt.started_at,
@@ -2418,10 +2439,10 @@ async def run_background_scoring(
             attempt.ai_evaluation = scoring_result
 
             await db.commit()
-            print(f"[BACKGROUND_SCORING] ✅ Scoring results stored for attempt {attempt_id}")
+            print(f"[BACKGROUND_SCORING] [OK] Scoring results stored for attempt {attempt_id}")
 
     except Exception as scoring_error:
-        print(f"[BACKGROUND_SCORING] ❌ Scoring failed: {scoring_error}")
+        print(f"[BACKGROUND_SCORING] [ERROR] Scoring failed: {scoring_error}")
         traceback.print_exc()
 
         # Retry the entire task if we haven't exceeded max retries
@@ -2445,7 +2466,7 @@ async def run_background_scoring(
             )
         else:
             # All retries exhausted - log for manual intervention
-            print(f"[BACKGROUND_SCORING] ❌❌❌ CRITICAL: All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
+            print(f"[BACKGROUND_SCORING] [CRITICAL] All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
             print(f"[BACKGROUND_SCORING] Error: {scoring_error}")
             print(f"[BACKGROUND_SCORING] Manual intervention required - candidate is waiting for results")
             # Note: Results will remain in "processing" state until manually fixed or re-triggered
@@ -2528,6 +2549,26 @@ async def complete_assessment(token: str, request: Request):
                     tenant_port=int(tenant_port) if tenant_port else None,
                     isolation_type=isolation_type,
                 )
+            )
+
+            # AS-27: Log audit trail for assessment completion
+            await log_audit(
+                db=db,
+                tenant_id=invitation.tenant_id,
+                user_id=None,  # Candidate has no user_id
+                action=AuditAction.ASSESSMENT_COMPLETE,
+                resource_type="assessment_attempt",
+                resource_id=str(attempt.id),
+                details={
+                    "assessment_id": str(invitation.assessment_id),
+                    "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+                    "candidate_email": invitation.candidate_email,
+                    "candidate_name": invitation.candidate_name,
+                    "time_spent_seconds": attempt.time_spent_seconds,
+                    "questions_answered": attempt.current_question_index or 0,
+                },
+                ip_address=request.client.host if request.client else None,
+                user_agent=request.headers.get("user-agent"),
             )
 
             return {
