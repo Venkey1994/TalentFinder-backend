@@ -1002,7 +1002,7 @@ class AssessmentService:
                 "total_failed": attempt_stats.failed or 0,
                 "average_pass_rate": round(avg_pass_rate, 1) if avg_pass_rate else None,
                 "average_score": round(float(attempt_stats.avg_score), 1) if attempt_stats.avg_score else None,
-                "units_consumed": invitation_stats.completed or 0,  # Use completed count as proxy
+                "units_consumed": (invitation_stats.completed or 0) * 0.5,  # Each 100% completion = 0.5 units
                 "units_refunded": 0,  # Not available without new columns
             }
         except Exception as e:
@@ -1189,7 +1189,7 @@ class AssessmentService:
             func.sum(case((AssessmentInvitation.status == InvitationStatus.STARTED, 1), else_=0)).label('in_progress'),
             func.sum(case((AssessmentInvitation.status == InvitationStatus.PENDING, 1), else_=0)).label('not_started'),
             func.sum(case((AssessmentInvitation.status == InvitationStatus.EXPIRED, 1), else_=0)).label('expired'),
-            func.sum(case((AssessmentInvitation.unit_consumed == True, 1), else_=0)).label('units_consumed'),
+            func.sum(case((AssessmentInvitation.unit_consumed == True, 0.5), else_=0)).label('units_consumed'),  # Each completion = 0.5 units
             func.sum(case((AssessmentInvitation.refund_status == RefundStatus.REQUESTED, 1), else_=0)).label('refunds_pending'),
             func.sum(case((AssessmentInvitation.refund_status == RefundStatus.APPROVED, 1), else_=0)).label('refunds_approved'),
         )

@@ -514,6 +514,25 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "proctoring_events": """
+        CREATE TABLE IF NOT EXISTS proctoring_events (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            attempt_id UUID NOT NULL REFERENCES assessment_attempts(id) ON DELETE CASCADE,
+            tenant_id UUID,
+            event_type VARCHAR(50) NOT NULL,
+            severity VARCHAR(20) DEFAULT 'low',
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            details JSONB DEFAULT '{}',
+            screenshot_url TEXT,
+            client_info JSONB,
+            reviewed BOOLEAN DEFAULT FALSE,
+            reviewed_by UUID REFERENCES users(id),
+            reviewed_at TIMESTAMP,
+            review_notes TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
     "resume_scores": """
         CREATE TABLE IF NOT EXISTS resume_scores (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1494,7 +1513,8 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     WAVE_3_TABLES = ["jd_locations", "resumes", "assessments", "ai_talent_match_sessions", "interviews", "activity_logs"]
     # Wave 4: Depends on wave 3
     WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results",
-                     "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results"]
+                     "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results",
+                     "proctoring_events"]
     # Wave 5: Audit enforcement tables (no dependencies)
     WAVE_5_TABLES = ["audit_modification_attempts", "audit_corrections", "compliance_metadata",
                      "candidate_consent_logs", "consent_audit_logs"]
@@ -1645,17 +1665,49 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 alter_assessments_sql = """
                     DO $$
                     BEGIN
+                        -- Core columns
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_id UUID;
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS created_by UUID;
+
+                        -- JD Metadata Snapshot columns
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50);
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_complexity VARCHAR(50);
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_primary_domain VARCHAR(100);
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_skill_depth JSONB DEFAULT '[]';
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_coding_required BOOLEAN DEFAULT FALSE;
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_supported_languages JSONB DEFAULT '[]';
+
+                        -- Section Configuration columns
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT '[]';
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_topics JSONB DEFAULT '[]';
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_enabled BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT '[]';
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT '[]';
+
+                        -- Proctoring and status columns
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;
                 """
                 await conn.execute(text(alter_assessments_sql))
+
+                # Combined ALTER statements for assessment_attempts table
+                alter_assessment_attempts_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_assessment_attempts_sql))
 
                 # Combined ALTER statements for company_settings table
                 alter_company_settings_sql = """
@@ -1675,7 +1727,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
             results.append(TableInfo(
                 name="column_updates",
                 status="created",
-                message="Added new columns to resumes, job_descriptions, assessments, and company_settings tables"
+                message="Added new columns to resumes, job_descriptions, assessments, assessment_attempts, and company_settings tables"
             ))
             print(f"[MIGRATION] Column updates complete")
         except Exception as e:
