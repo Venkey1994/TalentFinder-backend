@@ -15,7 +15,7 @@ from app.utils.master_data_seeder import seed_master_data_in_schema, seed_master
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 5  # Bumped to 5 for is_latest_version in resumes and current_version in job_descriptions
+SCHEMA_VERSION = 6  # Bumped to 6 for nice_to_have_comments in jd_versions
 
 
 class TenantDatabaseManager:
@@ -227,6 +227,7 @@ class TenantDatabaseManager:
                 assessment_guidance TEXT,
                 internal_comments TEXT,
                 must_have_comments JSONB DEFAULT '[]',
+                nice_to_have_comments JSONB DEFAULT '[]',
                 coding_required BOOLEAN DEFAULT FALSE,
                 supported_languages JSONB DEFAULT '[]',
                 allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -406,6 +407,40 @@ class TenantDatabaseManager:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS proctoring_events (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                attempt_id UUID NOT NULL,
+                tenant_id UUID,
+                event_type VARCHAR(50) NOT NULL,
+                severity VARCHAR(20) DEFAULT 'low',
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                details JSONB DEFAULT '{}',
+                screenshot_url TEXT,
+                client_info JSONB,
+                reviewed BOOLEAN DEFAULT FALSE,
+                reviewed_by UUID,
+                reviewed_at TIMESTAMP,
+                review_notes TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                user_id UUID,
+                action VARCHAR(100) NOT NULL,
+                entity_type VARCHAR(50),
+                entity_id UUID,
+                details JSONB DEFAULT '{}',
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                units_consumed INTEGER DEFAULT 0,
+                unit_type VARCHAR(50),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS resume_upload_attempts (
                 id UUID PRIMARY KEY,
                 tenant_id UUID NOT NULL,
@@ -502,10 +537,9 @@ class TenantDatabaseManager:
 
         # ALTER TABLE statements to ensure all required columns exist
         ALTER_STATEMENTS = [
-            # assessments table
-            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
             # jd_versions table
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
+            "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]'",
             # assessment_invitations table - core columns
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS invited_by UUID",
@@ -572,6 +606,13 @@ class TenantDatabaseManager:
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_id UUID",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS created_by UUID",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_complexity VARCHAR(50)",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_primary_domain VARCHAR(100)",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_skill_depth JSONB DEFAULT '[]'",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_coding_required BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_supported_languages JSONB DEFAULT '[]'",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT '[]'",
@@ -582,6 +623,7 @@ class TenantDatabaseManager:
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_percentage INTEGER DEFAULT 0",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT '[]'",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT '[]'",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP",
             # jd_versions table
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
@@ -613,6 +655,7 @@ class TenantDatabaseManager:
             "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS system_check_passed BOOLEAN DEFAULT FALSE",
             "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS system_check_results JSONB DEFAULT '{}'",
             "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
+            "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP",
         ]
 
         # Fix source column type if it's enum (convert to varchar)
@@ -985,6 +1028,58 @@ class TenantDatabaseManager:
             )
             """,
             f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_events (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                attempt_id UUID NOT NULL,
+                tenant_id UUID,
+                event_type VARCHAR(50) NOT NULL,
+                severity VARCHAR(20) DEFAULT 'low',
+                timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                details JSONB DEFAULT '{{}}'::jsonb,
+                screenshot_url TEXT,
+                client_info JSONB,
+                reviewed BOOLEAN DEFAULT FALSE,
+                reviewed_by UUID,
+                reviewed_at TIMESTAMP,
+                review_notes TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_settings (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL UNIQUE,
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
+                webcam_monitoring BOOLEAN DEFAULT TRUE,
+                screen_recording BOOLEAN DEFAULT TRUE,
+                tab_switch_detection BOOLEAN DEFAULT TRUE,
+                copy_paste_blocking BOOLEAN DEFAULT TRUE,
+                browser_lockdown BOOLEAN DEFAULT FALSE,
+                ai_cheating_prevention BOOLEAN DEFAULT TRUE,
+                max_tab_switches INTEGER DEFAULT 3,
+                max_violations_before_flag INTEGER DEFAULT 5,
+                recording_retention_days INTEGER DEFAULT 90,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".audit_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                user_id UUID,
+                action VARCHAR(100) NOT NULL,
+                entity_type VARCHAR(50),
+                entity_id UUID,
+                details JSONB DEFAULT '{{}}',
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                units_consumed INTEGER DEFAULT 0,
+                unit_type VARCHAR(50),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
             CREATE TABLE IF NOT EXISTS "{schema_name}".jd_locations (
                 id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
                 jd_id UUID NOT NULL,
@@ -1028,6 +1123,7 @@ class TenantDatabaseManager:
                 assessment_guidance TEXT,
                 internal_comments TEXT,
                 must_have_comments JSONB DEFAULT '[]',
+                nice_to_have_comments JSONB DEFAULT '[]',
                 coding_required BOOLEAN DEFAULT FALSE,
                 supported_languages JSONB DEFAULT '[]',
                 allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -1228,10 +1324,9 @@ class TenantDatabaseManager:
 
         # ALTER statements to add missing columns to existing tables
         ALTER_STATEMENTS = [
-            # assessments table
-            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS tenant_id UUID',
             # jd_versions table
             f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
+            f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT \'[]\'',
             # assessment_invitations table
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_status VARCHAR(20) DEFAULT \'none\'',
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_reason TEXT',
@@ -1284,6 +1379,13 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS tenant_id UUID',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_id UUID',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS created_by UUID',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_complexity VARCHAR(50)',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_primary_domain VARCHAR(100)',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_skill_depth JSONB DEFAULT \'[]\'',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_coding_required BOOLEAN DEFAULT FALSE',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS jd_supported_languages JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT \'[]\'',
@@ -1294,6 +1396,7 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_percentage INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT \'[]\'',
+            f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE',
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP',
             # assessment_attempts table
             f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS current_round VARCHAR(20)',
@@ -1316,6 +1419,7 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS system_check_passed BOOLEAN DEFAULT FALSE',
             f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS system_check_results JSONB DEFAULT \'{{}}\'',
             f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP',
+            f'ALTER TABLE "{schema_name}".assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP',
             # company_settings table - addon credits columns
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_ru INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_rs INTEGER DEFAULT 0',

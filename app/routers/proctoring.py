@@ -31,6 +31,14 @@ from app.dependencies import get_current_user, get_tenant_db, CurrentUser
 router = APIRouter()
 
 
+# ==================== TEST ENDPOINT ====================
+
+@router.get("/test")
+async def test_proctoring():
+    """Simple test endpoint to verify router is working."""
+    return {"status": "ok", "message": "Proctoring router is working"}
+
+
 # ==================== PROCTORING SETTINGS ====================
 
 @router.get("/settings", response_model=ProctoringSettingsResponse)
@@ -42,17 +50,92 @@ async def get_proctoring_settings(
     Get proctoring settings for the current tenant.
     Creates default settings if none exist.
     """
-    # Try to get existing settings
-    result = await db.execute(
-        select(ProctoringSettings).where(
-            ProctoringSettings.tenant_id == current_user.tenant_id
-        )
-    )
-    settings = result.scalar_one_or_none()
+    from sqlalchemy import text
+    from datetime import datetime
+    import uuid
 
-    # Create default settings if none exist
-    if not settings:
-        settings = ProctoringSettings(
+    schema_name = current_user.schema_name or "public"
+    print(f"[PROCTORING] Getting settings for tenant {current_user.tenant_id}, schema: {schema_name}")
+
+    try:
+        # First, ensure the table exists using raw SQL
+        try:
+            await db.execute(text(f'''
+                CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_settings (
+                    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                    tenant_id UUID NOT NULL UNIQUE,
+                    proctoring_enabled BOOLEAN DEFAULT TRUE,
+                    webcam_monitoring BOOLEAN DEFAULT TRUE,
+                    screen_recording BOOLEAN DEFAULT TRUE,
+                    tab_switch_detection BOOLEAN DEFAULT TRUE,
+                    copy_paste_blocking BOOLEAN DEFAULT TRUE,
+                    browser_lockdown BOOLEAN DEFAULT FALSE,
+                    ai_cheating_prevention BOOLEAN DEFAULT TRUE,
+                    max_tab_switches INTEGER DEFAULT 3,
+                    max_violations_before_flag INTEGER DEFAULT 5,
+                    recording_retention_days INTEGER DEFAULT 90,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            '''))
+            await db.commit()
+            print(f"[PROCTORING] Ensured proctoring_settings table exists")
+        except Exception as create_err:
+            print(f"[PROCTORING] Table creation warning: {create_err}")
+            await db.rollback()
+
+        # Try to get existing settings using raw SQL
+        result = await db.execute(
+            text(f'SELECT * FROM "{schema_name}".proctoring_settings WHERE tenant_id = :tenant_id'),
+            {"tenant_id": current_user.tenant_id}
+        )
+        row = result.fetchone()
+
+        if row:
+            # Convert row to dict
+            columns = result.keys()
+            settings_dict = dict(zip(columns, row))
+            print(f"[PROCTORING] Found existing settings: {settings_dict.get('id')}")
+            return ProctoringSettingsResponse(**settings_dict)
+
+        # Create default settings if none exist
+        new_id = uuid.uuid4()
+        now = datetime.utcnow()
+        print(f"[PROCTORING] Creating new settings with id: {new_id}")
+
+        await db.execute(
+            text(f'''
+                INSERT INTO "{schema_name}".proctoring_settings
+                (id, tenant_id, proctoring_enabled, webcam_monitoring, screen_recording,
+                 tab_switch_detection, copy_paste_blocking, browser_lockdown, ai_cheating_prevention,
+                 max_tab_switches, max_violations_before_flag, recording_retention_days, created_at, updated_at)
+                VALUES (:id, :tenant_id, :proctoring_enabled, :webcam_monitoring, :screen_recording,
+                        :tab_switch_detection, :copy_paste_blocking, :browser_lockdown, :ai_cheating_prevention,
+                        :max_tab_switches, :max_violations_before_flag, :recording_retention_days, :created_at, :updated_at)
+            '''),
+            {
+                "id": new_id,
+                "tenant_id": current_user.tenant_id,
+                "proctoring_enabled": True,
+                "webcam_monitoring": True,
+                "screen_recording": True,
+                "tab_switch_detection": True,
+                "copy_paste_blocking": True,
+                "browser_lockdown": False,
+                "ai_cheating_prevention": True,
+                "max_tab_switches": 3,
+                "max_violations_before_flag": 5,
+                "recording_retention_days": 90,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        await db.commit()
+        print(f"[PROCTORING] Created new settings successfully")
+
+        # Return the created settings
+        return ProctoringSettingsResponse(
+            id=new_id,
             tenant_id=current_user.tenant_id,
             proctoring_enabled=True,
             webcam_monitoring=True,
@@ -64,12 +147,25 @@ async def get_proctoring_settings(
             max_tab_switches=3,
             max_violations_before_flag=5,
             recording_retention_days=90,
+            created_at=now,
+            updated_at=now,
         )
-        db.add(settings)
-        await db.commit()
-        await db.refresh(settings)
 
-    return ProctoringSettingsResponse.model_validate(settings)
+    except Exception as e:
+        error_msg = str(e)
+        print(f"[PROCTORING] Error getting settings: {error_msg}")
+        import traceback
+        traceback.print_exc()
+
+        try:
+            await db.rollback()
+        except:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to get proctoring settings: {error_msg}"
+        )
 
 
 @router.put("/settings", response_model=ProctoringSettingsResponse)

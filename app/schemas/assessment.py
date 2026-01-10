@@ -250,8 +250,8 @@ class AssessmentStatsResponse(BaseModel):
     total_failed: int = 0
     average_pass_rate: Optional[float] = None
     average_score: Optional[float] = None
-    units_consumed: int = 0
-    units_refunded: int = 0
+    units_consumed: float = 0  # Can be fractional (0.5 per completion)
+    units_refunded: float = 0
 
 
 # 2. Clone Assessment Schema
@@ -343,7 +343,7 @@ class AuditTrailListResponse(BaseModel):
     total_in_progress: int = 0
     total_not_started: int = 0
     total_expired: int = 0
-    units_consumed: int = 0
+    units_consumed: float = 0  # Can be fractional (0.5 per completion)
     refunds_pending: int = 0
     refunds_approved: int = 0
 

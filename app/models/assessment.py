@@ -83,7 +83,9 @@ class ProctoringSettings(Base):
     __tablename__ = "proctoring_settings"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False, unique=True)
+    # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
+    # the tenants table is in the landlord DB, not the tenant schema
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, unique=True, index=True)
 
     # Master toggle
     proctoring_enabled = Column(Boolean, default=True)
@@ -115,7 +117,9 @@ class ProctoringEvent(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
+    # the tenants table is in the landlord DB, not the tenant schema
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
 
     # Event details
     event_type = Column(String(50), nullable=False)  # tab_switch, copy_attempt, paste_attempt, window_blur, camera_disabled, screen_share_stopped, fullscreen_exit

@@ -25,7 +25,7 @@ openai_key = os.getenv("OPENAI_API_KEY")
 from app.config import settings
 
 # Timeout for OpenAI API calls (in seconds)
-SCORING_TIMEOUT_SECONDS = 180  # 3 minutes max for scoring - production needs reliability
+SCORING_TIMEOUT_SECONDS = 150  # 2.5 minutes max for scoring (API timeout is 2 min + buffer)
 
 
 SCORING_AGENT_INSTRUCTIONS = """
@@ -465,6 +465,7 @@ class ScoringAgent:
             model=OpenAIChat(
                 id="gpt-4o-mini",
                 api_key=api_key,
+                request_timeout=120.0,  # 2 minute timeout for API request
             ),
             instructions=SCORING_AGENT_INSTRUCTIONS,
             markdown=False,
@@ -785,9 +786,11 @@ def build_assessment_config_for_scoring(assessment, passing_threshold: float = 7
         })
 
     # Get experience level from JD if available
+    # Note: relationship is named 'job_description', not 'jd'
     experience_level = "mid"  # default
-    if assessment.jd:
-        jd_experience = assessment.jd.experience_required or assessment.jd.job_level or ""
+    jd = assessment.job_description
+    if jd:
+        jd_experience = jd.experience_required or getattr(jd, 'job_level', '') or ""
         jd_experience_lower = jd_experience.lower() if jd_experience else ""
 
         if any(x in jd_experience_lower for x in ["junior", "entry", "fresher", "0-2", "1-2"]):
@@ -803,6 +806,6 @@ def build_assessment_config_for_scoring(assessment, passing_threshold: float = 7
         "assessment_id": str(assessment.id),
         "passing_score_percent": passing_threshold,
         "experience_level": experience_level,
-        "job_title": assessment.jd.title if assessment.jd else "Unknown Role",
+        "job_title": jd.title if jd else "Unknown Role",
         "rounds": rounds,
     }

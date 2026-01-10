@@ -10,7 +10,7 @@ from typing import Optional, List, Dict, Any
 from uuid import UUID
 import uuid as uuid_module
 from datetime import datetime, timedelta
-from sqlalchemy import select, update
+from sqlalchemy import select, update, or_
 from sqlalchemy.orm import joinedload
 import asyncio
 
@@ -604,6 +604,49 @@ async def run_background_scoring_legacy(scoring_info: dict):
             print(f"[SCORING] Even fallback scoring failed: {fallback_error}")
             traceback.print_exc()
 
+            # LAST RESORT: Create an error result so frontend doesn't hang forever
+            try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    scoring_info['tenant_db_name'],
+                    scoring_info['tenant_schema'],
+                    scoring_info['tenant_host'],
+                    int(scoring_info['tenant_port']) if scoring_info['tenant_port'] else None,
+                    scoring_info['isolation_type'],
+                ) as db:
+                    from uuid import UUID
+                    attempt_id = UUID(scoring_info['attempt_id'])
+
+                    # Check if result already exists
+                    existing_result = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    if existing_result.scalar_one_or_none():
+                        print(f"[SCORING] Result already exists for attempt {attempt_id}, skipping error result creation")
+                    else:
+                        # Create error result record
+                        error_result = AssessmentResult(
+                            attempt_id=attempt_id,
+                            overall_score=0,
+                            pass_status="failed",
+                            passing_threshold=60,
+                            round_scores=[],
+                            candidate_insights={
+                                "summary": "Scoring failed due to a technical error. Please contact support for manual review.",
+                                "strengths": [],
+                                "improvement_areas": [],
+                            },
+                            hiring_recommendation="pending_review",
+                            recommendation_reason=f"Scoring error: {str(fallback_error)[:200]}. Manual review required.",
+                            summary="Scoring error occurred. Manual review required.",
+                            total_time_taken_seconds=0,
+                        )
+                        db.add(error_result)
+                        await db.commit()
+                        print(f"[SCORING] Created error result for attempt {attempt_id} to prevent frontend hang")
+
+            except Exception as last_resort_error:
+                print(f"[SCORING] CRITICAL: Cannot create error result: {last_resort_error}")
+
 
 # ==================== API ENDPOINTS ====================
 
@@ -803,6 +846,8 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request):
     """
     Accept terms & conditions and proctoring consent.
     Must be done before starting the assessment.
+
+    Candidate Consent Logging: Creates immutable consent log with all required attributes.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -845,19 +890,46 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request):
             if invitation.status == InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
-            # Update consent
+            # Get client info for consent logging
+            ip_address = consent.ip_address or (request.client.host if request.client else "unknown")
+            user_agent = request.headers.get("User-Agent", "unknown")
+
+            # Update consent on invitation (legacy field)
             invitation.consent_accepted = True
             invitation.consent_accepted_at = datetime.utcnow()
-            invitation.consent_ip = consent.ip_address or request.client.host
+            invitation.consent_ip = ip_address
 
             # Update status to opened if pending
             if invitation.status == InvitationStatus.PENDING:
                 invitation.status = InvitationStatus.OPENED
                 invitation.opened_at = datetime.utcnow()
 
+            # Candidate Consent Logging: Create immutable consent log
+            from app.services.consent import ConsentService
+            consent_service = ConsentService(db)
+
+            consent_log_result = await consent_service.log_consent(
+                tenant_id=invitation.tenant_id,
+                candidate_email=invitation.candidate_email,
+                feature_name="ASSESSMENT",
+                consent_status=True,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                candidate_name=invitation.candidate_name,
+                feature_context_id=invitation.assessment_id,
+                feature_context_type="assessment_invitation",
+                invitation_id=invitation.id,
+                proctoring_consent=consent.proctoring_consent,
+                data_processing_consent=True,  # Implied by terms acceptance
+            )
+
             await db.commit()
 
-            return {"success": True, "message": "Consent accepted"}
+            return {
+                "success": True,
+                "message": "Consent accepted",
+                "consent_log_id": consent_log_result["id"],
+            }
 
     except HTTPException:
         raise
@@ -1478,8 +1550,8 @@ async def start_assessment(token: str, request: Request):
                     tenant_id=invitation.tenant_id,
                     user_id=None,  # Candidate has no user_id
                     action=AuditAction.ASSESSMENT_START,
-                    resource_type="assessment_attempt",
-                    resource_id=str(attempt.id),
+                    entity_type="assessment_attempt",
+                    entity_id=attempt.id,
                     details={
                         "assessment_id": str(invitation.assessment_id),
                         "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
@@ -2411,6 +2483,25 @@ async def run_background_scoring(
                 score_percent = q_eval.get("score", 0) or 0
                 # Find the question to get its points value
                 matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+
+                # Check for garbage/non-answers that should get 0 score
+                if matching_q:
+                    answer_text = (matching_q.candidate_answer_text or "").strip().lower()
+                    garbage_answers = [
+                        "no idea", "don't know", "dont know", "i don't know", "i dont know",
+                        "idk", "no clue", "not sure", "n/a", "na", "none", "nothing",
+                        "skip", "skipped", "pass", "no answer", "no response", "?", "..."
+                    ]
+                    # Force 0 score for garbage answers (text questions only)
+                    q_type = (matching_q.question_type or "").lower()
+                    if q_type in ("behavioral", "situational", "text") and (
+                        len(answer_text) < 10 or  # Very short answers
+                        answer_text in garbage_answers or
+                        any(answer_text.startswith(g) for g in garbage_answers)
+                    ):
+                        score_percent = 0
+                        print(f"[BACKGROUND_SCORING] Detected garbage answer, forcing score to 0: '{answer_text[:50]}'")
+
                 if matching_q:
                     q_points = matching_q.points or 10
                     points_earned = (score_percent / 100) * q_points
@@ -2465,11 +2556,63 @@ async def run_background_scoring(
                 max_task_retries=max_task_retries,
             )
         else:
-            # All retries exhausted - log for manual intervention
+            # All retries exhausted - create fallback error result so candidate isn't stuck forever
             print(f"[BACKGROUND_SCORING] [CRITICAL] All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
             print(f"[BACKGROUND_SCORING] Error: {scoring_error}")
-            print(f"[BACKGROUND_SCORING] Manual intervention required - candidate is waiting for results")
-            # Note: Results will remain in "processing" state until manually fixed or re-triggered
+            print(f"[BACKGROUND_SCORING] Creating fallback error result...")
+
+            # Create a fallback result so the candidate can see something instead of waiting forever
+            try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    tenant_db_name,
+                    tenant_schema,
+                    tenant_host,
+                    tenant_port,
+                    isolation_type,
+                ) as db:
+                    # Check if result already exists
+                    existing_result = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    if existing_result.scalar_one_or_none():
+                        print(f"[BACKGROUND_SCORING] Result already exists for attempt {attempt_id}, skipping fallback")
+                        return
+
+                    # Create error result so candidate isn't stuck
+                    error_result = AssessmentResult(
+                        attempt_id=attempt_id,
+                        overall_score=0,
+                        pass_status="error",
+                        passing_threshold=70,
+                        round_scores=[],
+                        candidate_insights={
+                            "summary": "We encountered an issue while evaluating your responses. Our team has been notified and will review your submission manually.",
+                            "strengths": [],
+                            "improvement_areas": [],
+                            "error": str(scoring_error)[:500],
+                        },
+                        hiring_recommendation="pending_review",
+                        recommendation_reason="Automated scoring encountered an error. Manual review required.",
+                        summary="Scoring error - manual review required",
+                    )
+                    db.add(error_result)
+
+                    # Update attempt to show error state
+                    await db.execute(
+                        update(AssessmentAttempt)
+                        .where(AssessmentAttempt.id == attempt_id)
+                        .values(
+                            overall_score=0,
+                            passed=False,
+                            ai_evaluation={"error": str(scoring_error)[:500], "status": "scoring_failed"},
+                        )
+                    )
+
+                    await db.commit()
+                    print(f"[BACKGROUND_SCORING] Created fallback error result for attempt {attempt_id}")
+
+            except Exception as fallback_error:
+                print(f"[BACKGROUND_SCORING] Failed to create fallback result: {fallback_error}")
 
 
 @router.post("/assessment/{token}/complete")
@@ -2530,9 +2673,106 @@ async def complete_assessment(token: str, request: Request):
 
             invitation.status = InvitationStatus.COMPLETED
             invitation.completed_at = datetime.utcnow()
-            invitation.unit_consumed = True
+
+            # Calculate completion percentage for unit deduction
+            total_questions = attempt.total_questions or 0
+
+            # Count answered questions (questions that have any answer)
+            answered_result = await db.execute(
+                select(AssessmentQuizAns).where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    or_(
+                        AssessmentQuizAns.candidate_answer.isnot(None),
+                        AssessmentQuizAns.selected_options.isnot(None),
+                        AssessmentQuizAns.code_submission.isnot(None),
+                    )
+                )
+            )
+            answered_questions = len(answered_result.scalars().all())
+
+            # Calculate completion percentage
+            completion_percentage = (answered_questions / total_questions * 100) if total_questions > 0 else 0
+
+            print(f"[UNIT] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
 
             await db.commit()
+
+            # UN04: Consume units from tenant's pool (landlord DB)
+            # Only deduct 0.5 units if 100% completed, otherwise 0 units
+            from app.middleware.unit_validation import determine_unit_deduction, consume_assessment_units, log_assessment_attempt
+            from app.database import AsyncSessionLocal
+            from app.services.usage_tracking import track_usage_external
+
+            units_to_deduct = determine_unit_deduction(completion_percentage)
+            print(f"[UNIT] Units to deduct: {units_to_deduct} AS")
+
+            if units_to_deduct > 0:
+                # Use landlord DB for unit consumption (unit pools are in landlord DB)
+                async with AsyncSessionLocal() as landlord_db:
+                    try:
+                        unit_consumed, remaining_units = await consume_assessment_units(
+                            db=landlord_db,
+                            tenant_id=invitation.tenant_id,
+                            user_id=invitation.created_by or invitation.tenant_id,  # Use created_by or tenant_id
+                            assessment_id=invitation.assessment_id,
+                            attempt_id=attempt.id,
+                            candidate_id=None,
+                            candidate_email=invitation.candidate_email,
+                            completion_percentage=completion_percentage,
+                            units_to_deduct=units_to_deduct,
+                        )
+
+                        if unit_consumed:
+                            invitation.unit_consumed = True
+                            await db.commit()
+                            print(f"[UNIT] Successfully consumed {units_to_deduct} AS units. Remaining: {remaining_units}")
+
+                            # UN04: Notify Admin API about unit consumption (sync with source of truth)
+                            try:
+                                external_result = await track_usage_external(
+                                    api_key=str(invitation.tenant_id),
+                                    quota_type="AS",
+                                    amount=1,  # Admin API tracks whole units, 0.5 units = 1 assessment completion
+                                    operation_type="assessment_completion",
+                                    resource_id=str(attempt.id),
+                                    tenant_id=str(invitation.tenant_id),
+                                    metadata={
+                                        "assessment_id": str(invitation.assessment_id),
+                                        "candidate_email": invitation.candidate_email,
+                                        "completion_percentage": completion_percentage,
+                                        "units_deducted": units_to_deduct,
+                                    }
+                                )
+                                if external_result.get("status") == "success":
+                                    print(f"[UNIT] Admin API notified of unit consumption")
+                                else:
+                                    print(f"[UNIT] Warning: Admin API notification failed: {external_result.get('error')}")
+                            except Exception as api_err:
+                                print(f"[UNIT] Warning: Could not notify Admin API: {api_err}")
+                        else:
+                            print(f"[UNIT] Warning: Failed to consume units (tenant may have insufficient units)")
+
+                        # Log the assessment attempt
+                        await log_assessment_attempt(
+                            db=landlord_db,
+                            tenant_id=invitation.tenant_id,
+                            user_id=invitation.created_by or invitation.tenant_id,
+                            assessment_id=invitation.assessment_id,
+                            attempt_id=attempt.id,
+                            candidate_id=None,
+                            candidate_email=invitation.candidate_email,
+                            assessment_status="COMPLETED",
+                            completion_percentage=completion_percentage,
+                            units_consumed=units_to_deduct if unit_consumed else 0,
+                        )
+
+                    except Exception as unit_error:
+                        print(f"[UNIT] Error during unit consumption: {unit_error}")
+                        # Don't fail the completion, just log the error
+            else:
+                print(f"[UNIT] No units deducted (completion: {completion_percentage}%)")
+                invitation.unit_consumed = False
+                await db.commit()
 
             # Start background scoring task
             # The HTTP request returns immediately; scoring runs asynchronously
@@ -2557,8 +2797,8 @@ async def complete_assessment(token: str, request: Request):
                 tenant_id=invitation.tenant_id,
                 user_id=None,  # Candidate has no user_id
                 action=AuditAction.ASSESSMENT_COMPLETE,
-                resource_type="assessment_attempt",
-                resource_id=str(attempt.id),
+                entity_type="assessment_attempt",
+                entity_id=attempt.id,
                 details={
                     "assessment_id": str(invitation.assessment_id),
                     "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
@@ -2719,7 +2959,27 @@ async def get_result(token: str, request: Request):
                     total_points = sum(q.points or 10 for q in round_questions)
                     earned_points = sum(q.score or 0 for q in round_questions)
                     raw_score = (earned_points / total_points * 100) if total_points > 0 else 0
-                    correct_count = sum(1 for q in round_questions if (q.score or 0) >= (q.points or 10) * 0.5)
+                    # Count correct answers based on question type
+                    # MCQ: must be 100% correct (exact match)
+                    # Behavioral/Text: must score >= 70% to be considered "correct"
+                    # Coding: must score >= 60% (pass most test cases)
+                    def is_correct(q):
+                        score = q.score or 0
+                        points = q.points or 10
+                        q_type = (q.question_type or "").lower()
+                        if q_type in ("single_choice", "multiple_choice"):
+                            # MCQ must be exactly correct
+                            return score >= points * 0.99  # Allow tiny float errors
+                        elif q_type in ("behavioral", "situational", "text"):
+                            # Text questions need >= 70% to be "correct"
+                            return score >= points * 0.7
+                        elif q_type == "coding":
+                            # Coding needs >= 60%
+                            return score >= points * 0.6
+                        else:
+                            # Default: 70% threshold
+                            return score >= points * 0.7
+                    correct_count = sum(1 for q in round_questions if is_correct(q))
 
                     # Get weightage from assessment
                     if round_type == "hr":

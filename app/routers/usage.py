@@ -574,6 +574,57 @@ async def get_quota_status(
                                 add_addon_credits(quotas["max_seats"], local_max_seats, "max_seats")
                                 add_addon_credits(quotas["max_jobs"], local_max_jobs, "max_jobs")
 
+                                # FALLBACK: If Admin API returns 0 limits, use local trial credits from landlord DB
+                                # This handles the case where Admin API doesn't have correct subscription data
+                                try:
+                                    async with AsyncSessionLocal() as landlord_db:
+                                        landlord_result = await landlord_db.execute(
+                                            text("""SELECT trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu
+                                                    FROM tenants WHERE id = :tenant_id"""),
+                                            {"tenant_id": current_user.tenant_id}
+                                        )
+                                        landlord_row = landlord_result.fetchone()
+                                        if landlord_row:
+                                            fallback_limits = {
+                                                "RU": landlord_row[0] or 100,
+                                                "RS": landlord_row[1] or 100,
+                                                "AS": landlord_row[2] or 10,  # Default 10 AS units
+                                                "AIU": landlord_row[3] or 25,
+                                            }
+
+                                            # Also get ACTUAL local consumption from tenant_unit_pools for accurate "used" count
+                                            local_used = {}
+                                            try:
+                                                pool_result = await landlord_db.execute(
+                                                    text("""SELECT quota_type, COALESCE(units_consumed, 0) as used
+                                                            FROM tenant_unit_pools WHERE tenant_id = :tenant_id"""),
+                                                    {"tenant_id": current_user.tenant_id}
+                                                )
+                                                for pool_row in pool_result.fetchall():
+                                                    local_used[pool_row[0]] = float(pool_row[1])
+                                                print(f"[USAGE] Local consumption from tenant_unit_pools: {local_used}")
+                                            except Exception as pool_err:
+                                                print(f"[USAGE] Could not fetch local consumption: {pool_err}")
+
+                                            for qt, fallback_limit in fallback_limits.items():
+                                                if qt in quotas:
+                                                    sub = quotas[qt].get("subscription", {})
+                                                    # If Admin API returned 0 or missing limit, use fallback
+                                                    current_limit = sub.get("limit", 0)
+                                                    if current_limit == 0 or current_limit is None:
+                                                        sub["limit"] = fallback_limit
+
+                                                    # Use local "used" count if available (more accurate than Admin API)
+                                                    if qt in local_used:
+                                                        sub["used"] = local_used[qt]
+
+                                                    sub["remaining"] = max(0, sub.get("limit", fallback_limit) - sub.get("used", 0))
+                                                    quotas[qt]["subscription"] = sub
+                                                    quotas[qt]["total_remaining"] = sub["remaining"] + quotas[qt].get("addon", {}).get("remaining", 0)
+                                                    print(f"[USAGE] Updated {qt}: limit={sub.get('limit')}, used={sub.get('used')}, remaining={quotas[qt]['total_remaining']}")
+                                except Exception as fallback_err:
+                                    print(f"[USAGE] Could not fetch fallback limits: {fallback_err}")
+
                                 api_data["quotas"] = quotas
                     except Exception as local_err:
                         import traceback

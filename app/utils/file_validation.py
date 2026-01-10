@@ -14,6 +14,10 @@ import mimetypes
 MAX_FILE_SIZE_MB = 3
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024  # 3 MB in bytes
 
+# Upload count limits
+MIN_BULK_UPLOAD_FILES = 1  # Minimum files required for bulk upload
+MAX_BULK_UPLOAD_FILES = 100  # Maximum files allowed in one bulk upload
+
 SUPPORTED_FORMATS = {
     '.pdf': 'application/pdf',
     '.doc': 'application/msword',
@@ -257,11 +261,34 @@ async def validate_single_upload(file: UploadFile) -> FileValidationResult:
     )
 
 
+def validate_file_count_for_bulk(file_count: int) -> Tuple[bool, Optional[str]]:
+    """
+    Validate number of files for bulk upload.
+
+    Args:
+        file_count: Number of files being uploaded
+
+    Returns:
+        Tuple of (is_valid, error_message)
+    """
+    if file_count < MIN_BULK_UPLOAD_FILES:
+        return False, f"Bulk upload requires at least {MIN_BULK_UPLOAD_FILES} file. Please select files to upload."
+
+    if file_count > MAX_BULK_UPLOAD_FILES:
+        return False, f"Bulk upload supports maximum {MAX_BULK_UPLOAD_FILES} files at once. You selected {file_count} files. Please reduce the number and try again."
+
+    return True, None
+
+
 async def validate_bulk_upload(files: List[UploadFile]) -> Tuple[List[UploadFile], List[FileValidationResult]]:
     """
     AC3, AC5: Validate multiple files for bulk upload.
 
     Returns valid files and list of all validation results (including errors).
+
+    Validates:
+    - File count (minimum 1, maximum 100)
+    - Each file's size and format
 
     Args:
         files: List of FastAPI UploadFile objects
