@@ -111,6 +111,7 @@ MIGRATION_TABLES = {
             assessment_guidance TEXT,
             internal_comments TEXT,
             must_have_comments JSONB DEFAULT '[]',
+            nice_to_have_comments JSONB DEFAULT '[]',
             coding_required BOOLEAN DEFAULT FALSE,
             supported_languages JSONB DEFAULT '[]',
             allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -3128,6 +3129,7 @@ async def apply_migrations_to_all_tenants(
     JD_COLUMNS = [
         ("tenant_id", "UUID"),
         ("must_have_comments", "JSONB DEFAULT '[]'"),
+        ("nice_to_have_comments", "JSONB DEFAULT '[]'"),
         ("creation_method", "VARCHAR(50) DEFAULT 'manual'"),
         ("creation_stage", "VARCHAR(20) DEFAULT 'create'"),
         ("coding_required", "BOOLEAN DEFAULT FALSE"),

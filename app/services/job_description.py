@@ -31,13 +31,29 @@ class JDService:
         try:
             from sqlalchemy import text
             result = await self.db.execute(
-                text("SELECT full_name FROM users WHERE id = :user_id"),
+                text("SELECT name FROM users WHERE id = :user_id"),
                 {"user_id": user_id}
             )
             row = result.fetchone()
             return row[0] if row else None
         except Exception as e:
             safe_print(f"Error getting user name: {e}")
+            return None
+
+    async def _get_user_info(self, user_id: UUID) -> Optional[dict]:
+        """Get user name and role by ID from users table."""
+        try:
+            from sqlalchemy import text
+            result = await self.db.execute(
+                text("SELECT name, role FROM users WHERE id = :user_id"),
+                {"user_id": user_id}
+            )
+            row = result.fetchone()
+            if row:
+                return {"name": row[0], "role": row[1]}
+            return None
+        except Exception as e:
+            safe_print(f"Error getting user info: {e}")
             return None
 
     async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
@@ -55,6 +71,21 @@ class JDService:
         Convert JD ORM object to dictionary while session is active.
         This avoids SQLAlchemy lazy loading issues when FastAPI serializes the response.
         """
+        from datetime import timedelta
+
+        # Convert UTC to IST (UTC+5:30)
+        published_at_ist = None
+        if jd.published_at:
+            published_at_ist = jd.published_at + timedelta(hours=5, minutes=30)
+
+        created_at_ist = None
+        if jd.created_at:
+            created_at_ist = jd.created_at + timedelta(hours=5, minutes=30)
+
+        updated_at_ist = None
+        if jd.updated_at:
+            updated_at_ist = jd.updated_at + timedelta(hours=5, minutes=30)
+
         return {
             "id": jd.id,
             "job_id": jd.job_id,
@@ -83,15 +114,20 @@ class JDService:
             "assessment_guidance": jd.assessment_guidance,
             "internal_comments": jd.internal_comments,
             "must_have_comments": jd.must_have_comments or [],
+            "nice_to_have_comments": jd.nice_to_have_comments or [],
             "coding_required": jd.coding_required,
             "supported_languages": jd.supported_languages or [],
             "allow_overqualified": jd.allow_overqualified,
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
             "creation_stage": jd.creation_stage or "create",
             "creation_method": jd.creation_method or "manual",
+            "current_version": jd.current_version or 0,
             "published_at": jd.published_at,
+            "published_at_ist": published_at_ist,
             "created_at": jd.created_at,
+            "created_at_ist": created_at_ist,
             "updated_at": jd.updated_at,
+            "updated_at_ist": updated_at_ist,
             "applicants_count": applicants_count,
             "scored_resumes_count": scored_resumes_count,
             "locations": [
@@ -292,6 +328,7 @@ class JDService:
             "assessment_guidance": jd.assessment_guidance,
             "internal_comments": jd.internal_comments,
             "must_have_comments": jd.must_have_comments or [],
+            "nice_to_have_comments": jd.nice_to_have_comments or [],
             "coding_required": jd.coding_required,
             "supported_languages": jd.supported_languages or [],
             "allow_overqualified": jd.allow_overqualified,
@@ -740,6 +777,7 @@ class JDService:
             assessment_guidance=jd.assessment_guidance,
             internal_comments=jd.internal_comments,
             must_have_comments=jd.must_have_comments or [],
+            nice_to_have_comments=jd.nice_to_have_comments or [],
             coding_required=jd.coding_required,
             supported_languages=jd.supported_languages or [],
             allow_overqualified=jd.allow_overqualified,
@@ -811,8 +849,10 @@ class JDService:
         """Convert JDVersion ORM object to dictionary with user details and IST timezone."""
         from datetime import timedelta
 
-        # Get user name
-        published_by_name = await self._get_user_name(version.published_by) if version.published_by else None
+        # Get user info (name and role)
+        user_info = await self._get_user_info(version.published_by) if version.published_by else None
+        published_by_name = user_info.get("name") if user_info else None
+        published_by_role = user_info.get("role") if user_info else None
 
         # Convert UTC to IST (UTC+5:30)
         published_at_ist = None
@@ -826,6 +866,7 @@ class JDService:
             "version_number": version.version_number,
             "published_by": version.published_by,
             "published_by_name": published_by_name,
+            "published_by_role": published_by_role,
             "published_at": version.published_at,  # Original UTC time
             "published_at_ist": published_at_ist,  # IST time for UI display
             "title": version.title,
@@ -850,6 +891,7 @@ class JDService:
             "assessment_guidance": version.assessment_guidance,
             "internal_comments": version.internal_comments,
             "must_have_comments": version.must_have_comments or [],
+            "nice_to_have_comments": version.nice_to_have_comments or [],
             "coding_required": version.coding_required,
             "supported_languages": version.supported_languages or [],
             "allow_overqualified": version.allow_overqualified,
