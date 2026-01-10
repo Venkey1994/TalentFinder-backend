@@ -40,10 +40,14 @@ class UnitActionType(str, enum.Enum):
 class ConsumptionStatus(str, enum.Enum):
     """Status of a consumption attempt"""
     SUCCESS = "SUCCESS"
+    FAILED = "FAILED"                        # Action failed due to system/validation error
     INSUFFICIENT_UNITS = "INSUFFICIENT_UNITS"
     TENANT_SUSPENDED = "TENANT_SUSPENDED"
     TENANT_EXPIRED = "TENANT_EXPIRED"
     BLOCKED = "BLOCKED"
+    # Failed & Abandoned Action Logging: Additional status flags
+    ABANDONED = "ABANDONED"                  # User abandoned action mid-process
+    INTERRUPTED = "INTERRUPTED"              # Connection/session interrupted
 
 
 class TenantUnitPool(Base):
@@ -102,6 +106,9 @@ class UnitConsumptionLog(Base):
     """
     UN01: Detailed log of every unit consumption event
     For audit, compliance, and usage analytics
+
+    Team-Level Usage Visibility: Records team_id at consumption time for
+    historical team-based reporting accuracy.
     """
     __tablename__ = "unit_consumption_logs"
 
@@ -118,6 +125,11 @@ class UnitConsumptionLog(Base):
     user_id = Column(UUID(as_uuid=True), nullable=False, index=True)
     user_email = Column(String(255))  # Denormalized for quick lookup
     user_name = Column(String(255))   # Denormalized for quick lookup
+
+    # Team-Level Usage Visibility: Team info at time of consumption
+    # Stores the user's team at the moment of consumption for historical accuracy
+    team_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    team_name = Column(String(255), nullable=True)  # Denormalized for quick lookup
 
     # Related entity (what was consumed for)
     entity_type = Column(String(50))  # resume, assessment, interview
@@ -141,12 +153,19 @@ class UnitConsumptionLog(Base):
     # Failure info (if blocked)
     failure_reason = Column(Text)
 
+    # Resume Scoring Usage Logging: Store scoring result for reporting
+    overall_score = Column(Numeric(5, 2), nullable=True)  # Score 0-100 with 2 decimal places
+
+    # Feature-Level Unit Deduction Recording: Link to audit log entry
+    audit_log_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # Reference to audit_logs.id
+
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
 
     __table_args__ = (
         Index('ix_consumption_tenant_date', 'tenant_id', 'created_at'),
         Index('ix_consumption_user_date', 'user_id', 'created_at'),
         Index('ix_consumption_type_status', 'unit_type', 'status'),
+        Index('ix_consumption_team_date', 'team_id', 'created_at'),  # Team-Level Usage Visibility
     )
 
 
@@ -235,6 +254,79 @@ class AddonStatus(str, enum.Enum):
     APPROVED = "APPROVED"        # Approved and applied to pool
     REJECTED = "REJECTED"        # Rejected by Super Admin
     EXPIRED = "EXPIRED"          # Add-on units expired at plan end
+
+
+class RefundAcknowledgementStatus(str, enum.Enum):
+    """Manual Refund & Correction Logging: Acknowledgement status"""
+    PENDING_ACKNOWLEDGEMENT = "PENDING_ACKNOWLEDGEMENT"  # Awaiting tenant acknowledgement
+    ACKNOWLEDGED = "ACKNOWLEDGED"                          # Tenant has acknowledged
+    AUTO_ACKNOWLEDGED = "AUTO_ACKNOWLEDGED"                # Auto-acknowledged after timeout
+
+
+class ManualRefundLog(Base):
+    """
+    Manual Refund & Correction Logging: Immutable log of manual refunds by BI Staff
+
+    Requirements:
+    - Log entry with tenant ID, BI Staff ID, units, reason, timestamp, acknowledgement
+    - Refund flagged until tenant acknowledgment confirmed
+    - Tenant-level isolation (logs scoped to tenant)
+    - Immutable records (no updates, corrections create new records)
+    - Access control (Super Admin/BI Staff view via Control Plane)
+    """
+    __tablename__ = "manual_refund_logs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+
+    # Refund details
+    unit_type = Column(String(10), nullable=False)  # RS, AS, AIU
+    units_refunded = Column(Numeric(10, 2), nullable=False)
+    reason = Column(Text, nullable=False)  # Required: Reason for refund
+
+    # BI Staff info (from Control Plane)
+    bi_staff_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+    bi_staff_email = Column(String(255), nullable=False)
+    bi_staff_name = Column(String(255))
+
+    # Balance tracking
+    balance_before = Column(Numeric(10, 2), nullable=False)
+    balance_after = Column(Numeric(10, 2), nullable=False)
+
+    # Acknowledgement tracking
+    acknowledgement_status = Column(
+        String(30),
+        nullable=False,
+        default=RefundAcknowledgementStatus.PENDING_ACKNOWLEDGEMENT.value
+    )
+    acknowledgement_reference = Column(String(100))  # External reference (ticket ID, etc.)
+    acknowledged_at = Column(DateTime)
+    acknowledged_by_user_id = Column(UUID(as_uuid=True))  # Tenant user who acknowledged
+    acknowledged_by_email = Column(String(255))
+    acknowledged_by_name = Column(String(255))
+    acknowledgement_notes = Column(Text)  # Tenant's notes on acknowledgement
+
+    # Reference to adjustment log (links to UnitAdjustmentLog for audit trail)
+    adjustment_log_id = Column(UUID(as_uuid=True), index=True)
+
+    # Correction tracking (for immutability - corrections reference original)
+    is_correction = Column(Boolean, default=False)
+    corrects_refund_id = Column(UUID(as_uuid=True))  # Original refund being corrected
+    correction_reason = Column(Text)  # Why correction was needed
+
+    # Request metadata (from Control Plane)
+    request_ip = Column(String(50))
+    request_id = Column(String(100))  # For request tracing
+
+    # Timestamps (immutable - created_at only, no updated_at)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    __table_args__ = (
+        Index('ix_manual_refund_tenant_date', 'tenant_id', 'created_at'),
+        Index('ix_manual_refund_bi_staff', 'bi_staff_id', 'created_at'),
+        Index('ix_manual_refund_status', 'acknowledgement_status', 'created_at'),
+        Index('ix_manual_refund_correction', 'corrects_refund_id'),
+    )
 
 
 class UnitAddon(Base):

@@ -43,6 +43,9 @@ from app.routers import (
     proctoring,
     teams,
     sql_executor,
+    consent,
+    agreement,
+    compliance,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -154,6 +157,9 @@ app.include_router(unit_pool.router, prefix="/api/v1/unit-pool", tags=["Unit Poo
 app.include_router(candidate.router, prefix="/api/v1/candidate", tags=["Candidate Assessment (Public)"])
 app.include_router(teams.router, prefix="/api/v1/teams", tags=["Team Management"])
 app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
+app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
+app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
+app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
 
 
 # ---------------------------

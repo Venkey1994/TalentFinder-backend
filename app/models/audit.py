@@ -1,7 +1,7 @@
 """
 Audit Log Model
 """
-from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, Text, Enum
+from sqlalchemy import Column, String, Integer, ForeignKey, DateTime, Text, Enum, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
 import uuid
@@ -249,3 +249,141 @@ class AuditLog(Base):
     unit_type = Column(String(50))  # resume_scoring, assessment
 
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+# =============================================================================
+# IMMUTABLE AUDIT RECORD ENFORCEMENT MODELS
+# =============================================================================
+
+class CorrectionType(str, enum.Enum):
+    """Types of audit record corrections"""
+    DATA_ERROR = "DATA_ERROR"           # Incorrect data was recorded
+    SYSTEM_ERROR = "SYSTEM_ERROR"       # System malfunction caused error
+    COMPLIANCE_UPDATE = "COMPLIANCE_UPDATE"  # Regulatory requirement
+    REVERSAL = "REVERSAL"               # Transaction reversal
+    ANNOTATION = "ANNOTATION"           # Additional context/notes
+    RECLASSIFICATION = "RECLASSIFICATION"  # Category change
+
+
+class DataSubjectType(str, enum.Enum):
+    """Types of data subjects for compliance"""
+    CANDIDATE = "CANDIDATE"
+    TENANT_USER = "TENANT_USER"
+    TENANT_ADMIN = "TENANT_ADMIN"
+    BI_STAFF = "BI_STAFF"
+
+
+class AuditModificationAttempt(Base):
+    """
+    Logs attempts to modify immutable audit records.
+    This table is populated by database triggers.
+    Used for security monitoring and compliance reporting.
+    """
+    __tablename__ = "audit_modification_attempts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+
+    # What was attempted
+    table_name = Column(String(100), nullable=False)
+    operation = Column(String(20), nullable=False)  # UPDATE, DELETE
+    record_id = Column(UUID(as_uuid=True))
+
+    # Who attempted (if available from session)
+    attempted_by = Column(String(255))
+    client_ip = Column(String(50))
+
+    # Details
+    details = Column(JSONB, default={})
+
+    # Timestamp (immutable)
+    attempted_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class AuditCorrection(Base):
+    """
+    Immutable record of corrections to audit records.
+
+    When a correction is needed:
+    1. Original record is NEVER modified
+    2. A new AuditCorrection record is created
+    3. The correction links to the original record
+    4. Full audit trail is maintained
+    """
+    __tablename__ = "audit_corrections"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+
+    # Reference to original record
+    original_table = Column(String(100), nullable=False)
+    original_record_id = Column(UUID(as_uuid=True), nullable=False)
+
+    # Correction details
+    correction_type = Column(Enum(CorrectionType, native_enum=False), nullable=False)
+    correction_reason = Column(Text, nullable=False)
+
+    # What was corrected
+    field_corrected = Column(String(100))
+    original_value = Column(Text)
+    corrected_value = Column(Text)
+
+    # Full correction data (for complex corrections)
+    correction_data = Column(JSONB, default={})
+
+    # Actor information
+    corrected_by_id = Column(UUID(as_uuid=True))
+    corrected_by_email = Column(String(255), nullable=False)
+    corrected_by_name = Column(String(255))
+    corrected_by_role = Column(String(50))
+
+    # Context
+    ip_address = Column(String(50))
+    user_agent = Column(Text)
+
+    # Approval workflow (for sensitive corrections)
+    requires_approval = Column(Boolean, default=False)
+    approved_by_id = Column(UUID(as_uuid=True))
+    approved_by_email = Column(String(255))
+    approved_at = Column(DateTime)
+    approval_notes = Column(Text)
+
+    # Timestamp (immutable - no updated_at)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ComplianceMetadata(Base):
+    """
+    Compliance metadata for audit records.
+
+    Tracks regulatory applicability and retention requirements
+    for GDPR, DPDP (India), CCPA, HIPAA, and other regulations.
+    """
+    __tablename__ = "compliance_metadata"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+
+    # Reference to audit record
+    record_table = Column(String(100), nullable=False)
+    record_id = Column(UUID(as_uuid=True), nullable=False)
+
+    # Regulatory applicability flags
+    gdpr_applicable = Column(Boolean, default=False)  # EU GDPR
+    dpdp_applicable = Column(Boolean, default=False)  # India DPDP Act
+    ccpa_applicable = Column(Boolean, default=False)  # California CCPA
+    hipaa_applicable = Column(Boolean, default=False)  # US HIPAA
+
+    # Data subject information (for access requests)
+    data_subject_email = Column(String(255))
+    data_subject_type = Column(Enum(DataSubjectType, native_enum=False), nullable=True)
+
+    # Retention policy
+    retention_period_days = Column(Integer, default=2555)  # ~7 years
+    retention_expires_at = Column(DateTime)
+    retention_hold = Column(Boolean, default=False)  # Legal hold
+    retention_hold_reason = Column(Text)
+
+    # Export tracking
+    last_exported_at = Column(DateTime)
+    export_count = Column(Integer, default=0)
+
+    # Timestamp (immutable)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)

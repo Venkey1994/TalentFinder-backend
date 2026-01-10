@@ -803,6 +803,8 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request):
     """
     Accept terms & conditions and proctoring consent.
     Must be done before starting the assessment.
+
+    Candidate Consent Logging: Creates immutable consent log with all required attributes.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -845,19 +847,46 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request):
             if invitation.status == InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
-            # Update consent
+            # Get client info for consent logging
+            ip_address = consent.ip_address or (request.client.host if request.client else "unknown")
+            user_agent = request.headers.get("User-Agent", "unknown")
+
+            # Update consent on invitation (legacy field)
             invitation.consent_accepted = True
             invitation.consent_accepted_at = datetime.utcnow()
-            invitation.consent_ip = consent.ip_address or request.client.host
+            invitation.consent_ip = ip_address
 
             # Update status to opened if pending
             if invitation.status == InvitationStatus.PENDING:
                 invitation.status = InvitationStatus.OPENED
                 invitation.opened_at = datetime.utcnow()
 
+            # Candidate Consent Logging: Create immutable consent log
+            from app.services.consent import ConsentService
+            consent_service = ConsentService(db)
+
+            consent_log_result = await consent_service.log_consent(
+                tenant_id=invitation.tenant_id,
+                candidate_email=invitation.candidate_email,
+                feature_name="ASSESSMENT",
+                consent_status=True,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                candidate_name=invitation.candidate_name,
+                feature_context_id=invitation.assessment_id,
+                feature_context_type="assessment_invitation",
+                invitation_id=invitation.id,
+                proctoring_consent=consent.proctoring_consent,
+                data_processing_consent=True,  # Implied by terms acceptance
+            )
+
             await db.commit()
 
-            return {"success": True, "message": "Consent accepted"}
+            return {
+                "success": True,
+                "message": "Consent accepted",
+                "consent_log_id": consent_log_result["id"],
+            }
 
     except HTTPException:
         raise

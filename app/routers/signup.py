@@ -206,8 +206,35 @@ async def register_tenant(
     )
     db.add(pending_reg)
     await db.commit()
+    await db.refresh(pending_reg)
 
     logger.info(f"Stored pending registration in database for {email_lower}")
+
+    # Tenant Agreement Acceptance Logging: Log agreement acceptances during signup
+    if payload.terms_accepted or payload.privacy_accepted:
+        from app.services.agreement import AgreementService
+        agreement_service = AgreementService(db)
+
+        agreements_to_log = []
+        if payload.terms_accepted:
+            agreements_to_log.append({"type": "TERMS_OF_SERVICE", "version": "v1.0"})
+        if payload.privacy_accepted:
+            agreements_to_log.append({"type": "PRIVACY_POLICY", "version": "v1.0"})
+
+        try:
+            await agreement_service.log_multiple_agreements(
+                user_email=email_lower,
+                agreements=agreements_to_log,
+                ip_address=client_ip,
+                user_agent=user_agent,
+                pending_registration_id=pending_reg.id,
+                user_name=payload.full_name,
+                context_type="signup",
+            )
+            logger.info(f"Agreement acceptance logged for {email_lower}")
+        except Exception as e:
+            # Don't fail registration if agreement logging fails
+            logger.warning(f"Failed to log agreement acceptance for {email_lower}: {e}")
 
     # Get request info for tracking
     ip_address = client_ip

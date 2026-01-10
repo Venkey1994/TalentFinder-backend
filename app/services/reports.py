@@ -364,7 +364,14 @@ class ReportService:
     async def get_usage_report(
         self, tenant_id: UUID, period: str = "month"
     ) -> dict:
-        """Get unit usage report"""
+        """
+        Get unit usage report from UnitConsumptionLog (sole source of truth).
+
+        Resume Scoring Usage Logging: Uses unit_consumption_logs as the
+        authoritative source for all usage reports, team analytics, and billing.
+        """
+        from app.models.unit_pool import UnitConsumptionLog
+
         if period == "week":
             start_date = datetime.utcnow() - timedelta(days=7)
         elif period == "month":
@@ -374,35 +381,110 @@ class ReportService:
         else:
             start_date = datetime.utcnow() - timedelta(days=30)
 
-        # Resume scoring usage
-        scoring_count = await self.db.execute(
-            select(func.count())
-            .select_from(ResumeScore)
-            .where(
-                ResumeScore.tenant_id == tenant_id,
-                ResumeScore.created_at >= start_date,
-            )
-        )
-        resume_scoring_used = scoring_count.scalar() or 0
+        end_date = datetime.utcnow()
 
-        # Assessment usage
-        assessment_count = await self.db.execute(
-            select(func.count())
-            .select_from(AssessmentInvitation)
-            .join(Assessment)
+        # Resume Scoring Usage Logging: Query UnitConsumptionLog as sole source
+        # Get RS (Resume Scoring) units consumed
+        rs_query = await self.db.execute(
+            select(
+                func.sum(UnitConsumptionLog.units_consumed).label("total_consumed"),
+                func.count(UnitConsumptionLog.id).label("consumption_count"),
+                func.avg(UnitConsumptionLog.overall_score).label("avg_score"),
+            )
             .where(
-                Assessment.tenant_id == tenant_id,
-                AssessmentInvitation.status == "completed",
-                AssessmentInvitation.completed_at >= start_date,
+                and_(
+                    UnitConsumptionLog.tenant_id == tenant_id,
+                    UnitConsumptionLog.unit_type == "RS",
+                    UnitConsumptionLog.status == "SUCCESS",
+                    UnitConsumptionLog.created_at >= start_date,
+                    UnitConsumptionLog.created_at <= end_date,
+                )
             )
         )
-        assessments_used = assessment_count.scalar() or 0
+        rs_result = rs_query.fetchone()
+        rs_units_used = float(rs_result.total_consumed or 0) if rs_result else 0
+        rs_count = rs_result.consumption_count or 0 if rs_result else 0
+        rs_avg_score = float(rs_result.avg_score or 0) if rs_result else 0
+
+        # Get AS (Assessment) units consumed
+        as_query = await self.db.execute(
+            select(
+                func.sum(UnitConsumptionLog.units_consumed).label("total_consumed"),
+                func.count(UnitConsumptionLog.id).label("consumption_count"),
+            )
+            .where(
+                and_(
+                    UnitConsumptionLog.tenant_id == tenant_id,
+                    UnitConsumptionLog.unit_type == "AS",
+                    UnitConsumptionLog.status == "SUCCESS",
+                    UnitConsumptionLog.created_at >= start_date,
+                    UnitConsumptionLog.created_at <= end_date,
+                )
+            )
+        )
+        as_result = as_query.fetchone()
+        as_units_used = float(as_result.total_consumed or 0) if as_result else 0
+        as_count = as_result.consumption_count or 0 if as_result else 0
+
+        # Get AIU (AI Interview) units consumed
+        aiu_query = await self.db.execute(
+            select(
+                func.sum(UnitConsumptionLog.units_consumed).label("total_consumed"),
+                func.count(UnitConsumptionLog.id).label("consumption_count"),
+            )
+            .where(
+                and_(
+                    UnitConsumptionLog.tenant_id == tenant_id,
+                    UnitConsumptionLog.unit_type == "AIU",
+                    UnitConsumptionLog.status == "SUCCESS",
+                    UnitConsumptionLog.created_at >= start_date,
+                    UnitConsumptionLog.created_at <= end_date,
+                )
+            )
+        )
+        aiu_result = aiu_query.fetchone()
+        aiu_units_used = float(aiu_result.total_consumed or 0) if aiu_result else 0
+        aiu_count = aiu_result.consumption_count or 0 if aiu_result else 0
+
+        # Get failed/blocked attempts for reporting
+        failed_query = await self.db.execute(
+            select(
+                UnitConsumptionLog.unit_type,
+                func.count(UnitConsumptionLog.id).label("failed_count"),
+            )
+            .where(
+                and_(
+                    UnitConsumptionLog.tenant_id == tenant_id,
+                    UnitConsumptionLog.status.in_(["FAILED", "BLOCKED", "INSUFFICIENT_UNITS"]),
+                    UnitConsumptionLog.created_at >= start_date,
+                    UnitConsumptionLog.created_at <= end_date,
+                )
+            )
+            .group_by(UnitConsumptionLog.unit_type)
+        )
+        failed_by_type = {row.unit_type: row.failed_count for row in failed_query.fetchall()}
 
         return {
             "period": period,
             "start_date": str(start_date.date()),
-            "resume_scoring_units_used": resume_scoring_used,
-            "assessment_units_used": assessments_used,
+            "end_date": str(end_date.date()),
+            "source": "unit_consumption_logs",  # Indicates authoritative source
+            # Resume Scoring
+            "resume_scoring_units_used": rs_units_used,
+            "resume_scoring_count": rs_count,
+            "resume_scoring_avg_score": round(rs_avg_score, 2),
+            "resume_scoring_failed": failed_by_type.get("RS", 0),
+            # Assessment
+            "assessment_units_used": as_units_used,
+            "assessment_count": as_count,
+            "assessment_failed": failed_by_type.get("AS", 0),
+            # AI Interview
+            "ai_interview_units_used": aiu_units_used,
+            "ai_interview_count": aiu_count,
+            "ai_interview_failed": failed_by_type.get("AIU", 0),
+            # Totals
+            "total_units_consumed": rs_units_used + as_units_used + aiu_units_used,
+            "total_operations": rs_count + as_count + aiu_count,
         }
 
     async def get_audit_trail(

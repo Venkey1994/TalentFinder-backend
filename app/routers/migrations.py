@@ -975,6 +975,128 @@ MIGRATION_TABLES = {
             completed_at TIMESTAMP
         )
     """,
+
+    # ==========================================================================
+    # IMMUTABLE AUDIT RECORD ENFORCEMENT TABLES
+    # ==========================================================================
+
+    # Audit Modification Attempts - Logs blocked UPDATE/DELETE attempts
+    "audit_modification_attempts": """
+        CREATE TABLE IF NOT EXISTS audit_modification_attempts (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            table_name VARCHAR(100) NOT NULL,
+            operation VARCHAR(20) NOT NULL,
+            record_id UUID,
+            attempted_by VARCHAR(255),
+            client_ip VARCHAR(50),
+            details JSONB DEFAULT '{}',
+            attempted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+        )
+    """,
+
+    # Audit Corrections - Immutable correction records
+    "audit_corrections": """
+        CREATE TABLE IF NOT EXISTS audit_corrections (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            original_table VARCHAR(100) NOT NULL,
+            original_record_id UUID NOT NULL,
+            correction_type VARCHAR(50) NOT NULL,
+            correction_reason TEXT NOT NULL,
+            field_corrected VARCHAR(100),
+            original_value TEXT,
+            corrected_value TEXT,
+            correction_data JSONB DEFAULT '{}',
+            corrected_by_id UUID,
+            corrected_by_email VARCHAR(255) NOT NULL,
+            corrected_by_name VARCHAR(255),
+            corrected_by_role VARCHAR(50),
+            ip_address VARCHAR(50),
+            user_agent TEXT,
+            requires_approval BOOLEAN DEFAULT FALSE,
+            approved_by_id UUID,
+            approved_by_email VARCHAR(255),
+            approved_at TIMESTAMP,
+            approval_notes TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+        )
+    """,
+
+    # Compliance Metadata - GDPR/DPDP/CCPA tracking
+    "compliance_metadata": """
+        CREATE TABLE IF NOT EXISTS compliance_metadata (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            record_table VARCHAR(100) NOT NULL,
+            record_id UUID NOT NULL,
+            gdpr_applicable BOOLEAN DEFAULT FALSE,
+            dpdp_applicable BOOLEAN DEFAULT FALSE,
+            ccpa_applicable BOOLEAN DEFAULT FALSE,
+            hipaa_applicable BOOLEAN DEFAULT FALSE,
+            data_subject_email VARCHAR(255),
+            data_subject_type VARCHAR(50),
+            retention_period_days INTEGER DEFAULT 2555,
+            retention_expires_at TIMESTAMP,
+            retention_hold BOOLEAN DEFAULT FALSE,
+            retention_hold_reason TEXT,
+            last_exported_at TIMESTAMP,
+            export_count INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+        )
+    """,
+
+    # Candidate Consent Logs - Immutable consent records
+    "candidate_consent_logs": """
+        CREATE TABLE IF NOT EXISTS candidate_consent_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            candidate_id UUID,
+            candidate_email VARCHAR(255) NOT NULL,
+            candidate_name VARCHAR(255),
+            feature_name VARCHAR(50) NOT NULL,
+            feature_context_id UUID,
+            feature_context_type VARCHAR(50),
+            invitation_id UUID,
+            consent_status BOOLEAN NOT NULL,
+            consent_action VARCHAR(20) NOT NULL,
+            terms_version VARCHAR(50),
+            proctoring_consent BOOLEAN,
+            data_processing_consent BOOLEAN,
+            consent_text_snapshot TEXT,
+            ip_address VARCHAR(50) NOT NULL,
+            user_agent TEXT,
+            device_type VARCHAR(50),
+            browser_name VARCHAR(50),
+            browser_version VARCHAR(50),
+            os_name VARCHAR(50),
+            os_version VARCHAR(50),
+            screen_resolution VARCHAR(50),
+            device_fingerprint VARCHAR(255),
+            session_id VARCHAR(255),
+            request_id VARCHAR(100),
+            audit_log_id UUID,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+        )
+    """,
+
+    # Consent Audit Logs - Tracks access to consent data
+    "consent_audit_logs": """
+        CREATE TABLE IF NOT EXISTS consent_audit_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            action VARCHAR(50) NOT NULL,
+            consent_log_id UUID,
+            actor_type VARCHAR(50) NOT NULL,
+            actor_id UUID,
+            actor_email VARCHAR(255),
+            actor_name VARCHAR(255),
+            actor_role VARCHAR(50),
+            feature_name VARCHAR(50),
+            candidate_email VARCHAR(255),
+            ip_address VARCHAR(50),
+            user_agent TEXT,
+            details JSONB DEFAULT '{}',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+        )
+    """,
 }
 
 # Index definitions
@@ -1079,6 +1201,21 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch_id ON scoring_batch_items(batch_id)",
     "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume_id ON scoring_batch_items(resume_id)",
     "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON scoring_batch_items(status)",
+    # Audit enforcement indexes
+    "CREATE INDEX IF NOT EXISTS idx_audit_mod_attempts_table ON audit_modification_attempts(table_name, attempted_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_mod_attempts_date ON audit_modification_attempts(attempted_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_corrections_original ON audit_corrections(original_table, original_record_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_corrections_date ON audit_corrections(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_corrections_type ON audit_corrections(correction_type, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_compliance_meta_record ON compliance_metadata(record_table, record_id)",
+    "CREATE INDEX IF NOT EXISTS idx_compliance_meta_subject ON compliance_metadata(data_subject_email)",
+    # Consent logs indexes
+    "CREATE INDEX IF NOT EXISTS idx_consent_logs_tenant ON candidate_consent_logs(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_consent_logs_email ON candidate_consent_logs(candidate_email)",
+    "CREATE INDEX IF NOT EXISTS idx_consent_logs_feature ON candidate_consent_logs(feature_name)",
+    "CREATE INDEX IF NOT EXISTS idx_consent_logs_date ON candidate_consent_logs(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_consent_audit_tenant ON consent_audit_logs(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_consent_audit_date ON consent_audit_logs(created_at)",
 ]
 
 
@@ -1357,8 +1494,11 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     # Wave 4: Depends on wave 3
     WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results",
                      "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results"]
+    # Wave 5: Audit enforcement tables (no dependencies)
+    WAVE_5_TABLES = ["audit_modification_attempts", "audit_corrections", "compliance_metadata",
+                     "candidate_consent_logs", "consent_audit_logs"]
 
-    ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES]
+    ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES, WAVE_5_TABLES]
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
