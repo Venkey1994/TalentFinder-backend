@@ -78,6 +78,7 @@ class JobDescription(Base):
     assessment_guidance = Column(Text)
     internal_comments = Column(Text)
     must_have_comments = Column(JSONB, default=[])  # Must-Have Comments array
+    nice_to_have_comments = Column(JSONB, default=[])  # Nice-to-Have Comments array
     coding_required = Column(Boolean, default=False)
     supported_languages = Column(JSONB, default=[])  # For coding assessment
     allow_overqualified = Column(Boolean, default=True)
@@ -164,6 +165,7 @@ class JDVersion(Base):
     assessment_guidance = Column(Text)
     internal_comments = Column(Text)
     must_have_comments = Column(JSONB, default=[])  # Must-Have Comments array
+    nice_to_have_comments = Column(JSONB, default=[])  # Nice-to-Have Comments array
     coding_required = Column(Boolean, default=False)
     supported_languages = Column(JSONB, default=[])
     allow_overqualified = Column(Boolean, default=True)

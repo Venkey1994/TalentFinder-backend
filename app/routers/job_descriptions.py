@@ -606,6 +606,87 @@ async def extract_jd_parameters(
     return await jd_service.extract_parameters(jd.description)
 
 
+@router.post("/{jd_id}/reformat-with-params", response_model=JDResponse)
+async def reformat_jd_with_parameters(
+    jd_id: UUID,
+    request: JDUpdate,
+    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Regenerate JD description using current parameters (must-have/nice-to-have skills and comments).
+    Matches Odoo's functionality when user edits parameters and regenerates JD.
+
+    This endpoint:
+    1. Accepts parameters in request body (must_have_skills, nice_to_have_skills, comments, etc.)
+    2. Gets current JD for title and description
+    3. Calls AI to reformat the description including ALL must-have and nice-to-have comments
+    4. Updates the JD with new description AND all the parameters from request
+    5. Returns updated JD
+    """
+    jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
+    jd = await jd_service.get_jd(jd_id, current_user.tenant_id)
+
+    if not jd:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job description not found"
+        )
+
+    # Prepare JD data for reformatting using parameters from request body
+    from app.services.openai_service import openai_service
+
+    safe_print(f"[DEBUG] Request received - must_have_comments: {request.must_have_comments}, nice_to_have_comments: {request.nice_to_have_comments}")
+
+    jd_data = {
+        "title": request.title if request.title is not None else jd.title,
+        "description": jd.description,  # Use current description
+        "must_have_skills": request.must_have_skills or [],
+        "nice_to_have_skills": request.nice_to_have_skills or [],
+        "must_have_comments": request.must_have_comments or [],
+        "nice_to_have_comments": request.nice_to_have_comments or [],
+        "experience_min": request.experience_min,
+        "experience_max": request.experience_max,
+        "education_requirements": request.education_requirements,
+        "certifications": request.certifications or [],
+        "industry_type": request.industry_type,
+        "job_level": request.job_level,
+    }
+
+    safe_print(f"[DEBUG] Reformatting JD {jd_id} with nice_to_have_comments: {jd_data['nice_to_have_comments']}")
+    safe_print(f"[DEBUG] Full jd_data being passed to AI: must_have_skills={len(jd_data['must_have_skills'])}, nice_to_have_skills={len(jd_data['nice_to_have_skills'])}, must_have_comments={len(jd_data['must_have_comments'])}, nice_to_have_comments={len(jd_data['nice_to_have_comments'])}")
+
+    # Reformat with AI
+    new_description = await openai_service.reformat_jd_description(jd_data)
+
+    # Update JD with new description AND all parameters from request
+    from app.schemas.job_description import JDUpdate
+    update_data = JDUpdate(
+        description=new_description,
+        must_have_skills=request.must_have_skills,
+        nice_to_have_skills=request.nice_to_have_skills,
+        must_have_comments=request.must_have_comments,
+        nice_to_have_comments=request.nice_to_have_comments,
+        experience_min=request.experience_min,
+        experience_max=request.experience_max,
+        education_requirements=request.education_requirements,
+        certifications=request.certifications,
+        industry_type=request.industry_type,
+        job_level=request.job_level,
+    )
+
+    updated_jd = await jd_service.update_jd(
+        jd_id=jd_id,
+        tenant_id=current_user.tenant_id,
+        data=update_data,
+        check_usage=False  # Allow reformat even if JD is used
+    )
+
+    safe_print(f"[DEBUG] Updated JD - nice_to_have_comments in response: {updated_jd.get('nice_to_have_comments') if updated_jd else 'None'}")
+
+    return updated_jd
+
+
 @router.put("/{jd_id}", response_model=JDResponse)
 async def update_job_description(
     jd_id: UUID,

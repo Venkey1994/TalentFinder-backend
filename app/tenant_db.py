@@ -15,7 +15,7 @@ from app.utils.master_data_seeder import seed_master_data_in_schema, seed_master
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 5  # Bumped to 5 for is_latest_version in resumes and current_version in job_descriptions
+SCHEMA_VERSION = 6  # Bumped to 6 for nice_to_have_comments in jd_versions
 
 
 class TenantDatabaseManager:
@@ -227,6 +227,7 @@ class TenantDatabaseManager:
                 assessment_guidance TEXT,
                 internal_comments TEXT,
                 must_have_comments JSONB DEFAULT '[]',
+                nice_to_have_comments JSONB DEFAULT '[]',
                 coding_required BOOLEAN DEFAULT FALSE,
                 supported_languages JSONB DEFAULT '[]',
                 allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -506,6 +507,7 @@ class TenantDatabaseManager:
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
             # jd_versions table
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
+            "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]'",
             # assessment_invitations table - core columns
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS invited_by UUID",
@@ -1028,6 +1030,7 @@ class TenantDatabaseManager:
                 assessment_guidance TEXT,
                 internal_comments TEXT,
                 must_have_comments JSONB DEFAULT '[]',
+                nice_to_have_comments JSONB DEFAULT '[]',
                 coding_required BOOLEAN DEFAULT FALSE,
                 supported_languages JSONB DEFAULT '[]',
                 allow_overqualified BOOLEAN DEFAULT TRUE,
@@ -1232,6 +1235,7 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessments ADD COLUMN IF NOT EXISTS tenant_id UUID',
             # jd_versions table
             f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
+            f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT \'[]\'',
             # assessment_invitations table
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_status VARCHAR(20) DEFAULT \'none\'',
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_reason TEXT',
