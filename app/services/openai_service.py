@@ -383,12 +383,15 @@ EXTRACTION RULES:
 
 2. COMMENTS EXTRACTION (CRITICAL - CONTEXTUAL ANALYSIS REQUIRED):
    - must_have_comments: Extract ALL mandatory conditions like domain knowledge, industry experience, visa/work authorization, relocation requirements. Look for language: "Must have", "Required", "Mandatory", "Essential", "Critical"
-   - nice_to_have_comments: **Perform deep contextual analysis to identify BOTH explicit AND implied "Nice to Have" requirements:**
-     * Explicit indicators: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate"
-     * Implied optional: "Familiarity with", "Exposure to", "Knowledge of", "Understanding of" (when not marked required)
-     * Secondary qualifications: Additional certifications, secondary skills, extra experience
+   - nice_to_have_comments: **MANDATORY - You MUST extract at least some nice-to-have comments from every JD. Perform deep contextual analysis to identify BOTH explicit AND implied "Nice to Have" requirements:**
+     * Explicit indicators: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
+     * Implied optional: "Familiarity with", "Exposure to", "Knowledge of", "Understanding of", "Experience with" (when not marked as strictly required)
+     * Secondary qualifications: Additional certifications, secondary skills, extra experience areas, soft skills
+     * Skills/tech mentioned without "must/required" language should be considered nice-to-have
      * DO NOT include mandatory/critical/essential requirements
-     * Examples: "AWS certification is a plus", "Familiarity with microservices", "Docker knowledge preferred"
+     * If no explicit nice-to-have language exists, identify skills/qualifications that appear secondary or supplementary
+     * Examples: "AWS certification is a plus", "Familiarity with microservices", "Docker knowledge preferred", "Understanding of CI/CD pipelines", "Experience with Agile methodologies"
+     * NEVER return an empty list - always extract at least 1-2 nice-to-have comments from context
 
 3. MANDATORY FLAGS:
    - experience_mandatory: true if JD uses "required"/"must have"/"mandatory" for experience

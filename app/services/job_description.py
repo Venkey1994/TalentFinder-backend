@@ -30,31 +30,70 @@ class JDService:
         """Get user name by ID from users table."""
         try:
             from sqlalchemy import text
+            # Try new schema first (first_name, last_name)
             result = await self.db.execute(
-                text("SELECT name FROM users WHERE id = :user_id"),
+                text("SELECT first_name, last_name FROM users WHERE id = :user_id"),
                 {"user_id": user_id}
             )
             row = result.fetchone()
-            return row[0] if row else None
-        except Exception as e:
-            safe_print(f"Error getting user name: {e}")
+            if row:
+                first_name = row[0] or ""
+                last_name = row[1] or ""
+                return f"{first_name} {last_name}".strip() or None
             return None
+        except Exception as e:
+            # Fallback to old schema (full_name column)
+            try:
+                result = await self.db.execute(
+                    text("SELECT full_name FROM users WHERE id = :user_id"),
+                    {"user_id": user_id}
+                )
+                row = result.fetchone()
+                return row[0] if row else None
+            except:
+                safe_print(f"Error getting user name: {e}")
+                return None
 
     async def _get_user_info(self, user_id: UUID) -> Optional[dict]:
         """Get user name and role by ID from users table."""
         try:
             from sqlalchemy import text
+
+            # Try new schema with first_name, last_name and role from role_assignments
             result = await self.db.execute(
-                text("SELECT name, role FROM users WHERE id = :user_id"),
+                text("""
+                    SELECT u.first_name, u.last_name, r.name as role_name
+                    FROM users u
+                    LEFT JOIN user_role_assignments ura ON u.id = ura.user_id
+                    LEFT JOIN user_roles r ON ura.role_id = r.id
+                    WHERE u.id = :user_id
+                    LIMIT 1
+                """),
                 {"user_id": user_id}
             )
             row = result.fetchone()
             if row:
-                return {"name": row[0], "role": row[1]}
+                first_name = row[0] or ""
+                last_name = row[1] or ""
+                full_name = f"{first_name} {last_name}".strip() or None
+                role = row[2] if len(row) > 2 else None
+                return {"name": full_name, "role": role}
+
             return None
         except Exception as e:
-            safe_print(f"Error getting user info: {e}")
-            return None
+            # Fallback to old schema (full_name, role columns)
+            try:
+                result = await self.db.execute(
+                    text("SELECT full_name, role FROM users WHERE id = :user_id"),
+                    {"user_id": user_id}
+                )
+                row = result.fetchone()
+                if row:
+                    return {"name": row[0], "role": row[1]}
+                return None
+            except:
+                safe_print(f"Error getting user info: {e}")
+                return None
 
     async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
         """Get locations for a JD separately to avoid FK issues with schema isolation."""
@@ -789,61 +828,94 @@ class JDService:
 
     async def _get_next_version_number(self, jd_id: UUID) -> int:
         """Get the next version number for a JD."""
-        query = select(func.max(JDVersion.version_number)).where(JDVersion.jd_id == jd_id)
-        result = await self.db.execute(query)
-        max_version = result.scalar()
-        return (max_version or 0) + 1
+        try:
+            query = select(func.max(JDVersion.version_number)).where(JDVersion.jd_id == jd_id)
+            result = await self.db.execute(query)
+            max_version = result.scalar()
+            return (max_version or 0) + 1
+        except Exception as e:
+            # If query fails (e.g., table doesn't exist yet), rollback and return 1
+            safe_print(f"[VERSION] Error getting max version, defaulting to 1: {e}")
+            try:
+                await self.db.rollback()
+            except:
+                pass
+            return 1
 
     async def get_version_history(self, jd_id: UUID, tenant_id: UUID) -> List[Dict[str, Any]]:
         """Get version history for a JD."""
         import asyncio
 
-        query = select(JDVersion).where(JDVersion.jd_id == jd_id)
-        if not self.skip_tenant_filter:
-            query = query.where(JDVersion.tenant_id == tenant_id)
-        query = query.order_by(JDVersion.version_number.desc())
+        try:
+            query = select(JDVersion).where(JDVersion.jd_id == jd_id)
+            if not self.skip_tenant_filter:
+                query = query.where(JDVersion.tenant_id == tenant_id)
+            query = query.order_by(JDVersion.version_number.desc())
 
-        result = await self.db.execute(query)
-        versions = result.scalars().all()
+            result = await self.db.execute(query)
+            versions = result.scalars().all()
 
-        # Convert all versions to dict with user details and IST timezone
-        version_dicts = await asyncio.gather(*[self._version_to_dict(v) for v in versions])
-        return list(version_dicts)
+            # Convert all versions to dict with user details and IST timezone
+            version_dicts = await asyncio.gather(*[self._version_to_dict(v) for v in versions])
+            return list(version_dicts)
+        except Exception as e:
+            safe_print(f"[VERSION] Error getting version history: {e}")
+            try:
+                await self.db.rollback()
+            except:
+                pass
+            return []
 
     async def get_version_by_number(
         self, jd_id: UUID, tenant_id: UUID, version_number: int
     ) -> Optional[Dict[str, Any]]:
         """Get a specific version of a JD."""
-        query = select(JDVersion).where(
-            JDVersion.jd_id == jd_id,
-            JDVersion.version_number == version_number
-        )
-        if not self.skip_tenant_filter:
-            query = query.where(JDVersion.tenant_id == tenant_id)
+        try:
+            query = select(JDVersion).where(
+                JDVersion.jd_id == jd_id,
+                JDVersion.version_number == version_number
+            )
+            if not self.skip_tenant_filter:
+                query = query.where(JDVersion.tenant_id == tenant_id)
 
-        result = await self.db.execute(query)
-        version = result.scalar_one_or_none()
+            result = await self.db.execute(query)
+            version = result.scalar_one_or_none()
 
-        if not version:
+            if not version:
+                return None
+
+            return await self._version_to_dict(version)
+        except Exception as e:
+            safe_print(f"[VERSION] Error getting version by number: {e}")
+            try:
+                await self.db.rollback()
+            except:
+                pass
             return None
-
-        return await self._version_to_dict(version)
 
     async def get_version_by_id(
         self, version_id: UUID, tenant_id: UUID
     ) -> Optional[Dict[str, Any]]:
         """Get a specific version by its ID."""
-        query = select(JDVersion).where(JDVersion.id == version_id)
-        if not self.skip_tenant_filter:
-            query = query.where(JDVersion.tenant_id == tenant_id)
+        try:
+            query = select(JDVersion).where(JDVersion.id == version_id)
+            if not self.skip_tenant_filter:
+                query = query.where(JDVersion.tenant_id == tenant_id)
 
-        result = await self.db.execute(query)
-        version = result.scalar_one_or_none()
+            result = await self.db.execute(query)
+            version = result.scalar_one_or_none()
 
-        if not version:
+            if not version:
+                return None
+
+            return await self._version_to_dict(version)
+        except Exception as e:
+            safe_print(f"[VERSION] Error getting version by id: {e}")
+            try:
+                await self.db.rollback()
+            except:
+                pass
             return None
-
-        return await self._version_to_dict(version)
 
     async def _version_to_dict(self, version: JDVersion) -> Dict[str, Any]:
         """Convert JDVersion ORM object to dictionary with user details and IST timezone."""
@@ -901,9 +973,17 @@ class JDService:
 
     async def get_current_version_number(self, jd_id: UUID) -> int:
         """Get the current (latest) version number for a JD."""
-        query = select(func.max(JDVersion.version_number)).where(JDVersion.jd_id == jd_id)
-        result = await self.db.execute(query)
-        return result.scalar() or 0
+        try:
+            query = select(func.max(JDVersion.version_number)).where(JDVersion.jd_id == jd_id)
+            result = await self.db.execute(query)
+            return result.scalar() or 0
+        except Exception as e:
+            safe_print(f"[VERSION] Error getting current version number: {e}")
+            try:
+                await self.db.rollback()
+            except:
+                pass
+            return 0
 
     async def archive_jd(self, jd_id: UUID, tenant_id: UUID) -> Optional[Dict[str, Any]]:
         jd = await self.get_jd_by_id(jd_id, tenant_id)

@@ -22,7 +22,14 @@ from app.services.usage_tracking import track_resume_upload
 from app.services.upload_audit import UploadAuditService
 from app.services.resume_upload_eligibility import ResumeUploadEligibilityService
 from app.services.resume_actions import ResumeActionsService
-from app.utils.file_validation import validate_single_upload, validate_bulk_upload, MAX_FILE_SIZE_MB
+from app.utils.file_validation import (
+    validate_single_upload,
+    validate_bulk_upload,
+    validate_file_count_for_bulk,
+    MAX_FILE_SIZE_MB,
+    MIN_BULK_UPLOAD_FILES,
+    MAX_BULK_UPLOAD_FILES,
+)
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
 
@@ -310,17 +317,20 @@ async def upload_single_resume(
     """
     Upload a single resume file.
 
+    **File Count:** Exactly 1 file only (use bulk upload for multiple files)
     **Supported Formats:** PDF, DOC, DOCX, RTF, TXT
     **Maximum File Size:** 3 MB
     **Consumes:** 1 Resume Upload Unit (RU)
 
     **AC1:** Maximum file size enforcement (3 MB)
     **AC2:** Supported file formats (PDF, DOC, DOCX, RTF, TXT)
-    **AC3:** Single upload validation
+    **AC3:** Single upload validation (only 1 file accepted)
     **AC4:** Pre-processing validation
     **AC6:** Clear error messaging
     **AC7:** Audit logging
     **AC8:** Tenant status enforcement (handled by require_permission)
+
+    **Note:** If you need to upload multiple resumes, use the POST /upload/bulk endpoint instead.
     """
     # AC4: Pre-processing validation - validate BEFORE quota check or any processing
     validation_result = await validate_single_upload(file)
@@ -577,11 +587,13 @@ async def upload_bulk_resumes(
 
     **Supported Formats:** PDF, DOC, DOCX, RTF, TXT
     **Maximum File Size:** 3 MB per file
+    **Minimum Files:** 1 file required
+    **Maximum Files:** 100 files per batch
     **Consumes:** 1 Resume Upload Unit (RU) per file
 
     **AC1:** Maximum file size enforcement (3 MB per file)
     **AC2:** Supported file formats (PDF, DOC, DOCX, RTF, TXT)
-    **AC3:** Bulk upload validation (per file)
+    **AC3:** Bulk upload validation (per file + file count)
     **AC4:** Pre-processing validation
     **AC5:** Partial bulk upload handling - valid files proceed, invalid skipped with errors
     **AC6:** Clear error messaging for each file
@@ -596,6 +608,20 @@ async def upload_bulk_resumes(
     from app.config import settings
     from app.models.resume import ResumeUploadItem
     from app.tasks.resume_tasks import process_resume_task
+
+    # Validate file count FIRST - before reading any files
+    count_valid, count_error = validate_file_count_for_bulk(len(files))
+    if not count_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "INVALID_FILE_COUNT",
+                "message": count_error,
+                "file_count": len(files),
+                "min_files": MIN_BULK_UPLOAD_FILES,
+                "max_files": MAX_BULK_UPLOAD_FILES,
+            }
+        )
 
     # AC4: Pre-processing validation - validate ALL files BEFORE quota check or processing
     valid_files, all_validation_results = await validate_bulk_upload(files)
