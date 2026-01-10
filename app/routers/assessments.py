@@ -904,7 +904,7 @@ async def bulk_invite_candidates(
 
     # Also check if remaining quota is enough for bulk invite
     remaining = quota_check.get("remaining", 0)
-    if remaining < len(request.candidates):
+    if remaining != -1 and remaining < len(request.candidates):  # -1 means unlimited
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
