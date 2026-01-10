@@ -1047,6 +1047,9 @@ class ProvisioningService:
                 """))
 
                 # Create unit_consumption_logs table
+                # Includes Team-Level Usage Visibility (team_id, team_name),
+                # Resume Scoring Usage Logging (overall_score),
+                # and Feature-Level Unit Deduction Recording (audit_log_id) columns
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS unit_consumption_logs (
                         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1057,6 +1060,8 @@ class ProvisioningService:
                         user_id UUID NOT NULL,
                         user_email VARCHAR(255),
                         user_name VARCHAR(255),
+                        team_id UUID,
+                        team_name VARCHAR(255),
                         entity_type VARCHAR(50),
                         entity_id UUID,
                         entity_name VARCHAR(255),
@@ -1068,6 +1073,8 @@ class ProvisioningService:
                         user_agent VARCHAR(500),
                         request_id VARCHAR(100),
                         failure_reason TEXT,
+                        overall_score NUMERIC(5, 2),
+                        audit_log_id UUID,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """))
@@ -1147,11 +1154,129 @@ class ProvisioningService:
                     )
                 """))
 
+                # Create candidate_consent_logs table (Candidate Consent Logging)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS candidate_consent_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        candidate_id UUID,
+                        candidate_email VARCHAR(255) NOT NULL,
+                        candidate_name VARCHAR(255),
+                        feature_name VARCHAR(50) NOT NULL,
+                        feature_context_id UUID,
+                        feature_context_type VARCHAR(50),
+                        invitation_id UUID,
+                        consent_status BOOLEAN NOT NULL,
+                        consent_action VARCHAR(20) NOT NULL,
+                        terms_version VARCHAR(50),
+                        proctoring_consent BOOLEAN,
+                        data_processing_consent BOOLEAN,
+                        ip_address VARCHAR(50) NOT NULL,
+                        user_agent TEXT,
+                        device_type VARCHAR(50),
+                        browser_name VARCHAR(50),
+                        browser_version VARCHAR(50),
+                        os_name VARCHAR(50),
+                        os_version VARCHAR(50),
+                        screen_resolution VARCHAR(50),
+                        device_fingerprint VARCHAR(255),
+                        audit_log_id UUID,
+                        request_id VARCHAR(100),
+                        session_id VARCHAR(255),
+                        consent_text_snapshot TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_tenant_candidate ON candidate_consent_logs(tenant_id, candidate_email)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_tenant_feature ON candidate_consent_logs(tenant_id, feature_name, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_invitation ON candidate_consent_logs(invitation_id, feature_name)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_date_range ON candidate_consent_logs(tenant_id, created_at)"))
+
+                # Create consent_audit_logs table (Candidate Consent Logging - Audit Trail)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS consent_audit_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        action VARCHAR(50) NOT NULL,
+                        consent_log_id UUID,
+                        actor_type VARCHAR(50) NOT NULL,
+                        actor_id UUID,
+                        actor_email VARCHAR(255),
+                        actor_name VARCHAR(255),
+                        actor_role VARCHAR(50),
+                        feature_name VARCHAR(50),
+                        candidate_email VARCHAR(255),
+                        ip_address VARCHAR(50),
+                        user_agent TEXT,
+                        details JSONB DEFAULT '{}',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_audit_tenant_date ON consent_audit_logs(tenant_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_audit_action ON consent_audit_logs(action, created_at)"))
+
+                # Create manual_refund_logs table (Manual Refund & Correction Logging)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS manual_refund_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        unit_type VARCHAR(10) NOT NULL,
+                        units_refunded NUMERIC(10, 2) NOT NULL,
+                        reason TEXT NOT NULL,
+                        bi_staff_id UUID NOT NULL,
+                        bi_staff_email VARCHAR(255) NOT NULL,
+                        bi_staff_name VARCHAR(255),
+                        balance_before NUMERIC(10, 2) NOT NULL,
+                        balance_after NUMERIC(10, 2) NOT NULL,
+                        acknowledgement_status VARCHAR(30) NOT NULL DEFAULT 'PENDING_ACKNOWLEDGEMENT',
+                        acknowledgement_reference VARCHAR(100),
+                        acknowledged_at TIMESTAMP,
+                        acknowledged_by_user_id UUID,
+                        acknowledged_by_email VARCHAR(255),
+                        acknowledged_by_name VARCHAR(255),
+                        acknowledgement_notes TEXT,
+                        adjustment_log_id UUID,
+                        is_correction BOOLEAN DEFAULT FALSE,
+                        corrects_refund_id UUID,
+                        correction_reason TEXT,
+                        request_ip VARCHAR(50),
+                        request_id VARCHAR(100),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_tenant_date ON manual_refund_logs(tenant_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_bi_staff ON manual_refund_logs(bi_staff_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_status ON manual_refund_logs(acknowledgement_status, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_correction ON manual_refund_logs(corrects_refund_id) WHERE corrects_refund_id IS NOT NULL"))
+
+                # Create team_membership_history table (Team-Level Usage Visibility)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS team_membership_history (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        team_id UUID NOT NULL,
+                        user_id UUID NOT NULL,
+                        team_name VARCHAR(255) NOT NULL,
+                        event_type VARCHAR(20) NOT NULL,
+                        event_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                        changed_by UUID,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_user ON team_membership_history(user_id, event_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_team ON team_membership_history(team_id, event_at)"))
+
                 # Create indexes for unit pool tables
                 await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_tenant_unit_pools_tenant_type ON tenant_unit_pools(tenant_id, unit_type)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_tenant_date ON unit_consumption_logs(tenant_id, created_at)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_user_date ON unit_consumption_logs(user_id, created_at)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_type_status ON unit_consumption_logs(unit_type, status)"))
+                # Team-Level Usage Visibility: Index for team-based filtering
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_team_date ON unit_consumption_logs(team_id, created_at)"))
+                # Resume Scoring Usage Logging: Index for score filtering in reports
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_score ON unit_consumption_logs(overall_score) WHERE unit_type = 'RS' AND overall_score IS NOT NULL"))
+                # Feature-Level Unit Deduction Recording: Index for audit log linkage
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_audit_log ON unit_consumption_logs(audit_log_id) WHERE audit_log_id IS NOT NULL"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_adjustment_tenant_date ON unit_adjustment_logs(tenant_id, created_at)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_adjustment_actor ON unit_adjustment_logs(actor_id, created_at)"))
                 await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_summary_tenant_date ON unit_pool_summaries(tenant_id, summary_date)"))

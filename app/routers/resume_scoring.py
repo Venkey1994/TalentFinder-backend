@@ -478,10 +478,21 @@ async def list_jd_scored_resumes(
     page_size: int = Query(20, ge=1, le=100),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     List all scored resumes for a specific JD from database.
     """
+    # Resume Scoring Usage Logging: Audit log for LIST access
+    from app.middleware.unit_validation import log_scoring_log_access
+    await log_scoring_log_access(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="VIEW_LIST",
+        filters={"jd_id": str(jd_id), "match_status": match_status, "page": page},
+    )
+
     scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
     result = await scoring_service.get_jd_scored_resumes(
         jd_id=jd_id,
@@ -532,6 +543,7 @@ async def get_score_detail(
     score_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     Get detailed scoring result including score breakdown from database.
@@ -584,6 +596,16 @@ async def get_score_detail(
         essential_score = float((score.skills_score + score.experience_score + score.education_score) / 3)
     if score.cultural_fit_score:
         non_essential_score = float(score.cultural_fit_score)
+
+    # Resume Scoring Usage Logging: Audit log for VIEW access
+    from app.middleware.unit_validation import log_scoring_log_access
+    await log_scoring_log_access(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="VIEW",
+        score_ids=[score_id],
+    )
 
     return {
         "id": str(score.id),
@@ -861,6 +883,7 @@ async def get_score_details(
 async def bulk_download_scorecards(
     score_ids: List[UUID],
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
     current_user: CurrentUser = Depends(get_current_user)
 ):
     """Download multiple scorecards as a ZIP file"""
@@ -876,6 +899,16 @@ async def bulk_download_scorecards(
 
     if len(score_ids) > 50:
         raise HTTPException(status_code=400, detail="Maximum 50 scorecards can be downloaded at once")
+
+    # Resume Scoring Usage Logging: Audit log for BULK_DOWNLOAD access
+    from app.middleware.unit_validation import log_scoring_log_access
+    await log_scoring_log_access(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="BULK_DOWNLOAD",
+        score_ids=score_ids,
+    )
 
     # Create ZIP file in memory
     zip_buffer = BytesIO()
@@ -974,6 +1007,7 @@ async def bulk_download_scorecards(
 async def download_scorecard_pdf(
     score_id: UUID,
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
     current_user: CurrentUser = Depends(get_current_user)
 ):
     """Download PDF scorecard for a scored resume"""
@@ -981,6 +1015,16 @@ async def download_scorecard_pdf(
     from app.models.resume import Resume
     from app.models.job_description import JobDescription
     from sqlalchemy import select
+
+    # Resume Scoring Usage Logging: Audit log for DOWNLOAD_PDF access
+    from app.middleware.unit_validation import log_scoring_log_access
+    await log_scoring_log_access(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="DOWNLOAD_PDF",
+        score_ids=[score_id],
+    )
 
     # Get the score
     score_query = select(ResumeScore).where(ResumeScore.id == score_id)

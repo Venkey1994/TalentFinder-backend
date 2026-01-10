@@ -587,6 +587,8 @@ async def add_team_members(
             )
 
         # Add members
+        from app.middleware.unit_visibility import log_team_membership_change
+
         for member_id in request.member_ids:
             # Check if already exists
             check_query = select(team_members).where(
@@ -605,6 +607,17 @@ async def add_team_members(
                 added_at=datetime.utcnow()
             )
             await landlord_db.execute(insert_stmt)
+
+            # Team-Level Usage Visibility: Log membership history
+            await log_team_membership_change(
+                db=landlord_db,
+                tenant_id=current_user.tenant_id,
+                team_id=team.id,
+                team_name=team.name,
+                user_id=UUID(member_id),
+                event_type="JOINED",
+                changed_by=current_user.id,
+            )
 
         team.updated_at = datetime.utcnow()
         await landlord_db.commit()
@@ -675,6 +688,18 @@ async def remove_team_member(
             )
         )
         await landlord_db.execute(delete_stmt)
+
+        # Team-Level Usage Visibility: Log membership history
+        from app.middleware.unit_visibility import log_team_membership_change
+        await log_team_membership_change(
+            db=landlord_db,
+            tenant_id=current_user.tenant_id,
+            team_id=team.id,
+            team_name=team.name,
+            user_id=member_id,
+            event_type="LEFT",
+            changed_by=current_user.id,
+        )
 
         # If team lead was removed, clear team lead
         if team.team_lead_id == member_id:

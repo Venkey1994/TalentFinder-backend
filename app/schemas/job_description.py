@@ -105,6 +105,7 @@ class JDCreate(BaseModel):
     assessment_guidance: Optional[str] = None
     internal_comments: Optional[str] = None
     must_have_comments: List[str] = []  # Must-Have Comments
+    nice_to_have_comments: List[str] = []  # Nice-to-Have Comments
     coding_required: bool = False
     supported_languages: List[str] = []
     allow_overqualified: bool = True
@@ -154,6 +155,7 @@ class JDUpdate(BaseModel):
     assessment_guidance: Optional[str] = None
     internal_comments: Optional[str] = None
     must_have_comments: Optional[List[str]] = None  # Must-Have Comments
+    nice_to_have_comments: Optional[List[str]] = None  # Nice-to-Have Comments
     coding_required: Optional[bool] = None
     supported_languages: Optional[List[str]] = None
     allow_overqualified: Optional[bool] = None
@@ -202,6 +204,7 @@ class JDResponse(BaseModel):
     assessment_guidance: Optional[str] = None
     internal_comments: Optional[str] = None
     must_have_comments: List[str] = []  # Must-Have Comments
+    nice_to_have_comments: List[str] = []  # Nice-to-Have Comments
     coding_required: bool = False
     supported_languages: List[str] = []
     allow_overqualified: bool = True
@@ -265,6 +268,58 @@ class ExtractedLocation(BaseModel):
     city: Optional[str] = None
     state: Optional[str] = None
     country: Optional[str] = None
+
+
+class JDExtractionOutput(BaseModel):
+    """
+    Pydantic model for OpenAI structured output parsing.
+    This model is used with client.beta.chat.completions.parse() to get type-safe extraction.
+    Matches Odoo's JobDescriptionOutput approach.
+    """
+    # Skills
+    must_have_skills: List[str] = Field(default_factory=list, description="Core mandatory technical skills explicitly stated as required/must have/essential")
+    nice_to_have_skills: List[str] = Field(default_factory=list, description="Advantageous skills mentioned as preferred/nice to have/bonus")
+
+    # Comments (special requirements/conditions)
+    must_have_comments: List[str] = Field(default_factory=list, description="Mandatory conditions: domain knowledge, industry experience, visa, relocation, notice period")
+    nice_to_have_comments: List[str] = Field(default_factory=list, description="Optional preferences that aren't strict requirements")
+
+    # Experience
+    experience_min: Optional[int] = Field(None, description="Minimum years of experience required")
+    experience_max: Optional[int] = Field(None, description="Maximum years of experience")
+    experience_level: Optional[str] = Field(None, description="Experience level: entry/junior/mid/senior/architect/management")
+    experience_mandatory: bool = Field(False, description="Whether experience is a strict requirement")
+
+    # Education
+    education_degree: Optional[str] = Field(None, description="Required degree: diploma/bachelors/masters/associate/doctorate/none/others")
+    education_field: Optional[str] = Field(None, description="Field of study (e.g., Computer Science)")
+    education_mandatory: bool = Field(False, description="Whether education is a strict requirement")
+
+    # Industry & Job Details
+    industry_type: Optional[str] = Field(None, description="Industry: technology/finance/healthcare/banking/etc")
+    industry_mandatory: bool = Field(False, description="Whether industry experience is required")
+    job_level: Optional[str] = Field(None, description="Job level: junior/mid/senior/lead/executive")
+    work_mode: Optional[str] = Field(None, description="Work mode: onsite/hybrid/remote")
+    job_type: Optional[str] = Field(None, description="Job type: full_time/part_time/contract/permanent/internship/temporary")
+
+    # Technical Requirements
+    coding_required: bool = Field(False, description="Whether coding/programming is required")
+    suggested_languages: List[str] = Field(default_factory=list, description="Programming languages if coding required")
+    certifications: List[str] = Field(default_factory=list, description="Required or preferred certifications")
+    domain_keywords: List[str] = Field(default_factory=list, description="Key domain/industry keywords")
+
+    # Location & Salary
+    locations: List[ExtractedLocation] = Field(default_factory=list, description="Job locations extracted from JD")
+    salary_min: Optional[int] = Field(None, description="Minimum salary (as integer)")
+    salary_max: Optional[int] = Field(None, description="Maximum salary (as integer)")
+    salary_currency: Optional[str] = Field("INR", description="Salary currency code")
+    compensation_type: Optional[str] = Field("yearly", description="Compensation type: yearly/monthly/hourly/daily")
+
+    # Descriptive Fields
+    job_summary: Optional[str] = Field(None, description="Brief executive summary of the role (2-3 sentences)")
+    key_responsibilities: List[str] = Field(default_factory=list, description="Main job duties and responsibilities")
+    why_join_us: Optional[str] = Field(None, description="Value proposition for candidates")
+    personal_attributes: Optional[str] = Field(None, description="Required soft skills and traits")
 
 
 class JDExtractedParams(BaseModel):

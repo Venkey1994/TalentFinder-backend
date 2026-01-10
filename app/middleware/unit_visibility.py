@@ -385,6 +385,131 @@ def check_tenant_status_for_visibility(tenant_status: str) -> tuple[bool, Option
     return True, None
 
 
+# Helper function to get user's current team
+async def get_user_team(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+) -> Optional[Dict]:
+    """
+    Team-Level Usage Visibility: Get user's current team membership.
+
+    Args:
+        db: Database session
+        tenant_id: Tenant ID
+        user_id: User ID
+
+    Returns:
+        Dict with team_id and team_name if user is in a team, None otherwise
+    """
+    from app.models.team import Team, team_members
+
+    query = select(
+        Team.id,
+        Team.name,
+    ).select_from(
+        team_members.join(Team, team_members.c.team_id == Team.id)
+    ).where(
+        and_(
+            team_members.c.user_id == user_id,
+            Team.tenant_id == tenant_id,
+            Team.is_active == True,
+        )
+    ).limit(1)  # User can be in multiple teams, get primary/first
+
+    result = await db.execute(query)
+    row = result.first()
+
+    if row:
+        return {
+            "team_id": row.id,
+            "team_name": row.name,
+        }
+    return None
+
+
+# Helper function to get all user's teams
+async def get_user_teams(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+) -> List[Dict]:
+    """
+    Team-Level Usage Visibility: Get all teams a user belongs to.
+
+    Args:
+        db: Database session
+        tenant_id: Tenant ID
+        user_id: User ID
+
+    Returns:
+        List of dicts with team_id and team_name
+    """
+    from app.models.team import Team, team_members
+
+    query = select(
+        Team.id,
+        Team.name,
+    ).select_from(
+        team_members.join(Team, team_members.c.team_id == Team.id)
+    ).where(
+        and_(
+            team_members.c.user_id == user_id,
+            Team.tenant_id == tenant_id,
+            Team.is_active == True,
+        )
+    )
+
+    result = await db.execute(query)
+    rows = result.all()
+
+    return [{"team_id": row.id, "team_name": row.name} for row in rows]
+
+
+# Helper function to check if user can view a specific team's data
+async def can_user_view_team(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    user_role: str,
+    target_team_id: UUID,
+) -> bool:
+    """
+    Team-Level Usage Visibility: Check if user can view a specific team's usage data.
+
+    Rules:
+    - Tenant Admin: Can view all teams
+    - Standard User/Viewer: Can only view teams they belong to
+    - Billing Manager: Cannot view team-level details
+
+    Args:
+        db: Database session
+        tenant_id: Tenant ID
+        user_id: User ID
+        user_role: User's role
+        target_team_id: Team ID to check access for
+
+    Returns:
+        True if user can view the team's data
+    """
+    visibility = get_visibility_level(user_role)
+
+    # Tenant Admin/Recruiter: Full visibility
+    if visibility == VisibilityLevel.FULL:
+        return True
+
+    # Billing Manager: No team-level visibility
+    if visibility == VisibilityLevel.BILLING_ONLY:
+        return False
+
+    # Standard User/Viewer: Check if user is in the team
+    if visibility == VisibilityLevel.OWN_AND_TEAM:
+        user_teams = await get_user_teams(db, tenant_id, user_id)
+        return any(t["team_id"] == target_team_id for t in user_teams)
+
+    return False
+
+
 # Helper function to aggregate team-level summary
 async def get_team_consumption_summary(
     db: AsyncSession,
@@ -392,11 +517,13 @@ async def get_team_consumption_summary(
     team_id: UUID,
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
+    include_team_name: bool = True,
 ) -> Dict:
     """
-    UN06 AC5: Get team-level consumption summary for Standard Users.
+    Team-Level Usage Visibility: Get team-level consumption summary.
 
     Returns aggregated team consumption without exposing individual user details.
+    Uses team_id stored in consumption logs for historical accuracy.
 
     Args:
         db: Database session
@@ -404,11 +531,21 @@ async def get_team_consumption_summary(
         team_id: Team ID
         start_date: Optional start date filter
         end_date: Optional end date filter
+        include_team_name: Whether to include team name in response
 
     Returns:
-        Team consumption summary
+        Team consumption summary with by_type breakdown
     """
-    # Build query for team consumption
+    from app.models.team import Team
+
+    # Get team name for response
+    team_name = None
+    if include_team_name:
+        team_query = select(Team.name).where(Team.id == team_id)
+        team_result = await db.execute(team_query)
+        team_name = team_result.scalar_one_or_none()
+
+    # Build query for team consumption - filter by team_id in consumption logs
     query = select(
         UnitConsumptionLog.unit_type,
         func.sum(UnitConsumptionLog.units_consumed).label("total_consumed"),
@@ -416,9 +553,8 @@ async def get_team_consumption_summary(
     ).where(
         and_(
             UnitConsumptionLog.tenant_id == tenant_id,
+            UnitConsumptionLog.team_id == team_id,  # Team-Level Usage Visibility: Filter by team
             UnitConsumptionLog.status == "SUCCESS",
-            # TODO: Add team_id filter when team structure is implemented
-            # For now, this is a placeholder for team filtering
         )
     )
 
@@ -434,6 +570,12 @@ async def get_team_consumption_summary(
 
     return {
         "team_id": str(team_id),
+        "team_name": team_name,  # Clear User-Facing Indicator
+        "reporting_scope": "team",  # Clear User-Facing Indicator
+        "period": {
+            "start": start_date.isoformat() if start_date else None,
+            "end": end_date.isoformat() if end_date else None,
+        },
         "by_type": {
             row.unit_type: {
                 "total_consumed": float(row.total_consumed or 0),
@@ -443,3 +585,88 @@ async def get_team_consumption_summary(
         },
         "note": "Team summary does not expose individual user consumption",
     }
+
+
+# Helper function to get all teams' consumption summary (for Tenant Admin)
+async def get_all_teams_consumption_summary(
+    db: AsyncSession,
+    tenant_id: UUID,
+    start_date: Optional[datetime] = None,
+    end_date: Optional[datetime] = None,
+) -> List[Dict]:
+    """
+    Team-Level Usage Visibility: Get consumption summary for all teams (Tenant Admin only).
+
+    Returns aggregated consumption for each team in the tenant.
+
+    Args:
+        db: Database session
+        tenant_id: Tenant ID
+        start_date: Optional start date filter
+        end_date: Optional end date filter
+
+    Returns:
+        List of team consumption summaries
+    """
+    from app.models.team import Team
+
+    # Get all active teams
+    teams_query = select(Team.id, Team.name).where(
+        and_(
+            Team.tenant_id == tenant_id,
+            Team.is_active == True,
+        )
+    )
+    teams_result = await db.execute(teams_query)
+    teams = teams_result.all()
+
+    summaries = []
+    for team in teams:
+        summary = await get_team_consumption_summary(
+            db=db,
+            tenant_id=tenant_id,
+            team_id=team.id,
+            start_date=start_date,
+            end_date=end_date,
+            include_team_name=False,
+        )
+        summary["team_name"] = team.name
+        summaries.append(summary)
+
+    return summaries
+
+
+# Helper function to log team membership history
+async def log_team_membership_change(
+    db: AsyncSession,
+    tenant_id: UUID,
+    team_id: UUID,
+    team_name: str,
+    user_id: UUID,
+    event_type: str,  # JOINED or LEFT
+    changed_by: Optional[UUID] = None,
+):
+    """
+    Team-Level Usage Visibility: Log team membership change for historical accuracy.
+
+    Args:
+        db: Database session
+        tenant_id: Tenant ID
+        team_id: Team ID
+        team_name: Team name at time of event
+        user_id: User ID
+        event_type: JOINED or LEFT
+        changed_by: User ID who made the change
+    """
+    from app.models.team import TeamMembershipHistory
+
+    history = TeamMembershipHistory(
+        tenant_id=tenant_id,
+        team_id=team_id,
+        team_name=team_name,
+        user_id=user_id,
+        event_type=event_type,
+        changed_by=changed_by,
+    )
+    db.add(history)
+    await db.flush()
