@@ -10,8 +10,10 @@ from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 
-from app.database import get_db
+from app.database import get_db, Base
 from app.config import settings
+# Import all models to register them with Base.metadata
+import app.models  # noqa: F401
 
 router = APIRouter()
 
@@ -620,7 +622,7 @@ MIGRATION_TABLES = {
     "activity_logs": """
         CREATE TABLE IF NOT EXISTS activity_logs (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+            user_id UUID,
             action VARCHAR(100) NOT NULL,
             entity_type VARCHAR(100),
             entity_id UUID,
@@ -1572,11 +1574,37 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
         try:
             async with engine.begin() as conn:
                 if schema_name:
-                    # Set schema for table creation
-                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    # CRITICAL: Set search_path to ONLY tenant schema (not public)
+                    # This ensures CREATE TABLE IF NOT EXISTS creates tables in tenant schema
+                    # instead of finding them in public schema and skipping
+                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
 
                 # Use run_sync to call the synchronous create_all method
                 await conn.run_sync(Base.metadata.create_all)
+
+                # CRITICAL: Drop problematic FK constraints that may have been created
+                # These FKs fail in multi-tenant schema isolation because they may reference wrong schema
+                if schema_name:
+                    fk_to_drop = [
+                        ("job_descriptions", "job_descriptions_created_by_fkey"),
+                        ("job_descriptions", "job_descriptions_tenant_id_fkey"),
+                        ("assessments", "assessments_created_by_fkey"),
+                        ("assessments", "assessments_tenant_id_fkey"),
+                        ("assessment_invitations", "assessment_invitations_invited_by_fkey"),
+                        ("assessment_invitations", "assessment_invitations_tenant_id_fkey"),
+                        ("audit_logs", "audit_logs_user_id_fkey"),
+                        ("audit_logs", "audit_logs_tenant_id_fkey"),
+                        ("resumes", "resumes_uploaded_by_fkey"),
+                        ("users", "users_tenant_id_fkey"),
+                        ("teams", "teams_tenant_id_fkey"),
+                        ("team_membership_history", "team_membership_history_tenant_id_fkey"),
+                    ]
+                    for table, constraint in fk_to_drop:
+                        try:
+                            await conn.execute(text(f'ALTER TABLE IF EXISTS {table} DROP CONSTRAINT IF EXISTS {constraint}'))
+                        except Exception:
+                            pass  # Constraint may not exist
+                    print(f"[MIGRATION] Dropped problematic FK constraints")
 
             # Count created tables
             table_count = len(Base.metadata.tables)
@@ -1816,17 +1844,34 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                                         elif isinstance(col.default.arg, str):
                                             default_clause = f" DEFAULT '{col.default.arg}'"
 
-                                # Handle nullable
-                                nullable_clause = "" if col.nullable else " NOT NULL"
+                                # Handle nullable - IMPORTANT: Can't add NOT NULL column without default to table with existing rows
+                                # So we skip NOT NULL when there's no default value
+                                if not col.nullable and not default_clause:
+                                    # Skip NOT NULL constraint - can't add NOT NULL column without default to existing table
+                                    nullable_clause = ""  # Add as nullable to avoid error
+                                    print(f"[AUTO-SYNC] Note: Adding {table_name}.{col_name} as nullable (no default for NOT NULL)")
+                                else:
+                                    nullable_clause = "" if col.nullable else " NOT NULL"
 
-                                # Execute ALTER TABLE
+                                # Execute ALTER TABLE with savepoint to prevent cascade failures
                                 try:
+                                    # Use savepoint so one failure doesn't abort the whole transaction
+                                    savepoint_name = f"sp_{table_name}_{col_name}".replace(".", "_")[:60]
+                                    sync_conn.execute(text(f"SAVEPOINT {savepoint_name}"))
+
                                     alter_sql = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}{nullable_clause}"
                                     sync_conn.execute(text(alter_sql))
+
+                                    sync_conn.execute(text(f"RELEASE SAVEPOINT {savepoint_name}"))
                                     added_columns.append(f"{table_name}.{col_name}")
                                     print(f"[AUTO-SYNC] Added column: {table_name}.{col_name}")
                                 except Exception as col_error:
-                                    print(f"[AUTO-SYNC] Error adding {table_name}.{col_name}: {col_error}")
+                                    # Rollback to savepoint so we can continue with other columns
+                                    try:
+                                        sync_conn.execute(text(f"ROLLBACK TO SAVEPOINT {savepoint_name}"))
+                                    except:
+                                        pass
+                                    print(f"[AUTO-SYNC] Skipped {table_name}.{col_name}: {str(col_error)[:80]}")
 
                     return added_columns
 
@@ -2183,9 +2228,34 @@ async def copy_tenant_admin_to_users(
         engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
 
         async with engine.begin() as conn:
-            # Set search_path to schema if specified
+            # CRITICAL: Set search_path to ONLY schema (not public)
+            # This ensures INSERT goes into tenant's schema, not public
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
+                # Create users table if not exists in schema
+                # This is needed because the table may not have been created during provisioning
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        id UUID PRIMARY KEY,
+                        email VARCHAR(255) NOT NULL UNIQUE,
+                        password VARCHAR(255),
+                        password_hash VARCHAR(255),
+                        full_name VARCHAR(255) NOT NULL,
+                        avatar_url TEXT,
+                        phone VARCHAR(50),
+                        job_title VARCHAR(255),
+                        department VARCHAR(255),
+                        role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
+                        permissions JSONB DEFAULT '{}',
+                        is_active BOOLEAN DEFAULT TRUE,
+                        is_verified BOOLEAN DEFAULT FALSE,
+                        verification_token VARCHAR(255),
+                        last_login TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
 
             # Insert or update admin user in tenant's users table
             await conn.execute(
@@ -2388,6 +2458,33 @@ async def apply_migrations_to_database(
 
     # Run migrations (all tables and indexes) - with schema support
     table_results = await run_migrations(database_name, schema_name)
+
+    # Stamp the tenant schema at Alembic head so future migrations know the current state
+    # This is critical: Base.metadata.create_all() creates all current tables,
+    # but Alembic needs to know this tenant is up-to-date for future migrations
+    if schema_name:
+        try:
+            import asyncio
+            from app.alembic_runner import stamp_tenant_schema
+            await asyncio.get_event_loop().run_in_executor(
+                None,
+                stamp_tenant_schema,
+                database_name,
+                schema_name
+            )
+            table_results.append(TableInfo(
+                name="alembic_version",
+                status="created",
+                message="Stamped at Alembic head for future migrations"
+            ))
+            print(f"[MIGRATION] Stamped {database_name}.{schema_name} at Alembic head")
+        except Exception as e:
+            print(f"[MIGRATION] Warning: Could not stamp Alembic version: {e}")
+            table_results.append(TableInfo(
+                name="alembic_version",
+                status="warning",
+                message=f"Could not stamp Alembic version: {str(e)[:50]}"
+            ))
 
     # Also seed RBAC and master data
     rbac_results = await seed_rbac_data(database_name, schema_name)
@@ -4704,8 +4801,33 @@ async def fix_all_missing_admin_users(
                 engine = create_async_engine(tenant_url)
 
                 async with engine.begin() as conn:
+                    # Set search_path to ONLY schema (not public) for writes
                     if schema_name:
-                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
+                        # Create users table if not exists in schema
+                        # Note: Using UUID PRIMARY KEY without default - UUID generated in Python
+                        await conn.execute(text("""
+                            CREATE TABLE IF NOT EXISTS users (
+                                id UUID PRIMARY KEY,
+                                email VARCHAR(255) NOT NULL UNIQUE,
+                                password VARCHAR(255),
+                                password_hash VARCHAR(255),
+                                full_name VARCHAR(255) NOT NULL,
+                                avatar_url TEXT,
+                                phone VARCHAR(50),
+                                job_title VARCHAR(255),
+                                department VARCHAR(255),
+                                role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
+                                permissions JSONB DEFAULT '{}',
+                                is_active BOOLEAN DEFAULT TRUE,
+                                is_verified BOOLEAN DEFAULT FALSE,
+                                verification_token VARCHAR(255),
+                                last_login TIMESTAMP,
+                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                            )
+                        """))
 
                     # Check if user exists
                     existing = await conn.execute(
@@ -4811,9 +4933,33 @@ async def fix_missing_admin_user(
         engine = create_async_engine(tenant_url)
 
         async with engine.begin() as conn:
-            # Set search_path if schema exists
+            # Set search_path to ONLY schema (not public) for writes
             if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
+                # Create users table if not exists in schema
+                # Note: Using UUID PRIMARY KEY without default - UUID generated in Python
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        id UUID PRIMARY KEY,
+                        email VARCHAR(255) NOT NULL UNIQUE,
+                        password VARCHAR(255),
+                        password_hash VARCHAR(255),
+                        full_name VARCHAR(255) NOT NULL,
+                        avatar_url TEXT,
+                        phone VARCHAR(50),
+                        job_title VARCHAR(255),
+                        department VARCHAR(255),
+                        role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
+                        permissions JSONB DEFAULT '{}',
+                        is_active BOOLEAN DEFAULT TRUE,
+                        is_verified BOOLEAN DEFAULT FALSE,
+                        verification_token VARCHAR(255),
+                        last_login TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
 
             # Check if user already exists
             existing = await conn.execute(
@@ -4911,22 +5057,35 @@ async def debug_tenant_config(
                         )
                         schema_check["exists"] = schema_result.fetchone() is not None
 
+                        # Check if users table exists IN THE SCHEMA (not public)
                         if schema_check["exists"]:
-                            # Set search_path and check for user
-                            await conn.execute(text(f'SET search_path TO "{tenant[4]}", public'))
+                            table_check = await conn.execute(
+                                text("""
+                                    SELECT 1 FROM information_schema.tables
+                                    WHERE table_schema = :schema AND table_name = 'users'
+                                """),
+                                {"schema": tenant[4]}
+                            )
+                            schema_check["users_table_exists"] = table_check.fetchone() is not None
+
+                            # Set search_path to ONLY schema (not public) for accurate count
+                            await conn.execute(text(f'SET search_path TO "{tenant[4]}"'))
 
                     # Check if admin user exists
-                    user_result = await conn.execute(
-                        text("SELECT id, email, role, is_active FROM users WHERE email = :email"),
-                        {"email": tenant[7]}
-                    )
-                    user_row = user_result.fetchone()
-                    if user_row:
-                        user_check["exists"] = True
-                        user_check["user_id"] = str(user_row[0])
-                        user_check["email"] = user_row[1]
-                        user_check["role"] = user_row[2]
-                        user_check["is_active"] = user_row[3]
+                    try:
+                        user_result = await conn.execute(
+                            text("SELECT id, email, role, is_active FROM users WHERE email = :email"),
+                            {"email": tenant[7]}
+                        )
+                        user_row = user_result.fetchone()
+                        if user_row:
+                            user_check["exists"] = True
+                            user_check["user_id"] = str(user_row[0])
+                            user_check["email"] = user_row[1]
+                            user_check["role"] = user_row[2]
+                            user_check["is_active"] = user_row[3]
+                    except Exception as e:
+                        user_check["error"] = f"Users table may not exist in schema: {str(e)[:50]}"
 
                     # Count total users in the schema
                     count_result = await conn.execute(text("SELECT COUNT(*) FROM users"))
@@ -4955,6 +5114,282 @@ async def debug_tenant_config(
                     None
                 )
             }
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.get("/landlord/check-all-user-counts")
+async def check_all_user_counts(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check user counts for ALL tenants to identify data isolation issues.
+    """
+    try:
+        # Get all active tenants
+        tenants_result = await db.execute(
+            text("""
+                SELECT id, subdomain, database_name, schema_name
+                FROM tenants
+                WHERE status = 'ACTIVE' AND database_name IS NOT NULL
+                ORDER BY created_at DESC
+            """)
+        )
+        tenants = tenants_result.fetchall()
+
+        results = []
+        issues = []
+
+        for tenant in tenants:
+            tenant_id, subdomain, database_name, schema_name = tenant
+
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+                engine = create_async_engine(tenant_url)
+
+                async with engine.connect() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+
+                    # Count users
+                    count_result = await conn.execute(text("SELECT COUNT(*) FROM users"))
+                    user_count = count_result.scalar()
+
+                    results.append({
+                        "subdomain": subdomain,
+                        "user_count": user_count,
+                        "schema": schema_name,
+                    })
+
+                    if user_count > 1:
+                        issues.append({
+                            "subdomain": subdomain,
+                            "user_count": user_count,
+                            "expected": 1,
+                            "issue": "More users than expected - possible data leakage"
+                        })
+
+                await engine.dispose()
+
+            except Exception as e:
+                results.append({
+                    "subdomain": subdomain,
+                    "user_count": None,
+                    "error": str(e)[:50]
+                })
+
+        return {
+            "success": True,
+            "total_tenants": len(tenants),
+            "tenants_with_issues": len(issues),
+            "issues": issues,
+            "all_results": results,
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+# ============================================================
+# ALEMBIC MIGRATION ENDPOINTS
+# ============================================================
+
+@router.post("/alembic/stamp-all-tenants")
+async def alembic_stamp_all_tenants(db: AsyncSession = Depends(get_db)):
+    """
+    Stamp all existing tenant schemas as being at the current Alembic head.
+    Use this once to initialize alembic_version for existing tenants.
+    """
+    from app.alembic_runner import stamp_all_existing_tenants
+
+    try:
+        results = await stamp_all_existing_tenants()
+        return {
+            "success": True,
+            "message": "Stamping complete",
+            **results
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.post("/alembic/migrate-tenant/{subdomain}")
+async def alembic_migrate_tenant(subdomain: str, db: AsyncSession = Depends(get_db)):
+    """
+    Run Alembic migrations for a specific tenant by subdomain.
+    """
+    from app.models.tenant import Tenant
+    from app.alembic_runner import run_tenant_migrations
+    from sqlalchemy import select
+    import asyncio
+
+    try:
+        # Get the tenant
+        result = await db.execute(
+            select(Tenant).where(Tenant.subdomain == subdomain)
+        )
+        tenant = result.scalar_one_or_none()
+
+        if not tenant:
+            raise HTTPException(status_code=404, detail=f"Tenant not found: {subdomain}")
+
+        if not tenant.database_name or not tenant.schema_name:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Tenant {subdomain} has no database/schema configured"
+            )
+
+        # Run migrations in thread pool (Alembic is synchronous)
+        await asyncio.get_event_loop().run_in_executor(
+            None,
+            run_tenant_migrations,
+            tenant.database_name,
+            tenant.schema_name
+        )
+
+        return {
+            "success": True,
+            "subdomain": subdomain,
+            "database_name": tenant.database_name,
+            "schema_name": tenant.schema_name,
+            "message": "Migrations complete"
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.post("/alembic/migrate-all-tenants")
+async def alembic_migrate_all_tenants():
+    """
+    Run Alembic migrations for ALL active tenants.
+    Called at application startup or manually.
+    """
+    from app.alembic_runner import run_all_tenant_migrations
+
+    try:
+        results = await run_all_tenant_migrations()
+        return {
+            "success": True,
+            "message": "All tenant migrations complete",
+            **results
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.get("/alembic/status")
+async def alembic_status(db: AsyncSession = Depends(get_db)):
+    """
+    Get Alembic migration status for landlord and sample of tenants.
+    """
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+
+    try:
+        # Check landlord alembic_version
+        landlord_version = None
+        try:
+            result = await db.execute(text("SELECT version_num FROM alembic_version"))
+            row = result.fetchone()
+            if row:
+                landlord_version = row[0]
+        except Exception:
+            pass
+
+        # Get tenant count
+        result = await db.execute(
+            select(Tenant).where(
+                Tenant.status == "ACTIVE",
+                Tenant.database_name.isnot(None)
+            )
+        )
+        tenants = result.scalars().all()
+
+        return {
+            "success": True,
+            "landlord_version": landlord_version,
+            "active_tenant_count": len(tenants),
+            "message": "Use /alembic/migrate-all-tenants to run migrations"
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.post("/cleanup-tenant-fk-constraints")
+async def cleanup_tenant_fk_constraints(db: AsyncSession = Depends(get_db)):
+    """
+    One-time cleanup: Drop invalid FK constraints that reference tenants table.
+    In schema-based multi-tenancy, tenant schemas don't have a tenants table,
+    so these FK constraints are invalid and cause insert failures.
+    """
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+
+    results = {"dropped": 0, "errors": [], "schemas_processed": 0}
+
+    # FK constraints to drop:
+    # 1. Constraints referencing tenants table (doesn't exist in tenant schemas)
+    # 2. created_by constraints that may reference wrong schema's users table
+    fk_constraints = [
+        ("job_descriptions", "job_descriptions_tenant_id_fkey"),
+        ("job_descriptions", "job_descriptions_created_by_fkey"),
+        ("users", "users_tenant_id_fkey"),
+        ("assessments", "assessments_tenant_id_fkey"),
+        ("assessments", "assessments_created_by_fkey"),
+        ("assessments", "assessments_jd_id_fkey"),
+        ("assessment_invitations", "assessment_invitations_tenant_id_fkey"),
+        ("assessment_invitations", "assessment_invitations_invited_by_fkey"),
+        ("teams", "teams_tenant_id_fkey"),
+        ("team_membership_history", "team_membership_history_tenant_id_fkey"),
+        ("audit_logs", "audit_logs_tenant_id_fkey"),
+        ("audit_logs", "audit_logs_user_id_fkey"),
+        ("tenant_agreement_logs", "tenant_agreement_logs_tenant_id_fkey"),
+        ("resumes", "resumes_uploaded_by_fkey"),
+    ]
+
+    try:
+        # Get all active tenants
+        result = await db.execute(
+            select(Tenant).where(
+                Tenant.status == "ACTIVE",
+                Tenant.database_name.isnot(None),
+                Tenant.schema_name.isnot(None)
+            )
+        )
+        tenants = result.scalars().all()
+
+        for tenant in tenants:
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{tenant.database_name}"
+                engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0)
+
+                async with engine.begin() as conn:
+                    for table_name, constraint_name in fk_constraints:
+                        try:
+                            await conn.execute(text(
+                                f'ALTER TABLE IF EXISTS "{tenant.schema_name}".{table_name} '
+                                f'DROP CONSTRAINT IF EXISTS {constraint_name}'
+                            ))
+                            results["dropped"] += 1
+                        except Exception as e:
+                            pass  # Constraint may not exist
+
+                await engine.dispose()
+                results["schemas_processed"] += 1
+
+            except Exception as e:
+                results["errors"].append(f"{tenant.subdomain}: {str(e)[:50]}")
+
+        return {
+            "success": True,
+            "message": f"Cleanup complete: {results['dropped']} constraints dropped from {results['schemas_processed']} schemas",
+            **results
         }
 
     except Exception as e:

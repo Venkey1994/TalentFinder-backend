@@ -102,6 +102,16 @@ async def lifespan(app: FastAPI):
     # Startup
     await init_db()
 
+    # Run Alembic migrations on landlord database first
+    try:
+        from app.alembic_runner import run_landlord_migrations
+        import asyncio
+        print("[STARTUP] Running Alembic migrations on landlord database...")
+        await asyncio.get_event_loop().run_in_executor(None, run_landlord_migrations)
+        print("[STARTUP] Landlord Alembic migrations complete")
+    except Exception as e:
+        print(f"[STARTUP] Alembic landlord migration warning: {e}")
+
     # Run auto-migrations for all tenants in background
     asyncio.create_task(run_auto_migrations_for_all_tenants())
 

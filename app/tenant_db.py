@@ -12,10 +12,11 @@ from contextlib import asynccontextmanager
 
 from app.config import settings
 from app.utils.master_data_seeder import seed_master_data_in_schema, seed_master_data_in_database
+from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 7  # Bumped to 7 for nice_to_have_comments in job_descriptions
+SCHEMA_VERSION = 11  # Bumped to 11 for candidate_consent_logs, consent_audit_logs, activity_logs tables
 
 
 class TenantDatabaseManager:
@@ -533,10 +534,77 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS candidate_consent_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                candidate_id UUID,
+                candidate_email VARCHAR(255) NOT NULL,
+                candidate_name VARCHAR(255),
+                feature_name VARCHAR(50) NOT NULL,
+                feature_context_id UUID,
+                feature_context_type VARCHAR(50),
+                invitation_id UUID,
+                consent_status BOOLEAN NOT NULL,
+                consent_action VARCHAR(20) NOT NULL,
+                terms_version VARCHAR(50),
+                proctoring_consent BOOLEAN,
+                data_processing_consent BOOLEAN,
+                consent_text_snapshot TEXT,
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                device_type VARCHAR(50),
+                browser_name VARCHAR(50),
+                browser_version VARCHAR(50),
+                os_name VARCHAR(50),
+                os_version VARCHAR(50),
+                screen_resolution VARCHAR(50),
+                device_fingerprint VARCHAR(255),
+                session_id VARCHAR(255),
+                request_id VARCHAR(100),
+                audit_log_id UUID,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS consent_audit_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                action VARCHAR(50) NOT NULL,
+                consent_log_id UUID,
+                actor_type VARCHAR(50) NOT NULL,
+                actor_id UUID,
+                actor_email VARCHAR(255),
+                actor_name VARCHAR(255),
+                actor_role VARCHAR(50),
+                feature_name VARCHAR(50),
+                candidate_email VARCHAR(255),
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                details JSONB DEFAULT '{}',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS activity_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                user_id UUID,
+                action VARCHAR(100) NOT NULL,
+                entity_type VARCHAR(100),
+                entity_id UUID,
+                entity_name VARCHAR(255),
+                details JSONB DEFAULT '{}',
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
         ALTER_STATEMENTS = [
+            # jd_locations table - add radius_km for existing tenants
+            "ALTER TABLE jd_locations ADD COLUMN IF NOT EXISTS radius_km INTEGER",
             # jd_versions table
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]'",
@@ -751,7 +819,99 @@ class TenantDatabaseManager:
                     except Exception:
                         pass  # Index may already exist
 
-                print(f"[AUTO-MIGRATION] Applied {success_count} column updates to {database_name}")
+                # CRITICAL: Drop ALL problematic FK constraints
+                # These FKs fail in multi-tenant isolation because:
+                # 1. *_user_id/*_created_by/*_invited_by references users table, but user may not exist in tenant DB
+                # 2. *_tenant_id references tenants table which doesn't exist in tenant DB
+                # 3. Any FK referencing cross-schema tables
+                FK_CONSTRAINTS_TO_DROP = [
+                    # job_descriptions
+                    ("job_descriptions", "job_descriptions_created_by_fkey"),
+                    ("job_descriptions", "job_descriptions_tenant_id_fkey"),
+                    # assessments
+                    ("assessments", "assessments_created_by_fkey"),
+                    ("assessments", "assessments_tenant_id_fkey"),
+                    ("assessments", "assessments_jd_id_fkey"),
+                    # assessment_invitations
+                    ("assessment_invitations", "assessment_invitations_invited_by_fkey"),
+                    ("assessment_invitations", "assessment_invitations_tenant_id_fkey"),
+                    ("assessment_invitations", "assessment_invitations_refund_requested_by_fkey"),
+                    ("assessment_invitations", "assessment_invitations_refund_processed_by_fkey"),
+                    # audit_logs
+                    ("audit_logs", "audit_logs_user_id_fkey"),
+                    ("audit_logs", "audit_logs_tenant_id_fkey"),
+                    # activity_logs
+                    ("activity_logs", "activity_logs_user_id_fkey"),
+                    ("activity_logs", "activity_logs_tenant_id_fkey"),
+                    # resumes
+                    ("resumes", "resumes_uploaded_by_fkey"),
+                    ("resumes", "resumes_tenant_id_fkey"),
+                    # resume_scores
+                    ("resume_scores", "resume_scores_scored_by_fkey"),
+                    ("resume_scores", "resume_scores_tenant_id_fkey"),
+                    # users
+                    ("users", "users_tenant_id_fkey"),
+                    # teams
+                    ("teams", "teams_tenant_id_fkey"),
+                    ("team_membership_history", "team_membership_history_tenant_id_fkey"),
+                    ("team_membership_history", "team_membership_history_user_id_fkey"),
+                    # folders
+                    ("folders", "folders_tenant_id_fkey"),
+                    ("folders", "folders_created_by_fkey"),
+                    # proctoring
+                    ("proctoring_events", "proctoring_events_tenant_id_fkey"),
+                    ("proctoring_events", "proctoring_events_reviewed_by_fkey"),
+                    ("proctoring_settings", "proctoring_settings_tenant_id_fkey"),
+                    # agreement & consent
+                    ("tenant_agreement_logs", "tenant_agreement_logs_tenant_id_fkey"),
+                    ("tenant_agreement_logs", "tenant_agreement_logs_user_id_fkey"),
+                    ("agreement_audit_logs", "agreement_audit_logs_tenant_id_fkey"),
+                    ("agreement_audit_logs", "agreement_audit_logs_user_id_fkey"),
+                    ("candidate_consent_logs", "candidate_consent_logs_tenant_id_fkey"),
+                    ("consent_audit_logs", "consent_audit_logs_tenant_id_fkey"),
+                    ("consent_audit_logs", "consent_audit_logs_user_id_fkey"),
+                    # unit pool
+                    ("tenant_unit_pools", "tenant_unit_pools_tenant_id_fkey"),
+                    ("unit_consumption_logs", "unit_consumption_logs_tenant_id_fkey"),
+                    ("unit_consumption_logs", "unit_consumption_logs_user_id_fkey"),
+                    ("unit_adjustment_logs", "unit_adjustment_logs_tenant_id_fkey"),
+                    ("unit_adjustment_logs", "unit_adjustment_logs_adjusted_by_fkey"),
+                    ("manual_refund_logs", "manual_refund_logs_tenant_id_fkey"),
+                    # company_settings
+                    ("company_settings", "company_settings_tenant_id_fkey"),
+                    # billing
+                    ("billing_transactions", "billing_transactions_tenant_id_fkey"),
+                    # ai_talent_match
+                    ("ai_talent_match_sessions", "ai_talent_match_sessions_tenant_id_fkey"),
+                    ("ai_talent_match_sessions", "ai_talent_match_sessions_created_by_fkey"),
+                    # bulk scoring
+                    ("bulk_scoring_jobs", "bulk_scoring_jobs_tenant_id_fkey"),
+                    ("bulk_scoring_jobs", "bulk_scoring_jobs_created_by_fkey"),
+                    ("scoring_batches", "scoring_batches_tenant_id_fkey"),
+                    ("scoring_batches", "scoring_batches_created_by_fkey"),
+                ]
+                fk_dropped = 0
+                for table_name, constraint_name in FK_CONSTRAINTS_TO_DROP:
+                    try:
+                        await conn.execute(text(
+                            f'ALTER TABLE IF EXISTS {table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
+                        ))
+                        fk_dropped += 1
+                    except Exception:
+                        pass  # Constraint may not exist
+
+                print(f"[AUTO-MIGRATION] Applied {success_count} column updates, dropped {fk_dropped} FK constraints in {database_name}")
+
+            # AUTO-SYNC: Automatically sync any new columns from SQLAlchemy models
+            # This eliminates the need to manually add ALTER TABLE statements
+            try:
+                async with engine.begin() as sync_conn:
+                    sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=None)
+                    if sync_result.get('columns_added', 0) > 0:
+                        print(f"[AUTO-SYNC] Synced {sync_result['columns_added']} columns from models to {database_name}")
+            except Exception as sync_error:
+                # Don't fail migration if auto-sync fails - manual ALTER statements are still there
+                print(f"[AUTO-SYNC] Warning during auto-sync (non-fatal): {sync_error}")
 
             # Seed master data in a SEPARATE transaction after migration completes
             try:
@@ -1284,6 +1444,71 @@ class TenantDatabaseManager:
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".candidate_consent_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                candidate_id UUID,
+                candidate_email VARCHAR(255) NOT NULL,
+                candidate_name VARCHAR(255),
+                feature_name VARCHAR(50) NOT NULL,
+                feature_context_id UUID,
+                feature_context_type VARCHAR(50),
+                invitation_id UUID,
+                consent_status BOOLEAN NOT NULL,
+                consent_action VARCHAR(20) NOT NULL,
+                terms_version VARCHAR(50),
+                proctoring_consent BOOLEAN,
+                data_processing_consent BOOLEAN,
+                consent_text_snapshot TEXT,
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                device_type VARCHAR(50),
+                browser_name VARCHAR(50),
+                browser_version VARCHAR(50),
+                os_name VARCHAR(50),
+                os_version VARCHAR(50),
+                screen_resolution VARCHAR(50),
+                device_fingerprint VARCHAR(255),
+                session_id VARCHAR(255),
+                request_id VARCHAR(100),
+                audit_log_id UUID,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".consent_audit_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                action VARCHAR(50) NOT NULL,
+                consent_log_id UUID,
+                actor_type VARCHAR(50) NOT NULL,
+                actor_id UUID,
+                actor_email VARCHAR(255),
+                actor_name VARCHAR(255),
+                actor_role VARCHAR(50),
+                feature_name VARCHAR(50),
+                candidate_email VARCHAR(255),
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                details JSONB DEFAULT '{{}}',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".activity_logs (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                user_id UUID,
+                action VARCHAR(100) NOT NULL,
+                entity_type VARCHAR(100),
+                entity_id UUID,
+                entity_name VARCHAR(255),
+                details JSONB DEFAULT '{{}}',
+                ip_address VARCHAR(50),
+                user_agent TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
@@ -1326,6 +1551,8 @@ class TenantDatabaseManager:
 
         # ALTER statements to add missing columns to existing tables
         ALTER_STATEMENTS = [
+            # jd_locations table - add radius_km for existing tenants
+            f'ALTER TABLE "{schema_name}".jd_locations ADD COLUMN IF NOT EXISTS radius_km INTEGER',
             # jd_versions table
             f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT \'[]\'',
@@ -1467,6 +1694,100 @@ class TenantDatabaseManager:
 
                 if alter_success > 0:
                     print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
+
+                # CRITICAL: Drop ALL problematic FK constraints for SCHEMA isolation
+                # These FKs fail because they may reference wrong schema's tables
+                FK_CONSTRAINTS_TO_DROP = [
+                    # job_descriptions
+                    ("job_descriptions", "job_descriptions_created_by_fkey"),
+                    ("job_descriptions", "job_descriptions_tenant_id_fkey"),
+                    # assessments
+                    ("assessments", "assessments_created_by_fkey"),
+                    ("assessments", "assessments_tenant_id_fkey"),
+                    ("assessments", "assessments_jd_id_fkey"),
+                    # assessment_invitations
+                    ("assessment_invitations", "assessment_invitations_invited_by_fkey"),
+                    ("assessment_invitations", "assessment_invitations_tenant_id_fkey"),
+                    ("assessment_invitations", "assessment_invitations_refund_requested_by_fkey"),
+                    ("assessment_invitations", "assessment_invitations_refund_processed_by_fkey"),
+                    # audit_logs
+                    ("audit_logs", "audit_logs_user_id_fkey"),
+                    ("audit_logs", "audit_logs_tenant_id_fkey"),
+                    # activity_logs
+                    ("activity_logs", "activity_logs_user_id_fkey"),
+                    ("activity_logs", "activity_logs_tenant_id_fkey"),
+                    # resumes
+                    ("resumes", "resumes_uploaded_by_fkey"),
+                    ("resumes", "resumes_tenant_id_fkey"),
+                    # resume_scores
+                    ("resume_scores", "resume_scores_scored_by_fkey"),
+                    ("resume_scores", "resume_scores_tenant_id_fkey"),
+                    # users
+                    ("users", "users_tenant_id_fkey"),
+                    # teams
+                    ("teams", "teams_tenant_id_fkey"),
+                    ("team_membership_history", "team_membership_history_tenant_id_fkey"),
+                    ("team_membership_history", "team_membership_history_user_id_fkey"),
+                    # folders
+                    ("folders", "folders_tenant_id_fkey"),
+                    ("folders", "folders_created_by_fkey"),
+                    # proctoring
+                    ("proctoring_events", "proctoring_events_tenant_id_fkey"),
+                    ("proctoring_events", "proctoring_events_reviewed_by_fkey"),
+                    ("proctoring_settings", "proctoring_settings_tenant_id_fkey"),
+                    # agreement & consent
+                    ("tenant_agreement_logs", "tenant_agreement_logs_tenant_id_fkey"),
+                    ("tenant_agreement_logs", "tenant_agreement_logs_user_id_fkey"),
+                    ("agreement_audit_logs", "agreement_audit_logs_tenant_id_fkey"),
+                    ("agreement_audit_logs", "agreement_audit_logs_user_id_fkey"),
+                    ("candidate_consent_logs", "candidate_consent_logs_tenant_id_fkey"),
+                    ("consent_audit_logs", "consent_audit_logs_tenant_id_fkey"),
+                    ("consent_audit_logs", "consent_audit_logs_user_id_fkey"),
+                    # unit pool
+                    ("tenant_unit_pools", "tenant_unit_pools_tenant_id_fkey"),
+                    ("unit_consumption_logs", "unit_consumption_logs_tenant_id_fkey"),
+                    ("unit_consumption_logs", "unit_consumption_logs_user_id_fkey"),
+                    ("unit_adjustment_logs", "unit_adjustment_logs_tenant_id_fkey"),
+                    ("unit_adjustment_logs", "unit_adjustment_logs_adjusted_by_fkey"),
+                    ("manual_refund_logs", "manual_refund_logs_tenant_id_fkey"),
+                    # company_settings
+                    ("company_settings", "company_settings_tenant_id_fkey"),
+                    # billing
+                    ("billing_transactions", "billing_transactions_tenant_id_fkey"),
+                    # ai_talent_match
+                    ("ai_talent_match_sessions", "ai_talent_match_sessions_tenant_id_fkey"),
+                    ("ai_talent_match_sessions", "ai_talent_match_sessions_created_by_fkey"),
+                    # bulk scoring
+                    ("bulk_scoring_jobs", "bulk_scoring_jobs_tenant_id_fkey"),
+                    ("bulk_scoring_jobs", "bulk_scoring_jobs_created_by_fkey"),
+                    ("scoring_batches", "scoring_batches_tenant_id_fkey"),
+                    ("scoring_batches", "scoring_batches_created_by_fkey"),
+                ]
+                fk_dropped = 0
+                for table_name, constraint_name in FK_CONSTRAINTS_TO_DROP:
+                    try:
+                        await conn.execute(text(
+                            f'ALTER TABLE IF EXISTS "{schema_name}".{table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
+                        ))
+                        fk_dropped += 1
+                    except Exception:
+                        pass  # Constraint may not exist
+
+                if fk_dropped > 0:
+                    print(f"[AUTO-MIGRATION] Dropped {fk_dropped} FK constraints in schema {schema_name}")
+
+            # AUTO-SYNC: Automatically sync any new columns from SQLAlchemy models
+            # This eliminates the need to manually add ALTER TABLE statements
+            try:
+                async with engine.begin() as sync_conn:
+                    # Set search_path for schema isolation before sync
+                    await sync_conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=schema_name)
+                    if sync_result.get('columns_added', 0) > 0:
+                        print(f"[AUTO-SYNC] Synced {sync_result['columns_added']} columns from models to schema {schema_name}")
+            except Exception as sync_error:
+                # Don't fail migration if auto-sync fails - manual ALTER statements are still there
+                print(f"[AUTO-SYNC] Warning during auto-sync (non-fatal): {sync_error}")
 
             # Seed master data in a SEPARATE transaction after migration completes
             try:
