@@ -210,14 +210,132 @@ def generate_alter_statement(
     return sql
 
 
+def generate_create_table_sql(
+    model_class,
+    schema_name: Optional[str] = None
+) -> str:
+    """
+    Generate CREATE TABLE SQL statement from SQLAlchemy model.
+
+    Args:
+        model_class: SQLAlchemy model class
+        schema_name: Optional schema name for SCHEMA isolation
+
+    Returns:
+        CREATE TABLE IF NOT EXISTS SQL statement
+    """
+    table_name = model_class.__tablename__
+    full_table = f'"{schema_name}".{table_name}' if schema_name else table_name
+
+    columns = []
+    primary_keys = []
+    unique_columns = []
+
+    # Extract columns from model
+    if hasattr(model_class, '__table__'):
+        for column in model_class.__table__.columns:
+            col_name = column.name
+            col_type = get_postgres_type(column)
+
+            # Build column definition
+            col_def = f"{col_name} {col_type}"
+
+            # Handle primary key
+            if column.primary_key:
+                primary_keys.append(col_name)
+                # Add default for UUID primary keys
+                if col_type == 'UUID':
+                    col_def += " DEFAULT uuid_generate_v4()"
+                elif col_type == 'INTEGER' and len(primary_keys) == 1:
+                    # SERIAL for integer PKs
+                    col_def = f"{col_name} SERIAL"
+
+            # Handle NOT NULL
+            if not column.nullable and not column.primary_key:
+                col_def += " NOT NULL"
+
+            # Handle UNIQUE constraint (but skip if it's the primary key)
+            if column.unique and not column.primary_key:
+                unique_columns.append(col_name)
+
+            # Handle defaults (skip for primary keys and callables)
+            if not column.primary_key:
+                default = get_column_default(column)
+                if default is not None:
+                    # Escape curly braces for JSONB defaults in f-strings
+                    if '{}' in str(default):
+                        default = default.replace('{}', '{{}}')
+                    col_def += f" DEFAULT {default}"
+                elif col_type == 'TIMESTAMP' and col_name in ('created_at', 'updated_at'):
+                    col_def += " DEFAULT CURRENT_TIMESTAMP"
+
+            columns.append(col_def)
+
+    # Build CREATE TABLE statement
+    sql_parts = [f"CREATE TABLE IF NOT EXISTS {full_table} ("]
+    sql_parts.append("    " + ",\n    ".join(columns))
+
+    # Add primary key constraint
+    if primary_keys:
+        sql_parts.append(f",\n    PRIMARY KEY ({', '.join(primary_keys)})")
+
+    # Add unique constraints
+    for unique_col in unique_columns:
+        sql_parts.append(f",\n    UNIQUE ({unique_col})")
+
+    sql_parts.append("\n)")
+
+    return "".join(sql_parts)
+
+
+async def create_table_from_model(
+    conn: AsyncConnection,
+    model_class,
+    schema_name: Optional[str] = None,
+    dry_run: bool = False
+) -> Optional[str]:
+    """
+    Create a table from SQLAlchemy model if it doesn't exist.
+
+    Args:
+        conn: Database connection
+        model_class: SQLAlchemy model class
+        schema_name: Optional schema name for SCHEMA isolation
+        dry_run: If True, only return SQL without executing
+
+    Returns:
+        CREATE TABLE SQL if table was created, None otherwise
+    """
+    table_name = model_class.__tablename__
+
+    # Check if table already exists
+    if await table_exists(conn, table_name, schema_name):
+        return None
+
+    # Generate CREATE TABLE SQL
+    create_sql = generate_create_table_sql(model_class, schema_name)
+
+    if not dry_run:
+        try:
+            await conn.execute(text(create_sql))
+            logger.info(f"[AUTO-SYNC] Created table: {table_name}")
+        except Exception as e:
+            logger.error(f"[AUTO-SYNC] Failed to create table {table_name}: {e}")
+            # Log the SQL for debugging
+            logger.debug(f"[AUTO-SYNC] Failed SQL: {create_sql}")
+            return None
+
+    return create_sql
+
+
 async def sync_model_to_database(
     conn: AsyncConnection,
     model_class,
     schema_name: Optional[str] = None,
     dry_run: bool = False
-) -> List[str]:
+) -> Dict[str, Any]:
     """
-    Sync a SQLAlchemy model to the database, adding any missing columns.
+    Sync a SQLAlchemy model to the database, creating table if missing and adding any missing columns.
 
     Args:
         conn: Database connection
@@ -226,16 +344,35 @@ async def sync_model_to_database(
         dry_run: If True, only return SQL statements without executing
 
     Returns:
-        List of ALTER TABLE statements executed (or would be executed in dry_run)
+        Dict with sync results:
+        {
+            'table_created': True/False,
+            'create_sql': 'CREATE TABLE ...' or None,
+            'columns_added': ['col1', 'col2'],
+            'alter_statements': ['ALTER ...', 'ALTER ...']
+        }
     """
     table_name = model_class.__tablename__
+    result = {
+        'table_created': False,
+        'create_sql': None,
+        'columns_added': [],
+        'alter_statements': []
+    }
 
-    # Check if table exists
+    # Check if table exists - if not, CREATE it
     if not await table_exists(conn, table_name, schema_name):
-        logger.debug(f"Table {table_name} does not exist, skipping column sync")
-        return []
+        create_sql = await create_table_from_model(conn, model_class, schema_name, dry_run)
+        if create_sql:
+            result['table_created'] = True
+            result['create_sql'] = create_sql
+            # Table just created with all columns, no need to add columns
+            return result
+        else:
+            # Failed to create table
+            return result
 
-    # Get model columns and existing columns
+    # Table exists - check for missing columns
     model_columns = extract_model_columns(model_class)
     existing_columns = await get_existing_columns(conn, table_name, schema_name)
 
@@ -243,7 +380,6 @@ async def sync_model_to_database(
     missing_columns = set(model_columns.keys()) - existing_columns
 
     # Generate and execute ALTER statements
-    statements = []
     for col_name in missing_columns:
         col_info = model_columns[col_name]
 
@@ -252,16 +388,17 @@ async def sync_model_to_database(
             continue
 
         stmt = generate_alter_statement(table_name, col_name, col_info, schema_name)
-        statements.append(stmt)
+        result['alter_statements'].append(stmt)
 
         if not dry_run:
             try:
                 await conn.execute(text(stmt))
+                result['columns_added'].append(col_name)
                 logger.info(f"[AUTO-SYNC] Added column: {table_name}.{col_name}")
             except Exception as e:
                 logger.warning(f"[AUTO-SYNC] Failed to add {table_name}.{col_name}: {e}")
 
-    return statements
+    return result
 
 
 async def sync_all_models(
@@ -269,9 +406,9 @@ async def sync_all_models(
     models: List,
     schema_name: Optional[str] = None,
     dry_run: bool = False
-) -> Dict[str, List[str]]:
+) -> Dict[str, Any]:
     """
-    Sync all provided models to the database.
+    Sync all provided models to the database - creates missing tables and adds missing columns.
 
     Args:
         conn: Database connection
@@ -280,15 +417,35 @@ async def sync_all_models(
         dry_run: If True, only return SQL statements without executing
 
     Returns:
-        Dict mapping table names to lists of ALTER statements
+        Dict with sync results:
+        {
+            'tables_created': ['table1', 'table2'],
+            'columns_added': {'table1': ['col1'], 'table2': ['col2']},
+            'total_tables_created': 2,
+            'total_columns_added': 2
+        }
     """
-    results = {}
+    results = {
+        'tables_created': [],
+        'columns_added': {},
+        'total_tables_created': 0,
+        'total_columns_added': 0
+    }
 
     for model in models:
+        if not hasattr(model, '__tablename__'):
+            continue
+
         table_name = model.__tablename__
-        statements = await sync_model_to_database(conn, model, schema_name, dry_run)
-        if statements:
-            results[table_name] = statements
+        sync_result = await sync_model_to_database(conn, model, schema_name, dry_run)
+
+        if sync_result['table_created']:
+            results['tables_created'].append(table_name)
+            results['total_tables_created'] += 1
+
+        if sync_result['columns_added']:
+            results['columns_added'][table_name] = sync_result['columns_added']
+            results['total_columns_added'] += len(sync_result['columns_added'])
 
     return results
 
@@ -399,6 +556,7 @@ async def auto_sync_tenant_schema(
 ) -> Dict[str, Any]:
     """
     Main function to auto-sync tenant database schema with models.
+    Creates missing tables and adds missing columns automatically.
     Call this during tenant connection/migration.
 
     Args:
@@ -409,9 +567,11 @@ async def auto_sync_tenant_schema(
     Returns:
         Dict with sync results:
         {
-            'synced_tables': ['table1', 'table2'],
-            'columns_added': 5,
-            'statements': {'table1': ['ALTER ...', 'ALTER ...']},
+            'success': True/False,
+            'tables_created': ['table1', 'table2'],
+            'columns_added': {'table1': ['col1']},
+            'total_tables_created': 2,
+            'total_columns_added': 1,
             'errors': []
         }
     """
@@ -421,17 +581,25 @@ async def auto_sync_tenant_schema(
     try:
         results = await sync_all_models(conn, models, schema_name, dry_run)
 
-        columns_added = sum(len(stmts) for stmts in results.values())
+        tables_created = results['total_tables_created']
+        columns_added = results['total_columns_added']
+
+        if tables_created > 0:
+            action = "Would create" if dry_run else "Created"
+            logger.info(f"[AUTO-SYNC] {action} {tables_created} tables: {results['tables_created']}")
 
         if columns_added > 0:
             action = "Would add" if dry_run else "Added"
-            logger.info(f"[AUTO-SYNC] {action} {columns_added} columns across {len(results)} tables")
+            logger.info(f"[AUTO-SYNC] {action} {columns_added} columns across tables")
 
         return {
             'success': True,
-            'synced_tables': list(results.keys()),
-            'columns_added': columns_added,
-            'statements': results,
+            'tables_created': results['tables_created'],
+            'columns_added': results['columns_added'],
+            'total_tables_created': tables_created,
+            'total_columns_added': columns_added,
+            # Keep backward compatibility
+            'synced_tables': list(results['columns_added'].keys()),
             'errors': errors,
         }
 
@@ -440,8 +608,10 @@ async def auto_sync_tenant_schema(
         errors.append(str(e))
         return {
             'success': False,
+            'tables_created': [],
+            'columns_added': {},
+            'total_tables_created': 0,
+            'total_columns_added': 0,
             'synced_tables': [],
-            'columns_added': 0,
-            'statements': {},
             'errors': errors,
         }

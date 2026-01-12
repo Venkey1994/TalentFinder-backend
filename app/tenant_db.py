@@ -16,7 +16,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 11  # Bumped to 11 for candidate_consent_logs, consent_audit_logs, activity_logs tables
+SCHEMA_VERSION = 13  # Bumped to 13 for auto-create tables from SQLAlchemy models
 
 
 class TenantDatabaseManager:
@@ -599,6 +599,58 @@ class TenantDatabaseManager:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            """
+            CREATE TABLE IF NOT EXISTS proctoring_settings (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL UNIQUE,
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
+                webcam_monitoring BOOLEAN DEFAULT TRUE,
+                screen_recording BOOLEAN DEFAULT TRUE,
+                tab_switch_detection BOOLEAN DEFAULT TRUE,
+                copy_paste_blocking BOOLEAN DEFAULT TRUE,
+                browser_lockdown BOOLEAN DEFAULT FALSE,
+                ai_cheating_prevention BOOLEAN DEFAULT TRUE,
+                max_tab_switches INTEGER DEFAULT 3,
+                max_violations_before_flag INTEGER DEFAULT 5,
+                recording_retention_days INTEGER DEFAULT 90,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS scoring_batches (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                user_id UUID NOT NULL,
+                jd_id UUID NOT NULL,
+                jd_title VARCHAR(500),
+                total_resumes INTEGER DEFAULT 0,
+                queued INTEGER DEFAULT 0,
+                processing INTEGER DEFAULT 0,
+                completed INTEGER DEFAULT 0,
+                failed INTEGER DEFAULT 0,
+                status VARCHAR(50) DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS scoring_batch_items (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                batch_id UUID NOT NULL,
+                resume_id UUID NOT NULL,
+                candidate_name VARCHAR(500),
+                status VARCHAR(50) DEFAULT 'queued',
+                score_id UUID,
+                overall_score INTEGER,
+                error_message TEXT,
+                celery_task_id VARCHAR(255),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+            """,
         ]
 
         # ALTER TABLE statements to ensure all required columns exist
@@ -770,6 +822,13 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant_id ON resume_upload_attempts(tenant_id)",
             "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user_id ON resume_upload_attempts(user_id)",
             "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created_at ON resume_upload_attempts(created_at)",
+            # scoring_batches indexes
+            "CREATE INDEX IF NOT EXISTS idx_scoring_batches_tenant_id ON scoring_batches(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_scoring_batches_jd_id ON scoring_batches(jd_id)",
+            "CREATE INDEX IF NOT EXISTS idx_scoring_batches_status ON scoring_batches(status)",
+            "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch_id ON scoring_batch_items(batch_id)",
+            "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume_id ON scoring_batch_items(resume_id)",
+            "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON scoring_batch_items(status)",
         ]
 
         try:
@@ -907,8 +966,12 @@ class TenantDatabaseManager:
             try:
                 async with engine.begin() as sync_conn:
                     sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=None)
-                    if sync_result.get('columns_added', 0) > 0:
-                        print(f"[AUTO-SYNC] Synced {sync_result['columns_added']} columns from models to {database_name}")
+                    tables_created = sync_result.get('total_tables_created', 0)
+                    columns_added = sync_result.get('total_columns_added', 0)
+                    if tables_created > 0:
+                        print(f"[AUTO-SYNC] Created {tables_created} tables in {database_name}: {sync_result.get('tables_created', [])}")
+                    if columns_added > 0:
+                        print(f"[AUTO-SYNC] Added {columns_added} columns in {database_name}")
             except Exception as sync_error:
                 # Don't fail migration if auto-sync fails - manual ALTER statements are still there
                 print(f"[AUTO-SYNC] Warning during auto-sync (non-fatal): {sync_error}")
@@ -1509,6 +1572,58 @@ class TenantDatabaseManager:
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".proctoring_settings (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL UNIQUE,
+                proctoring_enabled BOOLEAN DEFAULT TRUE,
+                webcam_monitoring BOOLEAN DEFAULT TRUE,
+                screen_recording BOOLEAN DEFAULT TRUE,
+                tab_switch_detection BOOLEAN DEFAULT TRUE,
+                copy_paste_blocking BOOLEAN DEFAULT TRUE,
+                browser_lockdown BOOLEAN DEFAULT FALSE,
+                ai_cheating_prevention BOOLEAN DEFAULT TRUE,
+                max_tab_switches INTEGER DEFAULT 3,
+                max_violations_before_flag INTEGER DEFAULT 5,
+                recording_retention_days INTEGER DEFAULT 90,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".scoring_batches (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                tenant_id UUID NOT NULL,
+                user_id UUID NOT NULL,
+                jd_id UUID NOT NULL,
+                jd_title VARCHAR(500),
+                total_resumes INTEGER DEFAULT 0,
+                queued INTEGER DEFAULT 0,
+                processing INTEGER DEFAULT 0,
+                completed INTEGER DEFAULT 0,
+                failed INTEGER DEFAULT 0,
+                status VARCHAR(50) DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+            """,
+            f"""
+            CREATE TABLE IF NOT EXISTS "{schema_name}".scoring_batch_items (
+                id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+                batch_id UUID NOT NULL,
+                resume_id UUID NOT NULL,
+                candidate_name VARCHAR(500),
+                status VARCHAR(50) DEFAULT 'queued',
+                score_id UUID,
+                overall_score INTEGER,
+                error_message TEXT,
+                celery_task_id VARCHAR(255),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                started_at TIMESTAMP,
+                completed_at TIMESTAMP
+            )
+            """,
         ]
 
         INDEX_STATEMENTS = [
@@ -1547,6 +1662,13 @@ class TenantDatabaseManager:
             f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant_id ON "{schema_name}".resume_upload_attempts(tenant_id)',
             f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user_id ON "{schema_name}".resume_upload_attempts(user_id)',
             f'CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created_at ON "{schema_name}".resume_upload_attempts(created_at)',
+            # scoring_batches indexes
+            f'CREATE INDEX IF NOT EXISTS idx_scoring_batches_tenant_id ON "{schema_name}".scoring_batches(tenant_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_scoring_batches_jd_id ON "{schema_name}".scoring_batches(jd_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_scoring_batches_status ON "{schema_name}".scoring_batches(status)',
+            f'CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch_id ON "{schema_name}".scoring_batch_items(batch_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume_id ON "{schema_name}".scoring_batch_items(resume_id)',
+            f'CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON "{schema_name}".scoring_batch_items(status)',
         ]
 
         # ALTER statements to add missing columns to existing tables
@@ -1783,8 +1905,12 @@ class TenantDatabaseManager:
                     # Set search_path for schema isolation before sync
                     await sync_conn.execute(text(f'SET search_path TO "{schema_name}", public'))
                     sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=schema_name)
-                    if sync_result.get('columns_added', 0) > 0:
-                        print(f"[AUTO-SYNC] Synced {sync_result['columns_added']} columns from models to schema {schema_name}")
+                    tables_created = sync_result.get('total_tables_created', 0)
+                    columns_added = sync_result.get('total_columns_added', 0)
+                    if tables_created > 0:
+                        print(f"[AUTO-SYNC] Created {tables_created} tables in schema {schema_name}: {sync_result.get('tables_created', [])}")
+                    if columns_added > 0:
+                        print(f"[AUTO-SYNC] Added {columns_added} columns in schema {schema_name}")
             except Exception as sync_error:
                 # Don't fail migration if auto-sync fails - manual ALTER statements are still there
                 print(f"[AUTO-SYNC] Warning during auto-sync (non-fatal): {sync_error}")
