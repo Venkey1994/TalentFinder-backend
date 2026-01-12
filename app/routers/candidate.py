@@ -764,10 +764,13 @@ async def get_assessment_info(token: str, request: Request):
             if attempt:
                 if attempt.completed_at:
                     attempt_status = "completed"
+                    print(f"[DEBUG] Attempt {attempt_id} has completed_at={attempt.completed_at}")
                 elif attempt.started_at:
                     attempt_status = "in_progress"
+                    print(f"[DEBUG] Attempt {attempt_id} is in_progress, started_at={attempt.started_at}")
                 else:
                     attempt_status = "not_started"
+                    print(f"[DEBUG] Attempt {attempt_id} not started yet")
 
             # Check if attempt has questions (for proper resume detection)
             has_questions = False
@@ -1403,6 +1406,7 @@ async def start_assessment(token: str, request: Request):
     Start the assessment.
     Now checks if questions are already generated (from prepare step).
     """
+    print(f"[DEBUG] start_assessment called for token: {token[:10]}...")
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -1464,6 +1468,7 @@ async def start_assessment(token: str, request: Request):
                 )
 
             # Check if questions are ready (from parallel generation)
+            print(f"[DEBUG] Attempt status: {attempt.status}, questions_generated_at: {attempt.questions_generated_at}, completed_at: {attempt.completed_at}")
             if attempt.status == "ready" and attempt.questions_generated_at:
                 # Questions already generated in background - just start!
                 print(f"[CANDIDATE] Questions already generated, starting assessment immediately")
