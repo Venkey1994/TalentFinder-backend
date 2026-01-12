@@ -570,13 +570,13 @@ async def complete_registration(
                 detail=error_detail
             )
 
-        # After successful registration, copy admin user to tenant's users table
+        # After successful registration, create tables and copy admin user
         try:
             data = response.json()
             tenant_id_str = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
 
-            print(f"[SIGNUP] Attempting to copy admin user for tenant_id: {tenant_id_str}")
-            logger.info(f"Attempting to copy admin user for tenant_id: {tenant_id_str}")
+            print(f"[SIGNUP] Setting up tenant database for tenant_id: {tenant_id_str}")
+            logger.info(f"Setting up tenant database for tenant_id: {tenant_id_str}")
 
             if tenant_id_str:
                 # Convert string to UUID
@@ -586,7 +586,7 @@ async def complete_registration(
                 except ValueError:
                     tenant_uuid = tenant_id_str
 
-                # Lookup tenant info from landlord database to get database_name, schema_name, password
+                # Lookup tenant info from landlord database
                 from sqlalchemy import text
                 result = await db.execute(
                     text("SELECT database_name, schema_name, admin_email, admin_name, password FROM tenants WHERE id = :id"),
@@ -596,30 +596,53 @@ async def complete_registration(
 
                 print(f"[SIGNUP] Tenant lookup result: {tenant_row}")
 
-                if tenant_row and tenant_row[0] and tenant_row[4]:
-                    # Import the copy function from migrations
-                    from app.routers.migrations import copy_tenant_admin_to_users
+                if tenant_row and tenant_row[0]:
+                    database_name = tenant_row[0]
+                    schema_name = tenant_row[1]
+                    admin_email = tenant_row[2] or registration_data.email
+                    admin_name = tenant_row[3] or registration_data.full_name
+                    password_hash = tenant_row[4]
 
-                    admin_result = await copy_tenant_admin_to_users(
-                        database_name=tenant_row[0],
-                        schema_name=tenant_row[1],
-                        admin_email=tenant_row[2] or registration_data.email,
-                        admin_name=tenant_row[3] or registration_data.full_name,
-                        password_hash=tenant_row[4],
-                    )
-                    logger.info(f"Admin copy result: {admin_result.status} - {admin_result.message}")
-                    print(f"[SIGNUP] Admin copy result: {admin_result.status} - {admin_result.message}")
+                    # STEP 1: Create all tables in tenant schema
+                    print(f"[SIGNUP] Creating tables for {database_name}.{schema_name}")
+                    from app.routers.migrations import run_migrations
+
+                    try:
+                        table_results = await run_migrations(database_name, schema_name)
+                        print(f"[SIGNUP] Created {len(table_results)} tables")
+                        logger.info(f"Created {len(table_results)} tables for tenant {subdomain}")
+                    except Exception as e:
+                        print(f"[SIGNUP] Error creating tables: {e}")
+                        logger.error(f"Error creating tables for tenant {subdomain}: {e}")
+                        raise
+
+                    # STEP 2: Copy admin user to tenant's users table
+                    if password_hash:
+                        print(f"[SIGNUP] Copying admin user {admin_email}")
+                        from app.routers.migrations import copy_tenant_admin_to_users
+
+                        admin_result = await copy_tenant_admin_to_users(
+                            database_name=database_name,
+                            schema_name=schema_name,
+                            admin_email=admin_email,
+                            admin_name=admin_name,
+                            password_hash=password_hash,
+                        )
+                        logger.info(f"Admin copy result: {admin_result.status} - {admin_result.message}")
+                        print(f"[SIGNUP] Admin copy result: {admin_result.status} - {admin_result.message}")
+                    else:
+                        print(f"[SIGNUP] No password hash found, skipping admin copy")
                 else:
-                    logger.warning(f"Could not find tenant info for admin copy: tenant_id={tenant_id_str}, row={tenant_row}")
+                    logger.warning(f"Could not find tenant info: tenant_id={tenant_id_str}, row={tenant_row}")
                     print(f"[SIGNUP] Could not find tenant info: tenant_id={tenant_id_str}, row={tenant_row}")
             else:
                 print(f"[SIGNUP] No tenant_id in response: {data}")
         except Exception as e:
             import traceback
-            logger.error(f"Error copying admin user after registration: {e}")
-            print(f"[SIGNUP] Error copying admin user: {e}")
+            logger.error(f"Error setting up tenant database after registration: {e}")
+            print(f"[SIGNUP] Error setting up tenant: {e}")
             print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
-            # Don't fail the registration if admin copy fails
+            # Don't fail the registration if setup fails - tenant can manually trigger migration
 
         # Clean up pending registration ONLY after successful registration
         from sqlalchemy import delete

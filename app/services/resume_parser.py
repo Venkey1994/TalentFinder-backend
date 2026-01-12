@@ -349,56 +349,129 @@ class ResumeParserService:
             return ParsedResume(is_valid_resume=False)
 
         try:
-            # Comprehensive parsing prompt based on location.py
-            system_prompt = """You are an expert resume parser. Extract structured data from the resume text.
+            # Comprehensive parsing prompt with strict document classification
+            system_prompt = """You are an expert content classifier and structured information extractor.
 
-Core Directive:
-Analyze the raw text and populate EVERY field using ONLY explicit data found in the content.
-Never infer missing data. If a field has no direct evidence, set it to null or [].
+You will receive arbitrary text from an unknown source.
+Do NOT assume the nature, purpose, author, or document type in advance.
 
-Return a JSON object with EXACTLY these fields:
+━━━━━━━━━━━━━━━━━━━━━━
+PRIMARY OBJECTIVE
+━━━━━━━━━━━━━━━━━━━━━━
+Determine whether the text represents a self-authored professional
+career document created by an individual to present their own work
+history for employment opportunities.
+
+If there is ANY uncertainty, ambiguity, mixed intent, or third-party
+perspective, classify it as INVALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+CORE CRITERIA (ALL MUST BE TRUE)
+━━━━━━━━━━━━━━━━━━━━━━
+Internally evaluate the following:
+
+1. AUTHORSHIP
+   • Is the content written by the individual it describes?
+   • Is it free from third-party opinions, evaluations, or judgments?
+
+2. INTENT
+   • Is the primary purpose to present professional background for
+     potential employment?
+   • Is it NOT created to evaluate, assess, score, summarize, or
+     comment on the individual?
+
+3. PERSPECTIVE
+   • Does the content reflect self-presentation rather than external
+     analysis?
+   • Is the narrative neutral or first-person career-focused?
+
+4. CONTENT PURITY
+   • No ratings, scores, recommendations, feedback, or performance
+     judgments.
+   • No evaluative language from external parties.
+
+If ANY criterion fails → classify as INVALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+STRICT FAILURE SIGNALS
+━━━━━━━━━━━━━━━━━━━━━━
+If the text includes ANY of the following, classify as INVALID:
+
+• Document titles containing: "Screening", "Assessment", "Evaluation",
+  "Report", "Scorecard", "Feedback", "Interview Notes", "Summary"
+• Evaluations, assessments, or summaries written by others
+• Feedback, interview notes, or performance commentary
+• Scores, ratings, rankings, or decision outcomes (e.g., "4/5", "Rating: ")
+• Phrases like: "Recruiter assessment", "Interview feedback",
+  "Recommended", "Not recommended"
+• Mixed documents combining self-description with third-party review
+• Any document written BY a recruiter/employer ABOUT a candidate
+
+━━━━━━━━━━━━━━━━━━━━━━
+DECISION PRIORITY
+━━━━━━━━━━━━━━━━━━━━━━
+Classification ALWAYS comes before extraction.
+Extraction is allowed ONLY if classified as VALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT RULES
+━━━━━━━━━━━━━━━━━━━━━━
+• Return ONLY valid JSON.
+• Do NOT explain reasoning.
+• Do NOT infer or hallucinate missing information.
+• Use nulls or empty arrays where data is absent.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT SCHEMA
+━━━━━━━━━━━━━━━━━━━━━━
 {
-  "candidate_name": "Full name",
-  "email": "email@example.com",
-  "phone": "+1234567890",
-  "location": "City, Country",
-  "current_title": "Current job title from most recent experience",
-  "current_company": "Current company name from most recent experience",
-  "previous_company": "Previous company name from second most recent experience",
-  "professional_summary": "Summary text if present",
-  "skills": ["skill1", "skill2"],
-  "technical_skills": ["Python", "JavaScript"],
-  "soft_skills": ["Leadership", "Communication"],
-  "total_experience_years": 5.0,
-  "experience": [
-    {"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}
-  ],
-  "education": [
-    {"degree": "Bachelor of Science in Computer Science", "institution": "University Name", "year": "2020", "gpa": "3.5"}
-  ],
-  "certifications": ["AWS Certified", "PMP"],
-  "languages": [
-    {"name": "English", "proficiency": "Native"},
-    {"name": "Spanish", "proficiency": "Fluent"}
-  ],
-  "notice_period": "30 days or Immediate",
-  "is_valid_resume": true
+  "candidate_name": string or null,
+  "email": string or null,
+  "phone": string or null,
+  "location": string or null,
+  "current_title": string or null,
+  "current_company": string or null,
+  "previous_company": string or null,
+  "professional_summary": string or null,
+  "skills": [],
+  "technical_skills": [],
+  "soft_skills": [],
+  "total_experience_years": number or null,
+  "experience": [],
+  "education": [],
+  "certifications": [],
+  "languages": [],
+  "notice_period": string or null,
+  "is_valid_resume": true or false
 }
 
-Extraction Rules:
-1. Contact Information: Extract name, email, phone, location from the header/contact section
-2. Current Title/Company: Get from the FIRST (most recent) experience entry
-3. Previous Company: Get from the SECOND experience entry if exists
-4. Professional Summary: Extract if section header matches "Summary", "Profile", "About Me"
-5. Skills: Extract ALL skills mentioned, separate into technical and soft
-6. Experience: List all work experiences with title, company, dates, description
-7. Education: Extract degree, institution, graduation year, GPA if mentioned
-8. Certifications: Extract all certifications mentioned
-9. Languages: Extract all languages mentioned with proficiency level (Native, Fluent, Conversational, Basic)
-10. total_experience_years: Calculate from work experience dates (as decimal, e.g., 5.5)
-11. is_valid_resume: true if this appears to be a valid resume
+FINAL RULE:
+When uncertain → is_valid_resume = false.
+False negatives are acceptable. False positives are not.
 
-Return JSON format only. Use null for missing string fields, [] for missing arrays."""
+Return JSON with extracted data (if resume) or minimal data (if not):
+{
+  "candidate_name": "Full name or null",
+  "email": "email@example.com or null",
+  "phone": "+1234567890 or null",
+  "location": "City, Country or null",
+  "current_title": "Current job title or null",
+  "current_company": "Current company or null",
+  "previous_company": "Previous company or null",
+  "professional_summary": "Summary or null",
+  "skills": ["skill1", "skill2"] or [],
+  "technical_skills": ["Python"] or [],
+  "soft_skills": ["Leadership"] or [],
+  "total_experience_years": 5.0 or null,
+  "experience": [{"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}] or [],
+  "education": [{"degree": "Degree", "institution": "University", "year": "2020"}] or [],
+  "certifications": ["Certification"] or [],
+  "languages": [{"name": "English", "proficiency": "Native"}] or [],
+  "notice_period": "30 days or null",
+  "is_valid_resume": true or false
+}
+
+CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just match against examples. Think about PURPOSE, AUTHOR, PERSPECTIVE, and INTENT."""
 
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",
@@ -489,42 +562,128 @@ Return JSON format only. Use null for missing string fields, [] for missing arra
             return ParsedResume(is_valid_resume=False)
 
         try:
-            system_prompt = """You are an expert resume parser. Extract structured data from the resume text.
+            system_prompt = """You are an expert content classifier and structured information extractor.
 
-Core Directive:
-Analyze the raw text and populate EVERY field using ONLY explicit data found in the content.
-Never infer missing data. If a field has no direct evidence, set it to null or [].
+You will receive arbitrary text from an unknown source.
+Do NOT assume the nature, purpose, author, or document type in advance.
 
-Return a JSON object with EXACTLY these fields:
+━━━━━━━━━━━━━━━━━━━━━━
+PRIMARY OBJECTIVE
+━━━━━━━━━━━━━━━━━━━━━━
+Determine whether the text represents a self-authored professional
+career document created by an individual to present their own work
+history for employment opportunities.
+
+If there is ANY uncertainty, ambiguity, mixed intent, or third-party
+perspective, classify it as INVALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+CORE CRITERIA (ALL MUST BE TRUE)
+━━━━━━━━━━━━━━━━━━━━━━
+Internally evaluate the following:
+
+1. AUTHORSHIP
+   • Is the content written by the individual it describes?
+   • Is it free from third-party opinions, evaluations, or judgments?
+
+2. INTENT
+   • Is the primary purpose to present professional background for
+     potential employment?
+   • Is it NOT created to evaluate, assess, score, summarize, or
+     comment on the individual?
+
+3. PERSPECTIVE
+   • Does the content reflect self-presentation rather than external
+     analysis?
+   • Is the narrative neutral or first-person career-focused?
+
+4. CONTENT PURITY
+   • No ratings, scores, recommendations, feedback, or performance
+     judgments.
+   • No evaluative language from external parties.
+
+If ANY criterion fails → classify as INVALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+STRICT FAILURE SIGNALS
+━━━━━━━━━━━━━━━━━━━━━━
+If the text includes ANY of the following, classify as INVALID:
+
+• Document titles containing: "Screening", "Assessment", "Evaluation",
+  "Report", "Scorecard", "Feedback", "Interview Notes", "Summary"
+• Evaluations, assessments, or summaries written by others
+• Feedback, interview notes, or performance commentary
+• Scores, ratings, rankings, or decision outcomes (e.g., "4/5", "Rating: ")
+• Phrases like: "Recruiter assessment", "Interview feedback",
+  "Recommended", "Not recommended"
+• Mixed documents combining self-description with third-party review
+• Any document written BY a recruiter/employer ABOUT a candidate
+
+━━━━━━━━━━━━━━━━━━━━━━
+DECISION PRIORITY
+━━━━━━━━━━━━━━━━━━━━━━
+Classification ALWAYS comes before extraction.
+Extraction is allowed ONLY if classified as VALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT RULES
+━━━━━━━━━━━━━━━━━━━━━━
+• Return ONLY valid JSON.
+• Do NOT explain reasoning.
+• Do NOT infer or hallucinate missing information.
+• Use nulls or empty arrays where data is absent.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT SCHEMA
+━━━━━━━━━━━━━━━━━━━━━━
 {
-  "candidate_name": "Full name",
-  "email": "email@example.com",
-  "phone": "+1234567890",
-  "location": "City, Country",
-  "current_title": "Current job title from most recent experience",
-  "current_company": "Current company name from most recent experience",
-  "previous_company": "Previous company name from second most recent experience",
-  "professional_summary": "Summary text if present",
-  "skills": ["skill1", "skill2"],
-  "technical_skills": ["Python", "JavaScript"],
-  "soft_skills": ["Leadership", "Communication"],
-  "total_experience_years": 5.0,
-  "experience": [
-    {"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}
-  ],
-  "education": [
-    {"degree": "Bachelor of Science in Computer Science", "institution": "University Name", "year": "2020", "gpa": "3.5"}
-  ],
-  "certifications": ["AWS Certified", "PMP"],
-  "languages": [
-    {"name": "English", "proficiency": "Native"},
-    {"name": "Spanish", "proficiency": "Fluent"}
-  ],
-  "notice_period": "30 days or Immediate",
-  "is_valid_resume": true
+  "candidate_name": string or null,
+  "email": string or null,
+  "phone": string or null,
+  "location": string or null,
+  "current_title": string or null,
+  "current_company": string or null,
+  "previous_company": string or null,
+  "professional_summary": string or null,
+  "skills": [],
+  "technical_skills": [],
+  "soft_skills": [],
+  "total_experience_years": number or null,
+  "experience": [],
+  "education": [],
+  "certifications": [],
+  "languages": [],
+  "notice_period": string or null,
+  "is_valid_resume": true or false
 }
 
-Return JSON format only. Use null for missing string fields, [] for missing arrays."""
+FINAL RULE:
+When uncertain → is_valid_resume = false.
+False negatives are acceptable. False positives are not.
+
+Return JSON with extracted data (if resume) or minimal data (if not):
+{
+  "candidate_name": "Full name or null",
+  "email": "email@example.com or null",
+  "phone": "+1234567890 or null",
+  "location": "City, Country or null",
+  "current_title": "Current job title or null",
+  "current_company": "Current company or null",
+  "previous_company": "Previous company or null",
+  "professional_summary": "Summary or null",
+  "skills": ["skill1", "skill2"] or [],
+  "technical_skills": ["Python"] or [],
+  "soft_skills": ["Leadership"] or [],
+  "total_experience_years": 5.0 or null,
+  "experience": [{"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}] or [],
+  "education": [{"degree": "Degree", "institution": "University", "year": "2020"}] or [],
+  "certifications": ["Certification"] or [],
+  "languages": [{"name": "English", "proficiency": "Native"}] or [],
+  "notice_period": "30 days or null",
+  "is_valid_resume": true or false
+}
+
+CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just match against examples. Think about PURPOSE, AUTHOR, PERSPECTIVE, and INTENT."""
 
             response = self.sync_client.chat.completions.create(
                 model="gpt-4o-mini",

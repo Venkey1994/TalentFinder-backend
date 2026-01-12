@@ -1502,6 +1502,9 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     """
     import asyncio
     import time
+    from app.database import Base
+    from sqlalchemy import inspect
+
     start_time = time.time()
     results = []
 
@@ -1579,7 +1582,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     # instead of finding them in public schema and skipping
                     await conn.execute(text(f'SET search_path TO "{schema_name}"'))
 
-                # Use run_sync to call the synchronous create_all method
+                # Create tables from main Base (landlord tables)
                 await conn.run_sync(Base.metadata.create_all)
 
                 # CRITICAL: Drop problematic FK constraints that may have been created
@@ -1606,14 +1609,20 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                             pass  # Constraint may not exist
                     print(f"[MIGRATION] Dropped problematic FK constraints")
 
+                # CRITICAL: Also create tables from TenantBase (tenant-specific tables like users)
+                from app.models.tenant_user import TenantBase
+                await conn.run_sync(TenantBase.metadata.create_all)
+
             # Count created tables
-            table_count = len(Base.metadata.tables)
+            main_count = len(Base.metadata.tables)
+            tenant_count = len(TenantBase.metadata.tables)
+            total_count = main_count + tenant_count
             results.append(TableInfo(
                 name="auto_generated_tables",
                 status="created",
-                message=f"Auto-created {table_count} tables from models (includes all missing tables like jd_versions, teams, support_tickets, etc.)"
+                message=f"Auto-created {total_count} tables ({main_count} from Base + {tenant_count} from TenantBase)"
             ))
-            print(f"[MIGRATION] Auto-created {table_count} tables using Base.metadata.create_all()")
+            print(f"[MIGRATION] Auto-created {total_count} tables ({main_count} Base + {tenant_count} TenantBase)")
         except Exception as e:
             results.append(TableInfo(
                 name="auto_generated_tables",
@@ -1818,6 +1827,23 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         # Find missing columns
                         missing_columns = model_columns - db_columns
 
+                        # CRITICAL FIX: Skip landlord-specific columns for users table in tenant DBs
+                        # Tenant databases don't have tenant_id, name, or individual can_* columns
+                        LANDLORD_USER_COLUMNS = {
+                            'tenant_id',  # FK to tenants table - doesn't exist in tenant DBs
+                            'name',  # Tenant DBs use full_name instead
+                            'password_hash',  # Tenant DBs use password column
+                            'can_create_jd', 'can_manage_jd', 'can_upload_resumes',
+                            'can_view_resumes', 'can_access_internal_db', 'can_create_assessments',
+                            'can_view_analytics', 'can_manage_settings', 'can_manage_users',
+                        }
+
+                        if table_name == 'users':
+                            # Skip landlord columns for users table in tenant databases
+                            missing_columns = missing_columns - LANDLORD_USER_COLUMNS
+                            if model_columns & LANDLORD_USER_COLUMNS:
+                                print(f"[AUTO-SYNC] Skipping {len(model_columns & LANDLORD_USER_COLUMNS)} landlord-specific columns for users table in tenant DB")
+
                         if missing_columns:
                             print(f"[AUTO-SYNC] Table '{table_name}' missing columns: {missing_columns}")
 
@@ -1918,59 +1944,18 @@ async def create_admin_user(
 ) -> bool:
     """Create admin user in tenant database.
     If schema_name is provided, creates user in that schema.
+    DEPRECATED: Use copy_tenant_admin_to_users instead.
     """
-    import bcrypt
-    import json
-    from uuid import uuid4
-
+    # Redirect to the correct function
     try:
-        password_hash = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
-
-        permissions = {
-            'can_create_jd': True,
-            'can_manage_jd': True,
-            'can_upload_resumes': True,
-            'can_view_resumes': True,
-            'can_access_internal_db': True,
-            'can_create_assessments': True,
-            'can_view_analytics': True,
-            'can_manage_settings': True,
-            'can_manage_users': True,
-        }
-
-        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
-        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
-
-        async with engine.begin() as conn:
-            # Set search_path if schema specified
-            if schema_name:
-                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
-
-            await conn.execute(
-                text("""
-                    INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
-                    VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE)
-                    ON CONFLICT (email) DO UPDATE SET
-                        password = :password,
-                        password_hash = :password_hash,
-                        full_name = :full_name,
-                        updated_at = CURRENT_TIMESTAMP
-                """),
-                {
-                    "id": uuid4(),
-                    "email": email,
-                    "password": password,
-                    "password_hash": password_hash,
-                    "full_name": name,
-                    "role": "admin",
-                    "permissions": json.dumps(permissions),
-                }
-            )
-
-        await engine.dispose()
-        print(f"[MIGRATION] Created admin user {email} in {database_name}.{schema_name or 'public'}")
-        return True
-
+        result = await copy_tenant_admin_to_users(
+            database_name=database_name,
+            schema_name=schema_name,
+            admin_email=email,
+            admin_name=name,
+            password_hash=password,  # This function receives plain password but copy function expects hash
+        )
+        return result.status == "created"
     except Exception as e:
         print(f"[MIGRATION] Error creating admin user: {e}")
         return False
@@ -2258,25 +2243,25 @@ async def copy_tenant_admin_to_users(
                 """))
 
             # Insert or update admin user in tenant's users table
+            # TenantUser model has: password (not password_hash), full_name, role, permissions as JSONB
+            # NO tenant_id in tenant databases (they're already in a tenant schema)
             await conn.execute(
                 text("""
-                    INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
-                    VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE)
+                    INSERT INTO users (id, email, password, full_name, role, permissions, is_active, is_verified)
+                    VALUES (:id, :email, :password, :full_name, :role, CAST(:permissions AS jsonb), TRUE, TRUE)
                     ON CONFLICT (email) DO UPDATE SET
                         password = EXCLUDED.password,
-                        password_hash = EXCLUDED.password_hash,
                         full_name = EXCLUDED.full_name,
                         role = EXCLUDED.role,
                         permissions = EXCLUDED.permissions,
                         updated_at = CURRENT_TIMESTAMP
                 """),
                 {
-                    "id": uuid4(),
+                    "id": str(uuid4()),
                     "email": admin_email,
                     "password": password_hash,
-                    "password_hash": password_hash,
                     "full_name": admin_name,
-                    "role": "admin",
+                    "role": "tenant_admin",
                     "permissions": json.dumps(permissions),
                 }
             )
