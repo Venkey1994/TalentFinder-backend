@@ -4374,3 +4374,125 @@ async def check_database_name_duplicates(
             "message": f"Failed to check duplicates: {str(e)}",
             "error": str(e)
         }
+
+
+@router.get("/landlord/check-schema-isolation")
+async def check_schema_isolation(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check tenant isolation using database_name + schema_name combination.
+
+    For SCHEMA-based isolation, multiple tenants can share the same database_name
+    as long as each has a unique schema_name within that database.
+
+    This endpoint checks:
+    1. If tenants have unique (database_name, schema_name) combinations
+    2. If any tenants are missing schema_name when using shared database
+
+    Example: GET /api/v1/migrations/landlord/check-schema-isolation
+    """
+    try:
+        # Check for duplicate (database_name, schema_name) combinations
+        duplicate_check = await db.execute(
+            text("""
+                SELECT database_name, schema_name, COUNT(*) as count,
+                       array_agg(id::text) as tenant_ids,
+                       array_agg(name) as tenant_names,
+                       array_agg(subdomain) as subdomains,
+                       array_agg(isolation_type) as isolation_types
+                FROM tenants
+                WHERE database_name IS NOT NULL AND database_name != ''
+                  AND status != 'DELETED'
+                GROUP BY database_name, schema_name
+                HAVING COUNT(*) > 1
+                ORDER BY count DESC
+            """)
+        )
+        duplicates = duplicate_check.fetchall()
+
+        # Check for tenants with shared database but missing schema_name
+        missing_schema_check = await db.execute(
+            text("""
+                SELECT t1.id, t1.name, t1.subdomain, t1.database_name, t1.schema_name, t1.isolation_type
+                FROM tenants t1
+                WHERE t1.database_name IN (
+                    SELECT database_name FROM tenants
+                    WHERE database_name IS NOT NULL
+                    GROUP BY database_name HAVING COUNT(*) > 1
+                )
+                AND (t1.schema_name IS NULL OR t1.schema_name = '')
+                AND t1.status != 'DELETED'
+                ORDER BY t1.database_name, t1.name
+            """)
+        )
+        missing_schema = missing_schema_check.fetchall()
+
+        # Get summary of all tenants with their isolation info
+        summary_check = await db.execute(
+            text("""
+                SELECT database_name,
+                       COUNT(*) as tenant_count,
+                       COUNT(DISTINCT schema_name) as unique_schemas,
+                       array_agg(DISTINCT schema_name) as schemas
+                FROM tenants
+                WHERE database_name IS NOT NULL AND status != 'DELETED'
+                GROUP BY database_name
+                HAVING COUNT(*) > 1
+                ORDER BY tenant_count DESC
+            """)
+        )
+        summary = summary_check.fetchall()
+
+        has_issues = len(duplicates) > 0 or len(missing_schema) > 0
+
+        return {
+            "success": True,
+            "has_isolation_issues": has_issues,
+            "message": (
+                "ISOLATION ISSUE: Some tenants share the same database AND schema!"
+                if duplicates else
+                "WARNING: Some tenants on shared databases are missing schema_name"
+                if missing_schema else
+                "All tenants have proper isolation (unique database+schema combinations)"
+            ),
+            "duplicate_db_schema_combinations": [
+                {
+                    "database_name": row[0],
+                    "schema_name": row[1],
+                    "count": row[2],
+                    "tenant_ids": row[3],
+                    "tenant_names": row[4],
+                    "subdomains": row[5],
+                    "isolation_types": row[6],
+                }
+                for row in duplicates
+            ],
+            "tenants_missing_schema": [
+                {
+                    "tenant_id": str(row[0]),
+                    "name": row[1],
+                    "subdomain": row[2],
+                    "database_name": row[3],
+                    "schema_name": row[4],
+                    "isolation_type": row[5],
+                }
+                for row in missing_schema
+            ],
+            "shared_database_summary": [
+                {
+                    "database_name": row[0],
+                    "tenant_count": row[1],
+                    "unique_schema_count": row[2],
+                    "schemas": row[3],
+                }
+                for row in summary
+            ],
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"Failed to check schema isolation: {str(e)}",
+            "error": str(e)
+        }

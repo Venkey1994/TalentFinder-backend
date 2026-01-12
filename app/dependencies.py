@@ -332,23 +332,42 @@ async def get_current_user(
     # Use SCHEMA isolation when schema_name exists (tables are in schema)
     isolation_type = "SCHEMA" if schema_name else (tenant.isolation_type or "DATABASE")
 
-    # SECURITY CHECK: Validate database_name is unique to this tenant
+    # SECURITY CHECK: Validate tenant isolation (database_name + schema_name must be unique)
+    # For SCHEMA isolation: multiple tenants can share database_name if schema_name is unique
+    # For DATABASE isolation: database_name must be unique
     if db_name:
-        shared_db_check = await db.execute(
-            text("""
-                SELECT COUNT(*) FROM tenants
-                WHERE database_name = :db_name AND id != :tenant_id
-            """),
-            {"db_name": db_name, "tenant_id": UUID(tenant_id)}
-        )
-        shared_count = shared_db_check.scalar() or 0
+        if schema_name:
+            # SCHEMA isolation - check that (database_name, schema_name) is unique
+            shared_check = await db.execute(
+                text("""
+                    SELECT COUNT(*) FROM tenants
+                    WHERE database_name = :db_name
+                      AND schema_name = :schema_name
+                      AND id != :tenant_id
+                      AND status != 'DELETED'
+                """),
+                {"db_name": db_name, "schema_name": schema_name, "tenant_id": UUID(tenant_id)}
+            )
+        else:
+            # DATABASE isolation - check that database_name is unique
+            shared_check = await db.execute(
+                text("""
+                    SELECT COUNT(*) FROM tenants
+                    WHERE database_name = :db_name
+                      AND id != :tenant_id
+                      AND status != 'DELETED'
+                """),
+                {"db_name": db_name, "tenant_id": UUID(tenant_id)}
+            )
+        shared_count = shared_check.scalar() or 0
         if shared_count > 0:
-            print(f"[SECURITY WARNING] Tenant {tenant_id} shares database '{db_name}' with {shared_count} other tenant(s)! This is a data isolation issue.")
+            isolation_key = f"{db_name}.{schema_name}" if schema_name else db_name
+            print(f"[SECURITY WARNING] Tenant {tenant_id} shares isolation key '{isolation_key}' with {shared_count} other tenant(s)! This is a data isolation issue.")
             # Raise error to prevent data leakage
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={
-                    "error": "DATABASE_ISOLATION_VIOLATION",
+                    "error": "TENANT_ISOLATION_VIOLATION",
                     "message": "Database configuration error detected. Please contact support.",
                     "tenant_id": str(tenant_id),
                 }
