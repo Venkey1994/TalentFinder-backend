@@ -50,11 +50,99 @@ from app.routers import (
 from app.tenant_middleware import TenantMiddleware
 
 
+async def auto_fix_tenant_schemas():
+    """
+    AUTO-FIX: Add missing columns to ALL existing tenant schemas on startup.
+    This prevents "column does not exist" errors for existing tenants.
+    """
+    from sqlalchemy import create_engine, text, inspect
+    from app.database import Base
+    from sqlalchemy.pool import NullPool
+
+    # Import all models so Base.metadata knows about them
+    from app.models.job_description import JobDescription
+
+    try:
+        print("[AUTO-FIX] Checking existing tenant schemas for missing columns...")
+
+        # Connect to trial database
+        trial_url = settings.DATABASE_URL.replace('/talentflow_landlord', '/talentflow_trail')
+        engine = create_engine(trial_url.replace('asyncpg', 'psycopg2'), poolclass=NullPool)
+
+        with engine.connect() as conn:
+            # Get all tenant schemas
+            result = conn.execute(text("""
+                SELECT schema_name FROM information_schema.schemata
+                WHERE schema_name LIKE 'tenant_%'
+            """))
+            schemas = [row[0] for row in result.fetchall()]
+
+            if not schemas:
+                print("[AUTO-FIX] No tenant schemas found")
+                return
+
+            print(f"[AUTO-FIX] Found {len(schemas)} tenant schemas to check")
+
+            fixed_count = 0
+            for schema in schemas:
+                try:
+                    # Check if job_descriptions table exists
+                    table_check = conn.execute(text(f"""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = '{schema}' AND table_name = 'job_descriptions'
+                    """))
+
+                    if not table_check.fetchone():
+                        continue
+
+                    # Check for missing columns
+                    missing_cols = []
+                    for col_name in ['must_have_comments', 'nice_to_have_comments']:
+                        col_check = conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.columns
+                            WHERE table_schema = '{schema}'
+                            AND table_name = 'job_descriptions'
+                            AND column_name = '{col_name}'
+                        """))
+                        if not col_check.fetchone():
+                            missing_cols.append(col_name)
+
+                    # Add missing columns
+                    if missing_cols:
+                        for col_name in missing_cols:
+                            conn.execute(text(f"""
+                                ALTER TABLE {schema}.job_descriptions
+                                ADD COLUMN IF NOT EXISTS {col_name} JSONB DEFAULT '[]'
+                            """))
+                            print(f"[AUTO-FIX] ✅ Added {schema}.job_descriptions.{col_name}")
+
+                        conn.commit()
+                        fixed_count += 1
+
+                except Exception as e:
+                    print(f"[AUTO-FIX] Warning for {schema}: {e}")
+                    conn.rollback()
+
+            if fixed_count > 0:
+                print(f"[AUTO-FIX] ✅ Fixed {fixed_count} tenant schemas")
+            else:
+                print("[AUTO-FIX] ✅ All tenant schemas are up-to-date")
+
+        engine.dispose()
+
+    except Exception as e:
+        print(f"[AUTO-FIX] Error during auto-fix: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
     # Startup
     await init_db()
+
+    # AUTO-FIX: Fix all existing tenant schemas
+    auto_fix_tenant_schemas()
+
     yield
     # Shutdown logic (if needed)
     pass

@@ -1475,7 +1475,8 @@ async def create_database_if_not_exists(database_name: str) -> bool:
 
 
 async def run_migrations(database_name: str, schema_name: Optional[str] = None) -> List[TableInfo]:
-    """Run all migrations on a database - OPTIMIZED with batch transactions.
+    """Run all migrations on a database - AUTO-GENERATES ALL TABLES FROM MODELS.
+    Uses SQLAlchemy Base.metadata.create_all() to automatically include all tables.
     If schema_name is provided, tables are created in that schema.
     """
     import asyncio
@@ -1483,23 +1484,47 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     start_time = time.time()
     results = []
 
-    # Define table creation order (respecting foreign key dependencies)
-    # Wave 1: No dependencies
-    WAVE_1_TABLES = ["users", "permissions", "roles", "folders", "settings", "email_templates",
-                     "master_experience_levels", "master_education_levels", "master_industry_types", "company_settings",
-                     "audit_logs"]
-    # Wave 2: Depends on wave 1
-    WAVE_2_TABLES = ["job_descriptions", "role_permissions", "user_roles", "rbac_audit_log"]
-    # Wave 3: Depends on wave 2
-    WAVE_3_TABLES = ["jd_locations", "resumes", "assessments", "ai_talent_match_sessions", "interviews", "activity_logs"]
-    # Wave 4: Depends on wave 3
-    WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results",
-                     "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results"]
-    # Wave 5: Audit enforcement tables (no dependencies)
-    WAVE_5_TABLES = ["audit_modification_attempts", "audit_corrections", "compliance_metadata",
-                     "candidate_consent_logs", "consent_audit_logs"]
+    # Import ALL models so Base.metadata knows about them
+    # This ensures all 63+ tables are automatically created
+    from app.database import Base
+    from app.models.activity_log import ActivityLog
+    from app.models.admin_user import AdminUser
+    from app.models.agreement import AgreementVersion, AgreementAuditLog, TenantAgreementLog
+    from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
+    from app.models.assessment import (
+        Assessment, AssessmentInvitation, AssessmentAttempt,
+        AssessmentQuizAns, AssessmentResult
+    )
+    from app.models.audit import (
+        AuditLog, AuditModificationAttempt, AuditCorrection,
+        ComplianceMetadata
+    )
+    from app.models.company_settings import CompanySettings, BillingTransaction
+    from app.models.consent import ConsentAuditLog
+    from app.models.email_verification import EmailVerification
+    from app.models.job_description import JobDescription, JDLocation, JDVersion
+    from app.models.master_data import MasterExperienceLevel, MasterEducationLevel, MasterIndustryType
+    from app.models.password_reset_rate_limit import PasswordResetRateLimit
+    from app.models.pending_registration import PendingRegistration
+    from app.models.rbac import Role, Permission, RolePermission, UserRole, RBACAuditLog
+    from app.models.resume import Resume, Folder, ResumeUploadBatch, ResumeUploadItem, ResumeUploadAttempt
+    from app.models.resume_score import ResumeScore, ResumeScoreDetail
+    from app.models.scoring_batch import ScoringBatch, ScoringBatchItem
+    from app.models.support_ticket import SupportTicket, TicketAttachment, TicketResponse
+    from app.models.team import Team, TeamMembershipHistory
+    from app.models.tenant import Tenant, Plan, Subscription
+    from app.models.tenant_user import TenantUser
+    from app.models.unit_pool import (
+        TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog,
+        UnitPoolSummary, UnitAddon
+    )
+    from app.models.user import User, UserSession
 
-    ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES, WAVE_5_TABLES]
+    # Also import proctoring models if they exist
+    try:
+        from app.models.assessment import ProctoringSettings, ProctoringEvent
+    except ImportError:
+        print("[MIGRATION] Warning: ProctoringSettings/ProctoringEvent models not found - skipping")
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
@@ -1546,33 +1571,32 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 message=f"Extension creation: {str(e)}"
             ))
 
-        # Create tables in waves - each wave in a SINGLE transaction for speed
-        for wave_num, wave_tables in enumerate(ALL_WAVES, 1):
-            try:
-                async with engine.begin() as conn:
-                    if schema_name:
-                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+        # AUTO-CREATE ALL TABLES from models using SQLAlchemy metadata
+        # This automatically includes ALL 63+ tables without manual SQL
+        try:
+            async with engine.begin() as conn:
+                if schema_name:
+                    # Set schema for table creation
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
-                    for table_name in wave_tables:
-                        if table_name in MIGRATION_TABLES:
-                            try:
-                                await conn.execute(text(MIGRATION_TABLES[table_name]))
-                            except Exception as e:
-                                print(f"[MIGRATION] Wave {wave_num} - Error creating {table_name}: {e}")
+                # Use run_sync to call the synchronous create_all method
+                await conn.run_sync(Base.metadata.create_all)
 
-                print(f"[MIGRATION] Wave {wave_num} complete: {len(wave_tables)} tables")
-                results.append(TableInfo(
-                    name=f"wave_{wave_num}_tables",
-                    status="created",
-                    message=f"Created {len(wave_tables)} tables: {', '.join(wave_tables)}"
-                ))
-            except Exception as e:
-                results.append(TableInfo(
-                    name=f"wave_{wave_num}_tables",
-                    status="error",
-                    message=str(e)
-                ))
-                print(f"[MIGRATION] Wave {wave_num} error: {e}")
+            # Count created tables
+            table_count = len(Base.metadata.tables)
+            results.append(TableInfo(
+                name="auto_generated_tables",
+                status="created",
+                message=f"Auto-created {table_count} tables from models (includes all missing tables like jd_versions, teams, support_tickets, etc.)"
+            ))
+            print(f"[MIGRATION] Auto-created {table_count} tables using Base.metadata.create_all()")
+        except Exception as e:
+            results.append(TableInfo(
+                name="auto_generated_tables",
+                status="error",
+                message=str(e)
+            ))
+            print(f"[MIGRATION] Error auto-creating tables: {e}")
 
         # Run ALL ALTER TABLE statements in a SINGLE transaction
         try:
@@ -1630,6 +1654,8 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(50);
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT;
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]';
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE;
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]';
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE;
@@ -1706,6 +1732,94 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
             print(f"[MIGRATION] Created {len(MIGRATION_INDEXES)} indexes")
         except Exception as e:
             print(f"[MIGRATION] Index creation error: {e}")
+
+        # AUTO-SYNC: Automatically detect and add missing columns
+        # This prevents future "column does not exist" errors
+        try:
+            from sqlalchemy import inspect
+
+            async with engine.begin() as conn:
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # Use run_sync to call synchronous inspector
+                def sync_columns(sync_conn):
+                    inspector = inspect(sync_conn)
+                    added_columns = []
+
+                    # Get all tables from Base.metadata
+                    for table_name, table in Base.metadata.tables.items():
+                        # Check if table exists in database
+                        if not inspector.has_table(table_name):
+                            continue
+
+                        # Get existing columns in database
+                        db_columns = {col['name'] for col in inspector.get_columns(table_name)}
+
+                        # Get columns from model
+                        model_columns = {col.name for col in table.columns}
+
+                        # Find missing columns
+                        missing_columns = model_columns - db_columns
+
+                        if missing_columns:
+                            print(f"[AUTO-SYNC] Table '{table_name}' missing columns: {missing_columns}")
+
+                            for col_name in missing_columns:
+                                col = table.columns[col_name]
+
+                                # Build column type string
+                                col_type = str(col.type.compile(dialect=sync_conn.dialect))
+
+                                # Handle default values
+                                default_clause = ""
+                                if col.default is not None:
+                                    if hasattr(col.default, 'arg'):
+                                        if callable(col.default.arg):
+                                            # Skip callable defaults (like uuid4)
+                                            pass
+                                        elif isinstance(col.default.arg, (list, dict)):
+                                            import json
+                                            default_clause = f" DEFAULT '{json.dumps(col.default.arg)}'::jsonb"
+                                        elif isinstance(col.default.arg, bool):
+                                            default_clause = f" DEFAULT {str(col.default.arg).upper()}"
+                                        elif isinstance(col.default.arg, (int, float)):
+                                            default_clause = f" DEFAULT {col.default.arg}"
+                                        elif isinstance(col.default.arg, str):
+                                            default_clause = f" DEFAULT '{col.default.arg}'"
+
+                                # Handle nullable
+                                nullable_clause = "" if col.nullable else " NOT NULL"
+
+                                # Execute ALTER TABLE
+                                try:
+                                    alter_sql = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}{nullable_clause}"
+                                    sync_conn.execute(text(alter_sql))
+                                    added_columns.append(f"{table_name}.{col_name}")
+                                    print(f"[AUTO-SYNC] Added column: {table_name}.{col_name}")
+                                except Exception as col_error:
+                                    print(f"[AUTO-SYNC] Error adding {table_name}.{col_name}: {col_error}")
+
+                    return added_columns
+
+                added = await conn.run_sync(sync_columns)
+
+                if added:
+                    results.append(TableInfo(
+                        name="auto_sync_columns",
+                        status="created",
+                        message=f"Auto-synced {len(added)} missing columns: {', '.join(added[:10])}{' ...' if len(added) > 10 else ''}"
+                    ))
+                    print(f"[AUTO-SYNC] Successfully added {len(added)} missing columns")
+                else:
+                    print(f"[AUTO-SYNC] No missing columns detected - schema is in sync")
+        except Exception as e:
+            print(f"[AUTO-SYNC] Warning during auto-sync: {e}")
+            results.append(TableInfo(
+                name="auto_sync_columns",
+                status="warning",
+                message=f"Auto-sync warning: {str(e)}"
+            ))
 
         await engine.dispose()
         elapsed = time.time() - start_time

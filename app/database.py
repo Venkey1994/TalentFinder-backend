@@ -41,6 +41,7 @@ async def migrate_tenant_schemas():
     """
     Migrate all tenant schemas in the trial database.
     This handles the multi-tenant schema isolation pattern.
+    EACH SCHEMA USES SEPARATE TRANSACTION to prevent cascading failures.
     """
     from sqlalchemy import text
 
@@ -50,79 +51,99 @@ async def migrate_tenant_schemas():
     try:
         tenant_engine = create_async_engine(tenant_db_url, poolclass=NullPool)
 
-        async with tenant_engine.begin() as conn:
-            # Get all tenant schemas
+        # Get all tenant schemas FIRST (separate read-only transaction)
+        async with tenant_engine.connect() as conn:
             result = await conn.execute(text("""
                 SELECT schema_name FROM information_schema.schemata
                 WHERE schema_name LIKE 'tenant_%'
             """))
             schemas = [row[0] for row in result.fetchall()]
 
-            if not schemas:
-                print("[MIGRATION] No tenant schemas found in trial database")
-                await tenant_engine.dispose()
-                return
+        if not schemas:
+            print("[MIGRATION] No tenant schemas found in trial database")
+            await tenant_engine.dispose()
+            return
 
-            print(f"[MIGRATION] Found {len(schemas)} tenant schemas to migrate")
+        print(f"[MIGRATION] Found {len(schemas)} tenant schemas to migrate")
 
-            # Columns to add to assessments table in each schema
-            assessment_columns = [
-                ('jd_id', 'UUID'),
-                ('jd_version', 'INTEGER DEFAULT 1'),
-                ('jd_experience_level', 'VARCHAR(50)'),
-                ('jd_complexity', 'VARCHAR(50)'),
-                ('jd_primary_domain', 'VARCHAR(100)'),
-                ('jd_skill_depth', "JSONB DEFAULT '[]'::jsonb"),
-                ('jd_coding_required', 'BOOLEAN DEFAULT FALSE'),
-                ('jd_supported_languages', "JSONB DEFAULT '[]'::jsonb"),
-                ('hr_enabled', 'BOOLEAN DEFAULT TRUE'),
-                ('hr_percentage', 'INTEGER DEFAULT 0'),
-                ('hr_topics', "JSONB DEFAULT '[]'::jsonb"),
-                ('technical_enabled', 'BOOLEAN DEFAULT TRUE'),
-                ('technical_percentage', 'INTEGER DEFAULT 0'),
-                ('technical_topics', "JSONB DEFAULT '[]'::jsonb"),
-                ('coding_enabled', 'BOOLEAN DEFAULT FALSE'),
-                ('coding_percentage', 'INTEGER DEFAULT 0'),
-                ('coding_topics', "JSONB DEFAULT '[]'::jsonb"),
-                ('coding_languages', "JSONB DEFAULT '[]'::jsonb"),
-                ('proctoring_enabled', 'BOOLEAN DEFAULT TRUE'),
-                ('published_at', 'TIMESTAMP'),
-            ]
+        # Columns to add to assessments table
+        assessment_columns = [
+            ('jd_id', 'UUID'),
+            ('jd_version', 'INTEGER DEFAULT 1'),
+            ('jd_experience_level', 'VARCHAR(50)'),
+            ('jd_complexity', 'VARCHAR(50)'),
+            ('jd_primary_domain', 'VARCHAR(100)'),
+            ('jd_skill_depth', "JSONB DEFAULT '[]'::jsonb"),
+            ('jd_coding_required', 'BOOLEAN DEFAULT FALSE'),
+            ('jd_supported_languages', "JSONB DEFAULT '[]'::jsonb"),
+            ('hr_enabled', 'BOOLEAN DEFAULT TRUE'),
+            ('hr_percentage', 'INTEGER DEFAULT 0'),
+            ('hr_topics', "JSONB DEFAULT '[]'::jsonb"),
+            ('technical_enabled', 'BOOLEAN DEFAULT TRUE'),
+            ('technical_percentage', 'INTEGER DEFAULT 0'),
+            ('technical_topics', "JSONB DEFAULT '[]'::jsonb"),
+            ('coding_enabled', 'BOOLEAN DEFAULT FALSE'),
+            ('coding_percentage', 'INTEGER DEFAULT 0'),
+            ('coding_topics', "JSONB DEFAULT '[]'::jsonb"),
+            ('coding_languages', "JSONB DEFAULT '[]'::jsonb"),
+            ('proctoring_enabled', 'BOOLEAN DEFAULT TRUE'),
+            ('published_at', 'TIMESTAMP'),
+        ]
 
-            for schema in schemas:
-                try:
-                    # Check if assessments table exists in this schema
+        # Columns to add to job_descriptions table (FIX for nice_to_have_comments!)
+        jd_columns = [
+            ('must_have_comments', "JSONB DEFAULT '[]'::jsonb"),
+            ('nice_to_have_comments', "JSONB DEFAULT '[]'::jsonb"),
+        ]
+
+        # Process each schema - SEPARATE transaction PER TABLE to prevent cascading failures
+        for schema in schemas:
+            # Fix assessments table - separate transaction
+            try:
+                async with tenant_engine.begin() as conn:
                     table_check = await conn.execute(text(f"""
                         SELECT 1 FROM information_schema.tables
                         WHERE table_schema = '{schema}' AND table_name = 'assessments'
                     """))
-                    if not table_check.fetchone():
-                        continue
+                    if table_check.fetchone():
+                        for col_name, col_type in assessment_columns:
+                            try:
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                                ))
+                            except Exception:
+                                pass
 
-                    # Add each column if it doesn't exist
-                    for col_name, col_type in assessment_columns:
                         try:
-                            await conn.execute(text(
-                                f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
-                            ))
+                            await conn.execute(text(f"""
+                                UPDATE {schema}.assessments
+                                SET jd_id = job_description_id
+                                WHERE jd_id IS NULL AND job_description_id IS NOT NULL
+                            """))
                         except Exception:
                             pass
+            except Exception as e:
+                print(f"[MIGRATION] Warning migrating {schema} assessments: {e}")
 
-                    # Copy job_description_id to jd_id if jd_id is null
-                    try:
-                        await conn.execute(text(f"""
-                            UPDATE {schema}.assessments
-                            SET jd_id = job_description_id
-                            WHERE jd_id IS NULL AND job_description_id IS NOT NULL
-                        """))
-                    except Exception:
-                        pass
+            # Fix job_descriptions table - separate transaction!
+            try:
+                async with tenant_engine.begin() as conn:
+                    jd_check = await conn.execute(text(f"""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = '{schema}' AND table_name = 'job_descriptions'
+                    """))
+                    if jd_check.fetchone():
+                        for col_name, col_type in jd_columns:
+                            try:
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.job_descriptions ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                                ))
+                            except Exception:
+                                pass
+            except Exception as e:
+                print(f"[MIGRATION] Warning migrating {schema} job_descriptions: {e}")
 
-                except Exception as e:
-                    print(f"[MIGRATION] Warning migrating {schema}: {e}")
-
-            print("[MIGRATION] Tenant schema migrations complete")
-
+        print("[MIGRATION] Tenant schema migrations complete")
         await tenant_engine.dispose()
 
     except Exception as e:
