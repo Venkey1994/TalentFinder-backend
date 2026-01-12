@@ -569,6 +569,7 @@ async def get_role_permissions(
 # NOTE: These endpoints MUST be defined before /{user_id} to avoid route conflicts
 # ============================================
 
+@router.get("/limits")
 @router.get("/limits/status")
 async def get_user_limits_status(
     req: Request,

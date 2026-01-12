@@ -1,7 +1,7 @@
 """
 TalentFlow API - Main Application
 """
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
@@ -128,31 +128,57 @@ app = FastAPI(
 )
 
 # ---------------------------
-# CORS CONFIGURATION (Correct)
+# CORS CONFIGURATION
 # ---------------------------
+# Note: allow_origins=["*"] with allow_credentials=True is not allowed by browsers
+# Using allow_origin_regex to allow all origins while supporting credentials
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Allow all frontend origins
+    allow_origin_regex=r".*",  # Allow all origins (regex pattern)
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 
 # ---------------------------
 # GLOBAL EXCEPTION HANDLER
 # ---------------------------
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """Handle HTTP exceptions with proper CORS headers."""
+    origin = request.headers.get("origin", "*")
+
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers={
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+    )
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     """Handle all unhandled exceptions with proper CORS headers."""
     print(f"[ERROR] Unhandled exception: {exc}")
     traceback.print_exc()
+
+    # Get origin from request for proper CORS with credentials
+    origin = request.headers.get("origin", "*")
+
     return JSONResponse(
         status_code=500,
         content={"detail": str(exc)},
         headers={
-            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Origin": origin,
             "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
         }
     )
 

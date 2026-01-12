@@ -468,6 +468,8 @@ class ProvisioningService:
         tenant.admin_email = row[4]
         tenant.admin_name = row[5]
         tenant.database_name = database_name
+        tenant.schema_name = schema_name  # CRITICAL: Must set schema_name for create_admin_user
+        tenant.isolation_type = isolation_type.value
 
         return tenant
 
