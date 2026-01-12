@@ -4498,6 +4498,171 @@ async def check_schema_isolation(
         }
 
 
+@router.get("/landlord/check-all-admin-users")
+async def check_all_admin_users(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check all active tenants to see if their admin user exists in the database.
+    Returns list of tenants with missing admin users.
+    """
+    try:
+        # Get all active tenants
+        tenants_result = await db.execute(
+            text("""
+                SELECT id, subdomain, database_name, schema_name, admin_email, admin_name, status
+                FROM tenants
+                WHERE status = 'ACTIVE' AND database_name IS NOT NULL
+                ORDER BY created_at DESC
+            """)
+        )
+        tenants = tenants_result.fetchall()
+
+        results = []
+        missing_admin = []
+
+        for tenant in tenants:
+            tenant_id, subdomain, database_name, schema_name, admin_email, admin_name, status = tenant
+
+            check_result = {
+                "subdomain": subdomain,
+                "database_name": database_name,
+                "schema_name": schema_name,
+                "admin_email": admin_email,
+                "admin_exists": False,
+                "error": None
+            }
+
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+                engine = create_async_engine(tenant_url)
+
+                async with engine.connect() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                    user_result = await conn.execute(
+                        text("SELECT id FROM users WHERE email = :email"),
+                        {"email": admin_email}
+                    )
+                    check_result["admin_exists"] = user_result.fetchone() is not None
+
+                await engine.dispose()
+
+            except Exception as e:
+                check_result["error"] = str(e)[:100]
+
+            results.append(check_result)
+            if not check_result["admin_exists"]:
+                missing_admin.append(check_result)
+
+        return {
+            "success": True,
+            "total_tenants": len(tenants),
+            "tenants_with_admin": len(tenants) - len(missing_admin),
+            "tenants_missing_admin": len(missing_admin),
+            "missing_admin_list": missing_admin,
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.post("/landlord/fix-all-missing-admins")
+async def fix_all_missing_admin_users(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create missing admin users for ALL tenants that don't have one.
+    """
+    import json
+    from uuid import uuid4
+
+    try:
+        # Get all active tenants with their password hash
+        tenants_result = await db.execute(
+            text("""
+                SELECT id, subdomain, database_name, schema_name, admin_email, admin_name, password
+                FROM tenants
+                WHERE status = 'ACTIVE' AND database_name IS NOT NULL AND password IS NOT NULL
+                ORDER BY created_at DESC
+            """)
+        )
+        tenants = tenants_result.fetchall()
+
+        fixed = []
+        already_exists = []
+        errors = []
+
+        permissions = {
+            'can_create_jd': True,
+            'can_manage_jd': True,
+            'can_upload_resumes': True,
+            'can_view_resumes': True,
+            'can_access_internal_db': True,
+            'can_create_assessments': True,
+            'can_view_analytics': True,
+            'can_manage_settings': True,
+            'can_manage_users': True,
+        }
+
+        for tenant in tenants:
+            tenant_id, subdomain, database_name, schema_name, admin_email, admin_name, password_hash = tenant
+
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+                engine = create_async_engine(tenant_url)
+
+                async with engine.begin() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                    # Check if user exists
+                    existing = await conn.execute(
+                        text("SELECT id FROM users WHERE email = :email"),
+                        {"email": admin_email}
+                    )
+                    if existing.fetchone():
+                        already_exists.append(subdomain)
+                    else:
+                        # Create admin user
+                        user_id = uuid4()
+                        await conn.execute(
+                            text("""
+                                INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, created_at, updated_at)
+                                VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                            """),
+                            {
+                                "id": user_id,
+                                "email": admin_email,
+                                "password": password_hash,
+                                "password_hash": password_hash,
+                                "full_name": admin_name or "Admin",
+                                "role": "admin",
+                                "permissions": json.dumps(permissions),
+                            }
+                        )
+                        fixed.append({"subdomain": subdomain, "email": admin_email})
+
+                await engine.dispose()
+
+            except Exception as e:
+                errors.append({"subdomain": subdomain, "error": str(e)[:100]})
+
+        return {
+            "success": True,
+            "total_checked": len(tenants),
+            "already_had_admin": len(already_exists),
+            "fixed": len(fixed),
+            "errors": len(errors),
+            "fixed_tenants": fixed,
+            "error_tenants": errors,
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 @router.post("/landlord/fix-missing-admin/{subdomain}")
 async def fix_missing_admin_user(
     subdomain: str,
