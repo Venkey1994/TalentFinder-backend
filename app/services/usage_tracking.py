@@ -606,6 +606,14 @@ async def check_quota_external(
 
                     print(f"[QUOTA-CHECK] External API success: {quota_type} - remaining={total_remaining}, can_fulfill={can_fulfill}, unlimited={is_unlimited}")
 
+                    # If external API returns 0 limit, try local fallback (external might not have correct data)
+                    if limit == 0 and not is_unlimited:
+                        print(f"[QUOTA-CHECK] External API returned limit=0, trying local fallback")
+                        local_result = await get_local_quota()
+                        if local_result and local_result.get("limit", 0) > 0:
+                            print(f"[QUOTA-CHECK] Using local quota instead: {local_result}")
+                            return local_result
+
                     return {
                         "allowed": can_fulfill,
                         "available": can_fulfill,
@@ -621,8 +629,11 @@ async def check_quota_external(
                         "source": "admin_api",
                     }
 
-                # Quota type not found in response - allow by default
-                print(f"[QUOTA-CHECK] Quota type {quota_type} not found in external API response")
+                # Quota type not found in response - try local fallback first
+                print(f"[QUOTA-CHECK] Quota type {quota_type} not found in external API response, trying local")
+                local_result = await get_local_quota()
+                if local_result:
+                    return local_result
                 return {"allowed": True, "available": True, "remaining": -1, "quota_type": quota_type, "source": "admin_api"}
             else:
                 print(f"[QUOTA-CHECK] External API returned {response.status_code}, trying local fallback")

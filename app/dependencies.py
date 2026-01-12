@@ -401,7 +401,7 @@ async def get_current_user(
             email=tenant_user.email,
             name=tenant_user.full_name,
             role=role_str,
-            is_tenant_admin=False,
+            is_tenant_admin=(role_str == "tenant_admin"),
             can_create_jd=perms.get('can_create_jd', False),
             can_manage_jd=perms.get('can_manage_jd', False),
             can_upload_resumes=perms.get('can_upload_resumes', False),
@@ -439,13 +439,16 @@ async def get_current_user(
         tenant = tenant_result.scalar_one_or_none()
         tenant_api_key = tenant.api_key if tenant else None
 
+        # Check if user is tenant admin based on role
+        user_role = (user.role or "").lower()
+
         return CurrentUser(
             id=user.id,
             tenant_id=user.tenant_id,
             email=user.email,
             name=user.name,
             role=user.role,
-            is_tenant_admin=False,
+            is_tenant_admin=(user_role in ["tenant_admin", "admin"]),
             can_create_jd=user.can_create_jd,
             can_manage_jd=user.can_manage_jd,
             can_upload_resumes=user.can_upload_resumes,
@@ -496,6 +499,11 @@ def require_permission(permission: str) -> Callable:
     ) -> CurrentUser:
         # Tenant admin has all permissions
         if current_user.is_tenant_admin:
+            return current_user
+
+        # Recruiters have implicit assessment permissions
+        role = (current_user.role or "").lower()
+        if permission == "can_create_assessments" and role == "recruiter":
             return current_user
 
         if not getattr(current_user, permission, False):

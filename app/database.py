@@ -143,6 +143,22 @@ async def migrate_tenant_schemas():
                     except Exception:
                         pass
 
+                    # Add candidate_phone and invite_source to assessment_invitations if table exists
+                    try:
+                        invitations_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema}' AND table_name = 'assessment_invitations'
+                        """))
+                        if invitations_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS candidate_phone VARCHAR(50)"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS invite_source VARCHAR(100)"
+                            ))
+                    except Exception:
+                        pass
+
                     migrated_count += 1
 
             except Exception as e:
@@ -383,6 +399,27 @@ async def init_db():
             print("[MIGRATION] Ensured all assessments JD snapshot columns exist")
         except Exception as e:
             print(f"[MIGRATION] Warning during assessments columns check: {e}")
+
+        # AS-XX: Add candidate_phone and invite_source to assessment_invitations
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- candidate_phone: Optional phone number for candidate
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_invitations' AND column_name='candidate_phone') THEN
+                        ALTER TABLE assessment_invitations ADD COLUMN candidate_phone VARCHAR(50);
+                    END IF;
+
+                    -- invite_source: Source of invitation (JD, Internal Database, Manual, etc.)
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_invitations' AND column_name='invite_source') THEN
+                        ALTER TABLE assessment_invitations ADD COLUMN invite_source VARCHAR(100);
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured assessment_invitations.candidate_phone and invite_source columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during assessment_invitations columns check: {e}")
 
     # AS-XX: Also migrate tenant database schemas (talentflow_trail)
     await migrate_tenant_schemas()
