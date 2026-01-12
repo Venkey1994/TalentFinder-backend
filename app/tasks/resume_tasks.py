@@ -111,23 +111,40 @@ def process_resume_task(
                 pass
             return {"status": "error", "error": parsing_error}
 
-        # VALIDATION: Check if resume has actual resume content
-        # NOTE: We don't check is_valid_resume flag because GPT-4o-mini is too strict.
-        # Instead, we require MULTIPLE key resume fields to ensure it's actually a resume.
+        # VALIDATION: Multi-layer strict validation for resumes
+        # Layer 1: Check is_valid_resume flag from GPT-4o-mini
+        # Layer 2: Check field count (must have 5+ fields)
+        # Layer 3: Check field quality (experience must have companies, education must have degrees)
         if parsed:
             # Check individual field availability
             has_name = bool(parsed.candidate_name and parsed.candidate_name.strip() and parsed.candidate_name.lower() != 'n/a')
-            has_email = bool(parsed.email and parsed.email.strip())
-            has_skills = bool(parsed.skills and len(parsed.skills) > 0)
-            has_experience = bool(parsed.experience and len(parsed.experience) > 0)
-            has_education = bool(parsed.education and len(parsed.education) > 0)
-            has_summary = bool(parsed.professional_summary and len(parsed.professional_summary.strip()) > 20)
+            has_email = bool(parsed.email and parsed.email.strip() and '@' in parsed.email)
+            has_skills = bool(parsed.skills and len(parsed.skills) >= 2)  # At least 2 skills
+
+            # Experience must have at least one entry with company name
+            has_experience = False
+            if parsed.experience and len(parsed.experience) > 0:
+                for exp in parsed.experience:
+                    if isinstance(exp, dict) and exp.get('company'):
+                        has_experience = True
+                        break
+
+            # Education must have at least one entry with institution
+            has_education = False
+            if parsed.education and len(parsed.education) > 0:
+                for edu in parsed.education:
+                    if isinstance(edu, dict) and (edu.get('institution') or edu.get('degree')):
+                        has_education = True
+                        break
+
+            has_summary = bool(parsed.professional_summary and len(parsed.professional_summary.strip()) > 30)
 
             # Count how many key fields we have
             field_count = sum([has_name, has_email, has_skills, has_experience, has_education, has_summary])
 
             # Debug logging to see what was extracted
             print(f"[CELERY-RESUME-VALIDATION] File: {file_name}")
+            print(f"  - is_valid_resume flag: {parsed.is_valid_resume}")
             print(f"  - Name: {has_name} ({parsed.candidate_name if parsed.candidate_name else 'None'})")
             print(f"  - Email: {has_email} ({parsed.email if parsed.email else 'None'})")
             print(f"  - Skills: {has_skills} ({len(parsed.skills) if parsed.skills else 0} items)")
@@ -136,13 +153,10 @@ def process_resume_task(
             print(f"  - Summary: {has_summary} ({len(parsed.professional_summary) if parsed.professional_summary else 0} chars)")
             print(f"  - TOTAL FIELD COUNT: {field_count}")
 
-            # A valid resume must have at least 5 key fields
-            # Very strict validation to ensure only complete resumes are accepted
-            # This rejects: scorecards, invoices, incomplete documents
-            # Accepts only: complete resumes with 5-6 fields
-            if field_count < 5:
-                error_msg = f"Invalid resume - file does not contain enough resume information. Found only {field_count} key field(s). A valid resume should have at least 5 of: name, email, skills, experience, education, or summary."
-                print(f"[CELERY-RESUME] REJECTED - Insufficient resume content: {file_name} (only {field_count} fields found)")
+            # LAYER 1: Check GPT's is_valid_resume flag
+            if not parsed.is_valid_resume:
+                error_msg = "Invalid resume - GPT-4o-mini determined this is not a valid resume document (may be a scorecard, invoice, or other document type)."
+                print(f"[CELERY-RESUME] REJECTED - is_valid_resume=False: {file_name}")
                 update_batch_item(db, batch_item_id, "error", None, error_msg)
                 update_batch_counts(db, batch_id)
                 try:
@@ -151,7 +165,32 @@ def process_resume_task(
                     pass
                 return {"status": "error", "error": error_msg}
 
-            print(f"[CELERY-RESUME] ACCEPTED - Valid resume: {file_name} ({field_count} fields found)")
+            # LAYER 2: Check field count (must have at least 4 fields)
+            # Reduced from 5 to 4 since we now also check is_valid_resume flag
+            if field_count < 4:
+                error_msg = f"Invalid resume - file does not contain enough resume information. Found only {field_count} key field(s). A valid resume should have at least 4 of: name, email, skills, experience, education, or summary."
+                print(f"[CELERY-RESUME] REJECTED - Insufficient fields: {file_name} (only {field_count} fields found)")
+                update_batch_item(db, batch_item_id, "error", None, error_msg)
+                update_batch_counts(db, batch_id)
+                try:
+                    os.remove(file_path)
+                except:
+                    pass
+                return {"status": "error", "error": error_msg}
+
+            # LAYER 3: Must have BOTH experience AND education (or skills if missing one)
+            if not has_experience and not has_education:
+                error_msg = "Invalid resume - missing both work experience and education. A valid resume must have employment history or educational background."
+                print(f"[CELERY-RESUME] REJECTED - No experience or education: {file_name}")
+                update_batch_item(db, batch_item_id, "error", None, error_msg)
+                update_batch_counts(db, batch_id)
+                try:
+                    os.remove(file_path)
+                except:
+                    pass
+                return {"status": "error", "error": error_msg}
+
+            print(f"[CELERY-RESUME] ACCEPTED - Valid resume: {file_name} ({field_count} fields, is_valid_resume=True)")
 
         # Check for existing resume by email (email-based duplicate detection)
         existing_by_email = None

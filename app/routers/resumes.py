@@ -433,33 +433,70 @@ async def upload_single_resume(
             }
         )
 
-    # VALIDATION: Check if resume has actual resume content
-    # NOTE: We don't check is_valid_resume flag because GPT-4o-mini is too strict.
-    # Instead, we require MULTIPLE key resume fields to ensure it's actually a resume.
+    # VALIDATION: Multi-layer strict validation for resumes
+    # Layer 1: Check is_valid_resume flag from GPT-4o-mini
+    # Layer 2: Check field count (must have 4+ fields)
+    # Layer 3: Check field quality (experience must have companies, education must have degrees)
 
-    # Check individual field availability
+    # Check individual field availability with quality checks
     has_name = bool(parsed_resume.candidate_name and parsed_resume.candidate_name.strip() and parsed_resume.candidate_name.lower() != 'n/a')
-    has_email = bool(parsed_resume.email and parsed_resume.email.strip())
-    has_skills = bool(parsed_resume.skills and len(parsed_resume.skills) > 0)
-    has_experience = bool(parsed_resume.experience and len(parsed_resume.experience) > 0)
-    has_education = bool(parsed_resume.education and len(parsed_resume.education) > 0)
-    has_summary = bool(parsed_resume.professional_summary and len(parsed_resume.professional_summary.strip()) > 20)
+    has_email = bool(parsed_resume.email and parsed_resume.email.strip() and '@' in parsed_resume.email)
+    has_skills = bool(parsed_resume.skills and len(parsed_resume.skills) >= 2)  # At least 2 skills
+
+    # Experience must have at least one entry with company name
+    has_experience = False
+    if parsed_resume.experience and len(parsed_resume.experience) > 0:
+        for exp in parsed_resume.experience:
+            if isinstance(exp, dict) and exp.get('company'):
+                has_experience = True
+                break
+
+    # Education must have at least one entry with institution or degree
+    has_education = False
+    if parsed_resume.education and len(parsed_resume.education) > 0:
+        for edu in parsed_resume.education:
+            if isinstance(edu, dict) and (edu.get('institution') or edu.get('degree')):
+                has_education = True
+                break
+
+    has_summary = bool(parsed_resume.professional_summary and len(parsed_resume.professional_summary.strip()) > 30)
 
     # Count how many key fields we have
     field_count = sum([has_name, has_email, has_skills, has_experience, has_education, has_summary])
 
-    # A valid resume must have at least 5 key fields
-    # Very strict validation to ensure only complete resumes are accepted
-    # This rejects: scorecards, invoices, incomplete documents
-    # Accepts only: complete resumes with 5-6 fields
-    if field_count < 5:
+    # LAYER 1: Check GPT's is_valid_resume flag
+    if not parsed_resume.is_valid_resume:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "error": "INVALID_RESUME",
-                "message": f"Invalid resume - file does not contain enough resume information. Found only {field_count} key field(s). A valid resume should have at least 5 of: name, email, skills, experience, education, or summary.",
+                "message": "Invalid resume - GPT-4o-mini determined this is not a valid resume document. It may be a scorecard, invoice, performance review, or other document type.",
                 "file_name": file.filename,
-                "suggestion": "Please upload a complete resume file with candidate information including at least 5 of: name, email, skills, work experience, education, or professional summary."
+                "suggestion": "Please upload a valid resume file containing candidate information, work history, skills, and education."
+            }
+        )
+
+    # LAYER 2: Check field count (must have at least 4 fields)
+    if field_count < 4:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "INVALID_RESUME",
+                "message": f"Invalid resume - file does not contain enough resume information. Found only {field_count} key field(s). A valid resume should have at least 4 of: name, email, skills, experience, education, or summary.",
+                "file_name": file.filename,
+                "suggestion": "Please upload a complete resume file with candidate information including at least 4 of: name, email, skills, work experience, education, or professional summary."
+            }
+        )
+
+    # LAYER 3: Must have experience OR education (not neither)
+    if not has_experience and not has_education:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "INVALID_RESUME",
+                "message": "Invalid resume - missing both work experience and education. A valid resume must have employment history or educational background.",
+                "file_name": file.filename,
+                "suggestion": "Please upload a resume that includes work experience or educational background."
             }
         )
 

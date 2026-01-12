@@ -2188,25 +2188,24 @@ async def copy_tenant_admin_to_users(
                 await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
             # Insert or update admin user in tenant's users table
+            # TenantUser model has: password (not password_hash), full_name, role, permissions as JSONB
             await conn.execute(
                 text("""
-                    INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
-                    VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE)
+                    INSERT INTO users (id, email, password, full_name, role, permissions, is_active, is_verified)
+                    VALUES (:id, :email, :password, :full_name, :role, CAST(:permissions AS jsonb), TRUE, TRUE)
                     ON CONFLICT (email) DO UPDATE SET
                         password = EXCLUDED.password,
-                        password_hash = EXCLUDED.password_hash,
                         full_name = EXCLUDED.full_name,
                         role = EXCLUDED.role,
                         permissions = EXCLUDED.permissions,
                         updated_at = CURRENT_TIMESTAMP
                 """),
                 {
-                    "id": uuid4(),
+                    "id": str(uuid4()),
                     "email": admin_email,
                     "password": password_hash,
-                    "password_hash": password_hash,
                     "full_name": admin_name,
-                    "role": "admin",
+                    "role": "tenant_admin",
                     "permissions": json.dumps(permissions),
                 }
             )

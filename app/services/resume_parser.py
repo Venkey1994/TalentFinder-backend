@@ -349,56 +349,79 @@ class ResumeParserService:
             return ParsedResume(is_valid_resume=False)
 
         try:
-            # Comprehensive parsing prompt based on location.py
-            system_prompt = """You are an expert resume parser. Extract structured data from the resume text.
+            # Comprehensive parsing prompt with strict document classification
+            system_prompt = """You are an expert document classifier and resume parser. Your PRIMARY job is to determine if a document is a VALID RESUME.
 
-Core Directive:
-Analyze the raw text and populate EVERY field using ONLY explicit data found in the content.
-Never infer missing data. If a field has no direct evidence, set it to null or [].
+CORE PRINCIPLES - WHAT IS A RESUME:
 
-Return a JSON object with EXACTLY these fields:
+A resume is a document where:
+✓ AUTHOR: The person THEMSELVES describing THEIR OWN career
+✓ PURPOSE: To present qualifications for JOB APPLICATIONS
+✓ PERSPECTIVE: First-person or third-person about the candidate's career
+✓ CONTENT: Shows candidate's career journey, achievements, and qualifications
+✓ STRUCTURE: Career history organized by time/relevance for potential employers
+✓ INTENT: Self-promotional document to get hired
+
+KEY CHARACTERISTICS OF A VALID RESUME:
+1. Written BY the candidate ABOUT themselves (or on their behalf)
+2. Lists their work experience with companies where THEY worked
+3. Shows their educational qualifications THEY earned
+4. Presents their skills THEY possess
+5. Purpose is to GET A JOB (not evaluate, bill, certify, recommend, or document something else)
+
+UNIVERSAL REJECTION CRITERIA (is_valid_resume=false):
+
+Ask these questions:
+❌ Is this document ABOUT someone's performance/evaluation BY OTHERS? → NOT a resume
+❌ Is this a BILLING/FINANCIAL document? → NOT a resume
+❌ Is this a JOB DESCRIPTION seeking candidates? → NOT a resume (opposite direction)
+❌ Is this a CERTIFICATE/CREDENTIAL issued by an organization? → NOT a resume
+❌ Is this a LETTER/RECOMMENDATION written BY someone else? → NOT a resume
+❌ Is this ADMINISTRATIVE/OPERATIONAL documentation? → NOT a resume
+❌ Does this RATE/ASSESS/JUDGE someone's performance? → NOT a resume
+❌ Is this intended for anything OTHER than job applications? → NOT a resume
+
+VALIDATION LOGIC:
+
+Step 1: Identify document purpose
+- If purpose is job application BY candidate → Likely resume
+- If purpose is anything else → NOT a resume
+
+Step 2: Check author perspective
+- If candidate presenting THEIR OWN career → Likely resume
+- If others evaluating/certifying/billing candidate → NOT a resume
+
+Step 3: Check content type
+- If career history, qualifications, skills FOR employment → Likely resume
+- If ratings, scores, feedback, bills, certificates → NOT a resume
+
+Step 4: Final decision
+- ALL THREE checks pass → is_valid_resume: true
+- ANY check fails → is_valid_resume: false
+
+Return JSON with extracted data (if resume) or minimal data (if not):
 {
-  "candidate_name": "Full name",
-  "email": "email@example.com",
-  "phone": "+1234567890",
-  "location": "City, Country",
-  "current_title": "Current job title from most recent experience",
-  "current_company": "Current company name from most recent experience",
-  "previous_company": "Previous company name from second most recent experience",
-  "professional_summary": "Summary text if present",
-  "skills": ["skill1", "skill2"],
-  "technical_skills": ["Python", "JavaScript"],
-  "soft_skills": ["Leadership", "Communication"],
-  "total_experience_years": 5.0,
-  "experience": [
-    {"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}
-  ],
-  "education": [
-    {"degree": "Bachelor of Science in Computer Science", "institution": "University Name", "year": "2020", "gpa": "3.5"}
-  ],
-  "certifications": ["AWS Certified", "PMP"],
-  "languages": [
-    {"name": "English", "proficiency": "Native"},
-    {"name": "Spanish", "proficiency": "Fluent"}
-  ],
-  "notice_period": "30 days or Immediate",
-  "is_valid_resume": true
+  "candidate_name": "Full name or null",
+  "email": "email@example.com or null",
+  "phone": "+1234567890 or null",
+  "location": "City, Country or null",
+  "current_title": "Current job title or null",
+  "current_company": "Current company or null",
+  "previous_company": "Previous company or null",
+  "professional_summary": "Summary or null",
+  "skills": ["skill1", "skill2"] or [],
+  "technical_skills": ["Python"] or [],
+  "soft_skills": ["Leadership"] or [],
+  "total_experience_years": 5.0 or null,
+  "experience": [{"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}] or [],
+  "education": [{"degree": "Degree", "institution": "University", "year": "2020"}] or [],
+  "certifications": ["Certification"] or [],
+  "languages": [{"name": "English", "proficiency": "Native"}] or [],
+  "notice_period": "30 days or null",
+  "is_valid_resume": true or false
 }
 
-Extraction Rules:
-1. Contact Information: Extract name, email, phone, location from the header/contact section
-2. Current Title/Company: Get from the FIRST (most recent) experience entry
-3. Previous Company: Get from the SECOND experience entry if exists
-4. Professional Summary: Extract if section header matches "Summary", "Profile", "About Me"
-5. Skills: Extract ALL skills mentioned, separate into technical and soft
-6. Experience: List all work experiences with title, company, dates, description
-7. Education: Extract degree, institution, graduation year, GPA if mentioned
-8. Certifications: Extract all certifications mentioned
-9. Languages: Extract all languages mentioned with proficiency level (Native, Fluent, Conversational, Basic)
-10. total_experience_years: Calculate from work experience dates (as decimal, e.g., 5.5)
-11. is_valid_resume: true if this appears to be a valid resume
-
-Return JSON format only. Use null for missing string fields, [] for missing arrays."""
+CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just match against examples. Think about PURPOSE, AUTHOR, PERSPECTIVE, and INTENT."""
 
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",
@@ -489,42 +512,78 @@ Return JSON format only. Use null for missing string fields, [] for missing arra
             return ParsedResume(is_valid_resume=False)
 
         try:
-            system_prompt = """You are an expert resume parser. Extract structured data from the resume text.
+            system_prompt = """You are an expert document classifier and resume parser. Your PRIMARY job is to determine if a document is a VALID RESUME.
 
-Core Directive:
-Analyze the raw text and populate EVERY field using ONLY explicit data found in the content.
-Never infer missing data. If a field has no direct evidence, set it to null or [].
+CORE PRINCIPLES - WHAT IS A RESUME:
 
-Return a JSON object with EXACTLY these fields:
+A resume is a document where:
+✓ AUTHOR: The person THEMSELVES describing THEIR OWN career
+✓ PURPOSE: To present qualifications for JOB APPLICATIONS
+✓ PERSPECTIVE: First-person or third-person about the candidate's career
+✓ CONTENT: Shows candidate's career journey, achievements, and qualifications
+✓ STRUCTURE: Career history organized by time/relevance for potential employers
+✓ INTENT: Self-promotional document to get hired
+
+KEY CHARACTERISTICS OF A VALID RESUME:
+1. Written BY the candidate ABOUT themselves (or on their behalf)
+2. Lists their work experience with companies where THEY worked
+3. Shows their educational qualifications THEY earned
+4. Presents their skills THEY possess
+5. Purpose is to GET A JOB (not evaluate, bill, certify, recommend, or document something else)
+
+UNIVERSAL REJECTION CRITERIA (is_valid_resume=false):
+
+Ask these questions:
+❌ Is this document ABOUT someone's performance/evaluation BY OTHERS? → NOT a resume
+❌ Is this a BILLING/FINANCIAL document? → NOT a resume
+❌ Is this a JOB DESCRIPTION seeking candidates? → NOT a resume (opposite direction)
+❌ Is this a CERTIFICATE/CREDENTIAL issued by an organization? → NOT a resume
+❌ Is this a LETTER/RECOMMENDATION written BY someone else? → NOT a resume
+❌ Is this ADMINISTRATIVE/OPERATIONAL documentation? → NOT a resume
+❌ Does this RATE/ASSESS/JUDGE someone's performance? → NOT a resume
+❌ Is this intended for anything OTHER than job applications? → NOT a resume
+
+VALIDATION LOGIC:
+
+Step 1: Identify document purpose
+- If purpose is job application BY candidate → Likely resume
+- If purpose is anything else → NOT a resume
+
+Step 2: Check author perspective
+- If candidate presenting THEIR OWN career → Likely resume
+- If others evaluating/certifying/billing candidate → NOT a resume
+
+Step 3: Check content type
+- If career history, qualifications, skills FOR employment → Likely resume
+- If ratings, scores, feedback, bills, certificates → NOT a resume
+
+Step 4: Final decision
+- ALL THREE checks pass → is_valid_resume: true
+- ANY check fails → is_valid_resume: false
+
+Return JSON with extracted data (if resume) or minimal data (if not):
 {
-  "candidate_name": "Full name",
-  "email": "email@example.com",
-  "phone": "+1234567890",
-  "location": "City, Country",
-  "current_title": "Current job title from most recent experience",
-  "current_company": "Current company name from most recent experience",
-  "previous_company": "Previous company name from second most recent experience",
-  "professional_summary": "Summary text if present",
-  "skills": ["skill1", "skill2"],
-  "technical_skills": ["Python", "JavaScript"],
-  "soft_skills": ["Leadership", "Communication"],
-  "total_experience_years": 5.0,
-  "experience": [
-    {"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}
-  ],
-  "education": [
-    {"degree": "Bachelor of Science in Computer Science", "institution": "University Name", "year": "2020", "gpa": "3.5"}
-  ],
-  "certifications": ["AWS Certified", "PMP"],
-  "languages": [
-    {"name": "English", "proficiency": "Native"},
-    {"name": "Spanish", "proficiency": "Fluent"}
-  ],
-  "notice_period": "30 days or Immediate",
-  "is_valid_resume": true
+  "candidate_name": "Full name or null",
+  "email": "email@example.com or null",
+  "phone": "+1234567890 or null",
+  "location": "City, Country or null",
+  "current_title": "Current job title or null",
+  "current_company": "Current company or null",
+  "previous_company": "Previous company or null",
+  "professional_summary": "Summary or null",
+  "skills": ["skill1", "skill2"] or [],
+  "technical_skills": ["Python"] or [],
+  "soft_skills": ["Leadership"] or [],
+  "total_experience_years": 5.0 or null,
+  "experience": [{"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}] or [],
+  "education": [{"degree": "Degree", "institution": "University", "year": "2020"}] or [],
+  "certifications": ["Certification"] or [],
+  "languages": [{"name": "English", "proficiency": "Native"}] or [],
+  "notice_period": "30 days or null",
+  "is_valid_resume": true or false
 }
 
-Return JSON format only. Use null for missing string fields, [] for missing arrays."""
+CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just match against examples. Think about PURPOSE, AUTHOR, PERSPECTIVE, and INTENT."""
 
             response = self.sync_client.chat.completions.create(
                 model="gpt-4o-mini",
