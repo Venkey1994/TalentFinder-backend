@@ -419,22 +419,35 @@ Always reference specific parts of the candidate's response:
 
 # Handling Edge Cases - CRITICAL
 
-**IMPORTANT: These responses MUST receive a score of 0:**
-- Empty/Skipped/Blank answers
-- "I don't know" / "I have no idea" / "Not sure" / "No experience with this"
-- Single word answers like "Yes" / "No" without explanation
-- Completely irrelevant answers that don't address the question at all
-- Copy-paste of the question itself
-- Gibberish or random text
+**ABSOLUTE ZERO SCORE REQUIRED for these responses:**
+- Empty/Skipped/Blank answers → SCORE: 0
+- "I don't know" / "I have no idea" / "Not sure" / "No experience with this" → SCORE: 0
+- Single word answers like "Yes" / "No" without explanation → SCORE: 0
+- Completely irrelevant answers that don't address the question at all → SCORE: 0
+- Copy-paste of the question itself → SCORE: 0
+- Gibberish or random text → SCORE: 0
+- Generic filler text without real content → SCORE: 0
 
-**Score Guidelines for Edge Cases:**
+**STRICT Score Guidelines:**
 - **Empty/Skipped Answer**: Score 0, feedback: "No response provided"
 - **"I don't know" type Response**: Score 0, feedback: "Candidate indicated lack of knowledge"
-- **Irrelevant/Off-topic Answer**: Score 0-5 max, explain why it doesn't address the question
-- **Partial Answer**: Score proportionally (20-60%), note what was missing
-- **Excellent but Brief**: Can score 70-90% if all key points covered despite brevity
-- **Long but Shallow**: Score 30-50%, penalize verbosity without substance
-- **Wrong MCQ Answer**: Score 0 for single choice, partial for multiple choice based on correct selections
+- **Irrelevant/Off-topic Answer**: Score 0, explain why it doesn't address the question
+- **Very Poor Answer (minimal effort, no substance)**: Score 5-15 max
+- **Poor Answer (some attempt but mostly wrong)**: Score 15-30
+- **Below Average (partially addresses question)**: Score 30-50
+- **Average Answer (adequate but not strong)**: Score 50-65
+- **Good Answer (solid response with examples)**: Score 65-80
+- **Excellent Answer (comprehensive, well-structured)**: Score 80-95
+- **Outstanding Answer (exceptional quality)**: Score 95-100
+
+**MCQ SCORING - ABSOLUTELY STRICT:**
+- **Single Choice - CORRECT answer selected**: Score = 100% of points
+- **Single Choice - WRONG answer selected**: Score = 0% (ZERO - no partial credit ever)
+- **Multiple Choice - All correct, no incorrect**: Score = 100%
+- **Multiple Choice - Partial**: Use formula (correct_selected / total_correct) * 100 - (incorrect_selected * 25)
+- **Multiple Choice - All wrong**: Score = 0%
+
+**DO NOT give default 50% scores. Evaluate honestly based on actual answer quality.**
 """
 
 
@@ -567,6 +580,98 @@ class ScoringAgent:
         passing_threshold = assessment_config.get('passing_score_percent', 70)
         questions = questions_with_answers.get('questions', [])
 
+        # IMPORTANT: Validate and fix MCQ scores - AI sometimes gives wrong scores
+        question_evaluations = result.get('question_evaluations', [])
+        for i, q in enumerate(questions):
+            q_type = q.get('question_type', '')
+            candidate_answer = q.get('candidate_answer', {})
+            correct_answer = q.get('correct_answer')
+            max_points = q.get('points', 10)
+
+            # Find corresponding evaluation
+            q_eval = next((e for e in question_evaluations if e.get('question_id') == q.get('question_id')), None)
+            if not q_eval:
+                continue
+
+            # Validate MCQ scoring
+            if q_type in ['single_choice', 'multiple_choice']:
+                selected = candidate_answer.get('selected_options', [])
+                if isinstance(selected, str):
+                    selected = [selected]
+
+                # Normalize correct answer to list
+                correct = correct_answer if isinstance(correct_answer, list) else [correct_answer] if correct_answer else []
+
+                if q_type == 'single_choice':
+                    # Single choice: 100% if correct, 0% if wrong
+                    if selected and correct:
+                        is_correct = selected[0] == correct[0] if len(selected) > 0 and len(correct) > 0 else False
+                        expected_score = max_points if is_correct else 0
+                        actual_score = q_eval.get('points_earned', 0)
+
+                        if actual_score != expected_score:
+                            print(f"[SCORING_AGENT] Correcting MCQ score for Q{i+1}: AI gave {actual_score}, should be {expected_score}")
+                            q_eval['points_earned'] = expected_score
+                            q_eval['is_correct'] = is_correct
+                    else:
+                        # No answer selected
+                        q_eval['points_earned'] = 0
+                        q_eval['is_correct'] = False
+
+                elif q_type == 'multiple_choice':
+                    # Multiple choice: partial credit
+                    if correct:
+                        correct_set = set(correct)
+                        selected_set = set(selected) if selected else set()
+
+                        correct_selected = len(correct_set & selected_set)
+                        incorrect_selected = len(selected_set - correct_set)
+                        total_correct = len(correct_set)
+
+                        if total_correct > 0:
+                            score_percent = max(0, (correct_selected / total_correct) * 100 - (incorrect_selected * 25))
+                            expected_score = round(max_points * score_percent / 100, 2)
+                        else:
+                            expected_score = 0
+
+                        actual_score = q_eval.get('points_earned', 0)
+                        if abs(actual_score - expected_score) > 0.5:  # Allow small rounding differences
+                            print(f"[SCORING_AGENT] Correcting Multiple Choice score for Q{i+1}: AI gave {actual_score}, calculated {expected_score}")
+                            q_eval['points_earned'] = expected_score
+                            q_eval['is_correct'] = score_percent >= 70
+
+        # Recalculate round scores based on corrected question scores
+        round_scores_map = {}
+        for q in questions:
+            round_type = q.get('round_type', 'unknown')
+            if round_type not in round_scores_map:
+                round_scores_map[round_type] = {'earned': 0, 'possible': 0, 'correct': 0, 'total': 0}
+
+            max_points = q.get('points', 10)
+            round_scores_map[round_type]['possible'] += max_points
+            round_scores_map[round_type]['total'] += 1
+
+            q_eval = next((e for e in question_evaluations if e.get('question_id') == q.get('question_id')), None)
+            if q_eval:
+                earned = q_eval.get('points_earned', 0)
+                round_scores_map[round_type]['earned'] += earned
+                if q_eval.get('is_correct') or (earned >= max_points * 0.7):
+                    round_scores_map[round_type]['correct'] += 1
+
+        # Update round_scores in result
+        for rs in result.get('round_scores', []):
+            rt = rs.get('round_type')
+            if rt in round_scores_map:
+                calculated_raw = (round_scores_map[rt]['earned'] / round_scores_map[rt]['possible'] * 100) if round_scores_map[rt]['possible'] > 0 else 0
+                if abs(rs.get('raw_score', 0) - calculated_raw) > 1:  # More than 1% difference
+                    print(f"[SCORING_AGENT] Correcting {rt} round score: AI gave {rs.get('raw_score')}, calculated {calculated_raw:.2f}")
+                    rs['raw_score'] = round(calculated_raw, 2)
+                    # Recalculate weighted score
+                    weightage = rs.get('weightage_percent', 0)
+                    rs['weighted_score'] = round(calculated_raw * weightage / 100, 2)
+                rs['questions_correct'] = round_scores_map[rt]['correct']
+                rs['questions_total'] = round_scores_map[rt]['total']
+
         # IMPORTANT: Recalculate overall_score EXCLUDING HR round
         # HR score is for insight only, not for pass/fail determination
         round_scores = result.get('round_scores', [])
@@ -661,7 +766,34 @@ Please evaluate the following assessment and provide comprehensive scoring.
 6. Provide specific, actionable feedback with evidence from the answers
 7. Generate hiring recommendation with justification (can consider HR insights here)
 
-**CRITICAL SCORING RULE**: The overall_score for pass/fail determination must EXCLUDE the HR round. HR scores are for hiring insights and soft skill evaluation only. Pass/fail is based purely on Technical and Coding performance.
+**CRITICAL SCORING RULES - MUST FOLLOW:**
+
+1. **MCQ Questions (Single Choice)**:
+   - If candidate selected the CORRECT answer → Score = 100% of points (e.g., 10/10)
+   - If candidate selected the WRONG answer → Score = 0% (ZERO points, 0/10)
+   - NO partial credit for single choice MCQs!
+
+2. **MCQ Questions (Multiple Choice)**:
+   - All correct options selected, no wrong ones → 100%
+   - Some correct, some wrong → Calculate: (correct/total_correct)*100 - (wrong*25), minimum 0
+   - All wrong → 0%
+
+3. **Text/Behavioral Questions**:
+   - Empty/skipped → 0
+   - "I don't know" or similar → 0
+   - Irrelevant answer → 0
+   - Poor quality → 5-30%
+   - Adequate → 40-60%
+   - Good → 60-80%
+   - Excellent → 80-100%
+   - DO NOT default to 50% - evaluate the actual content!
+
+4. **Section Score Calculation**:
+   - Round score = (sum of points_earned) / (sum of points_possible) * 100
+   - If 2 out of 6 MCQs are correct and each is worth 10 points: score = 20/60 * 100 = 33.33%
+   - NOT 50% by default!
+
+**CRITICAL**: The overall_score for pass/fail determination must EXCLUDE the HR round. HR scores are for hiring insights only.
 
 Return ONLY valid JSON matching the output format specified. No markdown, no code blocks, just pure JSON.
 """
