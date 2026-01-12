@@ -4496,3 +4496,106 @@ async def check_schema_isolation(
             "message": f"Failed to check schema isolation: {str(e)}",
             "error": str(e)
         }
+
+
+@router.get("/landlord/debug-tenant/{subdomain}")
+async def debug_tenant_config(
+    subdomain: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Debug a tenant's configuration and check if user exists.
+    """
+    try:
+        # Get tenant info
+        tenant_result = await db.execute(
+            text("""
+                SELECT id, name, subdomain, database_name, schema_name,
+                       isolation_type, status, admin_email, admin_name
+                FROM tenants WHERE subdomain = :subdomain
+            """),
+            {"subdomain": subdomain.lower()}
+        )
+        tenant = tenant_result.fetchone()
+
+        if not tenant:
+            return {"success": False, "error": "Tenant not found"}
+
+        tenant_info = {
+            "id": str(tenant[0]),
+            "name": tenant[1],
+            "subdomain": tenant[2],
+            "database_name": tenant[3],
+            "schema_name": tenant[4],
+            "isolation_type": tenant[5],
+            "status": tenant[6],
+            "admin_email": tenant[7],
+            "admin_name": tenant[8],
+        }
+
+        # Check if schema exists and user exists
+        user_check = {"exists": False, "error": None}
+        schema_check = {"exists": False, "error": None}
+
+        if tenant[3]:  # database_name
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{tenant[3]}"
+                engine = create_async_engine(tenant_url)
+
+                async with engine.connect() as conn:
+                    # Check if schema exists
+                    if tenant[4]:  # schema_name
+                        schema_result = await conn.execute(
+                            text("SELECT 1 FROM information_schema.schemata WHERE schema_name = :schema"),
+                            {"schema": tenant[4]}
+                        )
+                        schema_check["exists"] = schema_result.fetchone() is not None
+
+                        if schema_check["exists"]:
+                            # Set search_path and check for user
+                            await conn.execute(text(f'SET search_path TO "{tenant[4]}", public'))
+
+                    # Check if admin user exists
+                    user_result = await conn.execute(
+                        text("SELECT id, email, role, is_active FROM users WHERE email = :email"),
+                        {"email": tenant[7]}
+                    )
+                    user_row = user_result.fetchone()
+                    if user_row:
+                        user_check["exists"] = True
+                        user_check["user_id"] = str(user_row[0])
+                        user_check["email"] = user_row[1]
+                        user_check["role"] = user_row[2]
+                        user_check["is_active"] = user_row[3]
+
+                    # Count total users in the schema
+                    count_result = await conn.execute(text("SELECT COUNT(*) FROM users"))
+                    user_check["total_users"] = count_result.scalar()
+
+                await engine.dispose()
+
+            except Exception as e:
+                user_check["error"] = str(e)
+                schema_check["error"] = str(e)
+
+        return {
+            "success": True,
+            "tenant": tenant_info,
+            "schema_check": schema_check,
+            "user_check": user_check,
+            "diagnosis": {
+                "has_database": bool(tenant[3]),
+                "has_schema": bool(tenant[4]),
+                "schema_exists": schema_check.get("exists", False),
+                "admin_user_exists": user_check.get("exists", False),
+                "issue": (
+                    "Schema does not exist" if tenant[4] and not schema_check.get("exists") else
+                    "Admin user not found in database" if not user_check.get("exists") else
+                    "No schema_name configured" if not tenant[4] and tenant[5] == "SCHEMA" else
+                    None
+                )
+            }
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
