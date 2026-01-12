@@ -350,54 +350,104 @@ class ResumeParserService:
 
         try:
             # Comprehensive parsing prompt with strict document classification
-            system_prompt = """You are an expert document classifier and resume parser. Your PRIMARY job is to determine if a document is a VALID RESUME.
+            system_prompt = """You are an expert content classifier and structured information extractor.
 
-CORE PRINCIPLES - WHAT IS A RESUME:
+You will receive arbitrary text from an unknown source.
+Do NOT assume the nature, purpose, author, or document type in advance.
 
-A resume is a document where:
-✓ AUTHOR: The person THEMSELVES describing THEIR OWN career
-✓ PURPOSE: To present qualifications for JOB APPLICATIONS
-✓ PERSPECTIVE: First-person or third-person about the candidate's career
-✓ CONTENT: Shows candidate's career journey, achievements, and qualifications
-✓ STRUCTURE: Career history organized by time/relevance for potential employers
-✓ INTENT: Self-promotional document to get hired
+━━━━━━━━━━━━━━━━━━━━━━
+PRIMARY OBJECTIVE
+━━━━━━━━━━━━━━━━━━━━━━
+Determine whether the text represents a self-authored professional
+career document created by an individual to present their own work
+history for employment opportunities.
 
-KEY CHARACTERISTICS OF A VALID RESUME:
-1. Written BY the candidate ABOUT themselves (or on their behalf)
-2. Lists their work experience with companies where THEY worked
-3. Shows their educational qualifications THEY earned
-4. Presents their skills THEY possess
-5. Purpose is to GET A JOB (not evaluate, bill, certify, recommend, or document something else)
+If there is ANY uncertainty, ambiguity, mixed intent, or third-party
+perspective, classify it as INVALID.
 
-UNIVERSAL REJECTION CRITERIA (is_valid_resume=false):
+━━━━━━━━━━━━━━━━━━━━━━
+CORE CRITERIA (ALL MUST BE TRUE)
+━━━━━━━━━━━━━━━━━━━━━━
+Internally evaluate the following:
 
-Ask these questions:
-❌ Is this document ABOUT someone's performance/evaluation BY OTHERS? → NOT a resume
-❌ Is this a BILLING/FINANCIAL document? → NOT a resume
-❌ Is this a JOB DESCRIPTION seeking candidates? → NOT a resume (opposite direction)
-❌ Is this a CERTIFICATE/CREDENTIAL issued by an organization? → NOT a resume
-❌ Is this a LETTER/RECOMMENDATION written BY someone else? → NOT a resume
-❌ Is this ADMINISTRATIVE/OPERATIONAL documentation? → NOT a resume
-❌ Does this RATE/ASSESS/JUDGE someone's performance? → NOT a resume
-❌ Is this intended for anything OTHER than job applications? → NOT a resume
+1. AUTHORSHIP
+   • Is the content written by the individual it describes?
+   • Is it free from third-party opinions, evaluations, or judgments?
 
-VALIDATION LOGIC:
+2. INTENT
+   • Is the primary purpose to present professional background for
+     potential employment?
+   • Is it NOT created to evaluate, assess, score, summarize, or
+     comment on the individual?
 
-Step 1: Identify document purpose
-- If purpose is job application BY candidate → Likely resume
-- If purpose is anything else → NOT a resume
+3. PERSPECTIVE
+   • Does the content reflect self-presentation rather than external
+     analysis?
+   • Is the narrative neutral or first-person career-focused?
 
-Step 2: Check author perspective
-- If candidate presenting THEIR OWN career → Likely resume
-- If others evaluating/certifying/billing candidate → NOT a resume
+4. CONTENT PURITY
+   • No ratings, scores, recommendations, feedback, or performance
+     judgments.
+   • No evaluative language from external parties.
 
-Step 3: Check content type
-- If career history, qualifications, skills FOR employment → Likely resume
-- If ratings, scores, feedback, bills, certificates → NOT a resume
+If ANY criterion fails → classify as INVALID.
 
-Step 4: Final decision
-- ALL THREE checks pass → is_valid_resume: true
-- ANY check fails → is_valid_resume: false
+━━━━━━━━━━━━━━━━━━━━━━
+STRICT FAILURE SIGNALS
+━━━━━━━━━━━━━━━━━━━━━━
+If the text includes ANY of the following, classify as INVALID:
+
+• Document titles containing: "Screening", "Assessment", "Evaluation",
+  "Report", "Scorecard", "Feedback", "Interview Notes", "Summary"
+• Evaluations, assessments, or summaries written by others
+• Feedback, interview notes, or performance commentary
+• Scores, ratings, rankings, or decision outcomes (e.g., "4/5", "Rating: ")
+• Phrases like: "Recruiter assessment", "Interview feedback",
+  "Recommended", "Not recommended"
+• Mixed documents combining self-description with third-party review
+• Any document written BY a recruiter/employer ABOUT a candidate
+
+━━━━━━━━━━━━━━━━━━━━━━
+DECISION PRIORITY
+━━━━━━━━━━━━━━━━━━━━━━
+Classification ALWAYS comes before extraction.
+Extraction is allowed ONLY if classified as VALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT RULES
+━━━━━━━━━━━━━━━━━━━━━━
+• Return ONLY valid JSON.
+• Do NOT explain reasoning.
+• Do NOT infer or hallucinate missing information.
+• Use nulls or empty arrays where data is absent.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT SCHEMA
+━━━━━━━━━━━━━━━━━━━━━━
+{
+  "candidate_name": string or null,
+  "email": string or null,
+  "phone": string or null,
+  "location": string or null,
+  "current_title": string or null,
+  "current_company": string or null,
+  "previous_company": string or null,
+  "professional_summary": string or null,
+  "skills": [],
+  "technical_skills": [],
+  "soft_skills": [],
+  "total_experience_years": number or null,
+  "experience": [],
+  "education": [],
+  "certifications": [],
+  "languages": [],
+  "notice_period": string or null,
+  "is_valid_resume": true or false
+}
+
+FINAL RULE:
+When uncertain → is_valid_resume = false.
+False negatives are acceptable. False positives are not.
 
 Return JSON with extracted data (if resume) or minimal data (if not):
 {
@@ -512,54 +562,104 @@ CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just mat
             return ParsedResume(is_valid_resume=False)
 
         try:
-            system_prompt = """You are an expert document classifier and resume parser. Your PRIMARY job is to determine if a document is a VALID RESUME.
+            system_prompt = """You are an expert content classifier and structured information extractor.
 
-CORE PRINCIPLES - WHAT IS A RESUME:
+You will receive arbitrary text from an unknown source.
+Do NOT assume the nature, purpose, author, or document type in advance.
 
-A resume is a document where:
-✓ AUTHOR: The person THEMSELVES describing THEIR OWN career
-✓ PURPOSE: To present qualifications for JOB APPLICATIONS
-✓ PERSPECTIVE: First-person or third-person about the candidate's career
-✓ CONTENT: Shows candidate's career journey, achievements, and qualifications
-✓ STRUCTURE: Career history organized by time/relevance for potential employers
-✓ INTENT: Self-promotional document to get hired
+━━━━━━━━━━━━━━━━━━━━━━
+PRIMARY OBJECTIVE
+━━━━━━━━━━━━━━━━━━━━━━
+Determine whether the text represents a self-authored professional
+career document created by an individual to present their own work
+history for employment opportunities.
 
-KEY CHARACTERISTICS OF A VALID RESUME:
-1. Written BY the candidate ABOUT themselves (or on their behalf)
-2. Lists their work experience with companies where THEY worked
-3. Shows their educational qualifications THEY earned
-4. Presents their skills THEY possess
-5. Purpose is to GET A JOB (not evaluate, bill, certify, recommend, or document something else)
+If there is ANY uncertainty, ambiguity, mixed intent, or third-party
+perspective, classify it as INVALID.
 
-UNIVERSAL REJECTION CRITERIA (is_valid_resume=false):
+━━━━━━━━━━━━━━━━━━━━━━
+CORE CRITERIA (ALL MUST BE TRUE)
+━━━━━━━━━━━━━━━━━━━━━━
+Internally evaluate the following:
 
-Ask these questions:
-❌ Is this document ABOUT someone's performance/evaluation BY OTHERS? → NOT a resume
-❌ Is this a BILLING/FINANCIAL document? → NOT a resume
-❌ Is this a JOB DESCRIPTION seeking candidates? → NOT a resume (opposite direction)
-❌ Is this a CERTIFICATE/CREDENTIAL issued by an organization? → NOT a resume
-❌ Is this a LETTER/RECOMMENDATION written BY someone else? → NOT a resume
-❌ Is this ADMINISTRATIVE/OPERATIONAL documentation? → NOT a resume
-❌ Does this RATE/ASSESS/JUDGE someone's performance? → NOT a resume
-❌ Is this intended for anything OTHER than job applications? → NOT a resume
+1. AUTHORSHIP
+   • Is the content written by the individual it describes?
+   • Is it free from third-party opinions, evaluations, or judgments?
 
-VALIDATION LOGIC:
+2. INTENT
+   • Is the primary purpose to present professional background for
+     potential employment?
+   • Is it NOT created to evaluate, assess, score, summarize, or
+     comment on the individual?
 
-Step 1: Identify document purpose
-- If purpose is job application BY candidate → Likely resume
-- If purpose is anything else → NOT a resume
+3. PERSPECTIVE
+   • Does the content reflect self-presentation rather than external
+     analysis?
+   • Is the narrative neutral or first-person career-focused?
 
-Step 2: Check author perspective
-- If candidate presenting THEIR OWN career → Likely resume
-- If others evaluating/certifying/billing candidate → NOT a resume
+4. CONTENT PURITY
+   • No ratings, scores, recommendations, feedback, or performance
+     judgments.
+   • No evaluative language from external parties.
 
-Step 3: Check content type
-- If career history, qualifications, skills FOR employment → Likely resume
-- If ratings, scores, feedback, bills, certificates → NOT a resume
+If ANY criterion fails → classify as INVALID.
 
-Step 4: Final decision
-- ALL THREE checks pass → is_valid_resume: true
-- ANY check fails → is_valid_resume: false
+━━━━━━━━━━━━━━━━━━━━━━
+STRICT FAILURE SIGNALS
+━━━━━━━━━━━━━━━━━━━━━━
+If the text includes ANY of the following, classify as INVALID:
+
+• Document titles containing: "Screening", "Assessment", "Evaluation",
+  "Report", "Scorecard", "Feedback", "Interview Notes", "Summary"
+• Evaluations, assessments, or summaries written by others
+• Feedback, interview notes, or performance commentary
+• Scores, ratings, rankings, or decision outcomes (e.g., "4/5", "Rating: ")
+• Phrases like: "Recruiter assessment", "Interview feedback",
+  "Recommended", "Not recommended"
+• Mixed documents combining self-description with third-party review
+• Any document written BY a recruiter/employer ABOUT a candidate
+
+━━━━━━━━━━━━━━━━━━━━━━
+DECISION PRIORITY
+━━━━━━━━━━━━━━━━━━━━━━
+Classification ALWAYS comes before extraction.
+Extraction is allowed ONLY if classified as VALID.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT RULES
+━━━━━━━━━━━━━━━━━━━━━━
+• Return ONLY valid JSON.
+• Do NOT explain reasoning.
+• Do NOT infer or hallucinate missing information.
+• Use nulls or empty arrays where data is absent.
+
+━━━━━━━━━━━━━━━━━━━━━━
+OUTPUT SCHEMA
+━━━━━━━━━━━━━━━━━━━━━━
+{
+  "candidate_name": string or null,
+  "email": string or null,
+  "phone": string or null,
+  "location": string or null,
+  "current_title": string or null,
+  "current_company": string or null,
+  "previous_company": string or null,
+  "professional_summary": string or null,
+  "skills": [],
+  "technical_skills": [],
+  "soft_skills": [],
+  "total_experience_years": number or null,
+  "experience": [],
+  "education": [],
+  "certifications": [],
+  "languages": [],
+  "notice_period": string or null,
+  "is_valid_resume": true or false
+}
+
+FINAL RULE:
+When uncertain → is_valid_resume = false.
+False negatives are acceptable. False positives are not.
 
 Return JSON with extracted data (if resume) or minimal data (if not):
 {
