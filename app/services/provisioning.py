@@ -550,9 +550,11 @@ class ProvisioningService:
                 await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
 
                 # Set search_path for SCHEMA isolation
+                # IMPORTANT: Set ONLY to schema (not public) so CREATE TABLE IF NOT EXISTS
+                # creates tables in tenant schema, not finding public.table and skipping
                 schema_name = getattr(tenant, 'schema_name', None)
                 if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
                     print(f"[PROVISIONING] Set search_path to schema: {schema_name}")
 
                 # Create users table
@@ -1225,6 +1227,30 @@ class ProvisioningService:
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_audit_tenant_date ON consent_audit_logs(tenant_id, created_at)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_audit_action ON consent_audit_logs(action, created_at)"))
 
+                # ============================================
+                # CRITICAL: Drop problematic FK constraints
+                # These FKs fail in multi-tenant schema isolation because they may reference wrong schema
+                # ============================================
+                if schema_name:
+                    fk_to_drop = [
+                        ("job_descriptions", "job_descriptions_created_by_fkey"),
+                        ("job_descriptions", "job_descriptions_tenant_id_fkey"),
+                        ("assessments", "assessments_created_by_fkey"),
+                        ("assessments", "assessments_tenant_id_fkey"),
+                        ("assessment_invitations", "assessment_invitations_invited_by_fkey"),
+                        ("assessment_invitations", "assessment_invitations_tenant_id_fkey"),
+                        ("audit_logs", "audit_logs_user_id_fkey"),
+                        ("audit_logs", "audit_logs_tenant_id_fkey"),
+                        ("resumes", "resumes_uploaded_by_fkey"),
+                        ("users", "users_tenant_id_fkey"),
+                    ]
+                    for table, fk_name in fk_to_drop:
+                        try:
+                            await conn.execute(text(f'ALTER TABLE "{table}" DROP CONSTRAINT IF EXISTS "{fk_name}"'))
+                        except Exception:
+                            pass  # Constraint may not exist
+                    print(f"[PROVISIONING] Dropped problematic FK constraints in schema {schema_name}")
+
                 # Create manual_refund_logs table (Manual Refund & Correction Logging)
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS manual_refund_logs (
@@ -1429,6 +1455,11 @@ class ProvisioningService:
         """
         Create admin user in tenant's database.
         Sets search_path to tenant's schema if schema_name is configured.
+
+        IMPORTANT: Uses tenant.id as the user ID to ensure:
+        1. The token will have user_id == tenant_id
+        2. get_current_user returns tenant admin without database lookup
+        3. The created_by FK constraint is satisfied (user exists in tenant schema)
         """
         database_name = tenant.database_name
         schema_name = getattr(tenant, 'schema_name', None)
@@ -1456,32 +1487,40 @@ class ProvisioningService:
             engine = create_async_engine(tenant_url)
 
             async with engine.begin() as conn:
-                # Set search_path to tenant's schema if configured
+                # Set search_path to ONLY tenant's schema (not public)
+                # This ensures INSERT goes into tenant's schema, not public
                 if schema_name:
-                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
                     print(f"[PROVISIONING] Set search_path to schema: {schema_name}")
 
+                # CRITICAL: Use tenant.id as user ID so:
+                # 1. Token will have user_id == tenant_id
+                # 2. get_current_user recognizes tenant admin without DB lookup
+                # 3. FK constraint on created_by is satisfied (this user ID exists in users table)
                 await conn.execute(
                     text("""
-                        INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified)
-                        VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE)
+                        INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, tenant_id)
+                        VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, :tenant_id)
                         ON CONFLICT (email) DO UPDATE SET
+                            id = EXCLUDED.id,
                             password = EXCLUDED.password,
                             password_hash = EXCLUDED.password_hash,
                             full_name = EXCLUDED.full_name,
+                            tenant_id = EXCLUDED.tenant_id,
                             updated_at = CURRENT_TIMESTAMP
                     """),
                     {
-                        "id": uuid4(),
+                        "id": tenant.id,  # Use tenant.id as admin user ID
                         "email": tenant.admin_email,
                         "password": password_hash,  # Store hash in both columns
                         "password_hash": password_hash,  # Bcrypt hash
                         "full_name": tenant.admin_name,
                         "role": "admin",
                         "permissions": json.dumps(permissions),
+                        "tenant_id": tenant.id,
                     }
                 )
-                print(f"[PROVISIONING] Created admin user: {tenant.admin_email} in {database_name}.{schema_name or 'public'}")
+                print(f"[PROVISIONING] Created admin user with ID={tenant.id}: {tenant.admin_email} in {database_name}.{schema_name or 'public'}")
 
             await engine.dispose()
             return True

@@ -28,7 +28,9 @@ class User(Base):
     __tablename__ = "users"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
+    # the tenants table is in the landlord database, not in tenant schemas
+    tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     email = Column(String(255), nullable=False)
     password_hash = Column(String(255), nullable=False)
     name = Column(String(255), nullable=False)

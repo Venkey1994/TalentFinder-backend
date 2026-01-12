@@ -43,8 +43,12 @@ class JobDescription(Base):
     __tablename__ = "job_descriptions"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
-    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
+    # the tenants table is in the landlord database, not in tenant schemas
+    tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    # Note: No ForeignKey because in multi-tenant schema isolation, FK constraints
+    # may reference wrong schema's table. Data integrity is enforced by application.
+    created_by = Column(UUID(as_uuid=True), nullable=False, index=True)
 
     # Human-readable Job ID (auto-generated like JD-001, JD-002)
     job_id = Column(String(20), nullable=True, index=True)

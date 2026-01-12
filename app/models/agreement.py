@@ -58,7 +58,7 @@ class TenantAgreementLog(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
     # Tenant identification (nullable for pre-signup)
-    tenant_id = Column(UUID(as_uuid=True), ForeignKey("tenants.id", ondelete="SET NULL"), nullable=True, index=True)
+    tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # No FK - tenants table is in landlord DB
     pending_registration_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # For pre-signup
 
     # User who accepted (tenant admin during signup, or specific user later)

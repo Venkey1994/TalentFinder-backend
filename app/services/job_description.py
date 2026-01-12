@@ -561,7 +561,7 @@ class JDService:
                            salary_min, salary_max, compensation_type, must_have_skills, nice_to_have_skills,
                            education_requirements, industry_type, certifications, domain_keywords,
                            assessment_guidance, internal_comments, must_have_comments,
-                           status, published_at, created_at, updated_at, is_disabled,
+                           status, published_at, created_at, updated_at,
                            creation_method, creation_stage, coding_required, supported_languages,
                            allow_overqualified, job_level
                     FROM job_descriptions WHERE id = :jd_id
@@ -598,7 +598,6 @@ class JDService:
                     "published_at": row.published_at.isoformat() if row.published_at else None,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
                     "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-                    "is_disabled": row.is_disabled,
                     "creation_method": row.creation_method,
                     "creation_stage": row.creation_stage,
                     "coding_required": row.coding_required,
