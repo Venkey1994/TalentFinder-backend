@@ -43,7 +43,7 @@ from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, require_assessment_access
 from app.models.user import User
-from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent
 
 router = APIRouter()
 
@@ -760,6 +760,22 @@ async def delete_assessment(
 
 # ==================== INVITATION ENDPOINTS ====================
 
+# DEBUG: Test endpoint to check auth without quota
+@router.get("/debug/auth-test")
+async def debug_auth_test(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Debug endpoint to test authentication"""
+    return {
+        "status": "authenticated",
+        "user_email": current_user.email,
+        "user_role": current_user.role,
+        "is_tenant_admin": current_user.is_tenant_admin,
+        "can_create_assessments": current_user.can_create_assessments,
+        "tenant_id": str(current_user.tenant_id),
+    }
+
+
 @router.post("/{assessment_id}/invite", response_model=InvitationResponse)
 async def invite_candidate(
     assessment_id: UUID,
@@ -773,6 +789,8 @@ async def invite_candidate(
 
     **Consumes 1 Assessment Unit upon completion**
     """
+    print(f"[INVITE] User: {current_user.email}, Role: {current_user.role}, is_tenant_admin: {current_user.is_tenant_admin}")
+
     # Check quota before inviting
     from app.services.usage_tracking import check_quota_external
 
@@ -780,8 +798,10 @@ async def invite_candidate(
         tenant_id=str(current_user.tenant_id),
         quota_type="AS",
     )
+    print(f"[INVITE] Quota check result: {quota_check}")
 
     if not quota_check.get("allowed"):
+        print(f"[INVITE] QUOTA DENIED - allowed={quota_check.get('allowed')}, remaining={quota_check.get('remaining')}")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -904,7 +924,7 @@ async def bulk_invite_candidates(
 
     # Also check if remaining quota is enough for bulk invite
     remaining = quota_check.get("remaining", 0)
-    if remaining < len(request.candidates):
+    if remaining != -1 and remaining < len(request.candidates):  # -1 means unlimited
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -1028,14 +1048,22 @@ async def list_assessment_results(
     score_min: Optional[float] = None,
     score_max: Optional[float] = None,
     search: Optional[str] = None,
+    status_filter: Optional[str] = None,  # "completed", "in_progress", "pending"
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    List completed assessment results.
+    List assessment results including in-progress attempts.
+
+    Returns candidate results with:
+    - Phone number and invite source
+    - Status (completed, in_progress, pending)
+    - Stats: passed, failed, in_progress counts
     """
+    from sqlalchemy import func
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     # Get the assessment to get title and JD info
@@ -1059,22 +1087,44 @@ async def list_assessment_results(
         page_size=page_size,
     )
 
-    # Calculate stats
-    passed_count = sum(1 for a in attempts if a.passed)
-    failed_count = sum(1 for a in attempts if a.passed is False)
-    scores = [float(a.overall_score) for a in attempts if a.overall_score is not None]
-    average_score = sum(scores) / len(scores) if scores else None
+    # Calculate stats including in_progress
+    passed_count = 0
+    failed_count = 0
+    in_progress_count = 0
+    scores = []
 
     # Build response items
     items = []
     for attempt in attempts:
         # Get invitation info for candidate details
         invitation = attempt.invitation
+
+        # Determine status
+        if attempt.completed_at:
+            attempt_status = "completed"
+            if attempt.passed:
+                passed_count += 1
+            elif attempt.passed is False:
+                failed_count += 1
+            if attempt.overall_score is not None:
+                scores.append(float(attempt.overall_score))
+        elif attempt.started_at:
+            attempt_status = "in_progress"
+            in_progress_count += 1
+        else:
+            attempt_status = "pending"
+
+        # Apply status filter if provided
+        if status_filter and attempt_status != status_filter:
+            continue
+
         items.append(AssessmentAttemptResponse(
             id=attempt.id,
             invitation_id=attempt.invitation_id,
             candidate_name=invitation.candidate_name if invitation else "Unknown",
             candidate_email=invitation.candidate_email if invitation else "",
+            candidate_phone=invitation.candidate_phone if invitation else None,
+            invite_source=invitation.invite_source if invitation else None,
             assessment_title=assessment_title,
             jd_title=jd_title,
             started_at=attempt.started_at,
@@ -1085,18 +1135,222 @@ async def list_assessment_results(
             coding_score=attempt.coding_score,
             overall_score=attempt.overall_score,
             passed=attempt.passed,
+            status=attempt_status,
         ))
+
+    average_score = sum(scores) / len(scores) if scores else None
 
     return AssessmentResultsListResponse(
         items=items,
         total=total,
         page=page,
         page_size=page_size,
-        completed_count=total,
+        completed_count=passed_count + failed_count,
         passed_count=passed_count,
         failed_count=failed_count,
+        in_progress_count=in_progress_count,
         average_score=average_score,
     )
+
+
+# NEW: Get detailed result for a specific candidate (for recruiter view)
+from app.models.assessment import AssessmentQuizAns
+
+@router.get("/{assessment_id}/results/{result_id}")
+async def get_result_details(
+    assessment_id: UUID,
+    result_id: UUID,
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get detailed results for a specific candidate attempt.
+    Returns question evaluations, scores, and agent processing status.
+    """
+    from sqlalchemy.orm import joinedload
+
+    # Get the attempt with invitation
+    result = await db.execute(
+        select(AssessmentAttempt)
+        .options(joinedload(AssessmentAttempt.invitation))
+        .where(
+            AssessmentAttempt.id == result_id,
+            AssessmentAttempt.assessment_id == assessment_id,
+        )
+    )
+    attempt = result.unique().scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Result not found")
+
+    # Get the assessment separately
+    assessment_query = await db.execute(
+        select(Assessment).where(Assessment.id == assessment_id)
+    )
+    assessment = assessment_query.scalar_one_or_none()
+
+    # Get the assessment result (scoring data)
+    assessment_result_query = await db.execute(
+        select(AssessmentResult)
+        .where(AssessmentResult.attempt_id == result_id)
+    )
+    assessment_result = assessment_result_query.scalar_one_or_none()
+
+    # Get all questions and answers for this attempt
+    questions_result = await db.execute(
+        select(AssessmentQuizAns)
+        .where(AssessmentQuizAns.attempt_id == result_id)
+        .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+    )
+    questions = questions_result.scalars().all()
+
+    # Determine scoring status
+    scoring_status = "pending"
+    if assessment_result and assessment_result.overall_score is not None:
+        scoring_status = "completed"
+    elif attempt.completed_at and not assessment_result:
+        scoring_status = "processing"
+
+    # Build question evaluations
+    question_evaluations = []
+    for q in questions:
+        question_evaluations.append({
+            "question_id": str(q.id),
+            "round_type": q.round_type,
+            "question_type": q.question_type,
+            "question_text": q.question_text,
+            "candidate_answer_text": q.candidate_answer_text,
+            "candidate_selected_options": q.candidate_selected_options,
+            "candidate_code_submission": q.candidate_code_submission,
+            "options": q.options,
+            "correct_answer": q.correct_answer,
+            "points_possible": q.points or 10,
+            "points_earned": float(q.score) if q.score is not None else 0,
+            "is_correct": q.is_correct if q.is_correct is not None else (q.score is not None and float(q.score) >= (q.points or 10) * 0.7),
+            "feedback": q.feedback,
+            "strengths": q.strengths or [],
+            "areas_for_improvement": q.improvements or [],
+        })
+
+    # Build round scores
+    round_scores = []
+    if assessment:
+        if assessment.hr_enabled:
+            hr_questions = [q for q in questions if q.round_type == "hr"]
+            hr_total = sum(q.points or 10 for q in hr_questions)
+            hr_earned = sum(q.score or 0 for q in hr_questions)
+            round_scores.append({
+                "round_type": "hr",
+                "questions_total": len(hr_questions),
+                "questions_correct": sum(1 for q in hr_questions if q.score and q.score >= (q.points or 10) * 0.7),
+                "raw_score": (hr_earned / hr_total * 100) if hr_total > 0 else 0,
+                "weighted_score": float(attempt.hr_score or 0),
+                "weightage_percent": assessment.hr_percentage or 0,
+            })
+        if assessment.technical_enabled:
+            tech_questions = [q for q in questions if q.round_type == "technical"]
+            tech_total = sum(q.points or 10 for q in tech_questions)
+            tech_earned = sum(q.score or 0 for q in tech_questions)
+            round_scores.append({
+                "round_type": "technical",
+                "questions_total": len(tech_questions),
+                "questions_correct": sum(1 for q in tech_questions if q.score and q.score >= (q.points or 10) * 0.7),
+                "raw_score": (tech_earned / tech_total * 100) if tech_total > 0 else 0,
+                "weighted_score": float(attempt.technical_score or 0),
+                "weightage_percent": assessment.technical_percentage or 0,
+            })
+        if assessment.coding_enabled:
+            coding_questions = [q for q in questions if q.round_type == "coding"]
+            coding_total = sum(q.points or 10 for q in coding_questions)
+            coding_earned = sum(q.score or 0 for q in coding_questions)
+            round_scores.append({
+                "round_type": "coding",
+                "questions_total": len(coding_questions),
+                "questions_correct": sum(1 for q in coding_questions if q.score and q.score >= (q.points or 10) * 0.7),
+                "raw_score": (coding_earned / coding_total * 100) if coding_total > 0 else 0,
+                "weighted_score": float(attempt.coding_score or 0),
+                "weightage_percent": assessment.coding_percentage or 0,
+            })
+
+    return {
+        "id": str(attempt.id),
+        "assessment_id": str(assessment_id),
+        "candidate_name": attempt.invitation.candidate_name if attempt.invitation else "Unknown",
+        "candidate_email": attempt.invitation.candidate_email if attempt.invitation else "",
+        "assessment_title": assessment.title if assessment else "Assessment",
+        "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
+        "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
+        "time_spent_seconds": attempt.time_spent_seconds,
+        "overall_score": float(attempt.overall_score) if attempt.overall_score else None,
+        "passed": attempt.passed,
+        "scoring_status": scoring_status,  # "pending", "processing", or "completed"
+        "round_scores": round_scores,
+        "question_evaluations": question_evaluations,
+        "candidate_insights": assessment_result.candidate_insights if assessment_result else None,
+        "hiring_recommendation": assessment_result.hiring_recommendation if assessment_result else None,
+    }
+
+
+# DELETE: Delete a specific result/attempt
+@router.delete("/{assessment_id}/results/{result_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_assessment_result(
+    assessment_id: UUID,
+    result_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Delete a specific assessment result/attempt.
+
+    This will:
+    - Delete the attempt record
+    - Delete associated quiz answers
+    - Delete associated result record
+    - Delete proctoring events
+
+    Note: This does NOT refund consumed units.
+    """
+    from sqlalchemy import delete as sql_delete
+
+    # Verify the attempt exists and belongs to this assessment
+    result = await db.execute(
+        select(AssessmentAttempt)
+        .where(
+            AssessmentAttempt.id == result_id,
+            AssessmentAttempt.assessment_id == assessment_id,
+        )
+    )
+    attempt = result.scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Result not found",
+        )
+
+    # Delete associated quiz answers
+    await db.execute(
+        sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
+    )
+
+    # Delete associated result record
+    await db.execute(
+        sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
+    )
+
+    # Delete proctoring events
+    await db.execute(
+        sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
+    )
+
+    # Delete the attempt itself
+    await db.execute(
+        sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
+    )
+
+    await db.commit()
+
+    return None
 
 
 # 2. Clone Assessment API

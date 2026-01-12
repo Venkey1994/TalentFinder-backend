@@ -206,6 +206,8 @@ class AssessmentInvitation(Base):
     # Candidate Info
     candidate_name = Column(String(255), nullable=False)
     candidate_email = Column(String(255), nullable=False)
+    candidate_phone = Column(String(50))  # Optional phone number
+    invite_source = Column(String(100))  # Source of invitation (JD, Internal Database, Manual, etc.)
     resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
 
     # Invitation

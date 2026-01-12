@@ -203,6 +203,8 @@ class AssessmentAttemptResponse(BaseModel):
     invitation_id: UUID
     candidate_name: str
     candidate_email: str
+    candidate_phone: Optional[str] = None
+    invite_source: Optional[str] = None
     assessment_title: str
     jd_title: str
 
@@ -215,6 +217,7 @@ class AssessmentAttemptResponse(BaseModel):
     coding_score: Optional[Decimal] = None
     overall_score: Optional[Decimal] = None
     passed: Optional[bool] = None
+    status: Optional[str] = None  # "in_progress", "completed", "pending"
 
     ai_evaluation: Optional[dict] = None
 
@@ -231,6 +234,7 @@ class AssessmentResultsListResponse(BaseModel):
     completed_count: int = 0
     passed_count: int = 0
     failed_count: int = 0
+    in_progress_count: int = 0  # Added for "Progressing" stat
     average_score: Optional[Decimal] = None
 
 

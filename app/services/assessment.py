@@ -1,12 +1,14 @@
 """
 Assessment Service
 """
+import asyncio
 from datetime import datetime, timedelta
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, delete, func, and_, or_, case
 from sqlalchemy.orm import selectinload, joinedload
+from sqlalchemy.exc import DBAPIError
 import csv
 import io
 import json
@@ -26,10 +28,40 @@ from app.models.user import User
 
 
 class AssessmentService:
+    # Retry configuration for transient database errors (deadlocks, connection issues)
+    MAX_RETRIES = 3
+    RETRY_BASE_DELAY = 0.1  # seconds
+
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
         # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
         self.skip_tenant_filter = False
+
+    async def _retry_on_deadlock(self, operation, *args, **kwargs):
+        """Execute an async operation with retry logic for deadlock errors."""
+        last_exception = None
+        for attempt in range(self.MAX_RETRIES):
+            try:
+                return await operation(*args, **kwargs)
+            except DBAPIError as e:
+                error_str = str(e).lower()
+                is_deadlock = "deadlock" in error_str
+                is_transient = is_deadlock or "connection" in error_str or "timeout" in error_str
+
+                if is_transient and attempt < self.MAX_RETRIES - 1:
+                    last_exception = e
+                    # Exponential backoff: 0.1s, 0.2s, 0.4s
+                    delay = self.RETRY_BASE_DELAY * (2 ** attempt)
+                    print(f"[ASSESSMENT] Transient DB error (attempt {attempt + 1}/{self.MAX_RETRIES}), retrying in {delay}s: {e}")
+                    await asyncio.sleep(delay)
+                    # Rollback the failed transaction before retry
+                    try:
+                        await self.db.rollback()
+                    except Exception:
+                        pass
+                    continue
+                raise
+        raise last_exception
 
     async def get_assessment_by_id(
         self, assessment_id: UUID, tenant_id: UUID
@@ -57,6 +89,22 @@ class AssessmentService:
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[Dict[str, Any]], int]:
+        """List assessments with retry logic for transient database errors."""
+        return await self._retry_on_deadlock(
+            self._list_assessments_impl,
+            tenant_id, jd_id, status, search, page, page_size
+        )
+
+    async def _list_assessments_impl(
+        self,
+        tenant_id: UUID,
+        jd_id: Optional[UUID] = None,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        """Internal implementation of list_assessments."""
         query = select(Assessment)
         if not self.skip_tenant_filter:
             query = query.where(Assessment.tenant_id == tenant_id)
@@ -810,6 +858,21 @@ class AssessmentService:
         page: int = 1,
         page_size: int = 20,
     ) -> [List[AssessmentInvitation], int]:
+        """List invitations with retry logic for transient database errors."""
+        return await self._retry_on_deadlock(
+            self._list_invitations_impl,
+            assessment_id, tenant_id, status, page, page_size
+        )
+
+    async def _list_invitations_impl(
+        self,
+        assessment_id: UUID,
+        tenant_id: UUID,
+        status: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> [List[AssessmentInvitation], int]:
+        """Internal implementation of list_invitations."""
         # First verify assessment belongs to tenant
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
@@ -844,6 +907,24 @@ class AssessmentService:
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[AssessmentAttempt], int]:
+        """List results with retry logic for transient database errors."""
+        return await self._retry_on_deadlock(
+            self._list_results_impl,
+            assessment_id, tenant_id, passed, score_min, score_max, search, page, page_size
+        )
+
+    async def _list_results_impl(
+        self,
+        assessment_id: UUID,
+        tenant_id: UUID,
+        passed: Optional[bool] = None,
+        score_min: Optional[float] = None,
+        score_max: Optional[float] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[AssessmentAttempt], int]:
+        """Internal implementation of list_results."""
         # Get all attempts for this assessment
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
@@ -917,7 +998,11 @@ class AssessmentService:
 
     # 1. Stats Summary API
     async def get_stats(self, tenant_id: UUID) -> Dict[str, Any]:
-        """Get dashboard statistics for assessments."""
+        """Get dashboard statistics for assessments with retry logic."""
+        return await self._retry_on_deadlock(self._get_stats_impl, tenant_id)
+
+    async def _get_stats_impl(self, tenant_id: UUID) -> Dict[str, Any]:
+        """Internal implementation of get_stats."""
         from app.models.activity_log import ActivityLog
 
         try:
@@ -1143,7 +1228,26 @@ class AssessmentService:
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[Dict], int, Dict]:
-        """Get audit trail for all assessment invitations."""
+        """Get audit trail for all assessment invitations with retry logic."""
+        return await self._retry_on_deadlock(
+            self._get_audit_trail_impl,
+            tenant_id, assessment_id, status, refund_status,
+            date_from, date_to, search, page, page_size
+        )
+
+    async def _get_audit_trail_impl(
+        self,
+        tenant_id: UUID,
+        assessment_id: Optional[UUID] = None,
+        status: Optional[str] = None,
+        refund_status: Optional[str] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[Dict], int, Dict]:
+        """Internal implementation of get_audit_trail."""
         query = (
             select(AssessmentInvitation)
             .options(
