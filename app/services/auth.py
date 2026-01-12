@@ -535,6 +535,7 @@ class AuthService:
         """
         Create access and refresh tokens for a newly provisioned tenant's admin user.
         Queries the admin user from the tenant database.
+        Handles both DATABASE and SCHEMA isolation modes.
         """
         from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession as AS
         from sqlalchemy.orm import sessionmaker
@@ -546,6 +547,10 @@ class AuthService:
             async_session = sessionmaker(engine, class_=AS, expire_on_commit=False)
 
             async with async_session() as session:
+                # For SCHEMA isolation, set search_path to tenant's schema first
+                if tenant.schema_name:
+                    await session.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+
                 result = await session.execute(
                     text("SELECT id FROM users WHERE email = :email LIMIT 1"),
                     {"email": tenant.admin_email}
@@ -553,19 +558,22 @@ class AuthService:
                 row = result.fetchone()
                 if not row:
                     await engine.dispose()
+                    print(f"[AUTH] User not found for email {tenant.admin_email} in schema {tenant.schema_name}")
                     return {}
 
                 user_id = row[0]
 
             await engine.dispose()
 
-            # Create tokens
+            # Create tokens - include isolation_type and schema_name for proper tenant isolation
             access_token = self.create_access_token(
                 user_id=user_id,
                 tenant_id=tenant.id,
                 database_name=tenant.database_name,
                 database_host=settings.DATABASE_HOST,
                 database_port=settings.DATABASE_PORT,
+                schema_name=tenant.schema_name,
+                isolation_type=tenant.isolation_type or "DATABASE",
             )
             refresh_token = self.create_refresh_token(
                 user_id=user_id,
@@ -573,6 +581,8 @@ class AuthService:
                 database_name=tenant.database_name,
                 database_host=settings.DATABASE_HOST,
                 database_port=settings.DATABASE_PORT,
+                schema_name=tenant.schema_name,
+                isolation_type=tenant.isolation_type or "DATABASE",
             )
 
             return {

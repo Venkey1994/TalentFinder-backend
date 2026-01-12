@@ -17,8 +17,8 @@ from app.models.resume import Resume
 class ScoringService:
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
-        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
-        self.skip_tenant_filter = (isolation_type == "SCHEMA")
+        # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
+        self.skip_tenant_filter = False
 
     async def get_score_by_id(
         self, score_id: UUID, tenant_id: UUID

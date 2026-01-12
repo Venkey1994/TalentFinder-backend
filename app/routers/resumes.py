@@ -22,6 +22,7 @@ from app.services.usage_tracking import track_resume_upload
 from app.services.upload_audit import UploadAuditService
 from app.services.resume_upload_eligibility import ResumeUploadEligibilityService
 from app.services.resume_actions import ResumeActionsService
+from app.services.resume_parser import get_resume_parser  # Only for single upload validation
 from app.utils.file_validation import (
     validate_single_upload,
     validate_bulk_upload,
@@ -432,6 +433,36 @@ async def upload_single_resume(
             }
         )
 
+    # VALIDATION: Check if resume has actual resume content
+    # NOTE: We don't check is_valid_resume flag because GPT-4o-mini is too strict.
+    # Instead, we require MULTIPLE key resume fields to ensure it's actually a resume.
+
+    # Check individual field availability
+    has_name = bool(parsed_resume.candidate_name and parsed_resume.candidate_name.strip() and parsed_resume.candidate_name.lower() != 'n/a')
+    has_email = bool(parsed_resume.email and parsed_resume.email.strip())
+    has_skills = bool(parsed_resume.skills and len(parsed_resume.skills) > 0)
+    has_experience = bool(parsed_resume.experience and len(parsed_resume.experience) > 0)
+    has_education = bool(parsed_resume.education and len(parsed_resume.education) > 0)
+    has_summary = bool(parsed_resume.professional_summary and len(parsed_resume.professional_summary.strip()) > 20)
+
+    # Count how many key fields we have
+    field_count = sum([has_name, has_email, has_skills, has_experience, has_education, has_summary])
+
+    # A valid resume must have at least 5 key fields
+    # Very strict validation to ensure only complete resumes are accepted
+    # This rejects: scorecards, invoices, incomplete documents
+    # Accepts only: complete resumes with 5-6 fields
+    if field_count < 5:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "INVALID_RESUME",
+                "message": f"Invalid resume - file does not contain enough resume information. Found only {field_count} key field(s). A valid resume should have at least 5 of: name, email, skills, experience, education, or summary.",
+                "file_name": file.filename,
+                "suggestion": "Please upload a complete resume file with candidate information including at least 5 of: name, email, skills, work experience, education, or professional summary."
+            }
+        )
+
     # Compute file hash for exact duplicate detection
     file_hash = hashlib.sha256(file_content).hexdigest()
 
@@ -751,6 +782,10 @@ async def upload_bulk_resumes(
             db.add(batch_item)
             print(f"[BULK-UPLOAD] Empty file skipped: {file.filename}")
             continue
+
+        # NOTE: Validation happens in Celery task (process_resume_task)
+        # This keeps bulk upload fast - files are queued immediately
+        # Celery worker validates each file asynchronously
 
         # Save file to disk immediately
         file_ext = os.path.splitext(file.filename)[1]

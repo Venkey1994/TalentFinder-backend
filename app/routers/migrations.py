@@ -1494,7 +1494,8 @@ async def create_database_if_not_exists(database_name: str) -> bool:
 
 
 async def run_migrations(database_name: str, schema_name: Optional[str] = None) -> List[TableInfo]:
-    """Run all migrations on a database - OPTIMIZED with batch transactions.
+    """Run all migrations on a database - AUTO-GENERATES ALL TABLES FROM MODELS.
+    Uses SQLAlchemy Base.metadata.create_all() to automatically include all tables.
     If schema_name is provided, tables are created in that schema.
     """
     import asyncio
@@ -1566,33 +1567,32 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 message=f"Extension creation: {str(e)}"
             ))
 
-        # Create tables in waves - each wave in a SINGLE transaction for speed
-        for wave_num, wave_tables in enumerate(ALL_WAVES, 1):
-            try:
-                async with engine.begin() as conn:
-                    if schema_name:
-                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+        # AUTO-CREATE ALL TABLES from models using SQLAlchemy metadata
+        # This automatically includes ALL 63+ tables without manual SQL
+        try:
+            async with engine.begin() as conn:
+                if schema_name:
+                    # Set schema for table creation
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
-                    for table_name in wave_tables:
-                        if table_name in MIGRATION_TABLES:
-                            try:
-                                await conn.execute(text(MIGRATION_TABLES[table_name]))
-                            except Exception as e:
-                                print(f"[MIGRATION] Wave {wave_num} - Error creating {table_name}: {e}")
+                # Use run_sync to call the synchronous create_all method
+                await conn.run_sync(Base.metadata.create_all)
 
-                print(f"[MIGRATION] Wave {wave_num} complete: {len(wave_tables)} tables")
-                results.append(TableInfo(
-                    name=f"wave_{wave_num}_tables",
-                    status="created",
-                    message=f"Created {len(wave_tables)} tables: {', '.join(wave_tables)}"
-                ))
-            except Exception as e:
-                results.append(TableInfo(
-                    name=f"wave_{wave_num}_tables",
-                    status="error",
-                    message=str(e)
-                ))
-                print(f"[MIGRATION] Wave {wave_num} error: {e}")
+            # Count created tables
+            table_count = len(Base.metadata.tables)
+            results.append(TableInfo(
+                name="auto_generated_tables",
+                status="created",
+                message=f"Auto-created {table_count} tables from models (includes all missing tables like jd_versions, teams, support_tickets, etc.)"
+            ))
+            print(f"[MIGRATION] Auto-created {table_count} tables using Base.metadata.create_all()")
+        except Exception as e:
+            results.append(TableInfo(
+                name="auto_generated_tables",
+                status="error",
+                message=str(e)
+            ))
+            print(f"[MIGRATION] Error auto-creating tables: {e}")
 
         # Run ALL ALTER TABLE statements in a SINGLE transaction
         try:
@@ -1650,6 +1650,8 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS compensation_type VARCHAR(50);
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS assessment_guidance TEXT;
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS internal_comments TEXT;
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]';
+                        ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]';
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS coding_required BOOLEAN DEFAULT FALSE;
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS supported_languages JSONB DEFAULT '[]';
                         ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS allow_overqualified BOOLEAN DEFAULT TRUE;
@@ -1758,6 +1760,94 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
             print(f"[MIGRATION] Created {len(MIGRATION_INDEXES)} indexes")
         except Exception as e:
             print(f"[MIGRATION] Index creation error: {e}")
+
+        # AUTO-SYNC: Automatically detect and add missing columns
+        # This prevents future "column does not exist" errors
+        try:
+            from sqlalchemy import inspect
+
+            async with engine.begin() as conn:
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # Use run_sync to call synchronous inspector
+                def sync_columns(sync_conn):
+                    inspector = inspect(sync_conn)
+                    added_columns = []
+
+                    # Get all tables from Base.metadata
+                    for table_name, table in Base.metadata.tables.items():
+                        # Check if table exists in database
+                        if not inspector.has_table(table_name):
+                            continue
+
+                        # Get existing columns in database
+                        db_columns = {col['name'] for col in inspector.get_columns(table_name)}
+
+                        # Get columns from model
+                        model_columns = {col.name for col in table.columns}
+
+                        # Find missing columns
+                        missing_columns = model_columns - db_columns
+
+                        if missing_columns:
+                            print(f"[AUTO-SYNC] Table '{table_name}' missing columns: {missing_columns}")
+
+                            for col_name in missing_columns:
+                                col = table.columns[col_name]
+
+                                # Build column type string
+                                col_type = str(col.type.compile(dialect=sync_conn.dialect))
+
+                                # Handle default values
+                                default_clause = ""
+                                if col.default is not None:
+                                    if hasattr(col.default, 'arg'):
+                                        if callable(col.default.arg):
+                                            # Skip callable defaults (like uuid4)
+                                            pass
+                                        elif isinstance(col.default.arg, (list, dict)):
+                                            import json
+                                            default_clause = f" DEFAULT '{json.dumps(col.default.arg)}'::jsonb"
+                                        elif isinstance(col.default.arg, bool):
+                                            default_clause = f" DEFAULT {str(col.default.arg).upper()}"
+                                        elif isinstance(col.default.arg, (int, float)):
+                                            default_clause = f" DEFAULT {col.default.arg}"
+                                        elif isinstance(col.default.arg, str):
+                                            default_clause = f" DEFAULT '{col.default.arg}'"
+
+                                # Handle nullable
+                                nullable_clause = "" if col.nullable else " NOT NULL"
+
+                                # Execute ALTER TABLE
+                                try:
+                                    alter_sql = f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type}{default_clause}{nullable_clause}"
+                                    sync_conn.execute(text(alter_sql))
+                                    added_columns.append(f"{table_name}.{col_name}")
+                                    print(f"[AUTO-SYNC] Added column: {table_name}.{col_name}")
+                                except Exception as col_error:
+                                    print(f"[AUTO-SYNC] Error adding {table_name}.{col_name}: {col_error}")
+
+                    return added_columns
+
+                added = await conn.run_sync(sync_columns)
+
+                if added:
+                    results.append(TableInfo(
+                        name="auto_sync_columns",
+                        status="created",
+                        message=f"Auto-synced {len(added)} missing columns: {', '.join(added[:10])}{' ...' if len(added) > 10 else ''}"
+                    ))
+                    print(f"[AUTO-SYNC] Successfully added {len(added)} missing columns")
+                else:
+                    print(f"[AUTO-SYNC] No missing columns detected - schema is in sync")
+        except Exception as e:
+            print(f"[AUTO-SYNC] Warning during auto-sync: {e}")
+            results.append(TableInfo(
+                name="auto_sync_columns",
+                status="warning",
+                message=f"Auto-sync warning: {str(e)}"
+            ))
 
         await engine.dispose()
         elapsed = time.time() - start_time
@@ -4173,3 +4263,699 @@ async def add_audit_category_enum_values(
             "message": f"Failed to add audit category enum values: {str(e)}",
             "error": str(e)
         }
+
+
+# ============================================================
+# LANDLORD DATABASE MIGRATIONS (Tenant Isolation Security)
+# ============================================================
+
+@router.post("/landlord/add-database-name-unique-constraint")
+async def add_database_name_unique_constraint(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add unique constraint on database_name column in tenants table.
+
+    SECURITY FIX: Ensures each tenant has a unique database_name to prevent
+    cross-tenant data leakage. Multiple tenants sharing the same database_name
+    would cause them to see each other's data.
+
+    This migration:
+    1. Checks for existing tenants with duplicate database_name values
+    2. Adds unique constraint if no duplicates exist
+    3. Creates index on database_name for performance
+
+    Safe to run multiple times - uses IF NOT EXISTS.
+
+    Example: POST /api/v1/migrations/landlord/add-database-name-unique-constraint
+    """
+    results = {
+        "success": False,
+        "constraint_added": False,
+        "index_added": False,
+        "duplicates_found": [],
+        "message": "",
+    }
+
+    try:
+        # Step 1: Check for existing duplicates
+        duplicate_check = await db.execute(
+            text("""
+                SELECT database_name, COUNT(*) as count,
+                       array_agg(id::text) as tenant_ids,
+                       array_agg(name) as tenant_names
+                FROM tenants
+                WHERE database_name IS NOT NULL AND database_name != ''
+                GROUP BY database_name
+                HAVING COUNT(*) > 1
+            """)
+        )
+        duplicates = duplicate_check.fetchall()
+
+        if duplicates:
+            results["duplicates_found"] = [
+                {
+                    "database_name": row[0],
+                    "count": row[1],
+                    "tenant_ids": row[2],
+                    "tenant_names": row[3],
+                }
+                for row in duplicates
+            ]
+            results["message"] = (
+                f"CANNOT add unique constraint: Found {len(duplicates)} database_name(s) "
+                f"shared by multiple tenants. Fix these duplicates first!"
+            )
+            return results
+
+        # Step 2: Check if constraint already exists
+        constraint_check = await db.execute(
+            text("""
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'uq_tenants_database_name'
+                AND conrelid = 'tenants'::regclass
+            """)
+        )
+        constraint_exists = constraint_check.fetchone() is not None
+
+        if not constraint_exists:
+            # Add unique constraint
+            await db.execute(
+                text("""
+                    ALTER TABLE tenants
+                    ADD CONSTRAINT uq_tenants_database_name UNIQUE (database_name)
+                """)
+            )
+            await db.commit()
+            results["constraint_added"] = True
+            print("[MIGRATION] Added unique constraint uq_tenants_database_name on tenants.database_name")
+        else:
+            print("[MIGRATION] Unique constraint uq_tenants_database_name already exists")
+
+        # Step 3: Check if index already exists
+        index_check = await db.execute(
+            text("""
+                SELECT 1 FROM pg_indexes
+                WHERE indexname = 'ix_tenants_database_name'
+                AND tablename = 'tenants'
+            """)
+        )
+        index_exists = index_check.fetchone() is not None
+
+        if not index_exists:
+            # Add index for performance
+            await db.execute(
+                text("""
+                    CREATE INDEX IF NOT EXISTS ix_tenants_database_name
+                    ON tenants (database_name)
+                """)
+            )
+            await db.commit()
+            results["index_added"] = True
+            print("[MIGRATION] Added index ix_tenants_database_name on tenants.database_name")
+        else:
+            print("[MIGRATION] Index ix_tenants_database_name already exists")
+
+        results["success"] = True
+        results["message"] = (
+            f"Migration completed. Constraint added: {results['constraint_added']}, "
+            f"Index added: {results['index_added']}"
+        )
+
+        return results
+
+    except Exception as e:
+        print(f"[MIGRATION] Error adding database_name unique constraint: {e}")
+        await db.rollback()
+        results["message"] = f"Migration failed: {str(e)}"
+        results["error"] = str(e)
+        return results
+
+
+@router.get("/landlord/check-database-name-duplicates")
+async def check_database_name_duplicates(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check for tenants sharing the same database_name (data isolation issue).
+
+    Use this endpoint to identify database configuration issues where multiple
+    tenants point to the same database, causing cross-tenant data leakage.
+
+    Example: GET /api/v1/migrations/landlord/check-database-name-duplicates
+    """
+    try:
+        # Check for duplicates
+        duplicate_check = await db.execute(
+            text("""
+                SELECT database_name, COUNT(*) as count,
+                       array_agg(id::text) as tenant_ids,
+                       array_agg(name) as tenant_names,
+                       array_agg(subdomain) as subdomains,
+                       array_agg(status) as statuses
+                FROM tenants
+                WHERE database_name IS NOT NULL AND database_name != ''
+                GROUP BY database_name
+                HAVING COUNT(*) > 1
+                ORDER BY count DESC
+            """)
+        )
+        duplicates = duplicate_check.fetchall()
+
+        if not duplicates:
+            return {
+                "success": True,
+                "has_duplicates": False,
+                "message": "No duplicate database_name values found. Tenant isolation is intact.",
+                "duplicates": []
+            }
+
+        duplicate_list = [
+            {
+                "database_name": row[0],
+                "count": row[1],
+                "tenant_ids": row[2],
+                "tenant_names": row[3],
+                "subdomains": row[4],
+                "statuses": row[5],
+            }
+            for row in duplicates
+        ]
+
+        total_affected = sum(d["count"] for d in duplicate_list)
+
+        return {
+            "success": True,
+            "has_duplicates": True,
+            "message": (
+                f"SECURITY ISSUE: Found {len(duplicate_list)} database_name(s) shared by "
+                f"{total_affected} tenants. These tenants can see each other's data!"
+            ),
+            "duplicates": duplicate_list,
+            "fix_instructions": (
+                "For each duplicate, update the database_name to be unique: "
+                "UPDATE tenants SET database_name = 'tenant_<subdomain>' WHERE id = '<tenant_id>'"
+            )
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"Failed to check duplicates: {str(e)}",
+            "error": str(e)
+        }
+
+
+@router.get("/landlord/check-schema-isolation")
+async def check_schema_isolation(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check tenant isolation using database_name + schema_name combination.
+
+    For SCHEMA-based isolation, multiple tenants can share the same database_name
+    as long as each has a unique schema_name within that database.
+
+    This endpoint checks:
+    1. If tenants have unique (database_name, schema_name) combinations
+    2. If any tenants are missing schema_name when using shared database
+
+    Example: GET /api/v1/migrations/landlord/check-schema-isolation
+    """
+    try:
+        # Check for duplicate (database_name, schema_name) combinations
+        duplicate_check = await db.execute(
+            text("""
+                SELECT database_name, schema_name, COUNT(*) as count,
+                       array_agg(id::text) as tenant_ids,
+                       array_agg(name) as tenant_names,
+                       array_agg(subdomain) as subdomains,
+                       array_agg(isolation_type) as isolation_types
+                FROM tenants
+                WHERE database_name IS NOT NULL AND database_name != ''
+                  AND status != 'DELETED'
+                GROUP BY database_name, schema_name
+                HAVING COUNT(*) > 1
+                ORDER BY count DESC
+            """)
+        )
+        duplicates = duplicate_check.fetchall()
+
+        # Check for tenants with shared database but missing schema_name
+        missing_schema_check = await db.execute(
+            text("""
+                SELECT t1.id, t1.name, t1.subdomain, t1.database_name, t1.schema_name, t1.isolation_type
+                FROM tenants t1
+                WHERE t1.database_name IN (
+                    SELECT database_name FROM tenants
+                    WHERE database_name IS NOT NULL
+                    GROUP BY database_name HAVING COUNT(*) > 1
+                )
+                AND (t1.schema_name IS NULL OR t1.schema_name = '')
+                AND t1.status != 'DELETED'
+                ORDER BY t1.database_name, t1.name
+            """)
+        )
+        missing_schema = missing_schema_check.fetchall()
+
+        # Get summary of all tenants with their isolation info
+        summary_check = await db.execute(
+            text("""
+                SELECT database_name,
+                       COUNT(*) as tenant_count,
+                       COUNT(DISTINCT schema_name) as unique_schemas,
+                       array_agg(DISTINCT schema_name) as schemas
+                FROM tenants
+                WHERE database_name IS NOT NULL AND status != 'DELETED'
+                GROUP BY database_name
+                HAVING COUNT(*) > 1
+                ORDER BY tenant_count DESC
+            """)
+        )
+        summary = summary_check.fetchall()
+
+        has_issues = len(duplicates) > 0 or len(missing_schema) > 0
+
+        return {
+            "success": True,
+            "has_isolation_issues": has_issues,
+            "message": (
+                "ISOLATION ISSUE: Some tenants share the same database AND schema!"
+                if duplicates else
+                "WARNING: Some tenants on shared databases are missing schema_name"
+                if missing_schema else
+                "All tenants have proper isolation (unique database+schema combinations)"
+            ),
+            "duplicate_db_schema_combinations": [
+                {
+                    "database_name": row[0],
+                    "schema_name": row[1],
+                    "count": row[2],
+                    "tenant_ids": row[3],
+                    "tenant_names": row[4],
+                    "subdomains": row[5],
+                    "isolation_types": row[6],
+                }
+                for row in duplicates
+            ],
+            "tenants_missing_schema": [
+                {
+                    "tenant_id": str(row[0]),
+                    "name": row[1],
+                    "subdomain": row[2],
+                    "database_name": row[3],
+                    "schema_name": row[4],
+                    "isolation_type": row[5],
+                }
+                for row in missing_schema
+            ],
+            "shared_database_summary": [
+                {
+                    "database_name": row[0],
+                    "tenant_count": row[1],
+                    "unique_schema_count": row[2],
+                    "schemas": row[3],
+                }
+                for row in summary
+            ],
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"Failed to check schema isolation: {str(e)}",
+            "error": str(e)
+        }
+
+
+@router.get("/landlord/check-all-admin-users")
+async def check_all_admin_users(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check all active tenants to see if their admin user exists in the database.
+    Returns list of tenants with missing admin users.
+    """
+    try:
+        # Get all active tenants
+        tenants_result = await db.execute(
+            text("""
+                SELECT id, subdomain, database_name, schema_name, admin_email, admin_name, status
+                FROM tenants
+                WHERE status = 'ACTIVE' AND database_name IS NOT NULL
+                ORDER BY created_at DESC
+            """)
+        )
+        tenants = tenants_result.fetchall()
+
+        results = []
+        missing_admin = []
+
+        for tenant in tenants:
+            tenant_id, subdomain, database_name, schema_name, admin_email, admin_name, status = tenant
+
+            check_result = {
+                "subdomain": subdomain,
+                "database_name": database_name,
+                "schema_name": schema_name,
+                "admin_email": admin_email,
+                "admin_exists": False,
+                "error": None
+            }
+
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+                engine = create_async_engine(tenant_url)
+
+                async with engine.connect() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                    user_result = await conn.execute(
+                        text("SELECT id FROM users WHERE email = :email"),
+                        {"email": admin_email}
+                    )
+                    check_result["admin_exists"] = user_result.fetchone() is not None
+
+                await engine.dispose()
+
+            except Exception as e:
+                check_result["error"] = str(e)[:100]
+
+            results.append(check_result)
+            if not check_result["admin_exists"]:
+                missing_admin.append(check_result)
+
+        return {
+            "success": True,
+            "total_tenants": len(tenants),
+            "tenants_with_admin": len(tenants) - len(missing_admin),
+            "tenants_missing_admin": len(missing_admin),
+            "missing_admin_list": missing_admin,
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.post("/landlord/fix-all-missing-admins")
+async def fix_all_missing_admin_users(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create missing admin users for ALL tenants that don't have one.
+    """
+    import json
+    from uuid import uuid4
+
+    try:
+        # Get all active tenants with their password hash
+        tenants_result = await db.execute(
+            text("""
+                SELECT id, subdomain, database_name, schema_name, admin_email, admin_name, password
+                FROM tenants
+                WHERE status = 'ACTIVE' AND database_name IS NOT NULL AND password IS NOT NULL
+                ORDER BY created_at DESC
+            """)
+        )
+        tenants = tenants_result.fetchall()
+
+        fixed = []
+        already_exists = []
+        errors = []
+
+        permissions = {
+            'can_create_jd': True,
+            'can_manage_jd': True,
+            'can_upload_resumes': True,
+            'can_view_resumes': True,
+            'can_access_internal_db': True,
+            'can_create_assessments': True,
+            'can_view_analytics': True,
+            'can_manage_settings': True,
+            'can_manage_users': True,
+        }
+
+        for tenant in tenants:
+            tenant_id, subdomain, database_name, schema_name, admin_email, admin_name, password_hash = tenant
+
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+                engine = create_async_engine(tenant_url)
+
+                async with engine.begin() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                    # Check if user exists
+                    existing = await conn.execute(
+                        text("SELECT id FROM users WHERE email = :email"),
+                        {"email": admin_email}
+                    )
+                    if existing.fetchone():
+                        already_exists.append(subdomain)
+                    else:
+                        # Create admin user
+                        user_id = uuid4()
+                        await conn.execute(
+                            text("""
+                                INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, created_at, updated_at)
+                                VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                            """),
+                            {
+                                "id": user_id,
+                                "email": admin_email,
+                                "password": password_hash,
+                                "password_hash": password_hash,
+                                "full_name": admin_name or "Admin",
+                                "role": "admin",
+                                "permissions": json.dumps(permissions),
+                            }
+                        )
+                        fixed.append({"subdomain": subdomain, "email": admin_email})
+
+                await engine.dispose()
+
+            except Exception as e:
+                errors.append({"subdomain": subdomain, "error": str(e)[:100]})
+
+        return {
+            "success": True,
+            "total_checked": len(tenants),
+            "already_had_admin": len(already_exists),
+            "fixed": len(fixed),
+            "errors": len(errors),
+            "fixed_tenants": fixed,
+            "error_tenants": errors,
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.post("/landlord/fix-missing-admin/{subdomain}")
+async def fix_missing_admin_user(
+    subdomain: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create missing admin user in tenant's database/schema.
+    Use this when a tenant was provisioned but admin user wasn't created.
+    """
+    import json
+    from uuid import uuid4
+
+    try:
+        # Get tenant info including password hash
+        tenant_result = await db.execute(
+            text("""
+                SELECT id, name, subdomain, database_name, schema_name,
+                       admin_email, admin_name, password
+                FROM tenants WHERE subdomain = :subdomain
+            """),
+            {"subdomain": subdomain.lower()}
+        )
+        tenant = tenant_result.fetchone()
+
+        if not tenant:
+            return {"success": False, "error": "Tenant not found"}
+
+        tenant_id = tenant[0]
+        database_name = tenant[3]
+        schema_name = tenant[4]
+        admin_email = tenant[5]
+        admin_name = tenant[6]
+        password_hash = tenant[7]
+
+        if not database_name:
+            return {"success": False, "error": "Tenant has no database configured"}
+
+        if not password_hash:
+            return {"success": False, "error": "Tenant has no password hash stored"}
+
+        # Default admin permissions
+        permissions = {
+            'can_create_jd': True,
+            'can_manage_jd': True,
+            'can_upload_resumes': True,
+            'can_view_resumes': True,
+            'can_access_internal_db': True,
+            'can_create_assessments': True,
+            'can_view_analytics': True,
+            'can_manage_settings': True,
+            'can_manage_users': True,
+        }
+
+        # Connect to tenant database
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Set search_path if schema exists
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+            # Check if user already exists
+            existing = await conn.execute(
+                text("SELECT id FROM users WHERE email = :email"),
+                {"email": admin_email}
+            )
+            if existing.fetchone():
+                await engine.dispose()
+                return {"success": True, "message": "Admin user already exists", "created": False}
+
+            # Create admin user
+            user_id = uuid4()
+            await conn.execute(
+                text("""
+                    INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, created_at, updated_at)
+                    VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                """),
+                {
+                    "id": user_id,
+                    "email": admin_email,
+                    "password": password_hash,
+                    "password_hash": password_hash,
+                    "full_name": admin_name or "Admin",
+                    "role": "admin",
+                    "permissions": json.dumps(permissions),
+                }
+            )
+
+        await engine.dispose()
+
+        return {
+            "success": True,
+            "message": f"Admin user created successfully",
+            "created": True,
+            "user_id": str(user_id),
+            "email": admin_email,
+            "database": database_name,
+            "schema": schema_name,
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+@router.get("/landlord/debug-tenant/{subdomain}")
+async def debug_tenant_config(
+    subdomain: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Debug a tenant's configuration and check if user exists.
+    """
+    try:
+        # Get tenant info
+        tenant_result = await db.execute(
+            text("""
+                SELECT id, name, subdomain, database_name, schema_name,
+                       isolation_type, status, admin_email, admin_name
+                FROM tenants WHERE subdomain = :subdomain
+            """),
+            {"subdomain": subdomain.lower()}
+        )
+        tenant = tenant_result.fetchone()
+
+        if not tenant:
+            return {"success": False, "error": "Tenant not found"}
+
+        tenant_info = {
+            "id": str(tenant[0]),
+            "name": tenant[1],
+            "subdomain": tenant[2],
+            "database_name": tenant[3],
+            "schema_name": tenant[4],
+            "isolation_type": tenant[5],
+            "status": tenant[6],
+            "admin_email": tenant[7],
+            "admin_name": tenant[8],
+        }
+
+        # Check if schema exists and user exists
+        user_check = {"exists": False, "error": None}
+        schema_check = {"exists": False, "error": None}
+
+        if tenant[3]:  # database_name
+            try:
+                tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{tenant[3]}"
+                engine = create_async_engine(tenant_url)
+
+                async with engine.connect() as conn:
+                    # Check if schema exists
+                    if tenant[4]:  # schema_name
+                        schema_result = await conn.execute(
+                            text("SELECT 1 FROM information_schema.schemata WHERE schema_name = :schema"),
+                            {"schema": tenant[4]}
+                        )
+                        schema_check["exists"] = schema_result.fetchone() is not None
+
+                        if schema_check["exists"]:
+                            # Set search_path and check for user
+                            await conn.execute(text(f'SET search_path TO "{tenant[4]}", public'))
+
+                    # Check if admin user exists
+                    user_result = await conn.execute(
+                        text("SELECT id, email, role, is_active FROM users WHERE email = :email"),
+                        {"email": tenant[7]}
+                    )
+                    user_row = user_result.fetchone()
+                    if user_row:
+                        user_check["exists"] = True
+                        user_check["user_id"] = str(user_row[0])
+                        user_check["email"] = user_row[1]
+                        user_check["role"] = user_row[2]
+                        user_check["is_active"] = user_row[3]
+
+                    # Count total users in the schema
+                    count_result = await conn.execute(text("SELECT COUNT(*) FROM users"))
+                    user_check["total_users"] = count_result.scalar()
+
+                await engine.dispose()
+
+            except Exception as e:
+                user_check["error"] = str(e)
+                schema_check["error"] = str(e)
+
+        return {
+            "success": True,
+            "tenant": tenant_info,
+            "schema_check": schema_check,
+            "user_check": user_check,
+            "diagnosis": {
+                "has_database": bool(tenant[3]),
+                "has_schema": bool(tenant[4]),
+                "schema_exists": schema_check.get("exists", False),
+                "admin_user_exists": user_check.get("exists", False),
+                "issue": (
+                    "Schema does not exist" if tenant[4] and not schema_check.get("exists") else
+                    "Admin user not found in database" if not user_check.get("exists") else
+                    "No schema_name configured" if not tenant[4] and tenant[5] == "SCHEMA" else
+                    None
+                )
+            }
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}

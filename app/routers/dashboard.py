@@ -155,37 +155,45 @@ async def get_dashboard(
     now = datetime.utcnow()
     week_ago = now - timedelta(days=7)
 
-    # Get resume stats
+    # Get resume stats (filtered by tenant_id for data isolation)
     total_resumes_result = await db.execute(
-        select(func.count(Resume.id))
+        select(func.count(Resume.id)).where(Resume.tenant_id == tenant_id)
     )
     total_resumes = total_resumes_result.scalar() or 0
 
     resumes_this_week_result = await db.execute(
-        select(func.count(Resume.id)).where(Resume.created_at >= week_ago)
+        select(func.count(Resume.id)).where(
+            and_(Resume.tenant_id == tenant_id, Resume.created_at >= week_ago)
+        )
     )
     resumes_this_week = resumes_this_week_result.scalar() or 0
 
-    # Get JD stats
+    # Get JD stats (filtered by tenant_id for data isolation)
     total_jds_result = await db.execute(
-        select(func.count(JobDescription.id))
+        select(func.count(JobDescription.id)).where(JobDescription.tenant_id == tenant_id)
     )
     total_jds = total_jds_result.scalar() or 0
 
     active_jds_result = await db.execute(
-        select(func.count(JobDescription.id)).where(JobDescription.status == 'published')
+        select(func.count(JobDescription.id)).where(
+            and_(JobDescription.tenant_id == tenant_id, JobDescription.status == 'published')
+        )
     )
     active_jds = active_jds_result.scalar() or 0
 
     # JD02A: Get Draft JDs count
     draft_jds_result = await db.execute(
-        select(func.count(JobDescription.id)).where(JobDescription.status == 'draft')
+        select(func.count(JobDescription.id)).where(
+            and_(JobDescription.tenant_id == tenant_id, JobDescription.status == 'draft')
+        )
     )
     draft_jds = draft_jds_result.scalar() or 0
 
     # JD02B: Get My JDs count (JDs created by current user - useful for recruiters)
     my_jds_result = await db.execute(
-        select(func.count(JobDescription.id)).where(JobDescription.created_by == current_user.id)
+        select(func.count(JobDescription.id)).where(
+            and_(JobDescription.tenant_id == tenant_id, JobDescription.created_by == current_user.id)
+        )
     )
     my_jds = my_jds_result.scalar() or 0
 

@@ -22,8 +22,8 @@ class ScoringService:
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
         self.gemini_model = "gemini-2.5-flash-preview-05-20"
-        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
-        self.skip_tenant_filter = (isolation_type == "SCHEMA")
+        # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
+        self.skip_tenant_filter = False
 
     async def score_resume(
         self,

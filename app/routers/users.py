@@ -564,6 +564,133 @@ async def get_role_permissions(
     }
 
 
+# ============================================
+# User Count Visibility (RBAC01)
+# NOTE: These endpoints MUST be defined before /{user_id} to avoid route conflicts
+# ============================================
+
+@router.get("/limits")
+@router.get("/limits/status")
+async def get_user_limits_status(
+    req: Request,
+    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """
+    Get current user count and plan limits (RBAC01 Requirement).
+    Returns visibility into active user count vs subscription plan limits.
+    Fetches data from Admin API when available for accurate seat tracking.
+    """
+    # Try to get status from Admin API first (source of truth for seat limits)
+    admin_status = await get_admin_api_user_status(current_user.tenant_id)
+
+    if admin_status and admin_status.get("success"):
+        # Use Admin API data - no hardcoded fallbacks
+        data = admin_status.get("data", admin_status)
+        current_users = data.get("current_count", 0)
+        max_users = data.get("max_seats", -1)  # Default to unlimited if not provided
+        is_unlimited = max_users == -1 or max_users == "unlimited"
+        if is_unlimited:
+            max_users = -1
+        remaining = data.get("remaining", max(0, max_users - current_users) if max_users != -1 else -1)
+        warning_level = data.get("warning_level")
+
+        if is_unlimited:
+            percentage_used = 0
+            status_level = "healthy"
+        else:
+            percentage_used = int((current_users / max_users) * 100) if max_users > 0 else 0
+            if warning_level == "exceeded" or percentage_used >= 100:
+                status_level = "exceeded"
+            elif warning_level == "warning" or percentage_used >= 80:
+                status_level = "warning"
+            else:
+                status_level = "healthy"
+
+        return {
+            "current_users": current_users,
+            "max_users": max_users if not is_unlimited else "Unlimited",
+            "remaining_seats": remaining if not is_unlimited else "Unlimited",
+            "percentage_used": percentage_used,
+            "is_unlimited": is_unlimited,
+            "plan_name": data.get("plan_name", "Unknown"),
+            "status": status_level,
+            "can_add_users": is_unlimited or current_users < max_users,
+            "source": "admin_api",
+        }
+
+    # Fallback to local data
+    limits = await get_user_limits(db, main_db, current_user.tenant_id)
+
+    # Calculate percentage
+    if limits["is_unlimited"]:
+        percentage_used = 0
+        status_level = "healthy"
+    else:
+        percentage_used = int((limits["current"] / limits["max"]) * 100) if limits["max"] > 0 else 0
+        if percentage_used >= 100:
+            status_level = "exceeded"
+        elif percentage_used >= 80:
+            status_level = "warning"
+        else:
+            status_level = "healthy"
+
+    # Log audit for checking user count
+    try:
+        await log_audit(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_COUNT_CHECK,
+            entity_type="user_limits",
+            entity_id=None,
+            details={
+                "current_users": limits["current"],
+                "max_users": limits["max"],
+                "percentage_used": percentage_used,
+            },
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
+    return {
+        "current_users": limits["current"],
+        "max_users": limits["max"] if not limits["is_unlimited"] else "Unlimited",
+        "remaining_seats": limits["remaining"] if not limits["is_unlimited"] else "Unlimited",
+        "percentage_used": percentage_used,
+        "is_unlimited": limits["is_unlimited"],
+        "plan_name": limits["plan_name"],
+        "status": status_level,
+        "can_add_users": limits["is_unlimited"] or limits["current"] < limits["max"],
+        "source": "local",
+    }
+
+
+@router.get("/count")
+async def get_active_user_count(
+    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """
+    Get simple active user count (RBAC01).
+    Lightweight endpoint for quick user count checks.
+    """
+    try:
+        result = await db.execute(
+            text("SELECT COUNT(*) FROM users WHERE is_active = true")
+        )
+        active_count = result.scalar() or 0
+    except Exception as e:
+        print(f"[DEBUG] Error getting active user count: {e}")
+        active_count = 0
+
+    return {"active_users": active_count}
+
+
 @router.get("", response_model=List[UserResponse])
 async def list_users(
     role: Optional[str] = None,  # Changed from UserRole to str for dynamic roles
@@ -970,128 +1097,3 @@ async def activate_user(
         print(f"[USER-SYNC] Failed to notify Admin API of user reactivation: {e}")
 
     return {"message": "User activated successfully"}
-
-
-# ============================================
-# User Count Visibility (RBAC01)
-# ============================================
-
-@router.get("/limits/status")
-async def get_user_limits_status(
-    req: Request,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
-    db: AsyncSession = Depends(get_tenant_db),
-    main_db: AsyncSession = Depends(get_db),
-):
-    """
-    Get current user count and plan limits (RBAC01 Requirement).
-    Returns visibility into active user count vs subscription plan limits.
-    Fetches data from Admin API when available for accurate seat tracking.
-    """
-    # Try to get status from Admin API first (source of truth for seat limits)
-    admin_status = await get_admin_api_user_status(current_user.tenant_id)
-
-    if admin_status and admin_status.get("success"):
-        # Use Admin API data - no hardcoded fallbacks
-        data = admin_status.get("data", admin_status)
-        current_users = data.get("current_count", 0)
-        max_users = data.get("max_seats", -1)  # Default to unlimited if not provided
-        is_unlimited = max_users == -1 or max_users == "unlimited"
-        if is_unlimited:
-            max_users = -1
-        remaining = data.get("remaining", max(0, max_users - current_users) if max_users != -1 else -1)
-        warning_level = data.get("warning_level")
-
-        if is_unlimited:
-            percentage_used = 0
-            status_level = "healthy"
-        else:
-            percentage_used = int((current_users / max_users) * 100) if max_users > 0 else 0
-            if warning_level == "exceeded" or percentage_used >= 100:
-                status_level = "exceeded"
-            elif warning_level == "warning" or percentage_used >= 80:
-                status_level = "warning"
-            else:
-                status_level = "healthy"
-
-        return {
-            "current_users": current_users,
-            "max_users": max_users if not is_unlimited else "Unlimited",
-            "remaining_seats": remaining if not is_unlimited else "Unlimited",
-            "percentage_used": percentage_used,
-            "is_unlimited": is_unlimited,
-            "plan_name": data.get("plan_name", "Unknown"),
-            "status": status_level,
-            "can_add_users": is_unlimited or current_users < max_users,
-            "source": "admin_api",
-        }
-
-    # Fallback to local data
-    limits = await get_user_limits(db, main_db, current_user.tenant_id)
-
-    # Calculate percentage
-    if limits["is_unlimited"]:
-        percentage_used = 0
-        status_level = "healthy"
-    else:
-        percentage_used = int((limits["current"] / limits["max"]) * 100) if limits["max"] > 0 else 0
-        if percentage_used >= 100:
-            status_level = "exceeded"
-        elif percentage_used >= 80:
-            status_level = "warning"
-        else:
-            status_level = "healthy"
-
-    # Log audit for checking user count
-    try:
-        await log_audit(
-            db=main_db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.USER_COUNT_CHECK,
-            entity_type="user_limits",
-            entity_id=None,
-            details={
-                "current_users": limits["current"],
-                "max_users": limits["max"],
-                "percentage_used": percentage_used,
-            },
-            ip_address=req.client.host if req.client else None,
-            user_agent=req.headers.get("user-agent"),
-        )
-    except Exception:
-        pass
-
-    return {
-        "current_users": limits["current"],
-        "max_users": limits["max"] if not limits["is_unlimited"] else "Unlimited",
-        "remaining_seats": limits["remaining"] if not limits["is_unlimited"] else "Unlimited",
-        "percentage_used": percentage_used,
-        "is_unlimited": limits["is_unlimited"],
-        "plan_name": limits["plan_name"],
-        "status": status_level,
-        "can_add_users": limits["is_unlimited"] or limits["current"] < limits["max"],
-        "source": "local",
-    }
-
-
-@router.get("/count")
-async def get_active_user_count(
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
-    db: AsyncSession = Depends(get_tenant_db),
-    main_db: AsyncSession = Depends(get_db),
-):
-    """
-    Get simple active user count (RBAC01).
-    Lightweight endpoint for quick user count checks.
-    """
-    try:
-        result = await db.execute(
-            text("SELECT COUNT(*) FROM users WHERE is_active = true")
-        )
-        active_count = result.scalar() or 0
-    except Exception as e:
-        print(f"[DEBUG] Error getting active user count: {e}")
-        active_count = 0
-
-    return {"active_users": active_count}

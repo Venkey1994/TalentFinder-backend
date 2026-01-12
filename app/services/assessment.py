@@ -34,8 +34,8 @@ class AssessmentService:
 
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
-        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
-        self.skip_tenant_filter = (isolation_type == "SCHEMA")
+        # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
+        self.skip_tenant_filter = False
 
     async def _retry_on_deadlock(self, operation, *args, **kwargs):
         """Execute an async operation with retry logic for deadlock errors."""

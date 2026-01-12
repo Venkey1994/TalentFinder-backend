@@ -41,6 +41,7 @@ async def migrate_tenant_schemas():
     """
     Migrate all tenant schemas in the trial database.
     This handles the multi-tenant schema isolation pattern.
+    EACH SCHEMA USES SEPARATE TRANSACTION to prevent cascading failures.
 
     IMPORTANT: Each schema is migrated in its own transaction to prevent
     InFailedSQLTransactionError from affecting other schemas.
@@ -108,17 +109,14 @@ async def migrate_tenant_schemas():
                         SELECT 1 FROM information_schema.tables
                         WHERE table_schema = '{schema}' AND table_name = 'assessments'
                     """))
-                    if not table_check.fetchone():
-                        continue
-
-                    # Add each column if it doesn't exist
-                    for col_name, col_type in assessment_columns:
-                        try:
-                            await conn.execute(text(
-                                f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
-                            ))
-                        except Exception:
-                            pass
+                    if table_check.fetchone():
+                        for col_name, col_type in assessment_columns:
+                            try:
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                                ))
+                            except Exception:
+                                pass
 
                     # Copy job_description_id to jd_id if jd_id is null
                     try:
