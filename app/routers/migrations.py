@@ -4498,6 +4498,111 @@ async def check_schema_isolation(
         }
 
 
+@router.post("/landlord/fix-missing-admin/{subdomain}")
+async def fix_missing_admin_user(
+    subdomain: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create missing admin user in tenant's database/schema.
+    Use this when a tenant was provisioned but admin user wasn't created.
+    """
+    import json
+    from uuid import uuid4
+
+    try:
+        # Get tenant info including password hash
+        tenant_result = await db.execute(
+            text("""
+                SELECT id, name, subdomain, database_name, schema_name,
+                       admin_email, admin_name, password
+                FROM tenants WHERE subdomain = :subdomain
+            """),
+            {"subdomain": subdomain.lower()}
+        )
+        tenant = tenant_result.fetchone()
+
+        if not tenant:
+            return {"success": False, "error": "Tenant not found"}
+
+        tenant_id = tenant[0]
+        database_name = tenant[3]
+        schema_name = tenant[4]
+        admin_email = tenant[5]
+        admin_name = tenant[6]
+        password_hash = tenant[7]
+
+        if not database_name:
+            return {"success": False, "error": "Tenant has no database configured"}
+
+        if not password_hash:
+            return {"success": False, "error": "Tenant has no password hash stored"}
+
+        # Default admin permissions
+        permissions = {
+            'can_create_jd': True,
+            'can_manage_jd': True,
+            'can_upload_resumes': True,
+            'can_view_resumes': True,
+            'can_access_internal_db': True,
+            'can_create_assessments': True,
+            'can_view_analytics': True,
+            'can_manage_settings': True,
+            'can_manage_users': True,
+        }
+
+        # Connect to tenant database
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url)
+
+        async with engine.begin() as conn:
+            # Set search_path if schema exists
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+            # Check if user already exists
+            existing = await conn.execute(
+                text("SELECT id FROM users WHERE email = :email"),
+                {"email": admin_email}
+            )
+            if existing.fetchone():
+                await engine.dispose()
+                return {"success": True, "message": "Admin user already exists", "created": False}
+
+            # Create admin user
+            user_id = uuid4()
+            await conn.execute(
+                text("""
+                    INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, created_at, updated_at)
+                    VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                """),
+                {
+                    "id": user_id,
+                    "email": admin_email,
+                    "password": password_hash,
+                    "password_hash": password_hash,
+                    "full_name": admin_name or "Admin",
+                    "role": "admin",
+                    "permissions": json.dumps(permissions),
+                }
+            )
+
+        await engine.dispose()
+
+        return {
+            "success": True,
+            "message": f"Admin user created successfully",
+            "created": True,
+            "user_id": str(user_id),
+            "email": admin_email,
+            "database": database_name,
+            "schema": schema_name,
+        }
+
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 @router.get("/landlord/debug-tenant/{subdomain}")
 async def debug_tenant_config(
     subdomain: str,
