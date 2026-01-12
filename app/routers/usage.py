@@ -596,7 +596,7 @@ async def get_quota_status(
                                             local_used = {}
                                             try:
                                                 pool_result = await landlord_db.execute(
-                                                    text("""SELECT quota_type, COALESCE(units_consumed, 0) as used
+                                                    text("""SELECT unit_type, COALESCE(total_consumed, 0) as used
                                                             FROM tenant_unit_pools WHERE tenant_id = :tenant_id"""),
                                                     {"tenant_id": current_user.tenant_id}
                                                 )

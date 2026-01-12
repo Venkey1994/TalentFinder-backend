@@ -160,6 +160,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 # ---------------------------
 # TENANT MIDDLEWARE
 # ---------------------------
+# Temporarily disabled for debugging - re-enable after fixing auth issues
 # app.add_middleware(TenantMiddleware)
 
 # ---------------------------

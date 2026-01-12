@@ -4173,3 +4173,204 @@ async def add_audit_category_enum_values(
             "message": f"Failed to add audit category enum values: {str(e)}",
             "error": str(e)
         }
+
+
+# ============================================================
+# LANDLORD DATABASE MIGRATIONS (Tenant Isolation Security)
+# ============================================================
+
+@router.post("/landlord/add-database-name-unique-constraint")
+async def add_database_name_unique_constraint(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add unique constraint on database_name column in tenants table.
+
+    SECURITY FIX: Ensures each tenant has a unique database_name to prevent
+    cross-tenant data leakage. Multiple tenants sharing the same database_name
+    would cause them to see each other's data.
+
+    This migration:
+    1. Checks for existing tenants with duplicate database_name values
+    2. Adds unique constraint if no duplicates exist
+    3. Creates index on database_name for performance
+
+    Safe to run multiple times - uses IF NOT EXISTS.
+
+    Example: POST /api/v1/migrations/landlord/add-database-name-unique-constraint
+    """
+    results = {
+        "success": False,
+        "constraint_added": False,
+        "index_added": False,
+        "duplicates_found": [],
+        "message": "",
+    }
+
+    try:
+        # Step 1: Check for existing duplicates
+        duplicate_check = await db.execute(
+            text("""
+                SELECT database_name, COUNT(*) as count,
+                       array_agg(id::text) as tenant_ids,
+                       array_agg(name) as tenant_names
+                FROM tenants
+                WHERE database_name IS NOT NULL AND database_name != ''
+                GROUP BY database_name
+                HAVING COUNT(*) > 1
+            """)
+        )
+        duplicates = duplicate_check.fetchall()
+
+        if duplicates:
+            results["duplicates_found"] = [
+                {
+                    "database_name": row[0],
+                    "count": row[1],
+                    "tenant_ids": row[2],
+                    "tenant_names": row[3],
+                }
+                for row in duplicates
+            ]
+            results["message"] = (
+                f"CANNOT add unique constraint: Found {len(duplicates)} database_name(s) "
+                f"shared by multiple tenants. Fix these duplicates first!"
+            )
+            return results
+
+        # Step 2: Check if constraint already exists
+        constraint_check = await db.execute(
+            text("""
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'uq_tenants_database_name'
+                AND conrelid = 'tenants'::regclass
+            """)
+        )
+        constraint_exists = constraint_check.fetchone() is not None
+
+        if not constraint_exists:
+            # Add unique constraint
+            await db.execute(
+                text("""
+                    ALTER TABLE tenants
+                    ADD CONSTRAINT uq_tenants_database_name UNIQUE (database_name)
+                """)
+            )
+            await db.commit()
+            results["constraint_added"] = True
+            print("[MIGRATION] Added unique constraint uq_tenants_database_name on tenants.database_name")
+        else:
+            print("[MIGRATION] Unique constraint uq_tenants_database_name already exists")
+
+        # Step 3: Check if index already exists
+        index_check = await db.execute(
+            text("""
+                SELECT 1 FROM pg_indexes
+                WHERE indexname = 'ix_tenants_database_name'
+                AND tablename = 'tenants'
+            """)
+        )
+        index_exists = index_check.fetchone() is not None
+
+        if not index_exists:
+            # Add index for performance
+            await db.execute(
+                text("""
+                    CREATE INDEX IF NOT EXISTS ix_tenants_database_name
+                    ON tenants (database_name)
+                """)
+            )
+            await db.commit()
+            results["index_added"] = True
+            print("[MIGRATION] Added index ix_tenants_database_name on tenants.database_name")
+        else:
+            print("[MIGRATION] Index ix_tenants_database_name already exists")
+
+        results["success"] = True
+        results["message"] = (
+            f"Migration completed. Constraint added: {results['constraint_added']}, "
+            f"Index added: {results['index_added']}"
+        )
+
+        return results
+
+    except Exception as e:
+        print(f"[MIGRATION] Error adding database_name unique constraint: {e}")
+        await db.rollback()
+        results["message"] = f"Migration failed: {str(e)}"
+        results["error"] = str(e)
+        return results
+
+
+@router.get("/landlord/check-database-name-duplicates")
+async def check_database_name_duplicates(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check for tenants sharing the same database_name (data isolation issue).
+
+    Use this endpoint to identify database configuration issues where multiple
+    tenants point to the same database, causing cross-tenant data leakage.
+
+    Example: GET /api/v1/migrations/landlord/check-database-name-duplicates
+    """
+    try:
+        # Check for duplicates
+        duplicate_check = await db.execute(
+            text("""
+                SELECT database_name, COUNT(*) as count,
+                       array_agg(id::text) as tenant_ids,
+                       array_agg(name) as tenant_names,
+                       array_agg(subdomain) as subdomains,
+                       array_agg(status) as statuses
+                FROM tenants
+                WHERE database_name IS NOT NULL AND database_name != ''
+                GROUP BY database_name
+                HAVING COUNT(*) > 1
+                ORDER BY count DESC
+            """)
+        )
+        duplicates = duplicate_check.fetchall()
+
+        if not duplicates:
+            return {
+                "success": True,
+                "has_duplicates": False,
+                "message": "No duplicate database_name values found. Tenant isolation is intact.",
+                "duplicates": []
+            }
+
+        duplicate_list = [
+            {
+                "database_name": row[0],
+                "count": row[1],
+                "tenant_ids": row[2],
+                "tenant_names": row[3],
+                "subdomains": row[4],
+                "statuses": row[5],
+            }
+            for row in duplicates
+        ]
+
+        total_affected = sum(d["count"] for d in duplicate_list)
+
+        return {
+            "success": True,
+            "has_duplicates": True,
+            "message": (
+                f"SECURITY ISSUE: Found {len(duplicate_list)} database_name(s) shared by "
+                f"{total_affected} tenants. These tenants can see each other's data!"
+            ),
+            "duplicates": duplicate_list,
+            "fix_instructions": (
+                "For each duplicate, update the database_name to be unique: "
+                "UPDATE tenants SET database_name = 'tenant_<subdomain>' WHERE id = '<tenant_id>'"
+            )
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"Failed to check duplicates: {str(e)}",
+            "error": str(e)
+        }

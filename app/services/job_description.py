@@ -23,77 +23,39 @@ def safe_print(message: str):
 class JDService:
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
-        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
-        self.skip_tenant_filter = (isolation_type == "SCHEMA")
+        # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
+        # Previous bug allowed cross-tenant data leakage when isolation_type == "SCHEMA"
+        self.skip_tenant_filter = False  # Always filter by tenant_id for security
 
     async def _get_user_name(self, user_id: UUID) -> Optional[str]:
         """Get user name by ID from users table."""
         try:
             from sqlalchemy import text
-            # Try new schema first (first_name, last_name)
             result = await self.db.execute(
-                text("SELECT first_name, last_name FROM users WHERE id = :user_id"),
+                text("SELECT full_name FROM users WHERE id = :user_id"),
                 {"user_id": user_id}
             )
             row = result.fetchone()
-            if row:
-                first_name = row[0] or ""
-                last_name = row[1] or ""
-                return f"{first_name} {last_name}".strip() or None
-            return None
+            return row[0] if row else None
         except Exception as e:
-            # Fallback to old schema (full_name column)
-            try:
-                result = await self.db.execute(
-                    text("SELECT full_name FROM users WHERE id = :user_id"),
-                    {"user_id": user_id}
-                )
-                row = result.fetchone()
-                return row[0] if row else None
-            except:
-                safe_print(f"Error getting user name: {e}")
-                return None
+            safe_print(f"Error getting user name: {e}")
+            return None
 
     async def _get_user_info(self, user_id: UUID) -> Optional[dict]:
         """Get user name and role by ID from users table."""
         try:
             from sqlalchemy import text
-
-            # Try new schema with first_name, last_name and role from role_assignments
             result = await self.db.execute(
-                text("""
-                    SELECT u.first_name, u.last_name, r.name as role_name
-                    FROM users u
-                    LEFT JOIN user_role_assignments ura ON u.id = ura.user_id
-                    LEFT JOIN user_roles r ON ura.role_id = r.id
-                    WHERE u.id = :user_id
-                    LIMIT 1
-                """),
+                text("SELECT full_name, role FROM users WHERE id = :user_id"),
                 {"user_id": user_id}
             )
             row = result.fetchone()
             if row:
-                first_name = row[0] or ""
-                last_name = row[1] or ""
-                full_name = f"{first_name} {last_name}".strip() or None
-                role = row[2] if len(row) > 2 else None
-                return {"name": full_name, "role": role}
-
+                return {"name": row[0], "role": row[1]}
             return None
         except Exception as e:
-            # Fallback to old schema (full_name, role columns)
-            try:
-                result = await self.db.execute(
-                    text("SELECT full_name, role FROM users WHERE id = :user_id"),
-                    {"user_id": user_id}
-                )
-                row = result.fetchone()
-                if row:
-                    return {"name": row[0], "role": row[1]}
-                return None
-            except:
-                safe_print(f"Error getting user info: {e}")
-                return None
+            safe_print(f"Error getting user info: {e}")
+            return None
 
     async def _get_jd_locations(self, jd_id: UUID) -> List[JDLocation]:
         """Get locations for a JD separately to avoid FK issues with schema isolation."""

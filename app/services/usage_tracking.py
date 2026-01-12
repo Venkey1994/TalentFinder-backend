@@ -526,16 +526,18 @@ async def check_quota_external(
                 )
                 row = result.fetchone()
                 if row:
+                    # Use actual values from tenant record - no hardcoded defaults
+                    # If values are NULL, return 0 to indicate no quota allocated
                     quota_map = {
-                        "RU": row[0] or 100,
-                        "RS": row[1] or 100,
-                        "AS": row[2] or 50,
-                        "AIU": row[3] or 25,
-                        "max_seats": row[4] or 5,
-                        "storage_gb": row[5] or 10,
-                        "max_jobs": 10,
+                        "RU": row[0] if row[0] is not None else 0,
+                        "RS": row[1] if row[1] is not None else 0,
+                        "AS": row[2] if row[2] is not None else 0,
+                        "AIU": row[3] if row[3] is not None else 0,
+                        "max_seats": row[4] if row[4] is not None else 0,
+                        "storage_gb": row[5] if row[5] is not None else 0,
+                        "max_jobs": 0,  # Should be fetched from subscription/plan
                     }
-                    limit = quota_map.get(quota_type, 100)
+                    limit = quota_map.get(quota_type, 0)
                     return {
                         "allowed": True,
                         "available": True,
@@ -621,9 +623,19 @@ async def check_quota_external(
                         "source": "admin_api",
                     }
 
-                # Quota type not found in response - allow by default
+                # Quota type not found in response - return actual state (no quota configured)
                 print(f"[QUOTA-CHECK] Quota type {quota_type} not found in external API response")
-                return {"allowed": True, "available": True, "remaining": -1, "quota_type": quota_type, "source": "admin_api"}
+                return {
+                    "allowed": True,
+                    "available": False,
+                    "remaining": 0,
+                    "limit": 0,
+                    "used": 0,
+                    "quota_type": quota_type,
+                    "source": "admin_api",
+                    "not_configured": True,
+                    "message": f"Quota type {quota_type} not configured for this tenant"
+                }
             else:
                 print(f"[QUOTA-CHECK] External API returned {response.status_code}, trying local fallback")
 
@@ -633,8 +645,19 @@ async def check_quota_external(
             print(f"[QUOTA-CHECK] Using local quota: {local_result}")
             return local_result
 
-        # Final fallback - allow operation (fail-open)
-        return {"allowed": True, "available": True, "remaining": -1, "error": "Could not check quota", "source": "fallback"}
+        # Final fallback - show actual state (no quota data available)
+        print(f"[QUOTA-CHECK] All quota checks failed for tenant {tenant_id}, returning empty state")
+        return {
+            "allowed": True,
+            "available": False,
+            "remaining": 0,
+            "limit": 0,
+            "used": 0,
+            "quota_type": quota_type,
+            "source": "fallback",
+            "api_error": True,
+            "message": "Could not retrieve quota data"
+        }
 
     except Exception as e:
         print(f"[QUOTA-CHECK] Exception: {e}, trying local fallback")
@@ -644,8 +667,19 @@ async def check_quota_external(
         if local_result:
             return local_result
 
-        # Allow operation if all quota checks fail (fail-open)
-        return {"allowed": True, "available": True, "remaining": -1, "error": str(e), "source": "fallback"}
+        # Show actual state - API failed, no quota data available
+        print(f"[QUOTA-CHECK] All quota checks failed with exception for tenant {tenant_id}: {e}")
+        return {
+            "allowed": True,
+            "available": False,
+            "remaining": 0,
+            "limit": 0,
+            "used": 0,
+            "quota_type": quota_type,
+            "source": "fallback",
+            "api_error": True,
+            "message": f"Quota check failed: {str(e)}"
+        }
 
 
 async def track_usage_external(

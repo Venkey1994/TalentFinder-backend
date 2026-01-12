@@ -58,7 +58,7 @@ class Tenant(Base):
     subdomain = Column(String(100), unique=True, index=True)
     status = Column(String(50), default=TenantStatus.PROVISIONING.value)
     isolation_type = Column(String(50), default=IsolationType.DATABASE.value)
-    database_name = Column(String(255))
+    database_name = Column(String(255), unique=True, index=True)  # Must be unique per tenant
     schema_name = Column(String(255))
     database_host = Column(String(255))
     database_port = Column(Integer)

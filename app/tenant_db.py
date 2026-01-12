@@ -15,7 +15,7 @@ from app.utils.master_data_seeder import seed_master_data_in_schema, seed_master
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 6  # Bumped to 6 for nice_to_have_comments in jd_versions
+SCHEMA_VERSION = 7  # Bumped to 7 for nice_to_have_comments in job_descriptions
 
 
 class TenantDatabaseManager:
@@ -540,6 +540,8 @@ class TenantDatabaseManager:
             # jd_versions table
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT '[]'",
             "ALTER TABLE jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]'",
+            # job_descriptions table
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT '[]'",
             # assessment_invitations table - core columns
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS invited_by UUID",
@@ -1327,6 +1329,8 @@ class TenantDatabaseManager:
             # jd_versions table
             f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS must_have_comments JSONB DEFAULT \'[]\'',
             f'ALTER TABLE "{schema_name}".jd_versions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT \'[]\'',
+            # job_descriptions table
+            f'ALTER TABLE "{schema_name}".job_descriptions ADD COLUMN IF NOT EXISTS nice_to_have_comments JSONB DEFAULT \'[]\'',
             # assessment_invitations table
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_status VARCHAR(20) DEFAULT \'none\'',
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_reason TEXT',

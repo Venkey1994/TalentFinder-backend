@@ -505,19 +505,27 @@ class ProvisioningService:
     async def provision_schema(self, tenant: Tenant) -> bool:
         """
         Create schema for tenant in shared database (SCHEMA isolation).
+        Creates the schema in the TENANT database, not the control plane database.
         """
         schema_name = tenant.schema_name
-        if not schema_name:
+        database_name = tenant.database_name
+        if not schema_name or not database_name:
             return False
 
         try:
-            await self.db.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
-            await self.db.commit()
-            print(f"[PROVISIONING] Created schema: {schema_name}")
+            # Connect to the TENANT database to create the schema
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
+                print(f"[PROVISIONING] Created schema: {schema_name} in database: {database_name}")
+
+            await engine.dispose()
             return True
 
         except Exception as e:
-            print(f"[PROVISIONING] Error creating schema {schema_name}: {e}")
+            print(f"[PROVISIONING] Error creating schema {schema_name} in {database_name}: {e}")
             return False
 
     async def apply_migrations(self, tenant: Tenant) -> bool:

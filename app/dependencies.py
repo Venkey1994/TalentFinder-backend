@@ -6,7 +6,7 @@ from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text
 from typing import Callable, Optional
 from uuid import UUID
 from dataclasses import dataclass
@@ -332,6 +332,28 @@ async def get_current_user(
     # Use SCHEMA isolation when schema_name exists (tables are in schema)
     isolation_type = "SCHEMA" if schema_name else (tenant.isolation_type or "DATABASE")
 
+    # SECURITY CHECK: Validate database_name is unique to this tenant
+    if db_name:
+        shared_db_check = await db.execute(
+            text("""
+                SELECT COUNT(*) FROM tenants
+                WHERE database_name = :db_name AND id != :tenant_id
+            """),
+            {"db_name": db_name, "tenant_id": UUID(tenant_id)}
+        )
+        shared_count = shared_db_check.scalar() or 0
+        if shared_count > 0:
+            print(f"[SECURITY WARNING] Tenant {tenant_id} shares database '{db_name}' with {shared_count} other tenant(s)! This is a data isolation issue.")
+            # Raise error to prevent data leakage
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": "DATABASE_ISOLATION_VIOLATION",
+                    "message": "Database configuration error detected. Please contact support.",
+                    "tenant_id": str(tenant_id),
+                }
+            )
+
     print(f"[AUTH] Tenant {tenant_id}: db_name={db_name}, schema_name={schema_name}, isolation_type={isolation_type}")
 
     # If user_id == tenant_id, this is a tenant admin login
@@ -368,17 +390,38 @@ async def get_current_user(
             schema_name=schema_name,
             database_host=db_host,
             database_port=db_port,
-            isolation_type=isolation_type or "SCHEMA"
+            isolation_type=isolation_type or "DATABASE"  # Fixed: was "SCHEMA" causing data leakage
         ) as tenant_db:
-            result = await tenant_db.execute(
-                select(TenantUser).where(TenantUser.id == UUID(user_id), TenantUser.is_active == True)
-            )
-            tenant_user = result.scalar_one_or_none()
+            try:
+                print(f"[AUTH] Looking up user {user_id} in {db_name}.{schema_name or 'public'}")
+                result = await tenant_db.execute(
+                    select(TenantUser).where(TenantUser.id == UUID(user_id), TenantUser.is_active == True)
+                )
+                tenant_user = result.scalar_one_or_none()
+                if tenant_user:
+                    print(f"[AUTH] Found user: {tenant_user.email}")
+                else:
+                    # Try to find user without is_active check to diagnose
+                    check_result = await tenant_db.execute(
+                        text("SELECT id, email, is_active FROM users WHERE id = :user_id"),
+                        {"user_id": user_id}
+                    )
+                    check_row = check_result.fetchone()
+                    if check_row:
+                        print(f"[AUTH] User exists but is_active={check_row[2]}: {check_row[1]}")
+                    else:
+                        print(f"[AUTH] User {user_id} NOT found in users table")
+            except Exception as e:
+                print(f"[AUTH] Error looking up user: {e}")
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail=f"User lookup failed: {str(e)}",
+                )
 
         if not tenant_user:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="User not found",
+                detail="User not found or inactive",
             )
 
         # Get permissions from JSON merged with defaults
@@ -469,6 +512,10 @@ async def get_tenant_db(
     Get database session for current tenant.
     Uses tenant-specific database if available.
     For SCHEMA isolation, sets search_path to tenant's schema.
+
+    SECURITY: This function MUST NOT fall back to main database for tenant data.
+    Tenant-specific data (JDs, resumes, users, etc.) must only be accessed from
+    the tenant's dedicated database to ensure proper data isolation.
     """
     if current_user.database_name:
         # Use get_tenant_session_with_schema which handles both DATABASE and SCHEMA isolation
@@ -481,10 +528,16 @@ async def get_tenant_db(
         ) as session:
             yield session
     else:
-        # Fallback to main database
-        from app.database import AsyncSessionLocal
-        async with AsyncSessionLocal() as session:
-            yield session
+        # SECURITY FIX: Do NOT fall back to main database for tenant data
+        # This prevents cross-tenant data leakage for new tenants without database setup
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error": "TENANT_DATABASE_NOT_CONFIGURED",
+                "message": "Your organization's database is not yet configured. Please contact support.",
+                "tenant_id": str(current_user.tenant_id),
+            }
+        )
 
 
 def require_permission(permission: str) -> Callable:

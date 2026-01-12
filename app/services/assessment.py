@@ -28,8 +28,8 @@ from app.models.user import User
 class AssessmentService:
     def __init__(self, db: AsyncSession, isolation_type: str = None):
         self.db = db
-        # For SCHEMA isolation, skip tenant_id filtering since all data in schema belongs to tenant
-        self.skip_tenant_filter = (isolation_type == "SCHEMA")
+        # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
+        self.skip_tenant_filter = False
 
     async def get_assessment_by_id(
         self, assessment_id: UUID, tenant_id: UUID
