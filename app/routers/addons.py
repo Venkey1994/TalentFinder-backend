@@ -329,3 +329,168 @@ async def purchase_addon(
     except Exception as e:
         print(f"[ADDON-PURCHASE] Unexpected error: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================
+# SEAT ADDON ENDPOINTS
+# ============================================
+
+@router.get("/seat-pricing")
+async def get_seat_pricing(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get pricing for additional user seats.
+    Fetches from Admin API or returns default pricing.
+    """
+    import httpx
+
+    if EXTERNAL_API_URL:
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                # Try to get seat addon pricing from Admin API
+                response = await client.get(f"{EXTERNAL_API_URL}/addons")
+                if response.status_code == 200:
+                    result = response.json()
+                    addons_list = result.get("data", result) if isinstance(result, dict) else result
+
+                    # Find seat addon
+                    for addon in addons_list:
+                        addon_name = addon.get("name", "").lower()
+                        if "seat" in addon_name or "user" in addon_name:
+                            return {
+                                "status": "success",
+                                "data": {
+                                    "addon_id": addon.get("id"),
+                                    "addon_name": addon.get("name"),
+                                    "price_per_seat": addon.get("unit_price", addon.get("price", 10)),
+                                    "currency": addon.get("currency", "USD"),
+                                    "min_seats": 1,
+                                    "max_seats": addon.get("max_quantity", 50),
+                                    "billing_cycle": "monthly",
+                                }
+                            }
+        except Exception as e:
+            print(f"[SEAT-PRICING] Error fetching from Admin API: {e}")
+
+    # Default pricing if API unavailable or no seat addon found
+    return {
+        "status": "success",
+        "data": {
+            "addon_id": None,
+            "addon_name": "Additional User Seat",
+            "price_per_seat": 10.00,
+            "currency": "USD",
+            "min_seats": 1,
+            "max_seats": 50,
+            "billing_cycle": "monthly",
+        }
+    }
+
+
+class SeatPurchaseRequest(BaseModel):
+    quantity: int = 1
+
+
+@router.post("/purchase-seats")
+async def purchase_seats(
+    request: SeatPurchaseRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Purchase additional user seats.
+    Adds seat credits to tenant's max_seats quota via Admin API.
+    """
+    import httpx
+    import uuid
+
+    tenant_id = str(current_user.tenant_id)
+
+    if request.quantity < 1:
+        raise HTTPException(status_code=400, detail="Quantity must be at least 1")
+
+    if request.quantity > 50:
+        raise HTTPException(status_code=400, detail="Maximum 50 seats per purchase")
+
+    if not EXTERNAL_API_URL:
+        raise HTTPException(status_code=503, detail="Addon service not configured")
+
+    print(f"[SEAT-PURCHASE] Tenant {tenant_id} purchasing {request.quantity} seats")
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
+            # Generate payment reference
+            payment_ref = f"seat_{uuid.uuid4().hex[:12]}"
+
+            purchase_payload = {
+                "purchases": [
+                    {
+                        "credit_type": "max_seats",
+                        "amount": request.quantity
+                    }
+                ],
+                "payment_reference": payment_ref,
+                "source": "PURCHASE"
+            }
+
+            print(f"[SEAT-PURCHASE] Calling Admin API: POST /external/usage/{tenant_id}/addon-credits/purchase-batch")
+            print(f"[SEAT-PURCHASE] Payload: {purchase_payload}")
+
+            response = await client.post(
+                f"{EXTERNAL_API_URL}/external/usage/{tenant_id}/addon-credits/purchase-batch",
+                json=purchase_payload,
+            )
+
+            print(f"[SEAT-PURCHASE] Admin API response status: {response.status_code}")
+
+            if response.status_code == 200:
+                result = response.json()
+                print(f"[SEAT-PURCHASE] Admin API success: {result}")
+
+                # Extract purchase details from response
+                purchases = result.get("purchases", [])
+                purchase_info = purchases[0] if purchases else {}
+
+                return {
+                    "status": "success",
+                    "message": f"Successfully added {request.quantity} user seat{'s' if request.quantity > 1 else ''} to your account",
+                    "data": {
+                        "seats_added": request.quantity,
+                        "credit_type": "max_seats",
+                        "payment_reference": result.get("payment_reference", payment_ref),
+                        "new_total": purchase_info.get("remaining"),
+                        "expires_on": purchase_info.get("expires_on"),
+                        "purchased_at": datetime.utcnow().isoformat() + "Z",
+                    }
+                }
+            elif response.status_code == 403:
+                # Trial users cannot purchase addons
+                print(f"[SEAT-PURCHASE] 403 Forbidden - likely trial user")
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "TRIAL_USER_RESTRICTION",
+                        "message": "Seat purchases are only available for paid plans. Please upgrade from your free trial to add more users."
+                    }
+                )
+            else:
+                error_detail = response.text
+                try:
+                    error_data = response.json()
+                    error_detail = error_data.get("detail", error_data.get("message", str(error_data)))
+                except:
+                    pass
+                print(f"[SEAT-PURCHASE] Admin API error {response.status_code}: {error_detail}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=error_detail
+                )
+
+    except httpx.RequestError as e:
+        print(f"[SEAT-PURCHASE] Admin API request error: {e}")
+        raise HTTPException(status_code=503, detail=f"Admin API unavailable: {str(e)}")
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[SEAT-PURCHASE] Unexpected error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))

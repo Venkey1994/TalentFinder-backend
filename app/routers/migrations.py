@@ -514,6 +514,25 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "proctoring_events": """
+        CREATE TABLE IF NOT EXISTS proctoring_events (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            attempt_id UUID NOT NULL REFERENCES assessment_attempts(id) ON DELETE CASCADE,
+            tenant_id UUID,
+            event_type VARCHAR(50) NOT NULL,
+            severity VARCHAR(20) DEFAULT 'low',
+            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            details JSONB DEFAULT '{}',
+            screenshot_url TEXT,
+            client_info JSONB,
+            reviewed BOOLEAN DEFAULT FALSE,
+            reviewed_by UUID REFERENCES users(id),
+            reviewed_at TIMESTAMP,
+            review_notes TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
     "resume_scores": """
         CREATE TABLE IF NOT EXISTS resume_scores (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1484,47 +1503,24 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     start_time = time.time()
     results = []
 
-    # Import ALL models so Base.metadata knows about them
-    # This ensures all 63+ tables are automatically created
-    from app.database import Base
-    from app.models.activity_log import ActivityLog
-    from app.models.admin_user import AdminUser
-    from app.models.agreement import AgreementVersion, AgreementAuditLog, TenantAgreementLog
-    from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
-    from app.models.assessment import (
-        Assessment, AssessmentInvitation, AssessmentAttempt,
-        AssessmentQuizAns, AssessmentResult
-    )
-    from app.models.audit import (
-        AuditLog, AuditModificationAttempt, AuditCorrection,
-        ComplianceMetadata
-    )
-    from app.models.company_settings import CompanySettings, BillingTransaction
-    from app.models.consent import ConsentAuditLog
-    from app.models.email_verification import EmailVerification
-    from app.models.job_description import JobDescription, JDLocation, JDVersion
-    from app.models.master_data import MasterExperienceLevel, MasterEducationLevel, MasterIndustryType
-    from app.models.password_reset_rate_limit import PasswordResetRateLimit
-    from app.models.pending_registration import PendingRegistration
-    from app.models.rbac import Role, Permission, RolePermission, UserRole, RBACAuditLog
-    from app.models.resume import Resume, Folder, ResumeUploadBatch, ResumeUploadItem, ResumeUploadAttempt
-    from app.models.resume_score import ResumeScore, ResumeScoreDetail
-    from app.models.scoring_batch import ScoringBatch, ScoringBatchItem
-    from app.models.support_ticket import SupportTicket, TicketAttachment, TicketResponse
-    from app.models.team import Team, TeamMembershipHistory
-    from app.models.tenant import Tenant, Plan, Subscription
-    from app.models.tenant_user import TenantUser
-    from app.models.unit_pool import (
-        TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog,
-        UnitPoolSummary, UnitAddon
-    )
-    from app.models.user import User, UserSession
+    # Define table creation order (respecting foreign key dependencies)
+    # Wave 1: No dependencies
+    WAVE_1_TABLES = ["users", "permissions", "roles", "folders", "settings", "email_templates",
+                     "master_experience_levels", "master_education_levels", "master_industry_types", "company_settings",
+                     "audit_logs"]
+    # Wave 2: Depends on wave 1
+    WAVE_2_TABLES = ["job_descriptions", "role_permissions", "user_roles", "rbac_audit_log"]
+    # Wave 3: Depends on wave 2
+    WAVE_3_TABLES = ["jd_locations", "resumes", "assessments", "ai_talent_match_sessions", "interviews", "activity_logs"]
+    # Wave 4: Depends on wave 3
+    WAVE_4_TABLES = ["resume_scores", "ai_matches", "assessment_submissions", "ai_talent_match_results",
+                     "assessment_invitations", "assessment_attempts", "assessment_quiz_ans", "assessment_results",
+                     "proctoring_events"]
+    # Wave 5: Audit enforcement tables (no dependencies)
+    WAVE_5_TABLES = ["audit_modification_attempts", "audit_corrections", "compliance_metadata",
+                     "candidate_consent_logs", "consent_audit_logs"]
 
-    # Also import proctoring models if they exist
-    try:
-        from app.models.assessment import ProctoringSettings, ProctoringEvent
-    except ImportError:
-        print("[MIGRATION] Warning: ProctoringSettings/ProctoringEvent models not found - skipping")
+    ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES, WAVE_5_TABLES]
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
@@ -1671,17 +1667,49 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 alter_assessments_sql = """
                     DO $$
                     BEGIN
+                        -- Core columns
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_id UUID;
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS created_by UUID;
+
+                        -- JD Metadata Snapshot columns
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50);
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_complexity VARCHAR(50);
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_primary_domain VARCHAR(100);
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_skill_depth JSONB DEFAULT '[]';
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_coding_required BOOLEAN DEFAULT FALSE;
                         ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_supported_languages JSONB DEFAULT '[]';
+
+                        -- Section Configuration columns
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS hr_topics JSONB DEFAULT '[]';
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS technical_topics JSONB DEFAULT '[]';
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_enabled BOOLEAN DEFAULT FALSE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_percentage INTEGER DEFAULT 0;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_topics JSONB DEFAULT '[]';
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS coding_languages JSONB DEFAULT '[]';
+
+                        -- Proctoring and status columns
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS proctoring_enabled BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE assessments ADD COLUMN IF NOT EXISTS published_at TIMESTAMP;
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;
                 """
                 await conn.execute(text(alter_assessments_sql))
+
+                # Combined ALTER statements for assessment_attempts table
+                alter_assessment_attempts_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_assessment_attempts_sql))
 
                 # Combined ALTER statements for company_settings table
                 alter_company_settings_sql = """
@@ -1701,7 +1729,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
             results.append(TableInfo(
                 name="column_updates",
                 status="created",
-                message="Added new columns to resumes, job_descriptions, assessments, and company_settings tables"
+                message="Added new columns to resumes, job_descriptions, assessments, assessment_attempts, and company_settings tables"
             ))
             print(f"[MIGRATION] Column updates complete")
         except Exception as e:

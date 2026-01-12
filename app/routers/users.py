@@ -161,7 +161,7 @@ async def get_user_limits(
     tenant_id: UUID,
 ) -> Dict[str, Any]:
     """
-    Get current active user count and maximum allowed users from plan.
+    Get current active user count and maximum allowed users from Control Plane API.
     Returns {"current": int, "max": int, "plan_name": str}
     """
     # Get active user count from tenant DB
@@ -174,38 +174,74 @@ async def get_user_limits(
         print(f"[DEBUG] Error getting active user count: {e}")
         active_count = 0
 
-    # Get max_seats from company_settings in tenant DB
-    max_seats = 5  # Default
-    plan_name = "Free Trial"
+    # Fetch max_seats from Control Plane API
+    max_seats = -1  # Default to unlimited if API fails
+    plan_name = "Unknown"
+    is_unlimited = False
+
     try:
-        result = await tenant_db.execute(
-            text("SELECT max_seats, current_plan_name FROM company_settings LIMIT 1")
-        )
-        row = result.fetchone()
-        if row:
-            max_seats = row[0] or 5
-            plan_name = row[1] or "Free Trial"
-    except Exception as e:
-        print(f"[DEBUG] Error getting max_seats from company_settings: {e}")
-        # Fall back to tenant table in main DB
-        try:
-            result = await main_db.execute(
-                text("SELECT user_limit, name FROM tenants WHERE id = :tid"),
-                {"tid": tenant_id}
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            # Call Control Plane API to get quota status
+            response = await client.get(
+                f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status"
             )
-            row = result.fetchone()
-            if row:
-                max_seats = row[0] or 5
-                plan_name = row[1] or "Free Trial"
-        except Exception as e2:
-            print(f"[DEBUG] Error getting user_limit from tenants: {e2}")
+
+            if response.status_code == 200:
+                data = response.json()
+                quota_data = data.get("data", data)
+                quotas = quota_data.get("quotas", {})
+
+                print(f"[USER-LIMITS] Control Plane response: {data}")
+
+                # Try multiple ways to get seat limit:
+                # 1. max_seats in quotas object (Control Plane API format)
+                if "max_seats" in quotas:
+                    seats_quota = quotas["max_seats"]
+                    subscription = seats_quota.get("subscription", {})
+                    raw_limit = subscription.get("limit", -1)
+                    is_unlimited = raw_limit == "unlimited" or raw_limit == -1
+                    max_seats = -1 if is_unlimited else int(raw_limit) if isinstance(raw_limit, (int, float)) else -1
+                    print(f"[USER-LIMITS] Got max_seats from quotas: {max_seats}")
+
+                # 2. Direct max_seats field in quota_data
+                elif "max_seats" in quota_data and not isinstance(quota_data["max_seats"], dict):
+                    raw_limit = quota_data["max_seats"]
+                    is_unlimited = raw_limit == "unlimited" or raw_limit == -1
+                    max_seats = -1 if is_unlimited else int(raw_limit) if isinstance(raw_limit, (int, float)) else -1
+                    print(f"[USER-LIMITS] Got max_seats direct: {max_seats}")
+
+                # 3. max_users field
+                elif "max_users" in quota_data:
+                    raw_limit = quota_data["max_users"]
+                    is_unlimited = raw_limit == "unlimited" or raw_limit == -1
+                    max_seats = -1 if is_unlimited else int(raw_limit) if isinstance(raw_limit, (int, float)) else -1
+                    print(f"[USER-LIMITS] Got max_users: {max_seats}")
+
+                else:
+                    print(f"[USER-LIMITS] No seat limit found. Keys: {list(quota_data.keys())}, quotas: {list(quotas.keys())}")
+
+                # Get plan name from response
+                plan_name = (
+                    quota_data.get("plan_name") or
+                    quota_data.get("subscription", {}).get("plan_name") or
+                    quota_data.get("plan", {}).get("name") or
+                    "Unknown"
+                )
+
+            else:
+                print(f"[USER-LIMITS] Control Plane API returned status {response.status_code}")
+
+    except httpx.TimeoutException:
+        print(f"[USER-LIMITS] Control Plane API timeout for tenant {tenant_id}")
+    except Exception as e:
+        print(f"[USER-LIMITS] Error fetching from Control Plane API: {e}")
 
     return {
         "current": active_count,
         "max": max_seats,
         "plan_name": plan_name,
         "remaining": max(0, max_seats - active_count) if max_seats != -1 else -1,
-        "is_unlimited": max_seats == -1,
+        "is_unlimited": max_seats == -1 or is_unlimited,
     }
 
 
@@ -956,11 +992,13 @@ async def get_user_limits_status(
     admin_status = await get_admin_api_user_status(current_user.tenant_id)
 
     if admin_status and admin_status.get("success"):
-        # Use Admin API data
+        # Use Admin API data - no hardcoded fallbacks
         data = admin_status.get("data", admin_status)
         current_users = data.get("current_count", 0)
-        max_users = data.get("max_seats", 5)
-        is_unlimited = max_users == -1
+        max_users = data.get("max_seats", -1)  # Default to unlimited if not provided
+        is_unlimited = max_users == -1 or max_users == "unlimited"
+        if is_unlimited:
+            max_users = -1
         remaining = data.get("remaining", max(0, max_users - current_users) if max_users != -1 else -1)
         warning_level = data.get("warning_level")
 

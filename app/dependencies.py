@@ -381,8 +381,11 @@ async def get_current_user(
                 detail="User not found",
             )
 
-        # Get permissions from JSON or defaults
-        perms = tenant_user.permissions or tenant_user.get_default_permissions()
+        # Get permissions from JSON merged with defaults
+        # Start with defaults, then override with user's explicit permissions
+        default_perms = tenant_user.get_default_permissions()
+        user_perms = tenant_user.permissions or {}
+        perms = {**default_perms, **user_perms}  # User perms override defaults
 
         # Map tenant role to main role format (normalize to lowercase)
         role_str = tenant_user.role if isinstance(tenant_user.role, str) else tenant_user.role.value

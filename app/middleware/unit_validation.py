@@ -586,24 +586,23 @@ def determine_unit_deduction(completion_percentage: float) -> float:
 
     Completion-Based Deduction Model:
     - 0% completion → 0 AS units (candidate didn't start or exited immediately)
-    - 1-99% completion → 0.5 AS units (partial completion)
-    - 100% completion → 1 AS unit (full completion)
+    - 1-99% completion → 0 AS units (partial completion - no charge)
+    - 100% completion → 0.5 AS units (full completion)
+
+    Only fully completed assessments consume units.
 
     Args:
         completion_percentage: Completion percentage (0.0 to 100.0)
 
     Returns:
-        Units to deduct: 0, 0.5, or 1
+        Units to deduct: 0 or 0.5
     """
-    if completion_percentage == 0:
-        # UN04 AC4: No deduction on zero completion
-        return 0.0
-    elif completion_percentage >= 100:
-        # Full completion
-        return 1.0
-    else:
-        # UN04 AC2: Partial completion (1-99%)
+    if completion_percentage >= 100:
+        # Full completion - charge 0.5 units
         return 0.5
+    else:
+        # Not completed (0-99%) - no charge
+        return 0.0
 
 
 async def consume_assessment_units(

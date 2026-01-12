@@ -42,6 +42,9 @@ async def migrate_tenant_schemas():
     Migrate all tenant schemas in the trial database.
     This handles the multi-tenant schema isolation pattern.
     EACH SCHEMA USES SEPARATE TRANSACTION to prevent cascading failures.
+
+    IMPORTANT: Each schema is migrated in its own transaction to prevent
+    InFailedSQLTransactionError from affecting other schemas.
     """
     from sqlalchemy import text
 
@@ -51,7 +54,8 @@ async def migrate_tenant_schemas():
     try:
         tenant_engine = create_async_engine(tenant_db_url, poolclass=NullPool)
 
-        # Get all tenant schemas FIRST (separate read-only transaction)
+        # First, get list of schemas in a separate connection
+        schemas = []
         async with tenant_engine.connect() as conn:
             result = await conn.execute(text("""
                 SELECT schema_name FROM information_schema.schemata
@@ -66,9 +70,11 @@ async def migrate_tenant_schemas():
 
         print(f"[MIGRATION] Found {len(schemas)} tenant schemas to migrate")
 
-        # Columns to add to assessments table
+        # Columns to add to assessments table in each schema
         assessment_columns = [
+            ('tenant_id', 'UUID'),
             ('jd_id', 'UUID'),
+            ('created_by', 'UUID'),
             ('jd_version', 'INTEGER DEFAULT 1'),
             ('jd_experience_level', 'VARCHAR(50)'),
             ('jd_complexity', 'VARCHAR(50)'),
@@ -90,17 +96,15 @@ async def migrate_tenant_schemas():
             ('published_at', 'TIMESTAMP'),
         ]
 
-        # Columns to add to job_descriptions table (FIX for nice_to_have_comments!)
-        jd_columns = [
-            ('must_have_comments', "JSONB DEFAULT '[]'::jsonb"),
-            ('nice_to_have_comments', "JSONB DEFAULT '[]'::jsonb"),
-        ]
+        migrated_count = 0
+        error_count = 0
 
-        # Process each schema - SEPARATE transaction PER TABLE to prevent cascading failures
+        # Migrate each schema in its own transaction
         for schema in schemas:
-            # Fix assessments table - separate transaction
             try:
+                # Use a separate connection (and transaction) for each schema
                 async with tenant_engine.begin() as conn:
+                    # Check if assessments table exists in this schema
                     table_check = await conn.execute(text(f"""
                         SELECT 1 FROM information_schema.tables
                         WHERE table_schema = '{schema}' AND table_name = 'assessments'
@@ -114,36 +118,37 @@ async def migrate_tenant_schemas():
                             except Exception:
                                 pass
 
-                        try:
-                            await conn.execute(text(f"""
-                                UPDATE {schema}.assessments
-                                SET jd_id = job_description_id
-                                WHERE jd_id IS NULL AND job_description_id IS NOT NULL
-                            """))
-                        except Exception:
-                            pass
-            except Exception as e:
-                print(f"[MIGRATION] Warning migrating {schema} assessments: {e}")
+                    # Copy job_description_id to jd_id if jd_id is null
+                    try:
+                        await conn.execute(text(f"""
+                            UPDATE {schema}.assessments
+                            SET jd_id = job_description_id
+                            WHERE jd_id IS NULL AND job_description_id IS NOT NULL
+                        """))
+                    except Exception:
+                        pass
 
-            # Fix job_descriptions table - separate transaction!
-            try:
-                async with tenant_engine.begin() as conn:
-                    jd_check = await conn.execute(text(f"""
-                        SELECT 1 FROM information_schema.tables
-                        WHERE table_schema = '{schema}' AND table_name = 'job_descriptions'
-                    """))
-                    if jd_check.fetchone():
-                        for col_name, col_type in jd_columns:
-                            try:
-                                await conn.execute(text(
-                                    f"ALTER TABLE {schema}.job_descriptions ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
-                                ))
-                            except Exception:
-                                pass
-            except Exception as e:
-                print(f"[MIGRATION] Warning migrating {schema} job_descriptions: {e}")
+                    # Add questions_generated_at to assessment_attempts if table exists
+                    try:
+                        attempts_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema}' AND table_name = 'assessment_attempts'
+                        """))
+                        if attempts_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP"
+                            ))
+                    except Exception:
+                        pass
 
-        print("[MIGRATION] Tenant schema migrations complete")
+                    migrated_count += 1
+
+            except Exception as e:
+                error_count += 1
+                print(f"[MIGRATION] Warning migrating {schema}: {e}")
+
+        print(f"[MIGRATION] Tenant schema migrations complete: {migrated_count} succeeded, {error_count} failed")
+
         await tenant_engine.dispose()
 
     except Exception as e:
