@@ -2,7 +2,7 @@
 Resume Router
 """
 import hashlib
-from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form, Request, Body
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
@@ -142,6 +142,20 @@ async def list_resumes(
 
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
+    # Fetch user names for uploaded_by field
+    from sqlalchemy import select, text
+    from app.models.tenant_user import TenantUser
+
+    user_ids = list(set(item.uploaded_by for item in items if hasattr(item, 'uploaded_by') and item.uploaded_by))
+    user_names = {}
+    if user_ids:
+        try:
+            user_query = select(TenantUser.id, TenantUser.full_name).where(TenantUser.id.in_(user_ids))
+            user_result = await db.execute(user_query)
+            user_names = {row[0]: row[1] for row in user_result.fetchall()}
+        except Exception as e:
+            print(f"[RESUME-LIST] Error fetching user names: {e}")
+
     # Add actions metadata if requested
     response_items = []
     if include_actions:
@@ -158,6 +172,8 @@ async def list_resumes(
                 "experience_years": item.experience_years,
                 "file_name": item.file_name,
                 "created_at": item.created_at,
+                "uploaded_by": item.uploaded_by,
+                "uploaded_by_name": user_names.get(item.uploaded_by, "Unknown"),
             }
 
             # Add available actions for this resume
@@ -169,7 +185,36 @@ async def list_resumes(
 
             response_items.append(item_dict)
     else:
-        response_items = items
+        # Add uploaded_by_name to items
+        response_items = []
+        for item in items:
+            item_dict = {
+                "id": item.id,
+                "tenant_id": item.tenant_id,
+                "uploaded_by": item.uploaded_by,
+                "uploaded_by_name": user_names.get(item.uploaded_by, "Unknown"),
+                "folder_id": item.folder_id,
+                "candidate_name": item.candidate_name,
+                "candidate_email": item.candidate_email,
+                "email": item.candidate_email,
+                "phone": item.phone,
+                "current_title": item.current_title,
+                "current_company": item.current_company,
+                "location": item.location,
+                "experience_years": item.experience_years,
+                "skills": item.skills or [],
+                "education": item.education or [],
+                "certifications": item.certifications or [],
+                "file_name": item.file_name,
+                "file_path": item.file_path,
+                "file_size": item.file_size,
+                "file_hash": item.file_hash,
+                "status": item.status,
+                "source": item.source,
+                "created_at": item.created_at,
+                "updated_at": item.updated_at,
+            }
+            response_items.append(item_dict)
 
     return ResumeListResponse(
         items=response_items,
@@ -1151,13 +1196,13 @@ async def resolve_duplicate_and_upload(
 @router.put("/{resume_id}/move")
 async def move_resume_to_folder(
     resume_id: UUID,
-    folder_id: Optional[UUID] = None,
+    folder_id: Optional[UUID] = Body(None, embed=True),
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Move a resume to a different folder.
-    Pass folder_id=None to move to root.
+    Pass folder_id=null in body to move to root.
     """
     resume_service = ResumeService(db)
     success = await resume_service.move_resume(

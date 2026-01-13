@@ -4,7 +4,7 @@ Resume Scoring Router
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel
 
@@ -16,6 +16,69 @@ from app.services.pdf_scorecard_service import pdf_scorecard_service
 from app.database import get_db as get_main_db
 
 router = APIRouter()
+
+
+# ============================================================================
+# STANDARD 10 EVALUATION CRITERIA
+# These criteria are ALWAYS returned in scoring responses
+# ============================================================================
+STANDARD_EVALUATION_CRITERIA = [
+    {"key": "job_title", "name": "Job Title", "is_essential": True},
+    {"key": "experience", "name": "Experience", "is_essential": True},
+    {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},
+    {"key": "education", "name": "Education", "is_essential": True},
+    {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},
+    {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
+    {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
+    {"key": "industry", "name": "Industry", "is_essential": False},
+    {"key": "location", "name": "Location", "is_essential": False},
+    {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
+]
+
+
+def build_criteria_breakdown(scoring_details: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """
+    Build standardized criteria breakdown from scoring_details.
+    ALWAYS returns all 10 criteria, with defaults for missing ones.
+    """
+    breakdown = []
+    criteria_data = scoring_details or {}
+
+    for criterion in STANDARD_EVALUATION_CRITERIA:
+        key = criterion["key"]
+        name = criterion["name"]
+        is_essential = criterion["is_essential"]
+
+        # Get data for this criterion (may be missing)
+        data = criteria_data.get(key, {})
+
+        if isinstance(data, dict):
+            score_value = data.get("score", 0) or 0
+            reasoning = data.get("reasoning", "Not evaluated")
+            eligible = data.get("eligible", score_value >= 7)
+            skill_breakdown = data.get("skill_breakdown", {})
+        else:
+            # Criterion not found - use defaults
+            score_value = 0
+            reasoning = "Not evaluated"
+            eligible = False
+            skill_breakdown = {}
+
+        breakdown.append({
+            "category": name,
+            "key": key,
+            "score": float(score_value) * 10,  # Convert 0-10 to 0-100
+            "rating": float(score_value),  # Original 0-10 scale
+            "max_rating": 10,
+            "reasoning": reasoning,
+            "is_essential": is_essential,
+            "requirement": "Required" if is_essential else "Preferred",
+            "eligible": eligible,
+            "match_status": "Excellent" if score_value >= 8 else "Good" if score_value >= 7 else "Partial" if score_value >= 5 else "Poor",
+            "skill_breakdown": skill_breakdown,
+        })
+
+    return breakdown
 
 
 # Simplified schemas for scoring
@@ -236,20 +299,8 @@ async def score_resume(
     )
 
     # Convert ResumeScore model to response format
-    # Build breakdown array from scoring_details (criteria scores)
-    breakdown = []
-    criteria_scores = score.scoring_details or {}
-    for key, data in criteria_scores.items():
-        if isinstance(data, dict):
-            category_name = key.replace("_", " ").title()
-            # Handle None values from score field
-            score_value = data.get("score") or 0
-            score_float = float(score_value) if score_value is not None else 0.0
-            breakdown.append({
-                "category": category_name,
-                "score": score_float * 10,  # Convert 0-10 to 0-100
-                "reasoning": data.get("reasoning", "")
-            })
+    # Build breakdown array with ALL 10 standard criteria
+    breakdown = build_criteria_breakdown(score.scoring_details)
 
     # Calculate match status from overall score
     overall = float(score.overall_score) if score.overall_score else 0
@@ -282,6 +333,9 @@ async def score_resume(
         print(f"[SCORING-API] education: {resume.education}")
         print(f"[SCORING-API] skills: {resume.skills}")
     print(f"[SCORING-API] ==========================================")
+
+    # Generate scorecard PDF immediately after scoring
+    scorecard_download_url = f"/api/v1/scoring/scores/{score.id}/download-pdf"
 
     # UN03 AC1: Return unit consumption info
     return {
@@ -327,6 +381,9 @@ async def score_resume(
         "unit_consumed": unit_consumed,
         "remaining_units": remaining_units if unit_consumed else available_units,
         "created_at": score.created_at.isoformat() if score.created_at else None,
+        # Scorecard PDF download URL - available immediately after scoring
+        "scorecard_download_url": scorecard_download_url,
+        "scorecard_ready": True,
     }
 
 
@@ -568,17 +625,8 @@ async def get_score_detail(
     resume_result = await db.execute(select(Resume).where(Resume.id == score.resume_id))
     resume = resume_result.scalar_one_or_none()
 
-    # Build breakdown array from scoring_details (criteria scores)
-    breakdown = []
-    criteria_scores = score.scoring_details or {}
-    for key, data in criteria_scores.items():
-        if isinstance(data, dict):
-            category_name = key.replace("_", " ").title()
-            breakdown.append({
-                "category": category_name,
-                "score": float(data.get("score", 0)) * 10,
-                "reasoning": data.get("reasoning", "")
-            })
+    # Build breakdown array with ALL 10 standard criteria
+    breakdown = build_criteria_breakdown(score.scoring_details)
 
     # Calculate match status from overall score
     overall = float(score.overall_score) if score.overall_score else 0
@@ -940,23 +988,9 @@ async def bulk_download_scorecards(
                 if not jd:
                     continue
 
-                # Build breakdown array from scoring_details
-                breakdown = []
+                # Build breakdown array with ALL 10 standard criteria
+                breakdown = build_criteria_breakdown(score.scoring_details)
                 criteria_scores = score.scoring_details or {}
-                for key, data in criteria_scores.items():
-                    if isinstance(data, dict):
-                        category_name = key.replace("_", " ").title()
-                        score_value = data.get("score") or 0
-                        score_float = float(score_value) if score_value is not None else 0.0
-                        breakdown.append({
-                            "category": category_name,
-                            "rating": int(score_float),
-                            "max_rating": 10,
-                            "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
-                            "requirement": "Required" if key in ["must_have_skills", "experience", "education", "must_have_comments"] else "Preferred",
-                            "score": int(score_float * 10),
-                            "reasoning": data.get("reasoning", "")
-                        })
 
                 # Generate PDF
                 pdf_bytes = pdf_scorecard_service.generate_scorecard(
@@ -1050,23 +1084,9 @@ async def download_scorecard_pdf(
     if not jd:
         raise HTTPException(status_code=404, detail="Job description not found")
 
-    # Build breakdown array from scoring_details
-    breakdown = []
+    # Build breakdown array with ALL 10 standard criteria
+    breakdown = build_criteria_breakdown(score.scoring_details)
     criteria_scores = score.scoring_details or {}
-    for key, data in criteria_scores.items():
-        if isinstance(data, dict):
-            category_name = key.replace("_", " ").title()
-            score_value = data.get("score") or 0
-            score_float = float(score_value) if score_value is not None else 0.0
-            breakdown.append({
-                "category": category_name,
-                "rating": int(score_float),
-                "max_rating": 10,
-                "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
-                "requirement": "Required" if key in ["must_have_skills", "experience", "education", "must_have_comments"] else "Preferred",
-                "score": int(score_float * 10),
-                "reasoning": data.get("reasoning", "")
-            })
 
     # Generate PDF
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
