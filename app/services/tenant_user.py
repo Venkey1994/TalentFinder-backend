@@ -431,8 +431,12 @@ class TenantUserService:
         if has_password_col and has_password_hash_col:
             # Both columns exist - store plain in 'password', hash in 'password_hash'
             sql_str = """
-                INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at)
-                VALUES (:id, :email, :password_plain, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at)
+                INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at,
+                                   can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                VALUES (:id, :email, :password_plain, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                        :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -447,14 +451,28 @@ class TenantUserService:
                 "is_active": True,
                 "created_at": now,
                 "updated_at": now,
+                # Add individual boolean permission columns
+                "can_create_jd": permissions.get("can_create_jd", False),
+                "can_manage_jd": permissions.get("can_manage_jd", False),
+                "can_upload_resumes": permissions.get("can_upload_resumes", False),
+                "can_view_resumes": permissions.get("can_view_resumes", False),
+                "can_access_internal_db": permissions.get("can_access_internal_db", False),
+                "can_create_assessments": permissions.get("can_create_assessments", False),
+                "can_view_analytics": permissions.get("can_view_analytics", False),
+                "can_manage_settings": permissions.get("can_manage_settings", False),
+                "can_manage_users": permissions.get("can_manage_users", False),
             }
             print(f"[DEBUG] Storing BOTH: password (plain) and password_hash (bcrypt)")
         elif has_password_hash_col:
             # Only password_hash column - store hash
             pwd_col = 'password_hash' if 'password_hash' in cols else 'hashed_password'
             sql_str = f"""
-                INSERT INTO users (id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at)
-                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at)
+                INSERT INTO users (id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at,
+                                   can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                        :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -468,13 +486,27 @@ class TenantUserService:
                 "is_active": True,
                 "created_at": now,
                 "updated_at": now,
+                # Add individual boolean permission columns
+                "can_create_jd": permissions.get("can_create_jd", False),
+                "can_manage_jd": permissions.get("can_manage_jd", False),
+                "can_upload_resumes": permissions.get("can_upload_resumes", False),
+                "can_view_resumes": permissions.get("can_view_resumes", False),
+                "can_access_internal_db": permissions.get("can_access_internal_db", False),
+                "can_create_assessments": permissions.get("can_create_assessments", False),
+                "can_view_analytics": permissions.get("can_view_analytics", False),
+                "can_manage_settings": permissions.get("can_manage_settings", False),
+                "can_manage_users": permissions.get("can_manage_users", False),
             }
             print(f"[DEBUG] Storing hash in {pwd_col}")
         else:
             # Only password column - store hash there
             sql_str = """
-                INSERT INTO users (id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at)
-                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at)
+                INSERT INTO users (id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at,
+                                   can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                        :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -488,6 +520,16 @@ class TenantUserService:
                 "is_active": True,
                 "created_at": now,
                 "updated_at": now,
+                # Add individual boolean permission columns
+                "can_create_jd": permissions.get("can_create_jd", False),
+                "can_manage_jd": permissions.get("can_manage_jd", False),
+                "can_upload_resumes": permissions.get("can_upload_resumes", False),
+                "can_view_resumes": permissions.get("can_view_resumes", False),
+                "can_access_internal_db": permissions.get("can_access_internal_db", False),
+                "can_create_assessments": permissions.get("can_create_assessments", False),
+                "can_view_analytics": permissions.get("can_view_analytics", False),
+                "can_manage_settings": permissions.get("can_manage_settings", False),
+                "can_manage_users": permissions.get("can_manage_users", False),
             }
             print(f"[DEBUG] Storing hash in password column")
 
@@ -604,6 +646,9 @@ class TenantUserService:
             if key in update_data:
                 current_perms[key] = update_data[key]
                 perms_updated = True
+                # IMPORTANT: Also update individual boolean column to keep both in sync
+                set_clauses.append(f"{key} = :{key}")
+                params[key] = update_data[key]
 
         if perms_updated:
             set_clauses.append("permissions = :permissions")
