@@ -984,6 +984,185 @@ async def get_jd_assessments(
     )
 
 
+@router.get("/{jd_id}/assessment-results")
+async def get_jd_assessment_results(
+    jd_id: UUID,
+    status_filter: Optional[str] = Query(None, description="Filter by status: completed, in_progress, pending"),
+    passed: Optional[bool] = Query(None, description="Filter by pass status"),
+    search: Optional[str] = Query(None, description="Search by candidate name or email"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get all assessment results for all assessments linked to a specific JD.
+
+    Returns aggregated results from all assessments associated with this job description,
+    including candidate information, scores, and completion status.
+    """
+    from sqlalchemy import select, func, and_, or_
+    from sqlalchemy.orm import joinedload
+    from app.models.assessment import Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentResult
+    from app.models.job_description import JobDescription
+
+    # First verify the JD exists
+    jd_query = await tenant_db.execute(
+        select(JobDescription).where(
+            JobDescription.id == jd_id,
+            JobDescription.tenant_id == current_user.tenant_id
+        )
+    )
+    jd = jd_query.scalar_one_or_none()
+    if not jd:
+        raise HTTPException(status_code=404, detail="Job description not found")
+
+    # Get all assessments for this JD
+    assessments_query = await tenant_db.execute(
+        select(Assessment).where(
+            Assessment.jd_id == jd_id,
+            Assessment.tenant_id == current_user.tenant_id
+        )
+    )
+    assessments = assessments_query.scalars().all()
+    assessment_ids = [a.id for a in assessments]
+
+    if not assessment_ids:
+        return {
+            "items": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+            "completed_count": 0,
+            "passed_count": 0,
+            "failed_count": 0,
+            "in_progress_count": 0,
+            "pending_count": 0,
+            "average_score": None,
+            "jd_title": jd.title,
+            "assessments_count": 0
+        }
+
+    # Build query for attempts with invitations
+    query = (
+        select(AssessmentAttempt)
+        .options(joinedload(AssessmentAttempt.invitation))
+        .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+        .where(AssessmentInvitation.assessment_id.in_(assessment_ids))
+    )
+
+    # Apply search filter
+    if search:
+        search_pattern = f"%{search}%"
+        query = query.where(
+            or_(
+                AssessmentInvitation.candidate_name.ilike(search_pattern),
+                AssessmentInvitation.candidate_email.ilike(search_pattern)
+            )
+        )
+
+    # Apply passed filter
+    if passed is not None:
+        query = query.where(AssessmentAttempt.passed == passed)
+
+    # Get total count before pagination
+    count_query = (
+        select(func.count(AssessmentAttempt.id))
+        .select_from(AssessmentAttempt)
+        .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+        .where(AssessmentInvitation.assessment_id.in_(assessment_ids))
+    )
+    if search:
+        count_query = count_query.where(
+            or_(
+                AssessmentInvitation.candidate_name.ilike(f"%{search}%"),
+                AssessmentInvitation.candidate_email.ilike(f"%{search}%")
+            )
+        )
+    if passed is not None:
+        count_query = count_query.where(AssessmentAttempt.passed == passed)
+
+    total_result = await tenant_db.execute(count_query)
+    total = total_result.scalar() or 0
+
+    # Apply pagination and ordering
+    query = query.order_by(AssessmentAttempt.created_at.desc())
+    query = query.offset((page - 1) * page_size).limit(page_size)
+
+    result = await tenant_db.execute(query)
+    attempts = result.unique().scalars().all()
+
+    # Build response items and calculate stats
+    items = []
+    passed_count = 0
+    failed_count = 0
+    in_progress_count = 0
+    pending_count = 0
+    scores = []
+
+    # Get assessment titles mapping
+    assessment_titles = {a.id: a.title for a in assessments}
+
+    for attempt in attempts:
+        invitation = attempt.invitation
+
+        # Determine status
+        if attempt.completed_at:
+            attempt_status = "completed"
+            if attempt.passed is True:
+                passed_count += 1
+            elif attempt.passed is False:
+                failed_count += 1
+            if attempt.overall_score is not None:
+                scores.append(float(attempt.overall_score))
+        elif attempt.started_at:
+            attempt_status = "in_progress"
+            in_progress_count += 1
+        else:
+            attempt_status = "pending"
+            pending_count += 1
+
+        # Apply status filter
+        if status_filter and attempt_status != status_filter:
+            continue
+
+        items.append({
+            "id": str(attempt.id),
+            "invitation_id": str(attempt.invitation_id) if attempt.invitation_id else None,
+            "assessment_id": str(invitation.assessment_id) if invitation else None,
+            "assessment_title": assessment_titles.get(invitation.assessment_id, "Unknown") if invitation else "Unknown",
+            "candidate_name": invitation.candidate_name if invitation else "Unknown",
+            "candidate_email": invitation.candidate_email if invitation else "",
+            "candidate_phone": invitation.candidate_phone if invitation else None,
+            "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
+            "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
+            "time_spent_seconds": attempt.time_spent_seconds,
+            "hr_score": float(attempt.hr_score) if attempt.hr_score is not None else None,
+            "technical_score": float(attempt.technical_score) if attempt.technical_score is not None else None,
+            "coding_score": float(attempt.coding_score) if attempt.coding_score is not None else None,
+            "overall_score": float(attempt.overall_score) if attempt.overall_score is not None else None,
+            "passed": attempt.passed,
+            "status": attempt_status,
+        })
+
+    average_score = sum(scores) / len(scores) if scores else None
+
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "completed_count": passed_count + failed_count,
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "in_progress_count": in_progress_count,
+        "pending_count": pending_count,
+        "average_score": round(average_score, 2) if average_score else None,
+        "jd_title": jd.title,
+        "assessments_count": len(assessments)
+    }
+
+
 # ==================== JD Availability API for Downstream Modules ====================
 
 @router.get("/published/available")

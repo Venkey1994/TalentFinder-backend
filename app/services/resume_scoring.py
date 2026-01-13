@@ -75,6 +75,7 @@ class ScoringService:
             industry_type=jd.industry_type or "",
             location=jd.location or "",
             must_have_comments=jd.must_have_comments or [],
+            nice_to_have_comments=jd.nice_to_have_comments or [],
         )
 
         # Extract criteria scores
@@ -263,24 +264,51 @@ class ScoringService:
             else:
                 match_status_val = "no_match"
 
-            # Build breakdown array from scoring_details (criteria scores)
+            # Build breakdown array with ALL 9 standard evaluation criteria
+            # Standard criteria that are ALWAYS returned
+            STANDARD_CRITERIA = [
+                {"key": "job_title", "name": "Job Title", "is_essential": True},
+                {"key": "experience", "name": "Experience", "is_essential": True},
+                {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},
+                {"key": "education", "name": "Education", "is_essential": True},
+                {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},
+                {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
+                {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
+                {"key": "industry", "name": "Industry", "is_essential": False},
+                {"key": "location", "name": "Location", "is_essential": False},
+                {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
+            ]
+
             breakdown = []
             criteria_scores = score.scoring_details or {}
-            for key, data in criteria_scores.items():
+
+            for criterion in STANDARD_CRITERIA:
+                key = criterion["key"]
+                name = criterion["name"]
+                is_essential = criterion["is_essential"]
+
+                # Get data for this criterion (may be missing)
+                data = criteria_scores.get(key, {})
+
                 if isinstance(data, dict):
-                    category_name = key.replace("_", " ").title()
-                    # Handle None values from score field
-                    score_value = data.get("score") or 0
-                    score_float = float(score_value) if score_value is not None else 0.0
-                    breakdown.append({
-                        "category": category_name,
-                        "rating": int(score_float),
-                        "max_rating": 10,
-                        "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
-                        "requirement": "Required" if key in ["must_have_skills", "experience", "education", "must_have_comments"] else "Preferred",
-                        "score": int(score_float * 10),
-                        "reasoning": data.get("reasoning", "")
-                    })
+                    score_value = data.get("score", 0) or 0
+                    reasoning = data.get("reasoning", "Not evaluated")
+                else:
+                    score_value = 0
+                    reasoning = "Not evaluated"
+
+                score_float = float(score_value) if score_value is not None else 0.0
+
+                breakdown.append({
+                    "category": name,
+                    "rating": int(score_float),
+                    "max_rating": 10,
+                    "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+                    "requirement": "Required" if is_essential else "Preferred",
+                    "score": int(score_float * 10),
+                    "reasoning": reasoning,
+                    "is_essential": is_essential
+                })
 
             # Calculate essential/non-essential from component scores
             essential_score = 0

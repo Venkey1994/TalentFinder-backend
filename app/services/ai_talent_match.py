@@ -134,11 +134,14 @@ Only return the structured format above. No explanations."""
     async def get_session_by_id(
         self, session_id: UUID, tenant_id: UUID
     ) -> Optional[AITalentMatchSession]:
-        # SCHEMA isolation handles tenant separation - query by session_id only
+        # Filter by both session_id and tenant_id to ensure tenant isolation
         result = await self.db.execute(
             select(AITalentMatchSession)
             .options(selectinload(AITalentMatchSession.results))
-            .where(AITalentMatchSession.id == session_id)
+            .where(
+                AITalentMatchSession.id == session_id,
+                AITalentMatchSession.tenant_id == tenant_id
+            )
         )
         return result.scalar_one_or_none()
 
@@ -150,8 +153,8 @@ Only return the structured format above. No explanations."""
         page: int = 1,
         page_size: int = 20,
     ) -> Tuple[List[AITalentMatchSession], int]:
-        # SCHEMA isolation handles tenant separation - no tenant_id filter needed
-        query = select(AITalentMatchSession)
+        # Filter by tenant_id to ensure tenant isolation
+        query = select(AITalentMatchSession).where(AITalentMatchSession.tenant_id == tenant_id)
 
         if jd_id:
             query = query.where(AITalentMatchSession.jd_id == jd_id)
@@ -683,11 +686,14 @@ Include ALL candidates. Return valid JSON only."""
         self, tenant_id: UUID, jd_id: Optional[UUID] = None
     ) -> List[dict]:
         """Get all shortlisted candidates across sessions"""
-        # SCHEMA isolation handles tenant separation
+        # Filter by tenant_id to ensure tenant isolation
         query = (
             select(AITalentMatchResult)
             .join(AITalentMatchSession)
-            .where(AITalentMatchResult.status == "shortlisted")
+            .where(
+                AITalentMatchResult.status == "shortlisted",
+                AITalentMatchSession.tenant_id == tenant_id
+            )
         )
 
         if jd_id:
