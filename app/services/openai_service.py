@@ -258,11 +258,11 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                     {"role": "user", "content": user_prompt}
                 ],
                 response_format={"type": "json_object"},
-                temperature=0.15,  # Match Odoo's low temperature for consistent, detailed output
-                max_completion_tokens=16000,  # Match Odoo's high token limit for comprehensive JD generation
-                top_p=1,  # Match Odoo
-                frequency_penalty=0,  # Match Odoo
-                presence_penalty=0  # Match Odoo
+                temperature=0.15,  # Low temperature for consistent output
+                max_completion_tokens=4000,  # Reduced from 16000 - JD only needs ~3-4k tokens for faster generation
+                top_p=1,
+                frequency_penalty=0,
+                presence_penalty=0
             )
             result = json.loads(response.choices[0].message.content)
             return result
@@ -435,8 +435,8 @@ Be precise and extract actual values from the job description."""
                     {"role": "user", "content": user_prompt}
                 ],
                 response_format=JDExtractionOutput,
-                temperature=0.15,  # Low temperature for consistency (Odoo uses 0.15)
-                max_completion_tokens=16000,  # Match Odoo
+                temperature=0.15,  # Low temperature for consistency
+                max_completion_tokens=2000,  # Reduced from 16000 - extraction only needs ~1-2k tokens
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0
@@ -866,7 +866,7 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
                 response_format=JDGeneratedOutput,
                 store=True,
                 temperature=0.15,
-                max_completion_tokens=16000,
+                max_completion_tokens=3000,  # Reduced from 16000 - formatted JD only needs ~2-3k tokens
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0
@@ -894,6 +894,7 @@ Note: Do not mention any symbol like this '--', '*'  in the output, and ensure o
         industry_type: str = "",
         location: str = "",
         must_have_comments: List[str] = None,
+        nice_to_have_comments: List[str] = None,
     ) -> Dict[str, Any]:
         """
         Score a resume against a job description using GPT with multi-criteria evaluation.
@@ -927,6 +928,7 @@ EVALUATION CRITERIA:
 
 - Non-Essential Criteria (bonus points, don't disqualify):
   * Nice-to-Have Skills: Do they have preferred skills?
+  * Nice-to-Have Comments: If specified, evaluate how well candidate meets optional preferences and secondary qualifications
   * Industry Match: Have they worked in the same industry?
   * Location: Can they work from the required location?
   * Job Hopping: Evaluate job tenure history and career stability (only for candidates with substantial experience, skip for interns/minimal experience)
@@ -968,6 +970,20 @@ Evaluate how well the candidate meets critical requirements specified in must-ha
 **Scoring**: Only score based on must-have comments, don't take additional values from resume.
 A score of 7+ is a pass, below 7 is a fail.
 
+NICE-TO-HAVE COMMENTS EVALUATION (Non-Essential, if provided):
+**Rule**: If no nice-to-have comments are specified, do not evaluate this criterion (return null/skip).
+If candidate resume is not proper, score it as 0.
+
+Evaluate how well the candidate meets optional preferences specified in nice-to-have comments (0-10 scale):
+
+**Instructions**:
+1. **Understand Preferences**: Review nice-to-have comments for secondary qualifications, soft skills, additional certifications
+2. **Evaluate Match**: Check if candidate addresses these preferences
+3. **Assess Bonus Value**: Look for additional skills/experiences that add value
+4. **Quality**: Candidate demonstrating any of these preferences is a bonus, not a requirement
+
+**Scoring**: Score based on nice-to-have comments only. These are bonus points - not meeting them should NOT disqualify a candidate.
+
 MATCH CLASSIFICATION:
 - "exact_match": Meets most essential criteria (scores >= 7 on essentials)
 - "partial_match": Has important qualifications but missing some skills/experience
@@ -993,6 +1009,9 @@ Description:
 
 === NICE TO HAVE SKILLS (Non-Essential) ===
 {', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
+
+=== NICE TO HAVE COMMENTS (Non-Essential Preferences) ===
+{', '.join(nice_to_have_comments) if nice_to_have_comments else 'Not specified - Skip this evaluation'}
 
 === RESUME ===
 {resume_text}
@@ -1058,6 +1077,12 @@ Return in this exact JSON format:
             "eligible": true,
             "reasoning": "Meets all critical requirements including location preference",
             "is_essential": true
+        }},
+        "nice_to_have_comments": {{
+            "score": 7,
+            "eligible": true,
+            "reasoning": "Has some of the preferred qualifications like leadership experience and certifications",
+            "is_essential": false
         }},
         "job_hopping": {{
             "score": 9,
