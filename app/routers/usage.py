@@ -447,6 +447,28 @@ async def get_quota_status(
                 if quota_source and plan_name:
                     print(f"[USAGE] Admin API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
 
+                    # CRITICAL FIX: Override is_trial based on LOCAL plan_id (landlord DB is source of truth)
+                    try:
+                        async with AsyncSessionLocal() as landlord_db:
+                            plan_check = await landlord_db.execute(
+                                text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+                                {"tenant_id": current_user.tenant_id}
+                            )
+                            plan_row = plan_check.fetchone()
+                            if plan_row:
+                                local_plan_id = plan_row[0] or 1
+                                local_is_trial = local_plan_id == 1
+                                local_subscription_status = "trial" if local_is_trial else "active"
+
+                                # Override Admin API values with local truth
+                                if api_data.get('is_trial') != local_is_trial:
+                                    print(f"[USAGE] OVERRIDING is_trial: Admin API said {api_data.get('is_trial')}, local plan_id={local_plan_id} says is_trial={local_is_trial}")
+                                    api_data['is_trial'] = local_is_trial
+                                    api_data['subscription_status'] = local_subscription_status
+                                    api_data['quota_source'] = "FREE_TRIAL" if local_is_trial else "SUBSCRIPTION_PLAN"
+                    except Exception as plan_check_err:
+                        print(f"[USAGE] Could not verify local plan_id: {plan_check_err}")
+
                     # Override with local plan dates AND addon credits from company_settings
                     try:
                         from app.tenant_db import TenantDatabaseManager
