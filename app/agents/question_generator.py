@@ -37,14 +37,17 @@ class AutonomousQuestionAgent:
         if not self.api_key:
             raise ValueError("[AUTONOMOUS_AGENT] OpenAI API key not configured!")
 
-        print(f"[AUTONOMOUS_AGENT] Initialized with API key: {self.api_key[:15]}...")
+        # AS-09/AS-83: Track AI model version for audit
+        self.model_version = "gpt-4o-mini"
+
+        print(f"[AUTONOMOUS_AGENT] Initialized with API key: {self.api_key[:15]}... Model: {self.model_version}")
 
     def _create_agent(self, dynamic_instructions: str) -> Agent:
         """Create agent with dynamic instructions for each request."""
         return Agent(
             name="Autonomous Assessment Architect",
             model=OpenAIChat(
-                id="gpt-4o-mini",
+                id=self.model_version,
                 api_key=self.api_key,
             ),
             instructions=dynamic_instructions,
@@ -424,6 +427,9 @@ Return ONLY valid JSON:
 
             total_q = sum(len(r.get('questions', [])) for r in result.get('rounds', []))
             print(f"[AUTONOMOUS_AGENT] Generated {total_q} total questions")
+
+            # AS-09/AS-83: Add AI model version for audit traceability
+            result["ai_model_version"] = self.model_version
 
             return result
 
