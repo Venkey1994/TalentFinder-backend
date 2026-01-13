@@ -408,6 +408,17 @@ class AuthService:
                             can_view_analytics=perms.get('can_view_analytics', False),
                             can_manage_settings=perms.get('can_manage_settings', False),
                             can_manage_users=perms.get('can_manage_users', False),
+                            # RBAC03: Billing permissions
+                            can_view_billing=perms.get('can_view_billing', False),
+                            can_view_invoices=perms.get('can_view_invoices', False),
+                            can_view_usage=perms.get('can_view_usage', False),
+                            # RBAC06: Feature flags permissions
+                            can_run_scoring=perms.get('can_run_scoring', False),
+                            can_run_ai_interviews=perms.get('can_run_ai_interviews', False),
+                            can_run_ai_match=perms.get('can_run_ai_match', False),
+                            can_bulk_operations=perms.get('can_bulk_operations', False),
+                            can_export=perms.get('can_export', False),
+                            can_api_access=perms.get('can_api_access', False),
                         ),
                         last_login=user_last_login,
                         created_at=user_created_at,

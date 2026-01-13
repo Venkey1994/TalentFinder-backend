@@ -1289,6 +1289,10 @@ RBAC_SEED_ROLES = [
        SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
        FROM roles WHERE code = 'viewer'
        ON CONFLICT (code) DO NOTHING""",
+    # RBAC03: Billing Manager role (no parent, specialized role) - IS system, cannot be edited
+    """INSERT INTO roles (code, name, description, is_system, is_default, priority)
+       VALUES ('billing_manager', 'Billing Manager', 'Read-only access to billing, invoices, and usage. Cannot access operational features unless explicitly granted.', TRUE, FALSE, 40)
+       ON CONFLICT (code) DO NOTHING""",
     # Admin role (highest priority, inherits from Recruiter) - IS system, cannot be edited
     """INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
        SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
@@ -1310,6 +1314,11 @@ RBAC_SEED_ROLE_PERMISSIONS = [
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
        WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+       ON CONFLICT (role_id, permission_id) DO NOTHING""",
+    # RBAC03: Billing Manager gets billing, invoices, and usage read permissions only
+    """INSERT INTO role_permissions (role_id, permission_id)
+       SELECT r.id, p.id FROM roles r, permissions p
+       WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
     # Viewer gets read-only permissions for JD, Resumes, Analytics
     """INSERT INTO role_permissions (role_id, permission_id)

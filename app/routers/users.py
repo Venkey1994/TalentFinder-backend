@@ -500,6 +500,11 @@ async def get_role_permissions(
         "users:update": "can_manage_users",
         "users:delete": "can_manage_users",
         "users:manage": "can_manage_users",
+        # RBAC03: Billing Manager permissions
+        "billing:read": "can_view_billing",
+        "billing:update": "can_manage_billing",
+        "invoices:read": "can_view_invoices",
+        "usage:read": "can_view_usage",
     }
 
     # Initialize all permissions as False
@@ -513,6 +518,11 @@ async def get_role_permissions(
         'can_view_analytics': False,
         'can_manage_settings': False,
         'can_manage_users': False,
+        # RBAC03: Billing Manager permissions
+        'can_view_billing': False,
+        'can_manage_billing': False,
+        'can_view_invoices': False,
+        'can_view_usage': False,
     }
 
     permission_codes = []
@@ -750,6 +760,7 @@ async def create_user(
     """
     Create a new user within the tenant.
     Enforces user limit based on subscription plan (RBAC01).
+    Supports RBAC permission system - converts permission_ids to legacy booleans.
     """
     # RBAC01: Check user limit before creating
     await check_user_limit(
@@ -771,7 +782,63 @@ async def create_user(
             detail="Email already registered",
         )
 
+    # RBAC Integration: Convert permission_ids to legacy booleans if provided
+    if request.permission_ids:
+        from sqlalchemy import text
+        import json
+
+        # Fetch permission codes for the selected permission IDs
+        result = await db.execute(
+            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+            {"perm_ids": request.permission_ids}
+        )
+        permissions = result.fetchall()
+
+        # Map RBAC permissions to legacy booleans
+        for perm_id, perm_code in permissions:
+            if perm_code.startswith('jd:'):
+                request.can_create_jd = True
+                request.can_manage_jd = True
+            elif perm_code.startswith('resumes:') and perm_code not in ['resumes:read']:
+                request.can_upload_resumes = True
+            elif perm_code == 'resumes:read':
+                request.can_view_resumes = True
+            elif perm_code.startswith('internal_db:'):
+                request.can_access_internal_db = True
+            elif perm_code.startswith('assessments:'):
+                request.can_create_assessments = True
+            elif perm_code.startswith('analytics:'):
+                request.can_view_analytics = True
+            elif perm_code.startswith('settings:'):
+                request.can_manage_settings = True
+            elif perm_code.startswith('users:'):
+                request.can_manage_users = True
+            # RBAC03: Billing permissions
+            elif perm_code.startswith('billing:'):
+                request.can_view_billing = True
+            elif perm_code.startswith('invoices:'):
+                request.can_view_invoices = True
+            elif perm_code.startswith('usage:'):
+                request.can_view_usage = True
+
     user = await user_service.create_user(data=request)
+
+    # RBAC Integration: Create user_roles entry if role_id is provided
+    if request.role_id:
+        from sqlalchemy import text
+        try:
+            await db.execute(
+                text("""
+                    INSERT INTO user_roles (user_id, role_id, assigned_at, is_active)
+                    VALUES (:user_id, :role_id, NOW(), true)
+                    ON CONFLICT DO NOTHING
+                """),
+                {"user_id": user.get("id"), "role_id": request.role_id}
+            )
+            await db.commit()
+            print(f"[DEBUG] Created user_role assignment: user={user.get('email')}, role_id={request.role_id}")
+        except Exception as e:
+            print(f"[DEBUG] Failed to create user_role assignment: {e}")
 
     # Log audit
     try:
@@ -840,6 +907,55 @@ async def update_user(
                 }
             )
 
+    # RBAC Integration: Convert permission_ids to legacy booleans if provided
+    if request.permission_ids:
+        from sqlalchemy import text
+
+        # Fetch permission codes for the selected permission IDs
+        result = await db.execute(
+            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+            {"perm_ids": request.permission_ids}
+        )
+        permissions = result.fetchall()
+
+        # Reset all permissions to False first
+        request.can_create_jd = False
+        request.can_manage_jd = False
+        request.can_upload_resumes = False
+        request.can_view_resumes = False
+        request.can_access_internal_db = False
+        request.can_create_assessments = False
+        request.can_view_analytics = False
+        request.can_manage_settings = False
+        request.can_manage_users = False
+
+        # Map RBAC permissions to legacy booleans
+        for perm_id, perm_code in permissions:
+            if perm_code.startswith('jd:'):
+                request.can_create_jd = True
+                request.can_manage_jd = True
+            elif perm_code.startswith('resumes:') and perm_code not in ['resumes:read']:
+                request.can_upload_resumes = True
+            elif perm_code == 'resumes:read':
+                request.can_view_resumes = True
+            elif perm_code.startswith('internal_db:'):
+                request.can_access_internal_db = True
+            elif perm_code.startswith('assessments:'):
+                request.can_create_assessments = True
+            elif perm_code.startswith('analytics:'):
+                request.can_view_analytics = True
+            elif perm_code.startswith('settings:'):
+                request.can_manage_settings = True
+            elif perm_code.startswith('users:'):
+                request.can_manage_users = True
+            # RBAC03: Billing permissions
+            elif perm_code.startswith('billing:'):
+                request.can_view_billing = True
+            elif perm_code.startswith('invoices:'):
+                request.can_view_invoices = True
+            elif perm_code.startswith('usage:'):
+                request.can_view_usage = True
+
     user_service = TenantUserService(db)
     user = await user_service.update_user(
         user_id=user_id,
@@ -851,6 +967,28 @@ async def update_user(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+
+    # RBAC Integration: Update user_roles if role_id is provided
+    if request.role_id:
+        from sqlalchemy import text
+        try:
+            # Delete old role assignments
+            await db.execute(
+                text("DELETE FROM user_roles WHERE user_id = :user_id"),
+                {"user_id": user_id}
+            )
+            # Insert new role assignment
+            await db.execute(
+                text("""
+                    INSERT INTO user_roles (user_id, role_id, assigned_at, is_active)
+                    VALUES (:user_id, :role_id, NOW(), true)
+                """),
+                {"user_id": user_id, "role_id": request.role_id}
+            )
+            await db.commit()
+            print(f"[DEBUG] Updated user_role assignment: user_id={user_id}, role_id={request.role_id}")
+        except Exception as e:
+            print(f"[DEBUG] Failed to update user_role assignment: {e}")
 
     # Log audit
     try:

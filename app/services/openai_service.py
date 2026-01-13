@@ -271,6 +271,378 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             # Raise the error instead of returning mock data
             raise Exception(f"AI service error: {str(e)}")
 
+    async def generate_jd_from_prompt_stream(self, prompt: str):
+        """
+        Stream JD generation token by token using OpenAI's streaming API.
+        Yields text chunks as they arrive from OpenAI.
+
+        Args:
+            prompt: Job description generation prompt
+
+        Yields:
+            str: Text chunks as they arrive
+
+        Raises:
+            Exception: If AI service is not configured or streaming fails
+        """
+        if not self.is_available():
+            raise Exception("AI service is not configured. Please check OpenAI API key.")
+
+        # Use exact same prompts as non-streaming version for consistency
+        system_prompt = """
+You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
+Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
+Exclude skills should be excluded or avoided in the job description.
+
+1. Position Title, Location, Experience Level, work mode and JobType
+    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+               *** Strictly do not return None values like below,
+                Job location: None
+                Salary: None
+                Experience level: None
+                Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
+                Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
+    - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+    - Ensure these details are clear at the beginning of the description.
+
+2. Job Summary:
+- Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
+- Emphasize the role's impact on organizational goals and align it with the specified industry.
+
+3. Key Responsibilities:
+- Structure key responsibilities based on the provided "Key Responsibilities" input or relevant industry standards if unspecified.
+- Outline duties in detail, organizing them by areas such as management, technical skills, or strategic objectives.
+- When specific skills or tools are mentioned (e.g., "Must-have Skills"), incorporate them within the responsibilities, ensuring they are relevant to the **job title and position level**. If the skill is a technical subject (e.g., Java), highlight **key topics** or **subskills** within that subject that match the job's seniority and required proficiency. For example:
+    - For Java: Junior roles might focus on foundational topics (OOP basics, Arrays, String Handling), while advanced roles would expect proficiency in **Concurrency** and **JVM internals.
+    - For Selenium: For entry-level roles, highlight core skills like **Selenium WebDriver** and **Locators**. For senior positions, include advanced topics like **Page Object Model (POM)** and **Handling dynamic elements**.
+    - For Agile methodologies, ensure familiarity with **Scrum** or **Kanban** at the appropriate experience level, such as sprint planning and retrospectives for junior roles, and backlog grooming or sprint facilitation for senior roles.
+
+4. Required Skills and Mandatory Requirements:
+- Skills should be tailored to the specific requirements of the job title and position level. For example, entry-level roles may require foundational technical skills and soft skills, while senior or specialized roles demand advanced technical expertise, leadership, and strategic thinking. Customizing skill sets to match the job's responsibilities and the level of seniority ensures the right qualifications are met.
+- **CRITICAL: If the user specifies any MANDATORY requirements (like "Core Java certification must", "15 years experience in banking domain", "Must have visa", etc.), these MUST be explicitly mentioned in the Required Skills section. Do NOT skip or omit any mandatory conditions.**
+- give years of experience based on experience level
+- If 12 or more years of experience, there's no need to ask about certifications. If a certification is required based on the industry or job title, then it should be asked; otherwise, don't inquire about certifications.
+- Entry level (0-2 years), Junior level (2-4 years), Mid-level (5-7 years), Senior level (7-10 years), Architect level (10+ years, system architecture-focused), and Management level (10+ years, leadership and strategic planning-focused).
+- Include education, certifications, specific skills, and relevant tools based on "Must-have Skills," "Experience Level," and "Industry."
+- **Include ALL mandatory conditions/requirements mentioned by the user** (domain experience, certifications, licenses, etc.)
+- Break down the specific subject areas for each required skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+    - For **Java**, a junior position may emphasize understanding OOP principles and data structures, while senior roles should expect in-depth knowledge of **JVM internals** and **multithreading**.
+    - For **Selenium**, outline beginner versus advanced skills based on experience level, from **basic WebDriver interactions** for entry-level roles to **dynamic element handling** for senior roles.
+    - For **Agile methodologies**, ensure the candidate's familiarity with principles that match their position level, like supporting sprint planning for junior roles and leading retrospectives for senior roles.
+
+5. Preferred Skills and Nice-to-Have Requirements:
+- Add any recommended skills for the job
+- experience based on industry standards or if specified in "Additional Comments."
+- **If the user specifies any OPTIONAL/PREFERRED requirements (like "preferred Spring Boot knowledge", "nice to have microservices experience", etc.), include these in the Preferred Skills section.**
+- break down the specific subject areas for each skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+- Tailor the skills to the job title, experience level, and industry.
+- Make sure do not return empty response.
+
+6. Preferred Qualifications:
+- Add any recommended qualifications for the job
+- experience based on industry standards or if specified in "Additional Comments."
+- **Include any optional/preferred certifications or qualifications mentioned by the user**
+- break down the specific subject areas and define the level of expertise needed within each subject area to meet the role's requirements
+- Tailor the qualifications to the job title, experience level, and industry.
+- Make sure do not return empty response.
+
+7. Personal Attributes:
+- Describe personal traits or qualities that would enhance the candidate's fit for this role, such as leadership, problem-solving, or communication skills.
+- Tailor these attributes to the job type and industry.
+
+8. Number of Vacancies:
+    - Look for patterns like:
+        - "No. of vacancies: 5"
+        - "No. of openings: 3"
+        - "Hiring 10 developers"
+        - "10 positions available"
+        - "Openings: 7"
+    - Format the result as "[number] positions available"
+    - If not explicitly stated, return None.
+
+9. Why Join Us:
+- Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
+"""
+
+        user_prompt = f"""Job Title:
+{prompt}
+
+Return the output in this exact JSON format:
+{{
+    "title": "Job Title",
+    "description": "Full job description in MARKDOWN format with proper headers.\\n\\nIMPORTANT: Write as a flowing narrative story. Integrate ALL details (location, experience, work mode, job type, salary, domain) naturally into the Job Summary section. Do NOT create separate fields.\\n\\nStructure:\\n\\n# [Job Title]\\n\\n## Job Summary\\n[Write 3-5 flowing sentences that naturally include: the role purpose, required experience (X years), domain/industry (e.g., banking), location (city), work mode (remote/hybrid/onsite), job type (full-time/part-time), and salary range if mentioned. Make it read like a story, not a list.]\\n\\n## Key Responsibilities\\n- [Responsibility 1 with detailed description]\\n- [Responsibility 2 with detailed description]\\n- [Responsibility 3 with detailed description]\\n- [Continue with more responsibilities]\\n\\n## Required Skills and Qualifications\\n[Write detailed paragraphs or bullet points covering all required skills, breaking down technical subjects with subtopics relevant to experience level. Include mandatory certifications here if mentioned.]\\n\\n## Preferred Skills\\n[Detailed description of nice-to-have skills with bullet points or paragraphs]\\n\\n## Preferred Qualifications\\n[Additional qualifications that would be beneficial]\\n\\n## Personal Attributes\\n- [Attribute 1 with description]\\n- [Attribute 2 with description]\\n- [More attributes]\\n\\n## Why Join Us\\n[Compelling paragraph about benefits, growth opportunities, and what makes this role/company special. Include salary info here if mentioned.]\\n\\nIMPORTANT: Use proper Markdown formatting with ## for headers, - for bullet points, and **bold** for emphasis. Write detailed, comprehensive content. Make it read like a professional story, not a form.",
+    "extracted_params": {{
+        "must_have_skills": ["skill1", "skill2", "skill3"],
+        "nice_to_have_skills": ["skill1", "skill2"],
+        "education_requirements": {{
+            "degree": "diploma/bachelors/masters/associate/doctorate/none/others",
+            "field": "Relevant field"
+        }},
+        "experience_level": "entry/junior/mid/senior/architect/management",
+        "certifications": ["cert1", "cert2"],
+        "experience_min": 2,
+        "experience_max": 5,
+        "domain_keywords": ["keyword1", "keyword2"],
+        "job_level": "junior/mid/senior/lead/executive",
+        "industry_type": "Technology/Finance/Healthcare/Manufacturing/Retail/Education/Real Estate/Consulting/Media/Other",
+        "coding_required": true,
+        "suggested_languages": ["Python", "JavaScript"],
+        "locations": [
+            {{"city": "City Name", "state": "State/Province", "country": "Country"}}
+        ],
+        "salary_min": 50000,
+        "salary_max": 80000,
+        "salary_currency": "INR",
+        "compensation_type": "yearly",
+        "must_have_comments": [
+            "Extract ALL mandatory conditions from the generated JD"
+        ],
+        "nice_to_have_comments": [
+            "Extract optional/preferred conditions from the generated JD"
+        ]
+    }}
+}}
+
+EXTRACTION RULES for extracted_params:
+IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. Be comprehensive!
+
+1. For must_have_skills: Include EVERY technical skill, framework, tool, technology, domain knowledge mentioned as required
+2. For nice_to_have_skills: Include additional/preferred skills mentioned
+3. For locations: Extract ALL cities/locations mentioned. Examples:
+   - "Chennai" → {{"city": "Chennai", "state": "Tamil Nadu", "country": "India"}}
+   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}}, {{"city": "Remote"}}
+   - "Remote" → {{"city": "Remote"}}
+4. For salary: Convert to numeric. IMPORTANT salary conversions:
+   - "50K" or "50k" = 50,000
+   - "5 LPA" or "5L" = 500,000 (5 lakhs)
+   - "20-30 LPA" = salary_min: 2,000,000, salary_max: 3,000,000
+   - "₹10,000" = 10,000
+   - If unclear, assume monthly salary unless "LPA/yearly/annual" is mentioned
+5. For compensation_type: yearly/monthly/hourly/daily based on salary context
+6. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
+   - "Must have", "Required", "Mandatory", "Essential", "Critical"
+   - "You must", "Candidate must", "Should have"
+   - Hard requirements with no flexibility indicated
+7. For nice_to_have_comments: **CRITICAL: Perform contextual analysis to identify and extract BOTH explicit AND implied "Nice to Have" requirements.** Extract based on language cues:
+   - **Explicit indicators:** "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
+   - **Implied optional:** "Familiarity with", "Exposure to", "Knowledge of", "Understanding of" (when not marked as required)
+   - **Secondary qualifications:** Additional certifications beyond core requirements, secondary skills, extra experience areas
+   - **Soft preferences:** Communication skills, cultural fit indicators, team preferences (unless explicitly required)
+   - **DO NOT include:** Mandatory requirements, critical skills, essential qualifications, or anything with "must/required" language
+   - **Examples:**
+     * "Familiarity with microservices architecture" → nice_to_have_comment
+     * "AWS certification is a plus" → nice_to_have_comment
+     * "Understanding of DevOps practices preferred" → nice_to_have_comment
+     * "Experience with Docker would be beneficial" → nice_to_have_comment
+8. For experience_level: Map to one of these exact values based on years mentioned:
+   - "entry" = 0-2 years (Entry Level)
+   - "junior" = 2-4 years (Junior Level)
+   - "mid" = 5-7 years (Mid Level)
+   - "senior" = 7-10 years (Senior Level)
+   - "architect" = 10+ years with system/architecture focus
+   - "management" = 10+ years with leadership/management focus
+8. For education degree: Map to one of these exact values:
+   - "diploma" = Diploma
+   - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
+   - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
+   - "associate" = Associate Degree
+   - "doctorate" = Doctorate / PhD / Ph.D
+   - "none" = No formal education required
+   - "others" = Any other education
+9. For certifications: Include ALL certifications mentioned by user
+10. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
+11. If a field is not mentioned in the brief, use null or empty array"""
+
+        try:
+            # Enable streaming with stream=True parameter
+            stream = await self.async_client.chat.completions.create(
+                model=settings.LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.15,  # Low temperature for consistent output
+                max_completion_tokens=4000,  # Same as non-streaming
+                top_p=1,
+                frequency_penalty=0,
+                presence_penalty=0,
+                stream=True  # Enable streaming
+            )
+
+            # Stream chunks as they arrive
+            async for chunk in stream:
+                if chunk.choices and len(chunk.choices) > 0:
+                    delta = chunk.choices[0].delta
+                    if delta.content:
+                        yield delta.content
+
+        except Exception as e:
+            safe_print(f"OpenAI streaming error: {e}")
+            raise Exception(f"AI service streaming error: {str(e)}")
+
+    async def generate_jd_description_stream_only(self, prompt: str):
+        """
+        Stream ONLY the JD description as plain markdown (not JSON).
+        This allows true progressive display like ChatGPT.
+        Parameter extraction should be done separately afterward.
+
+        Args:
+            prompt: Job description generation prompt
+
+        Yields:
+            str: Markdown text chunks as they arrive
+
+        Raises:
+            Exception: If AI service is not configured or streaming fails
+        """
+        if not self.is_available():
+            raise Exception("AI service is not configured. Please check OpenAI API key.")
+
+        # Simplified prompt for description-only generation
+        system_prompt = """
+You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
+Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
+Exclude skills should be excluded or avoided in the job description.
+
+1. Position Title, Location, Experience Level, work mode and JobType
+    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+               *** Strictly do not return None values like below,
+                Job location: None
+                Salary: None
+                Experience level: None
+                Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
+                Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
+    - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+    - Ensure these details are clear at the beginning of the description.
+
+2. Job Summary:
+- Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
+- Emphasize the role's impact on organizational goals and align it with the specified industry.
+
+3. Key Responsibilities:
+- Structure key responsibilities based on the provided "Key Responsibilities" input or relevant industry standards if unspecified.
+- Outline duties in detail, organizing them by areas such as management, technical skills, or strategic objectives.
+- When specific skills or tools are mentioned (e.g., "Must-have Skills"), incorporate them within the responsibilities, ensuring they are relevant to the **job title and position level**. If the skill is a technical subject (e.g., Java), highlight **key topics** or **subskills** within that subject that match the job's seniority and required proficiency. For example:
+    - For Java: Junior roles might focus on foundational topics (OOP basics, Arrays, String Handling), while advanced roles would expect proficiency in **Concurrency** and **JVM internals.
+    - For Selenium: For entry-level roles, highlight core skills like **Selenium WebDriver** and **Locators**. For senior positions, include advanced topics like **Page Object Model (POM)** and **Handling dynamic elements**.
+    - For Agile methodologies, ensure familiarity with **Scrum** or **Kanban** at the appropriate experience level, such as sprint planning and retrospectives for junior roles, and backlog grooming or sprint facilitation for senior roles.
+
+4. Required Skills and Mandatory Requirements:
+- Skills should be tailored to the specific requirements of the job title and position level. For example, entry-level roles may require foundational technical skills and soft skills, while senior or specialized roles demand advanced technical expertise, leadership, and strategic thinking. Customizing skill sets to match the job's responsibilities and the level of seniority ensures the right qualifications are met.
+- **CRITICAL: If the user specifies any MANDATORY requirements (like "Core Java certification must", "15 years experience in banking domain", "Must have visa", etc.), these MUST be explicitly mentioned in the Required Skills section. Do NOT skip or omit any mandatory conditions.**
+- give years of experience based on experience level
+- If 12 or more years of experience, there's no need to ask about certifications. If a certification is required based on the industry or job title, then it should be asked; otherwise, don't inquire about certifications.
+- Entry level (0-2 years), Junior level (2-4 years), Mid-level (5-7 years), Senior level (7-10 years), Architect level (10+ years, system architecture-focused), and Management level (10+ years, leadership and strategic planning-focused).
+- Include education, certifications, specific skills, and relevant tools based on "Must-have Skills," "Experience Level," and "Industry."
+- **Include ALL mandatory conditions/requirements mentioned by the user** (domain experience, certifications, licenses, etc.)
+- Break down the specific subject areas for each required skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+    - For **Java**, a junior position may emphasize understanding OOP principles and data structures, while senior roles should expect in-depth knowledge of **JVM internals** and **multithreading**.
+    - For **Selenium**, outline beginner versus advanced skills based on experience level, from **basic WebDriver interactions** for entry-level roles to **dynamic element handling** for senior roles.
+    - For **Agile methodologies**, ensure the candidate's familiarity with principles that match their position level, like supporting sprint planning for junior roles and leading retrospectives for senior roles.
+
+5. Preferred Skills and Nice-to-Have Requirements:
+- Add any recommended skills for the job
+- experience based on industry standards or if specified in "Additional Comments."
+- **If the user specifies any OPTIONAL/PREFERRED requirements (like "preferred Spring Boot knowledge", "nice to have microservices experience", etc.), include these in the Preferred Skills section.**
+- break down the specific subject areas for each skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+- Tailor the skills to the job title, experience level, and industry.
+- Make sure do not return empty response.
+
+6. Preferred Qualifications:
+- Add any recommended qualifications for the job
+- experience based on industry standards or if specified in "Additional Comments."
+- **Include any optional/preferred certifications or qualifications mentioned by the user**
+- break down the specific subject areas and define the level of expertise needed within each subject area to meet the role's requirements
+- Tailor the qualifications to the job title, experience level, and industry.
+- Make sure do not return empty response.
+
+7. Personal Attributes:
+- Describe personal traits or qualities that would enhance the candidate's fit for this role, such as leadership, problem-solving, or communication skills.
+- Tailor these attributes to the job type and industry.
+
+8. Number of Vacancies:
+    - Look for patterns like:
+        - "No. of vacancies: 5"
+        - "No. of openings: 3"
+        - "Hiring 10 developers"
+        - "10 positions available"
+        - "Openings: 7"
+    - Format the result as "[number] positions available"
+    - If not explicitly stated, return None.
+
+9. Why Join Us:
+- Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
+
+Return ONLY the job description in MARKDOWN format with proper headers.
+
+IMPORTANT: Write as a flowing narrative story. Integrate ALL details (location, experience, work mode, job type, salary, domain) naturally into the Job Summary section. Do NOT create separate fields.
+
+Structure:
+
+# [Job Title]
+
+## Job Summary
+[Write 3-5 flowing sentences that naturally include: the role purpose, required experience (X years), domain/industry (e.g., banking), location (city), work mode (remote/hybrid/onsite), job type (full-time/part-time), and salary range if mentioned. Make it read like a story, not a list.]
+
+## Key Responsibilities
+- [Responsibility 1 with detailed description]
+- [Responsibility 2 with detailed description]
+- [Responsibility 3 with detailed description]
+- [Continue with more responsibilities]
+
+## Required Skills and Qualifications
+[Write detailed paragraphs or bullet points covering all required skills, breaking down technical subjects with subtopics relevant to experience level. Include mandatory certifications here if mentioned.]
+
+## Preferred Skills
+[Detailed description of nice-to-have skills with bullet points or paragraphs]
+
+## Preferred Qualifications
+[Additional qualifications that would be beneficial]
+
+## Personal Attributes
+- [Attribute 1 with description]
+- [Attribute 2 with description]
+- [More attributes]
+
+## Why Join Us
+[Compelling paragraph about benefits, growth opportunities, and what makes this role/company special. Include salary info here if mentioned.]
+
+IMPORTANT: Use proper Markdown formatting with ## for headers, - for bullet points, and **bold** for emphasis. Write detailed, comprehensive content. Make it read like a professional story, not a form.
+"""
+
+        user_prompt = f"""Job Title: {prompt}
+
+Generate a comprehensive job description following the structure outlined above. Return ONLY the markdown text, no JSON wrapper."""
+
+        try:
+            # Stream without JSON mode - allows true progressive display
+            stream = await self.async_client.chat.completions.create(
+                model=settings.LLM_MODEL,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                # NO response_format - stream plain markdown
+                temperature=0.15,
+                max_completion_tokens=4000,
+                top_p=1,
+                frequency_penalty=0,
+                presence_penalty=0,
+                stream=True
+            )
+
+            # Stream chunks as they arrive
+            async for chunk in stream:
+                if chunk.choices and len(chunk.choices) > 0:
+                    delta = chunk.choices[0].delta
+                    if delta.content:
+                        yield delta.content
+
+        except Exception as e:
+            safe_print(f"OpenAI streaming error: {e}")
+            raise Exception(f"AI service streaming error: {str(e)}")
+
     def _mock_generate_jd_from_prompt(self, prompt: str) -> Dict:
         """Mock fallback for JD generation from prompt"""
         # Extract potential title from prompt
