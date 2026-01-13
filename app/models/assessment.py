@@ -314,6 +314,10 @@ class AssessmentAttempt(Base):
     status = Column(String(30), default="pending_system_check")
     questions_generated_at = Column(DateTime)  # When AI finished generating questions
 
+    # AS-09/AS-83: AI model traceability
+    ai_model_version = Column(String(50))  # e.g., "gpt-4o-mini", "gpt-4-turbo"
+    ai_generation_params = Column(JSONB)  # Input params snapshot for audit
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

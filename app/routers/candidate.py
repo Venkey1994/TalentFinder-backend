@@ -1170,18 +1170,28 @@ async def _generate_questions_background(
                     total_questions += 1
 
             # Update attempt status to "ready"
+            # AS-09/AS-83: Store AI model version and generation params for audit
             await db.execute(
                 update(AssessmentAttempt)
                 .where(AssessmentAttempt.id == uuid_module.UUID(attempt_id))
                 .values(
                     total_questions=total_questions,
                     status="ready",
-                    questions_generated_at=datetime.utcnow()
+                    questions_generated_at=datetime.utcnow(),
+                    ai_model_version=generated_data.get("ai_model_version"),
+                    ai_generation_params={
+                        "jd_title": jd_input.get("title"),
+                        "duration_minutes": assessment_config_input.get("total_duration_minutes"),
+                        "rounds_config": [
+                            {"type": r.get("type"), "weightage": r.get("weightage_percent")}
+                            for r in assessment_config_input.get("rounds", [])
+                        ],
+                    }
                 )
             )
             await db.commit()
 
-            print(f"[BACKGROUND] Successfully generated {total_questions} questions for attempt {attempt_id}")
+            print(f"[BACKGROUND] Successfully generated {total_questions} questions for attempt {attempt_id} (model: {generated_data.get('ai_model_version')})")
 
     except Exception as e:
         import traceback
