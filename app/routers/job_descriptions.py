@@ -481,7 +481,9 @@ async def generate_job_description_stream(
                 accumulated_markdown += chunk
 
                 # Extract title from first line if we haven't yet
-                if not extracted_title and accumulated_markdown.strip().startswith('#'):
+                # IMPORTANT: Only extract title after we have a complete first line (contains newline)
+                # This prevents extracting partial titles like "Senior" instead of "Senior Java Developer"
+                if not extracted_title and '\n' in accumulated_markdown and accumulated_markdown.strip().startswith('#'):
                     lines = accumulated_markdown.split('\n', 2)
                     if len(lines) > 0:
                         title_line = lines[0].strip()

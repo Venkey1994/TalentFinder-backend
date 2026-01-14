@@ -554,7 +554,7 @@ class AuthService:
         try:
             # Connect to tenant database to get admin user ID
             tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{tenant.database_name}"
-            engine = create_async_engine(tenant_url)
+            engine = create_async_engine(tenant_url, connect_args={"prepared_statement_cache_size": 0})
             async_session = sessionmaker(engine, class_=AS, expire_on_commit=False)
 
             async with async_session() as session:

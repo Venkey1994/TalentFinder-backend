@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, AsyncEngin
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy import text
 from contextlib import asynccontextmanager
+import asyncio
 
 from app.config import settings
 from app.utils.master_data_seeder import seed_master_data_in_schema, seed_master_data_in_database
@@ -25,6 +26,7 @@ class TenantDatabaseManager:
     _engines: Dict[str, AsyncEngine] = {}
     _session_makers: Dict[str, sessionmaker] = {}
     _migrated_databases: Set[str] = set()  # Track which DBs have been migrated this session
+    _migrations_in_progress: Set[str] = set()  # Track which schemas are currently being migrated
 
 
     @classmethod
@@ -55,6 +57,8 @@ class TenantDatabaseManager:
                 max_overflow=20,
                 pool_pre_ping=True,
                 pool_recycle=1800,
+                # Disable asyncpg prepared statement cache to prevent InvalidCachedStatementError
+                connect_args={"prepared_statement_cache_size": 0},
             )
 
         return cls._engines[cache_key]
@@ -79,12 +83,24 @@ class TenantDatabaseManager:
         """
         Run essential migrations on tenant database if not already done.
         Only runs once per database per application session per schema version.
+        Uses in-progress tracking to prevent concurrent migrations causing deadlocks.
         """
         cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}/v{SCHEMA_VERSION}"
 
-        # Skip if already migrated this session with current schema version
+        # Fast path: Skip if already migrated this session
         if cache_key in cls._migrated_databases:
             return True
+
+        # Skip if another request is already running migration for this database
+        if cache_key in cls._migrations_in_progress:
+            for _ in range(10):  # Wait up to 5 seconds
+                await asyncio.sleep(0.5)
+                if cache_key in cls._migrated_databases:
+                    return True
+            return True
+
+        # Mark migration as in progress
+        cls._migrations_in_progress.add(cache_key)
 
         print(f"[AUTO-MIGRATION] Running migrations for: {database_name} (schema v{SCHEMA_VERSION})")
 
@@ -985,12 +1001,14 @@ class TenantDatabaseManager:
                 # Don't fail migration if seeding fails - just log it
                 print(f"[MASTER-DATA] Failed to seed master data (non-fatal): {seed_error}")
 
-            # Mark as migrated
+            # Mark as migrated and remove in-progress flag
             cls._migrated_databases.add(cache_key)
+            cls._migrations_in_progress.discard(cache_key)
             return True
 
         except Exception as e:
             print(f"[AUTO-MIGRATION] Error migrating {database_name}: {e}")
+            cls._migrations_in_progress.discard(cache_key)
             return False
 
     @classmethod
@@ -1061,12 +1079,27 @@ class TenantDatabaseManager:
         """
         Run essential migrations for a specific schema.
         Only runs once per schema per application session per schema version.
+        Uses in-progress tracking to prevent concurrent migrations causing deadlocks.
         """
         cache_key = f"{database_host or settings.DATABASE_HOST}:{database_port or settings.DATABASE_PORT}/{database_name}/{schema_name}/v{SCHEMA_VERSION}"
 
-        # Skip if already migrated this session with current schema version
+        # Fast path: Skip if already migrated this session
         if cache_key in cls._migrated_databases:
             return True
+
+        # Skip if another request is already running migration for this schema
+        # This prevents deadlocks from concurrent CREATE TABLE statements
+        if cache_key in cls._migrations_in_progress:
+            # Wait briefly for the other migration to complete, then check cache
+            for _ in range(10):  # Wait up to 5 seconds
+                await asyncio.sleep(0.5)
+                if cache_key in cls._migrated_databases:
+                    return True
+            # If still not complete, skip to avoid blocking - migration will happen on next request
+            return True
+
+        # Mark migration as in progress
+        cls._migrations_in_progress.add(cache_key)
 
         print(f"[AUTO-MIGRATION] Running schema migrations for: {database_name}.{schema_name} (schema v{SCHEMA_VERSION})")
 
@@ -1924,12 +1957,14 @@ class TenantDatabaseManager:
                 # Don't fail migration if seeding fails - just log it
                 print(f"[MASTER-DATA] Failed to seed master data (non-fatal): {seed_error}")
 
-            # Mark as migrated
+            # Mark as migrated and remove in-progress flag
             cls._migrated_databases.add(cache_key)
+            cls._migrations_in_progress.discard(cache_key)
             return True
 
         except Exception as e:
             print(f"[AUTO-MIGRATION] Error migrating schema {schema_name}: {e}")
+            cls._migrations_in_progress.discard(cache_key)
             return False
 
     @classmethod
