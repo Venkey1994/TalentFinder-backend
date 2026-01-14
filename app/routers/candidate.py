@@ -468,6 +468,43 @@ async def run_background_scoring_legacy(scoring_info: dict):
             await db.commit()
             print(f"[SCORING] Results stored successfully for attempt {attempt_id}")
 
+            # UN04: Consume 1 AS unit after successful scoring via Admin API
+            tenant_id = scoring_info.get('tenant_id')
+            if tenant_id:
+                try:
+                    from app.services.usage_tracking import track_usage_external
+
+                    candidate_email = scoring_info.get('candidate_email', 'unknown')
+                    assessment_id = scoring_info.get('assessment_id', str(attempt_id))
+
+                    print(f"[UN04] Consuming 1 AS unit for tenant {tenant_id}")
+
+                    usage_result = await track_usage_external(
+                        api_key=tenant_id,
+                        quota_type="AS",
+                        amount=1,
+                        operation_type="assessment_completion",
+                        resource_id=str(attempt_id),
+                        metadata={
+                            "assessment_id": assessment_id,
+                            "candidate_email": candidate_email,
+                            "completion_percentage": 100,
+                            "overall_score": overall_score,
+                            "passed": scoring_result.get("pass_status") == "passed",
+                        },
+                        tenant_id=tenant_id,
+                    )
+
+                    if usage_result.get("status") == "success":
+                        print(f"[UN04] Successfully consumed 1 AS unit for tenant {tenant_id}")
+                    else:
+                        print(f"[UN04] Warning: Failed to consume unit: {usage_result.get('error', 'Unknown error')}")
+
+                except Exception as unit_err:
+                    print(f"[UN04] Error consuming units: {unit_err}")
+            else:
+                print(f"[UN04] Warning: No tenant_id in scoring_info, skipping unit consumption")
+
     except Exception as e:
         print(f"[SCORING] Background scoring failed: {e}")
         traceback.print_exc()
@@ -599,6 +636,44 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
                 await db.commit()
                 print(f"[SCORING] Fallback results stored: {fallback_score}% with {len(round_scores_list)} rounds")
+
+                # UN04: Consume 1 AS unit after successful fallback scoring via Admin API
+                tenant_id = scoring_info.get('tenant_id')
+                if tenant_id:
+                    try:
+                        from app.services.usage_tracking import track_usage_external
+
+                        candidate_email = scoring_info.get('candidate_email', 'unknown')
+                        assessment_id_str = scoring_info.get('assessment_id', str(attempt.id))
+
+                        print(f"[UN04] Consuming 1 AS unit (fallback) for tenant {tenant_id}")
+
+                        usage_result = await track_usage_external(
+                            api_key=tenant_id,
+                            quota_type="AS",
+                            amount=1,
+                            operation_type="assessment_completion",
+                            resource_id=str(attempt.id),
+                            metadata={
+                                "assessment_id": assessment_id_str,
+                                "candidate_email": candidate_email,
+                                "completion_percentage": 100,
+                                "overall_score": fallback_score,
+                                "passed": pass_status == "passed",
+                                "scoring_type": "fallback",
+                            },
+                            tenant_id=tenant_id,
+                        )
+
+                        if usage_result.get("status") == "success":
+                            print(f"[UN04] Successfully consumed 1 AS unit (fallback) for tenant {tenant_id}")
+                        else:
+                            print(f"[UN04] Warning: Failed to consume unit (fallback): {usage_result.get('error', 'Unknown error')}")
+
+                    except Exception as unit_err:
+                        print(f"[UN04] Error consuming units (fallback): {unit_err}")
+                else:
+                    print(f"[UN04] Warning: No tenant_id in scoring_info (fallback), skipping unit consumption")
 
         except Exception as fallback_error:
             print(f"[SCORING] Even fallback scoring failed: {fallback_error}")
@@ -1065,9 +1140,16 @@ async def _generate_questions_background(
     isolation_type: str,
 ):
     """
-    Background task to generate questions.
+    Background task to generate questions with retry logic.
     This runs asynchronously while user completes system check.
+    Includes 3 retry attempts with exponential backoff for resilience.
     """
+    import traceback
+
+    # Retry configuration
+    MAX_RETRIES = 3
+    RETRY_DELAYS = [5, 10, 20]  # seconds - exponential backoff
+
     print(f"[BACKGROUND] Starting question generation for attempt {attempt_id}")
 
     try:
@@ -1098,11 +1180,43 @@ async def _generate_questions_background(
 
             print(f"[BACKGROUND] Generating questions for: {jd.title if jd else 'Unknown'}")
 
-            # Generate questions using autonomous agent
-            agent = QuestionGeneratorAgent()
-            generated_data = await agent.generate_questions(jd_input, assessment_config_input)
+            # Generate questions with retry logic
+            generated_data = None
+            last_error = None
 
-            print(f"[BACKGROUND] Agent generated data: {len(generated_data.get('rounds', []))} rounds")
+            for retry_num in range(MAX_RETRIES):
+                try:
+                    print(f"[BACKGROUND] Generation attempt {retry_num + 1}/{MAX_RETRIES}")
+
+                    # Generate questions using autonomous agent
+                    agent = QuestionGeneratorAgent()
+                    generated_data = await agent.generate_questions(jd_input, assessment_config_input)
+
+                    # Validate we got questions
+                    rounds_count = len(generated_data.get('rounds', []))
+                    questions_count = sum(len(r.get("questions", [])) for r in generated_data.get("rounds", []))
+
+                    if questions_count == 0:
+                        raise ValueError(f"No questions generated (got {rounds_count} rounds with 0 questions)")
+
+                    print(f"[BACKGROUND] Agent generated data: {rounds_count} rounds, {questions_count} questions")
+                    break  # Success - exit retry loop
+
+                except Exception as gen_error:
+                    last_error = gen_error
+                    print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {gen_error}")
+
+                    if retry_num < MAX_RETRIES - 1:
+                        delay = RETRY_DELAYS[retry_num]
+                        print(f"[BACKGROUND] Retrying in {delay} seconds...")
+                        await asyncio.sleep(delay)
+                    else:
+                        print(f"[BACKGROUND] All {MAX_RETRIES} attempts failed")
+                        raise last_error
+
+            # If we get here without generated_data, something went wrong
+            if not generated_data:
+                raise ValueError("Question generation failed - no data returned")
 
             # Store generated questions in database
             total_questions = 0
@@ -1169,13 +1283,32 @@ async def _generate_questions_background(
                     db.add(quiz_ans)
                     total_questions += 1
 
+            # Flush questions to database first
+            await db.flush()
+
+            # Validate questions were actually stored in database
+            from sqlalchemy import func
+            verify_result = await db.execute(
+                select(func.count(AssessmentQuizAns.id))
+                .where(AssessmentQuizAns.attempt_id == uuid_module.UUID(attempt_id))
+            )
+            stored_count = verify_result.scalar() or 0
+
+            if stored_count == 0:
+                raise ValueError(f"No questions stored in database (expected {total_questions})")
+
+            if stored_count != total_questions:
+                print(f"[BACKGROUND] Warning: Expected {total_questions} questions but stored {stored_count}")
+
+            print(f"[BACKGROUND] Verified {stored_count} questions stored in database")
+
             # Update attempt status to "ready"
             # AS-09/AS-83: Store AI model version and generation params for audit
             await db.execute(
                 update(AssessmentAttempt)
                 .where(AssessmentAttempt.id == uuid_module.UUID(attempt_id))
                 .values(
-                    total_questions=total_questions,
+                    total_questions=stored_count,  # Use verified count
                     status="ready",
                     questions_generated_at=datetime.utcnow(),
                     ai_model_version=generated_data.get("ai_model_version"),
@@ -1191,7 +1324,7 @@ async def _generate_questions_background(
             )
             await db.commit()
 
-            print(f"[BACKGROUND] Successfully generated {total_questions} questions for attempt {attempt_id} (model: {generated_data.get('ai_model_version')})")
+            print(f"[BACKGROUND] Successfully generated {stored_count} questions for attempt {attempt_id} (model: {generated_data.get('ai_model_version')})")
 
     except Exception as e:
         import traceback
@@ -2246,7 +2379,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             # If assessment completed, trigger background scoring
             if assessment_completed:
                 print(f"[CANDIDATE] Assessment completed! Will trigger background scoring for attempt {attempt.id}")
-                # Store info needed for background scoring
+                # Store info needed for background scoring and unit consumption
                 scoring_info = {
                     "attempt_id": str(attempt.id),
                     "token": token,
@@ -2255,6 +2388,11 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     "tenant_host": tenant_host,
                     "tenant_port": tenant_port,
                     "isolation_type": isolation_type,
+                    # Unit consumption fields (UN04)
+                    "tenant_id": str(invitation.tenant_id) if invitation.tenant_id else None,
+                    "assessment_id": str(invitation.assessment.id),
+                    "created_by": str(invitation.assessment.created_by),
+                    "candidate_email": invitation.candidate_email,
                 }
                 # Schedule background scoring task
                 asyncio.create_task(run_background_scoring_legacy(scoring_info))
@@ -2698,9 +2836,9 @@ async def complete_assessment(token: str, request: Request):
                 select(AssessmentQuizAns).where(
                     AssessmentQuizAns.attempt_id == attempt.id,
                     or_(
-                        AssessmentQuizAns.candidate_answer.isnot(None),
-                        AssessmentQuizAns.selected_options.isnot(None),
-                        AssessmentQuizAns.code_submission.isnot(None),
+                        AssessmentQuizAns.candidate_answer_text.isnot(None),
+                        AssessmentQuizAns.candidate_selected_options.isnot(None),
+                        AssessmentQuizAns.candidate_code_submission.isnot(None),
                     )
                 )
             )
@@ -3332,6 +3470,10 @@ LANGUAGE_VERSIONS = {
     "php": {"language": "php", "version": "8.2.3"},
     "csharp": {"language": "csharp", "version": "6.12.0"},
     "cs": {"language": "csharp", "version": "6.12.0"},
+    # Added missing languages
+    "kotlin": {"language": "kotlin", "version": "1.8.20"},
+    "swift": {"language": "swift", "version": "5.3.3"},
+    "sql": {"language": "sqlite3", "version": "3.36.0"},  # SQL uses SQLite for execution
 }
 
 
@@ -3445,6 +3587,10 @@ def _get_file_extension(language: str) -> str:
         "php": "php",
         "csharp": "cs",
         "cs": "cs",
+        # Added missing languages
+        "kotlin": "kt",
+        "swift": "swift",
+        "sql": "sql",
     }
     return extensions.get(language, "txt")
 

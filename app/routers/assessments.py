@@ -1399,6 +1399,62 @@ async def list_assessment_results(
     )
 
 
+# Export Results API - MUST be before /{result_id} route to avoid route conflict
+@router.get("/{assessment_id}/results/export")
+async def export_assessment_results(
+    assessment_id: UUID,
+    format: ExportFormat = Query(ExportFormat.CSV),
+    include_details: bool = Query(False),
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Export assessment results to CSV, Excel, or JSON.
+
+    Formats:
+    - csv: Standard CSV file
+    - excel: Excel-compatible file
+    - json: JSON array of results
+
+    Options:
+    - include_details: Include individual question responses (default: false)
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    content_type, data = await assessment_service.export_results(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        format=format.value,
+        include_details=include_details,
+    )
+
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found or no results to export",
+        )
+
+    # Determine file extension
+    extension_map = {
+        "csv": "csv",
+        "excel": "xlsx",
+        "json": "json",
+    }
+    extension = extension_map.get(format.value, "csv")
+
+    # Get assessment title for filename
+    assessment = await assessment_service.get_assessment(assessment_id, current_user.tenant_id)
+    filename = f"{assessment.title.replace(' ', '_')}_results.{extension}" if assessment else f"results.{extension}"
+
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+        },
+    )
+
+
 # NEW: Get detailed result for a specific candidate (for recruiter view)
 from app.models.assessment import AssessmentQuizAns
 
@@ -1635,62 +1691,6 @@ async def clone_assessment(
         original_id=assessment_id,
         cloned_id=cloned.id,
         cloned_title=cloned.title,
-    )
-
-
-# 3. Export Results API
-@router.get("/{assessment_id}/results/export")
-async def export_assessment_results(
-    assessment_id: UUID,
-    format: ExportFormat = Query(ExportFormat.CSV),
-    include_details: bool = Query(False),
-    current_user: CurrentUser = Depends(require_assessment_access),
-    db: AsyncSession = Depends(get_tenant_db),
-):
-    """
-    Export assessment results to CSV, Excel, or JSON.
-
-    Formats:
-    - csv: Standard CSV file
-    - excel: Excel-compatible file
-    - json: JSON array of results
-
-    Options:
-    - include_details: Include individual question responses (default: false)
-    """
-    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-
-    content_type, data = await assessment_service.export_results(
-        assessment_id=assessment_id,
-        tenant_id=current_user.tenant_id,
-        format=format.value,
-        include_details=include_details,
-    )
-
-    if not data:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Assessment not found or no results to export",
-        )
-
-    # Determine file extension
-    extension_map = {
-        "csv": "csv",
-        "excel": "xlsx",
-        "json": "json",
-    }
-    extension = extension_map.get(format.value, "csv")
-
-    # Get assessment title for filename
-    assessment = await assessment_service.get_assessment(assessment_id, current_user.tenant_id)
-    filename = f"{assessment.title.replace(' ', '_')}_results.{extension}" if assessment else f"results.{extension}"
-
-    return StreamingResponse(
-        io.BytesIO(data),
-        media_type=content_type,
-        headers={
-            "Content-Disposition": f"attachment; filename={filename}",
-        },
     )
 
 
