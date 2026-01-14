@@ -282,6 +282,7 @@ async def get_token_payload(token: str = Depends(oauth2_scheme)) -> dict:
 
 
 async def get_current_user(
+    request: Request,
     payload: dict = Depends(get_token_payload),
     db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
@@ -289,7 +290,12 @@ async def get_current_user(
     Get current authenticated user.
     Supports both tenant admin login and regular user login.
     ALWAYS reads database config from tenants table (not JWT token).
+    Uses request.state caching to avoid duplicate DB calls per request.
     """
+    # Check for cached user in request.state (avoid duplicate DB calls)
+    if hasattr(request.state, '_current_user'):
+        return request.state._current_user
+
     user_id = payload.get("sub")
     tenant_id = payload.get("tenant_id")
 
@@ -377,7 +383,7 @@ async def get_current_user(
 
     # If user_id == tenant_id, this is a tenant admin login
     if user_id == tenant_id:
-        return CurrentUser(
+        current_user = CurrentUser(
             id=tenant.id,
             tenant_id=tenant.id,
             email=tenant.admin_email,
@@ -400,6 +406,8 @@ async def get_current_user(
             isolation_type=isolation_type,
             api_key=tenant.api_key,
         )
+        request.state._current_user = current_user
+        return current_user
 
     # Regular user login - get user from tenant's database
     if db_name:
@@ -457,7 +465,7 @@ async def get_current_user(
         elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
             role_str = "recruiter"
 
-        return CurrentUser(
+        current_user = CurrentUser(
             id=tenant_user.id,
             tenant_id=UUID(tenant_id),  # Use tenant_id from token
             email=tenant_user.email,
@@ -480,6 +488,8 @@ async def get_current_user(
             isolation_type=isolation_type,
             api_key=tenant.api_key,  # Use tenant from earlier query
         )
+        request.state._current_user = current_user
+        return current_user
     else:
         # Fallback to main database
         result = await db.execute(
@@ -504,7 +514,7 @@ async def get_current_user(
         # Check if user is tenant admin based on role
         user_role = (user.role or "").lower()
 
-        return CurrentUser(
+        current_user = CurrentUser(
             id=user.id,
             tenant_id=user.tenant_id,
             email=user.email,
@@ -525,6 +535,8 @@ async def get_current_user(
             database_port=db_port,
             api_key=tenant_api_key,
         )
+        request.state._current_user = current_user
+        return current_user
 
 
 async def get_tenant_db(

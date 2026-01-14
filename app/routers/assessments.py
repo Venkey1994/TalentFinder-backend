@@ -38,6 +38,14 @@ from app.schemas.assessment import (
     RefundRequestResponse,
     RefundProcessRequest,
     RefundProcessResponse,
+    # AS-ACCESS: Pre-flight validation schemas
+    AssessmentAccessCheckResponse,
+    AssessmentSubscriptionValidation,
+    AssessmentAuthenticationValidation,
+    AssessmentAuthorizationValidation,
+    AssessmentUnitsValidation,
+    AssessmentUnitAvailability,
+    AssessmentQuotaValidation,
 )
 from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
@@ -46,6 +54,244 @@ from app.models.user import User
 from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent
 
 router = APIRouter()
+
+
+# ==========================================
+# AS-ACCESS: PRE-FLIGHT ACCESS VALIDATION
+# ==========================================
+
+@router.get("/access-check", response_model=AssessmentAccessCheckResponse)
+async def check_assessment_access_preconditions(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    AS-ACCESS: Pre-flight validation for Assessment module access.
+
+    Validates ALL required pre-conditions before user can access or create an Assessment:
+    1. Tenant has active subscription (not SUSPENDED/EXPIRED)
+    2. User is authenticated (valid JWT token)
+    3. User is authorized (has can_create_assessments permission)
+    4. Assessment quota (AS) is available
+
+    Returns a consolidated response with all validation statuses.
+    Frontend should call this when:
+    - User navigates to Assessment module
+    - User clicks "Create New Assessment"
+
+    If any validation fails, the blocking error is returned with a specific message.
+    """
+    from app.models.tenant import Tenant, TenantStatus
+    from app.services.usage_tracking import check_quota_external
+
+    failed_checks = []
+    warnings = []
+    blocking_error = None
+    blocking_error_code = None
+
+    # ==========================================
+    # 1. AUTHENTICATION VALIDATION
+    # (Already passed if we reached this point - get_current_user succeeded)
+    # ==========================================
+    auth_validation = AssessmentAuthenticationValidation(
+        passed=True,
+        message="User authenticated successfully",
+        user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    # ==========================================
+    # 2. SUBSCRIPTION/TENANT STATUS VALIDATION
+    # ==========================================
+    tenant_result = await db.execute(
+        select(Tenant).where(Tenant.id == current_user.tenant_id)
+    )
+    tenant = tenant_result.scalar_one_or_none()
+
+    subscription_validation = AssessmentSubscriptionValidation(
+        passed=True,
+        status="ACTIVE",
+    )
+
+    if tenant:
+        tenant_status = tenant.status.value if hasattr(tenant.status, 'value') else str(tenant.status)
+        subscription_validation.status = tenant_status
+
+        if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
+            subscription_validation.passed = False
+            subscription_validation.message = "Your organization's account has been suspended."
+            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
+
+            # Get suspension reason
+            if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
+                reason_val = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
+                subscription_validation.suspended_reason = reason_val
+
+            failed_checks.append("Subscription Inactive")
+            blocking_error = "Subscription Inactive"
+            blocking_error_code = "SUBSCRIPTION_INACTIVE"
+
+        elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
+            subscription_validation.passed = False
+            subscription_validation.message = "Your organization's subscription plan has expired."
+            subscription_validation.code = "SUBSCRIPTION_EXPIRED"
+            subscription_validation.expired_at = tenant.expired_at if hasattr(tenant, 'expired_at') else None
+
+            failed_checks.append("Subscription Expired")
+            blocking_error = "Subscription Expired"
+            blocking_error_code = "SUBSCRIPTION_EXPIRED"
+
+        elif tenant_status not in [TenantStatus.ACTIVE.value, "ACTIVE"]:
+            subscription_validation.passed = False
+            subscription_validation.message = f"Your organization's account is {tenant_status.lower()}."
+            subscription_validation.code = "TENANT_INACTIVE"
+
+            failed_checks.append("Account Inactive")
+            blocking_error = f"Account {tenant_status}"
+            blocking_error_code = "TENANT_INACTIVE"
+    else:
+        subscription_validation.passed = False
+        subscription_validation.message = "Tenant not found"
+        subscription_validation.code = "TENANT_NOT_FOUND"
+        failed_checks.append("Tenant Not Found")
+        blocking_error = "Tenant not found"
+        blocking_error_code = "TENANT_NOT_FOUND"
+
+    # ==========================================
+    # 3. AUTHORIZATION VALIDATION (can_create_assessments permission)
+    # ==========================================
+    has_permission = current_user.is_tenant_admin or getattr(current_user, 'can_create_assessments', False)
+
+    authorization_validation = AssessmentAuthorizationValidation(
+        passed=has_permission,
+        permission="can_create_assessments",
+        role=current_user.role,
+        is_tenant_admin=current_user.is_tenant_admin,
+    )
+
+    if not has_permission:
+        authorization_validation.message = "You do not have permission to create Assessments."
+        authorization_validation.code = "USER_NOT_AUTHORIZED"
+        failed_checks.append("User Not Authorized")
+        if not blocking_error:
+            blocking_error = "User Not Authorized"
+            blocking_error_code = "USER_NOT_AUTHORIZED"
+    else:
+        authorization_validation.message = "User has Assessment creation permission"
+
+    # ==========================================
+    # 4. ASSESSMENT QUOTA VALIDATION (AS)
+    # ==========================================
+    as_unit = AssessmentUnitAvailability(available=0, required=1, sufficient=False)
+    assessment_quota_validation = AssessmentQuotaValidation(
+        passed=True,
+        used=0,
+        limit=0,
+        remaining=0,
+        is_unlimited=False,
+    )
+
+    try:
+        # Check AS (Assessment) quota
+        as_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="AS",
+        )
+
+        as_limit = as_quota.get("limit", 0)
+        as_used = as_quota.get("used", 0)
+        as_remaining = as_quota.get("remaining", 0)
+        as_is_unlimited = as_quota.get("is_unlimited", False) or as_limit == -1 or as_remaining == -1
+        as_allowed = as_quota.get("allowed", True)
+
+        as_unit = AssessmentUnitAvailability(
+            available=as_remaining if as_remaining != -1 else 999999,
+            required=1,
+            sufficient=as_is_unlimited or as_remaining >= 1,
+            is_unlimited=as_is_unlimited,
+        )
+
+        assessment_quota_validation = AssessmentQuotaValidation(
+            passed=as_allowed or as_is_unlimited,
+            used=as_used if as_used != -1 else 0,
+            limit=as_limit if as_limit != -1 else 999999,
+            remaining=as_remaining if as_remaining != -1 else 999999,
+            is_unlimited=as_is_unlimited,
+        )
+
+        if not assessment_quota_validation.passed:
+            assessment_quota_validation.message = f"Assessment quota exhausted. Used: {as_used}/{as_limit}."
+            assessment_quota_validation.code = "ASSESSMENT_QUOTA_EXHAUSTED"
+            failed_checks.append("Assessment Quota Exhausted")
+            if not blocking_error:
+                blocking_error = f"Assessment Quota Exhausted ({as_used}/{as_limit})"
+                blocking_error_code = "ASSESSMENT_QUOTA_EXHAUSTED"
+        else:
+            assessment_quota_validation.message = f"Assessment quota available: {as_remaining} remaining"
+
+            # Add warning if quota is low (< 20%)
+            if not as_is_unlimited and as_limit > 0:
+                quota_percentage = (as_remaining / as_limit) * 100
+                if quota_percentage < 20:
+                    warnings.append(f"Assessment quota running low: {as_remaining}/{as_limit} remaining")
+
+    except Exception as e:
+        print(f"[AS-ACCESS] Error checking assessment quota: {e}")
+        # On error, allow access (fail-open)
+        assessment_quota_validation = AssessmentQuotaValidation(
+            passed=True,
+            message="Could not verify assessment quota - allowing access",
+        )
+        as_unit = AssessmentUnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
+        warnings.append("Could not verify assessment quota")
+
+    units_validation = AssessmentUnitsValidation(
+        passed=as_unit.sufficient,
+        AS=as_unit,
+    )
+
+    if not as_unit.sufficient:
+        units_validation.message = "Insufficient Assessment units"
+        units_validation.code = "INSUFFICIENT_UNITS"
+    else:
+        units_validation.message = "Assessment units available"
+
+    # ==========================================
+    # FINAL RESULT
+    # ==========================================
+    all_checks_passed = (
+        subscription_validation.passed and
+        auth_validation.passed and
+        authorization_validation.passed and
+        assessment_quota_validation.passed
+    )
+
+    # Can create assessment if all critical checks pass
+    can_create = (
+        subscription_validation.passed and
+        auth_validation.passed and
+        authorization_validation.passed and
+        assessment_quota_validation.passed
+    )
+
+    # Log the access check
+    print(f"[AS-ACCESS] Access check for tenant {current_user.tenant_id}: passed={all_checks_passed}, can_create={can_create}")
+    if failed_checks:
+        print(f"[AS-ACCESS] Failed checks: {failed_checks}")
+
+    return AssessmentAccessCheckResponse(
+        all_checks_passed=all_checks_passed,
+        can_create_assessment=can_create,
+        blocking_error=blocking_error,
+        blocking_error_code=blocking_error_code,
+        subscription=subscription_validation,
+        authentication=auth_validation,
+        authorization=authorization_validation,
+        units=units_validation,
+        assessment_quota=assessment_quota_validation,
+        failed_checks=failed_checks,
+        warnings=warnings,
+    )
 
 
 # ==================== RECRUITER ENDPOINTS ====================
