@@ -66,7 +66,6 @@ class AuditService:
 
         self.db.add(audit_log)
         await self.db.commit()
-        await self.db.refresh(audit_log)
 
         logger.info(f"Audit: {action.value} by user {user_id} on {entity_type}/{entity_id}")
 

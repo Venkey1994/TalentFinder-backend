@@ -51,9 +51,10 @@ class TenantDatabaseManager:
             url = cls.get_connection_url(database_name, database_host, database_port)
             cls._engines[cache_key] = create_async_engine(
                 url,
-                pool_size=5,
-                max_overflow=10,
+                pool_size=10,
+                max_overflow=20,
                 pool_pre_ping=True,
+                pool_recycle=1800,
             )
 
         return cls._engines[cache_key]
