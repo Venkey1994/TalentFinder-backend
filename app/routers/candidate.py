@@ -1497,6 +1497,26 @@ async def start_assessment(token: str, request: Request):
                 invitation.status = InvitationStatus.STARTED
                 invitation.started_at = datetime.utcnow()
 
+                # AS-27: Log audit trail for assessment start (before commit)
+                await log_audit(
+                    db=db,
+                    tenant_id=invitation.tenant_id,
+                    user_id=None,  # Candidate has no user_id
+                    action=AuditAction.ASSESSMENT_START,
+                    entity_type="assessment_attempt",
+                    entity_id=attempt.id,
+                    details={
+                        "assessment_id": str(invitation.assessment_id),
+                        "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+                        "candidate_email": invitation.candidate_email,
+                        "candidate_name": invitation.candidate_name,
+                        "total_questions": attempt.total_questions or 0,
+                    },
+                    ip_address=request.client.host if request.client else None,
+                    user_agent=request.headers.get("user-agent"),
+                    auto_commit=False,  # Don't commit here, will commit below
+                )
+
                 await db.commit()
 
                 # Get first question
@@ -1558,25 +1578,6 @@ async def start_assessment(token: str, request: Request):
                         ),
                         previous_answer=None,
                     )
-
-                # AS-27: Log audit trail for assessment start
-                await log_audit(
-                    db=db,
-                    tenant_id=invitation.tenant_id,
-                    user_id=None,  # Candidate has no user_id
-                    action=AuditAction.ASSESSMENT_START,
-                    entity_type="assessment_attempt",
-                    entity_id=attempt.id,
-                    details={
-                        "assessment_id": str(invitation.assessment_id),
-                        "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-                        "candidate_email": invitation.candidate_email,
-                        "candidate_name": invitation.candidate_name,
-                        "total_questions": attempt.total_questions or 0,
-                    },
-                    ip_address=request.client.host if request.client else None,
-                    user_agent=request.headers.get("user-agent"),
-                )
 
                 return StartAssessmentResponse(
                     attempt_id=str(attempt.id),
@@ -2824,6 +2825,7 @@ async def complete_assessment(token: str, request: Request):
                 },
                 ip_address=request.client.host if request.client else None,
                 user_agent=request.headers.get("user-agent"),
+                auto_commit=False,  # Flush only, will be committed when context exits
             )
 
             return {

@@ -30,6 +30,17 @@ class PermissionsResponse(BaseModel):
     can_view_analytics: bool
     can_manage_settings: bool
     can_manage_users: bool
+    # RBAC03: Billing permissions
+    can_view_billing: Optional[bool] = False
+    can_view_invoices: Optional[bool] = False
+    can_view_usage: Optional[bool] = False
+    # RBAC06: Feature flags permissions
+    can_run_scoring: Optional[bool] = False
+    can_run_ai_interviews: Optional[bool] = False
+    can_run_ai_match: Optional[bool] = False
+    can_bulk_operations: Optional[bool] = False
+    can_export: Optional[bool] = False
+    can_api_access: Optional[bool] = False
 
 
 class UserResponse(BaseModel):

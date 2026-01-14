@@ -1407,6 +1407,13 @@ class ProvisioningService:
                     ON CONFLICT (code) DO NOTHING
                 """))
 
+                # RBAC03: Create Billing Manager role (no parent, specialized role) - IS system, cannot be edited
+                await conn.execute(text("""
+                    INSERT INTO roles (code, name, description, is_system, is_default, priority)
+                    VALUES ('billing_manager', 'Billing Manager', 'Read-only access to billing, invoices, and usage. Cannot access operational features unless explicitly granted.', TRUE, FALSE, 40)
+                    ON CONFLICT (code) DO NOTHING
+                """))
+
                 # Create Admin role (highest priority, inherits from Recruiter) - IS system, cannot be edited
                 await conn.execute(text("""
                     INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
@@ -1442,7 +1449,15 @@ class ProvisioningService:
                     ON CONFLICT (role_id, permission_id) DO NOTHING
                 """))
 
-                print(f"[PROVISIONING] Seeded RBAC data in database: {database_name}")
+                # RBAC03: Billing Manager gets billing, invoices, and usage read permissions only
+                await conn.execute(text("""
+                    INSERT INTO role_permissions (role_id, permission_id)
+                    SELECT r.id, p.id FROM roles r, permissions p
+                    WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
+                    ON CONFLICT (role_id, permission_id) DO NOTHING
+                """))
+
+                print(f"[PROVISIONING] Seeded RBAC data (4 roles: admin, recruiter, billing_manager, viewer) in database: {database_name}")
 
             await engine.dispose()
             return True

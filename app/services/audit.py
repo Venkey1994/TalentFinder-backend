@@ -32,6 +32,7 @@ class AuditService:
         user_agent: Optional[str] = None,
         units_consumed: int = 0,
         unit_type: Optional[str] = None,
+        auto_commit: bool = True,
     ) -> AuditLog:
         """
         Log an audit action.
@@ -47,6 +48,7 @@ class AuditService:
             user_agent: The user agent string
             units_consumed: Number of units consumed (for billing)
             unit_type: Type of unit consumed
+            auto_commit: Whether to commit the transaction (default: True)
 
         Returns:
             The created AuditLog entry
@@ -65,7 +67,13 @@ class AuditService:
         )
 
         self.db.add(audit_log)
-        await self.db.commit()
+
+        if auto_commit:
+            await self.db.commit()
+            await self.db.refresh(audit_log)
+        else:
+            # Just flush to get the ID, but don't commit
+            await self.db.flush()
 
         logger.info(f"Audit: {action.value} by user {user_id} on {entity_type}/{entity_id}")
 
@@ -377,9 +385,13 @@ async def log_audit(
     details: Optional[Dict[str, Any]] = None,
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,
+    auto_commit: bool = False,
 ) -> AuditLog:
     """
     Convenience function to log an audit action.
+
+    Args:
+        auto_commit: Whether to commit the transaction (default: False for use within existing transactions)
     """
     service = AuditService(db)
     return await service.log_action(
@@ -391,4 +403,5 @@ async def log_audit(
         details=details,
         ip_address=ip_address,
         user_agent=user_agent,
+        auto_commit=auto_commit,
     )

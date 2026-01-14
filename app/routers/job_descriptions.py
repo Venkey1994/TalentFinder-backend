@@ -2,9 +2,12 @@
 Job Description Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
+import json
+import asyncio
 
 
 def safe_print(message: str):
@@ -437,6 +440,107 @@ async def list_job_descriptions(
         page=page,
         page_size=page_size,
         total_pages=total_pages,
+    )
+
+
+@router.get("/generate-stream")
+async def generate_job_description_stream(
+    prompt: str = Query(..., min_length=10, description="Job description generation prompt"),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Generate a job description using AI with SSE streaming.
+    Returns real-time streaming of generated JD content.
+
+    SSE Event Format:
+    - data: {"type": "connected"}\n\n
+    - data: {"type": "chunk", "content": "text chunk"}\n\n
+    - data: {"type": "complete", "title": "...", "description": "...", "extracted_params": {...}}\n\n
+    - data: {"type": "error", "message": "error details"}\n\n
+
+    Query Parameters:
+    - prompt: Job description prompt (minimum 10 characters)
+    """
+    safe_print(f"[DEBUG] /generate-stream endpoint called by {current_user.email} with prompt: {prompt[:50]}...")
+
+    async def event_generator():
+        """Generate SSE events from OpenAI stream"""
+        accumulated_markdown = ""
+        extracted_title = ""
+
+        try:
+            from app.services.openai_service import openai_service
+
+            # Send initial connection event
+            yield f"data: {json.dumps({'type': 'connected'})}\n\n"
+            safe_print("[DEBUG] SSE connection established, starting markdown stream...")
+
+            # Stream JD description as plain markdown (not JSON)
+            # This allows progressive display like ChatGPT
+            async for chunk in openai_service.generate_jd_description_stream_only(prompt):
+                accumulated_markdown += chunk
+
+                # Extract title from first line if we haven't yet
+                if not extracted_title and accumulated_markdown.strip().startswith('#'):
+                    lines = accumulated_markdown.split('\n', 2)
+                    if len(lines) > 0:
+                        title_line = lines[0].strip()
+                        if title_line.startswith('# '):
+                            extracted_title = title_line[2:].strip()
+                            safe_print(f"[DEBUG] Extracted title: {extracted_title}")
+                            # Send title event
+                            yield f"data: {json.dumps({'type': 'title', 'content': extracted_title})}\n\n"
+
+                # Send chunk to client for progressive display
+                yield f"data: {json.dumps({'type': 'chunk', 'content': chunk})}\n\n"
+
+                # Small delay to prevent overwhelming client
+                await asyncio.sleep(0.01)
+
+            safe_print(f"[DEBUG] Markdown streaming complete, accumulated {len(accumulated_markdown)} characters")
+
+            # Now extract parameters using the non-streaming method
+            # This runs the full prompt to get extracted_params
+            safe_print("[DEBUG] Extracting parameters from generated JD...")
+            try:
+                full_result = await openai_service.generate_jd_from_prompt(prompt)
+                extracted_params = full_result.get("extracted_params", {})
+                safe_print(f"[DEBUG] Parameter extraction complete")
+
+                # Send completion event with full data
+                complete_data = {
+                    'type': 'complete',
+                    'title': extracted_title or full_result.get("title", ""),
+                    'description': accumulated_markdown,
+                    'extracted_params': extracted_params
+                }
+                yield f"data: {json.dumps(complete_data)}\n\n"
+
+            except Exception as param_error:
+                safe_print(f"[ERROR] Parameter extraction failed: {param_error}")
+                # Still send complete event, but with empty params
+                complete_data = {
+                    'type': 'complete',
+                    'title': extracted_title or "Job Description",
+                    'description': accumulated_markdown,
+                    'extracted_params': {}
+                }
+                yield f"data: {json.dumps(complete_data)}\n\n"
+
+        except Exception as e:
+            safe_print(f"[ERROR] JD Streaming failed: {type(e).__name__}: {e}")
+            import traceback
+            traceback.print_exc()
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # Disable nginx buffering
+        }
     )
 
 
