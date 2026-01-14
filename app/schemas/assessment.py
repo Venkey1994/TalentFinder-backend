@@ -491,3 +491,80 @@ class AttemptProctoringStats(BaseModel):
     proctoring_score: Optional[float] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+
+
+# ==========================================
+# AS-ACCESS: PRE-FLIGHT VALIDATION SCHEMAS
+# ==========================================
+
+class AssessmentValidationStatus(BaseModel):
+    """Individual validation check result"""
+    passed: bool
+    message: Optional[str] = None
+    code: Optional[str] = None  # Error code if failed
+
+
+class AssessmentSubscriptionValidation(AssessmentValidationStatus):
+    """Subscription/tenant status validation"""
+    status: Optional[str] = None  # ACTIVE, SUSPENDED, EXPIRED, etc.
+    suspended_reason: Optional[str] = None
+    expired_at: Optional[datetime] = None
+
+
+class AssessmentAuthenticationValidation(AssessmentValidationStatus):
+    """Authentication validation"""
+    user_id: Optional[UUID] = None
+    tenant_id: Optional[UUID] = None
+
+
+class AssessmentAuthorizationValidation(AssessmentValidationStatus):
+    """Authorization/permission validation"""
+    permission: str = "can_create_assessments"
+    role: Optional[str] = None
+    is_tenant_admin: bool = False
+
+
+class AssessmentUnitAvailability(BaseModel):
+    """Unit availability for a specific type"""
+    available: int = 0
+    required: int = 1
+    sufficient: bool = False
+    is_unlimited: bool = False
+
+
+class AssessmentUnitsValidation(AssessmentValidationStatus):
+    """Active units validation for AS"""
+    AS: AssessmentUnitAvailability = AssessmentUnitAvailability()  # Assessment units
+
+
+class AssessmentQuotaValidation(AssessmentValidationStatus):
+    """Assessment quota (AS) validation"""
+    used: int = 0
+    limit: int = 0
+    remaining: int = 0
+    is_unlimited: bool = False
+
+
+class AssessmentAccessCheckResponse(BaseModel):
+    """
+    AS-ACCESS: Pre-flight validation response for Assessment module access.
+    Returns consolidated validation status for all pre-conditions.
+    """
+    all_checks_passed: bool = False
+    can_create_assessment: bool = False
+    blocking_error: Optional[str] = None
+    blocking_error_code: Optional[str] = None
+
+    # Individual validations
+    subscription: AssessmentSubscriptionValidation
+    authentication: AssessmentAuthenticationValidation
+    authorization: AssessmentAuthorizationValidation
+    units: AssessmentUnitsValidation
+    assessment_quota: AssessmentQuotaValidation
+
+    # Summary for frontend
+    failed_checks: List[str] = []
+    warnings: List[str] = []
+
+    class Config:
+        from_attributes = True

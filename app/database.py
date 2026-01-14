@@ -128,7 +128,7 @@ async def migrate_tenant_schemas():
                     except Exception:
                         pass
 
-                    # Add questions_generated_at to assessment_attempts if table exists
+                    # Add questions_generated_at and AI audit columns to assessment_attempts if table exists
                     try:
                         attempts_check = await conn.execute(text(f"""
                             SELECT 1 FROM information_schema.tables
@@ -137,6 +137,13 @@ async def migrate_tenant_schemas():
                         if attempts_check.fetchone():
                             await conn.execute(text(
                                 f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP"
+                            ))
+                            # AS-09/AS-83: Add AI model traceability columns
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_model_version VARCHAR(50)"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_generation_params JSONB"
                             ))
                     except Exception:
                         pass
