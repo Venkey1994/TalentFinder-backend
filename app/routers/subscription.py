@@ -617,26 +617,51 @@ async def select_plan(
                 response = await client.get(f"{ADMIN_API_URL}/public/plans")
                 if response.status_code == 200:
                     api_data = response.json()
-                    plans_list = api_data.get("data", api_data)
-                    for plan in plans_list:
-                        if plan.get("id") == request.plan_id:
-                            raw_quotas = plan.get("quotas", {})
+
+                    # Handle new API structure: {data: {plans: [{billing_options: {monthly: {...}, annual: {...}}}]}}
+                    data = api_data.get("data", api_data)
+                    plans_list = data.get("plans", []) if isinstance(data, dict) else data
+
+                    # Search for plan in billing_options (new format) or directly (old format)
+                    for grouped_plan in plans_list:
+                        if not isinstance(grouped_plan, dict):
+                            continue
+
+                        # Check billing_options for monthly/annual variants (new format)
+                        billing_options = grouped_plan.get("billing_options", {})
+                        monthly_plan = billing_options.get("monthly")
+                        annual_plan = billing_options.get("annual")
+
+                        # Check if requested plan_id matches monthly or annual variant
+                        matched_plan = None
+                        if monthly_plan and monthly_plan.get("id") == request.plan_id:
+                            matched_plan = monthly_plan
+                        elif annual_plan and annual_plan.get("id") == request.plan_id:
+                            matched_plan = annual_plan
+                        # Fallback: check old format where plan is directly in list
+                        elif grouped_plan.get("id") == request.plan_id:
+                            matched_plan = grouped_plan
+
+                        if matched_plan:
+                            raw_quotas = matched_plan.get("quotas", {})
                             plan_data = {
-                                "id": plan["id"],
-                                "plan_name": plan.get("plan_name", "Unknown"),
-                                "plan_tier": plan.get("plan_tier", "STANDARD"),
-                                "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
-                                "currency": plan.get("currency", "INR"),
+                                "id": matched_plan["id"],
+                                "plan_name": matched_plan.get("plan_name") or grouped_plan.get("plan_name", "Unknown"),
+                                "plan_tier": matched_plan.get("plan_tier") or grouped_plan.get("plan_tier", "STANDARD"),
+                                "base_price": matched_plan.get("base_price") or matched_plan.get("monthly_price") or 0,
+                                "currency": matched_plan.get("currency", "INR"),
+                                "billing_period": matched_plan.get("billing_period", "MONTHLY"),
                                 "quotas": {
                                     "RU": raw_quotas.get("RU", 100),
                                     "RS": raw_quotas.get("RS", 100),
                                     "AS": raw_quotas.get("AS", 10),
                                     "AIU": raw_quotas.get("AIU", 10),
                                     "max_jobs": raw_quotas.get("max_jobs", 10),
-                                    "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                    "max_seats": raw_quotas.get("max_seats") or matched_plan.get("included_seats", 5),
                                     "storage_gb": raw_quotas.get("storage_gb", 10),
                                 }
                             }
+                            print(f"[SELECT-PLAN] Found plan: {plan_data['plan_name']} (ID: {plan_data['id']}, Period: {plan_data.get('billing_period')})")
                             break
                 else:
                     raise HTTPException(
@@ -1069,7 +1094,10 @@ async def select_plan(
                 async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
                     external_payload = {
                         "plan_id": request.plan_id,
+                        "plan_name": plan_data["plan_name"],
+                        "plan_tier": plan_data.get("plan_tier", "STANDARD"),
                         "billing_interval": request.billing_interval,
+                        "billing_period": plan_data.get("billing_period", request.billing_interval),
                         "schema_per_tenant": request.schema_per_tenant,
                         "database_per_tenant": request.database_per_tenant,
                         "external_transaction_id": stripe_payment_intent,
@@ -1078,6 +1106,8 @@ async def select_plan(
                         "plan_start_date": now.isoformat() + "Z",
                         "plan_end_date": plan_end.isoformat() + "Z",
                         "subscription_status": "active",
+                        # Include quotas from the control plane API
+                        "quotas": plan_data.get("quotas", {}),
                     }
                     response = await client.post(
                         f"{ADMIN_API_URL}/subscriptions/{tenant_id}/select-plan",
@@ -1519,11 +1549,29 @@ async def apply_queued_upgrade(
             plans_response = await client.get(f"{ADMIN_API_URL}/public/plans")
             if plans_response.status_code == 200:
                 plans_data = plans_response.json()
-                plans_list = plans_data.get("data", plans_data) if isinstance(plans_data, dict) else plans_data
-                for plan in plans_list:
-                    if plan.get("id") == new_plan_id:
-                        plan_quotas = plan.get("quotas", {})
-                        billing_interval = plan.get("billing_period", "ANNUAL")
+                # Handle new API structure: {data: {plans: [{billing_options: {...}}]}}
+                data = plans_data.get("data", plans_data)
+                plans_list = data.get("plans", []) if isinstance(data, dict) else data
+
+                for grouped_plan in plans_list:
+                    if not isinstance(grouped_plan, dict):
+                        continue
+                    # Check billing_options for monthly/annual variants
+                    billing_options = grouped_plan.get("billing_options", {})
+                    monthly_plan = billing_options.get("monthly")
+                    annual_plan = billing_options.get("annual")
+
+                    matched_plan = None
+                    if monthly_plan and monthly_plan.get("id") == new_plan_id:
+                        matched_plan = monthly_plan
+                    elif annual_plan and annual_plan.get("id") == new_plan_id:
+                        matched_plan = annual_plan
+                    elif grouped_plan.get("id") == new_plan_id:
+                        matched_plan = grouped_plan
+
+                    if matched_plan:
+                        plan_quotas = matched_plan.get("quotas", {})
+                        billing_interval = matched_plan.get("billing_period", "ANNUAL")
                         break
     except Exception as e:
         print(f"[APPLY-UPGRADE] Warning: Could not fetch plan quotas: {e}")
@@ -1878,22 +1926,41 @@ async def upgrade_plan(
                 response = await client.get(f"{ADMIN_API_URL}/public/plans")
                 if response.status_code == 200:
                     api_data = response.json()
-                    plans_list = api_data.get("data", api_data)
-                    for plan in plans_list:
-                        if plan.get("id") == new_plan_id:
-                            raw_quotas = plan.get("quotas", {})
+                    # Handle new API structure: {data: {plans: [{billing_options: {...}}]}}
+                    data = api_data.get("data", api_data)
+                    plans_list = data.get("plans", []) if isinstance(data, dict) else data
+
+                    for grouped_plan in plans_list:
+                        if not isinstance(grouped_plan, dict):
+                            continue
+                        # Check billing_options for monthly/annual variants
+                        billing_options = grouped_plan.get("billing_options", {})
+                        monthly_plan = billing_options.get("monthly")
+                        annual_plan = billing_options.get("annual")
+
+                        matched_plan = None
+                        if monthly_plan and monthly_plan.get("id") == new_plan_id:
+                            matched_plan = monthly_plan
+                        elif annual_plan and annual_plan.get("id") == new_plan_id:
+                            matched_plan = annual_plan
+                        elif grouped_plan.get("id") == new_plan_id:
+                            matched_plan = grouped_plan
+
+                        if matched_plan:
+                            raw_quotas = matched_plan.get("quotas", {})
                             plan_data = {
-                                "id": plan["id"],
-                                "plan_name": plan.get("plan_name", "Unknown"),
-                                "plan_tier": plan.get("plan_tier", "STANDARD"),
-                                "base_price": plan.get("base_price") or plan.get("monthly_price") or 0,
-                                "currency": plan.get("currency", "INR"),
+                                "id": matched_plan["id"],
+                                "plan_name": matched_plan.get("plan_name") or grouped_plan.get("plan_name", "Unknown"),
+                                "plan_tier": matched_plan.get("plan_tier") or grouped_plan.get("plan_tier", "STANDARD"),
+                                "base_price": matched_plan.get("base_price") or matched_plan.get("monthly_price") or 0,
+                                "currency": matched_plan.get("currency", "INR"),
+                                "billing_period": matched_plan.get("billing_period", "MONTHLY"),
                                 "RU": raw_quotas.get("RU", 100),
                                 "RS": raw_quotas.get("RS", 100),
                                 "AS": raw_quotas.get("AS", 10),
                                 "AIU": raw_quotas.get("AIU", 10),
                                 "max_jobs": raw_quotas.get("max_jobs", 10),
-                                "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                "max_seats": raw_quotas.get("max_seats") or matched_plan.get("included_seats", 5),
                                 "storage_gb": raw_quotas.get("storage_gb", 10),
                             }
                             break
@@ -2158,19 +2225,38 @@ async def downgrade_plan(
                 response = await client.get(f"{ADMIN_API_URL}/public/plans")
                 if response.status_code == 200:
                     api_data = response.json()
-                    plans_list = api_data.get("data", api_data)
-                    for plan in plans_list:
-                        if plan.get("id") == new_plan_id:
-                            raw_quotas = plan.get("quotas", {})
+                    # Handle new API structure: {data: {plans: [{billing_options: {...}}]}}
+                    data = api_data.get("data", api_data)
+                    plans_list = data.get("plans", []) if isinstance(data, dict) else data
+
+                    for grouped_plan in plans_list:
+                        if not isinstance(grouped_plan, dict):
+                            continue
+                        # Check billing_options for monthly/annual variants
+                        billing_options = grouped_plan.get("billing_options", {})
+                        monthly_plan = billing_options.get("monthly")
+                        annual_plan = billing_options.get("annual")
+
+                        matched_plan = None
+                        if monthly_plan and monthly_plan.get("id") == new_plan_id:
+                            matched_plan = monthly_plan
+                        elif annual_plan and annual_plan.get("id") == new_plan_id:
+                            matched_plan = annual_plan
+                        elif grouped_plan.get("id") == new_plan_id:
+                            matched_plan = grouped_plan
+
+                        if matched_plan:
+                            raw_quotas = matched_plan.get("quotas", {})
                             plan_data = {
-                                "id": plan["id"],
-                                "plan_name": plan.get("plan_name", "Unknown"),
+                                "id": matched_plan["id"],
+                                "plan_name": matched_plan.get("plan_name") or grouped_plan.get("plan_name", "Unknown"),
+                                "billing_period": matched_plan.get("billing_period", "MONTHLY"),
                                 "RU": raw_quotas.get("RU", 100),
                                 "RS": raw_quotas.get("RS", 100),
                                 "AS": raw_quotas.get("AS", 10),
                                 "AIU": raw_quotas.get("AIU", 10),
                                 "max_jobs": raw_quotas.get("max_jobs", 10),
-                                "max_seats": raw_quotas.get("max_seats") or plan.get("included_seats", 5),
+                                "max_seats": raw_quotas.get("max_seats") or matched_plan.get("included_seats", 5),
                                 "storage_gb": raw_quotas.get("storage_gb", 10),
                             }
                             break
