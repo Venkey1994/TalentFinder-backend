@@ -62,6 +62,11 @@ class TenantUserService:
         "users:update": "can_manage_users",
         "users:delete": "can_manage_users",
         "users:manage": "can_manage_users",
+        # RBAC03: Billing Manager permissions
+        "billing:read": "can_view_billing",
+        "billing:update": "can_manage_billing",
+        "invoices:read": "can_view_invoices",
+        "usage:read": "can_view_usage",
     }
 
     async def _get_rbac_role_permissions(self, role_code: str) -> Dict[str, bool]:
@@ -80,6 +85,11 @@ class TenantUserService:
             'can_view_analytics': False,
             'can_manage_settings': False,
             'can_manage_users': False,
+            # RBAC03: Billing Manager permissions
+            'can_view_billing': False,
+            'can_manage_billing': False,
+            'can_view_invoices': False,
+            'can_view_usage': False,
         }
 
         try:

@@ -782,6 +782,23 @@ async def create_user(
             detail="Email already registered",
         )
 
+    # RBAC Integration: If role_id is provided, fetch the role code and set request.role
+    if request.role_id:
+        from sqlalchemy import text
+        try:
+            result = await db.execute(
+                text("SELECT code FROM roles WHERE id = :role_id"),
+                {"role_id": request.role_id}
+            )
+            role_row = result.fetchone()
+            if role_row:
+                request.role = role_row[0]
+                print(f"[DEBUG] Set role to '{request.role}' from role_id {request.role_id}")
+            else:
+                print(f"[DEBUG] Role with id {request.role_id} not found, defaulting to 'recruiter'")
+        except Exception as e:
+            print(f"[DEBUG] Error fetching role from role_id: {e}")
+
     # RBAC Integration: Convert permission_ids to legacy booleans if provided
     if request.permission_ids:
         from sqlalchemy import text
@@ -886,6 +903,23 @@ async def update_user(
     Update a user's information and permissions.
     RBAC02: Validates role changes to ensure at least one Tenant Admin remains.
     """
+    # RBAC Integration: If role_id is provided, fetch the role code and set request.role
+    if request.role_id:
+        from sqlalchemy import text
+        try:
+            result = await db.execute(
+                text("SELECT code FROM roles WHERE id = :role_id"),
+                {"role_id": request.role_id}
+            )
+            role_row = result.fetchone()
+            if role_row:
+                request.role = role_row[0]
+                print(f"[DEBUG] Set role to '{request.role}' from role_id {request.role_id}")
+            else:
+                print(f"[DEBUG] Role with id {request.role_id} not found")
+        except Exception as e:
+            print(f"[DEBUG] Error fetching role from role_id: {e}")
+
     # RBAC02: If role is being changed, validate it won't leave tenant without admin
     if request.role:
         new_role = request.role.value if hasattr(request.role, 'value') else str(request.role)
