@@ -7,10 +7,13 @@ from sqlalchemy.pool import NullPool
 from app.config import settings
 
 # Create async engine
+# Disable asyncpg prepared statement cache to prevent InvalidCachedStatementError
+# after schema changes (this error occurs when cached plans become stale)
 engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
     poolclass=NullPool,
+    connect_args={"prepared_statement_cache_size": 0},
 )
 
 # Create async session factory
@@ -52,7 +55,11 @@ async def migrate_tenant_schemas():
     tenant_db_url = settings.DATABASE_URL.replace('/talentflow_landlord', '/talentflow_trail')
 
     try:
-        tenant_engine = create_async_engine(tenant_db_url, poolclass=NullPool)
+        tenant_engine = create_async_engine(
+            tenant_db_url,
+            poolclass=NullPool,
+            connect_args={"prepared_statement_cache_size": 0},
+        )
 
         # First, get list of schemas in a separate connection
         schemas = []

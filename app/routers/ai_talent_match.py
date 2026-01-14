@@ -22,7 +22,7 @@ class AIMatchRunRequest(BaseModel):
     jd_id: Optional[UUID] = Field(None, description="Job Description ID to match against")
     search_query: Optional[str] = Field(None, description="Custom search query (alternative to JD)")
     min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
-    limit: int = Field(50, ge=1, le=200, description="Maximum number of results")
+    limit: int = Field(9, ge=1, le=200, description="Maximum number of results")
 
 
 class AIMatchResultItem(BaseModel):
