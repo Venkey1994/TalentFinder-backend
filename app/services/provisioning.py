@@ -1384,7 +1384,14 @@ class ProvisioningService:
                     ('roles:create', 'Create Roles', 'Create custom roles', 'roles', 'create', TRUE),
                     ('roles:read', 'View Roles', 'View role list and permissions', 'roles', 'read', TRUE),
                     ('roles:update', 'Update Roles', 'Modify role permissions', 'roles', 'update', TRUE),
-                    ('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE)
+                    ('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE),
+                    -- Billing (RBAC03)
+                    ('billing:read', 'View Billing', 'View billing information', 'billing', 'read', TRUE),
+                    ('billing:update', 'Manage Billing', 'Manage billing settings', 'billing', 'update', TRUE),
+                    -- Invoices
+                    ('invoices:read', 'View Invoices', 'View invoice history', 'invoices', 'read', TRUE),
+                    -- Usage
+                    ('usage:read', 'View Usage', 'View usage statistics', 'usage', 'read', TRUE)
                     ON CONFLICT (code) DO NOTHING
                 """))
 
@@ -1457,7 +1464,7 @@ class ProvisioningService:
                     ON CONFLICT (role_id, permission_id) DO NOTHING
                 """))
 
-                print(f"[PROVISIONING] Seeded RBAC data (4 roles: admin, recruiter, billing_manager, viewer) in database: {database_name}")
+                print(f"[PROVISIONING] Seeded RBAC data (28 permissions, 4 roles: admin, recruiter, billing_manager, viewer) in database: {database_name}")
 
             await engine.dispose()
             return True

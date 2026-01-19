@@ -51,6 +51,10 @@ class User(Base):
     can_view_analytics = Column(Boolean, default=False)
     can_manage_settings = Column(Boolean, default=False)
     can_manage_users = Column(Boolean, default=False)
+    # Billing permissions (RBAC03)
+    can_view_billing = Column(Boolean, default=False)
+    can_view_invoices = Column(Boolean, default=False)
+    can_view_usage = Column(Boolean, default=False)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -68,6 +72,9 @@ class User(Base):
             'can_view_analytics': self.can_view_analytics,
             'can_manage_settings': self.can_manage_settings,
             'can_manage_users': self.can_manage_users,
+            'can_view_billing': self.can_view_billing,
+            'can_view_invoices': self.can_view_invoices,
+            'can_view_usage': self.can_view_usage,
         }
 
     # Relationships (removed back_populates to Tenant since it uses different DB)
@@ -86,6 +93,9 @@ class User(Base):
             self.can_view_analytics = True
             self.can_manage_settings = True
             self.can_manage_users = True
+            self.can_view_billing = True
+            self.can_view_invoices = True
+            self.can_view_usage = True
         elif role_str == "recruiter":
             self.can_create_jd = True
             self.can_manage_jd = True
@@ -96,6 +106,9 @@ class User(Base):
             self.can_view_analytics = True
             self.can_manage_settings = False
             self.can_manage_users = False
+            self.can_view_billing = False
+            self.can_view_invoices = False
+            self.can_view_usage = False
         elif role_str == "billing_manager":
             # RBAC03: Billing Manager has read-only billing access, no operational capabilities
             self.can_create_jd = False
@@ -107,6 +120,9 @@ class User(Base):
             self.can_view_analytics = True  # Can view usage analytics
             self.can_manage_settings = False
             self.can_manage_users = False
+            self.can_view_billing = True
+            self.can_view_invoices = True
+            self.can_view_usage = True
         elif role_str == "standard_user":
             # RBAC04: Standard User has ZERO implicit permissions
             # All access must be explicitly granted by Tenant Admin
@@ -119,6 +135,9 @@ class User(Base):
             self.can_view_analytics = False
             self.can_manage_settings = False
             self.can_manage_users = False
+            self.can_view_billing = False
+            self.can_view_invoices = False
+            self.can_view_usage = False
         else:  # viewer
             self.can_create_jd = False
             self.can_manage_jd = False
@@ -129,6 +148,9 @@ class User(Base):
             self.can_view_analytics = True
             self.can_manage_settings = False
             self.can_manage_users = False
+            self.can_view_billing = False
+            self.can_view_invoices = False
+            self.can_view_usage = False
 
 
 class UserSession(Base):
