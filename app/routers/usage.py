@@ -429,12 +429,17 @@ async def get_quota_status(
     from app.database import AsyncSessionLocal
 
     # Call external admin API - SINGLE SOURCE OF TRUTH for all quota/addon data
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="ADMIN_API_URL is not configured"
+        )
+
     try:
-        print(f"[USAGE] Calling admin API for tenant {tenant_id}")
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
-            response = await client.get(
-                f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status",
-            )
+        admin_url = f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status"
+        print(f"[USAGE] Calling admin API: {admin_url}")
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(admin_url)
 
             if response.status_code == 200:
                 data = response.json()
@@ -492,162 +497,37 @@ async def get_quota_status(
                                 print(f"[USAGE] Addon columns check: {alter_err}")
                                 await tenant_db.rollback()
 
-                            # Query plan dates AND addon credits (separate from plan limits)
-                            # Use try/catch to handle case where addon columns don't exist yet
+                            # Query plan dates from company_settings for billing period display
                             cs_row = None
-                            local_max_ru = local_max_rs = local_max_as = local_max_aiu = local_max_seats = local_max_jobs = 0
                             try:
                                 cs_result = await tenant_db.execute(
-                                    text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name,
-                                            COALESCE(addon_credits_ru, 0), COALESCE(addon_credits_rs, 0),
-                                            COALESCE(addon_credits_as, 0), COALESCE(addon_credits_aiu, 0),
-                                            COALESCE(addon_credits_seats, 0), COALESCE(addon_credits_jobs, 0)
+                                    text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name
                                             FROM company_settings LIMIT 1""")
                                 )
                                 cs_row = cs_result.fetchone()
-                            except Exception as addon_err:
-                                # Addon columns don't exist, query without them
-                                print(f"[USAGE] Addon columns not found, using basic query: {addon_err}")
-                                await tenant_db.rollback()
-                                try:
-                                    cs_result = await tenant_db.execute(
-                                        text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name
-                                                FROM company_settings LIMIT 1""")
-                                    )
-                                    basic_row = cs_result.fetchone()
-                                    if basic_row:
-                                        # Create a tuple with the basic fields + zeros for addon credits
-                                        cs_row = (basic_row[0], basic_row[1], basic_row[2], basic_row[3], 0, 0, 0, 0, 0, 0)
-                                except Exception as basic_err:
-                                    print(f"[USAGE] Basic company_settings query failed: {basic_err}")
+                            except Exception as cs_err:
+                                print(f"[USAGE] company_settings query failed: {cs_err}")
+
                             if cs_row:
                                 local_plan_start = cs_row[0]
                                 local_plan_end = cs_row[1]
                                 local_status = cs_row[2]
                                 local_plan_name = cs_row[3]
-                                # These are now ADDON credits only, not plan limits
-                                local_max_ru = cs_row[4]
-                                local_max_rs = cs_row[5]
-                                local_max_as = cs_row[6]
-                                local_max_aiu = cs_row[7]
-                                local_max_seats = cs_row[8]
-                                local_max_jobs = cs_row[9]
-                                print(f"[USAGE] Addon credits from company_settings: RU={local_max_ru}, RS={local_max_rs}, AS={local_max_as}, AIU={local_max_aiu}, seats={local_max_seats}, jobs={local_max_jobs}")
 
-                                # Override plan dates
+                                # Use admin API data as the single source of truth for quotas
+                                # Only override billing period dates from local company_settings
                                 if local_plan_start and local_plan_end:
-                                    print(f"[USAGE] Overriding with local plan dates: start={local_plan_start}, end={local_plan_end}")
+                                    print(f"[USAGE] Setting billing period from company_settings: start={local_plan_start}, end={local_plan_end}")
                                     api_data["plan_start_date"] = local_plan_start.isoformat() + "Z" if hasattr(local_plan_start, 'isoformat') else str(local_plan_start)
                                     api_data["plan_expiry_date"] = local_plan_end.isoformat() + "Z" if hasattr(local_plan_end, 'isoformat') else str(local_plan_end)
                                     api_data["billing_period"] = {
                                         "start": api_data["plan_start_date"],
                                         "end": api_data["plan_expiry_date"],
                                     }
-                                if local_status:
-                                    api_data["subscription_status"] = local_status
-                                if local_plan_name:
-                                    api_data["plan_name"] = local_plan_name
 
-                                # Add addon credits to quotas (merge with external API limits)
-                                quotas = api_data.get("quotas", {})
+                                # All quota data comes from admin API - no local overrides
+                                print(f"[USAGE] Using admin API quotas as source of truth")
 
-                                # Helper function to safely add addon credits to a quota
-                                def add_addon_credits(quota_dict, addon_amount, quota_name):
-                                    if not addon_amount or addon_amount <= 0:
-                                        return
-
-                                    # Ensure subscription dict exists
-                                    if "subscription" not in quota_dict:
-                                        quota_dict["subscription"] = {
-                                            "limit": quota_dict.get("limit", 0),
-                                            "used": quota_dict.get("used", 0),
-                                            "remaining": quota_dict.get("remaining", 0),
-                                            "percentage": quota_dict.get("percentage", 0)
-                                        }
-
-                                    # Ensure addon dict exists
-                                    if "addon" not in quota_dict:
-                                        quota_dict["addon"] = {"remaining": 0, "total_purchased": 0, "total_consumed": 0}
-
-                                    # Add credits to addon section
-                                    quota_dict["addon"]["remaining"] = quota_dict["addon"].get("remaining", 0) + addon_amount
-                                    quota_dict["addon"]["total_purchased"] = quota_dict["addon"].get("total_purchased", 0) + addon_amount
-
-                                    # Update total remaining
-                                    quota_dict["total_remaining"] = quota_dict.get("total_remaining", 0) + addon_amount
-
-                                    print(f"[USAGE] Added {addon_amount} addon credits to {quota_name} quota (addon remaining: {quota_dict['addon']['remaining']}, total_remaining: {quota_dict['total_remaining']})")
-
-                                # Add addon credits for each quota type
-                                # Create quota entry if it doesn't exist (in case external API doesn't return it)
-                                for qt in ["RU", "RS", "AS", "AIU", "max_seats", "max_jobs"]:
-                                    if qt not in quotas:
-                                        quotas[qt] = {
-                                            "subscription": {"limit": 0, "used": 0, "remaining": 0, "percentage": 0},
-                                            "addon": {"remaining": 0, "total_purchased": 0, "total_consumed": 0},
-                                            "total_remaining": 0,
-                                            "status": "OK"
-                                        }
-
-                                add_addon_credits(quotas["RU"], local_max_ru, "RU")
-                                add_addon_credits(quotas["RS"], local_max_rs, "RS")
-                                add_addon_credits(quotas["AS"], local_max_as, "AS")
-                                add_addon_credits(quotas["AIU"], local_max_aiu, "AIU")
-                                add_addon_credits(quotas["max_seats"], local_max_seats, "max_seats")
-                                add_addon_credits(quotas["max_jobs"], local_max_jobs, "max_jobs")
-
-                                # FALLBACK: If Admin API returns 0 limits, use local trial credits from landlord DB
-                                # This handles the case where Admin API doesn't have correct subscription data
-                                try:
-                                    async with AsyncSessionLocal() as landlord_db:
-                                        landlord_result = await landlord_db.execute(
-                                            text("""SELECT trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu
-                                                    FROM tenants WHERE id = :tenant_id"""),
-                                            {"tenant_id": current_user.tenant_id}
-                                        )
-                                        landlord_row = landlord_result.fetchone()
-                                        if landlord_row:
-                                            fallback_limits = {
-                                                "RU": landlord_row[0] or 100,
-                                                "RS": landlord_row[1] or 100,
-                                                "AS": landlord_row[2] or 10,  # Default 10 AS units
-                                                "AIU": landlord_row[3] or 25,
-                                            }
-
-                                            # Also get ACTUAL local consumption from tenant_unit_pools for accurate "used" count
-                                            local_used = {}
-                                            try:
-                                                pool_result = await landlord_db.execute(
-                                                    text("""SELECT unit_type, COALESCE(total_consumed, 0) as used
-                                                            FROM tenant_unit_pools WHERE tenant_id = :tenant_id"""),
-                                                    {"tenant_id": current_user.tenant_id}
-                                                )
-                                                for pool_row in pool_result.fetchall():
-                                                    local_used[pool_row[0]] = float(pool_row[1])
-                                                print(f"[USAGE] Local consumption from tenant_unit_pools: {local_used}")
-                                            except Exception as pool_err:
-                                                print(f"[USAGE] Could not fetch local consumption: {pool_err}")
-
-                                            for qt, fallback_limit in fallback_limits.items():
-                                                if qt in quotas:
-                                                    sub = quotas[qt].get("subscription", {})
-                                                    # If Admin API returned 0 or missing limit, use fallback
-                                                    current_limit = sub.get("limit", 0)
-                                                    if current_limit == 0 or current_limit is None:
-                                                        sub["limit"] = fallback_limit
-
-                                                    # Use local "used" count if available (more accurate than Admin API)
-                                                    if qt in local_used:
-                                                        sub["used"] = local_used[qt]
-
-                                                    sub["remaining"] = max(0, sub.get("limit", fallback_limit) - sub.get("used", 0))
-                                                    quotas[qt]["subscription"] = sub
-                                                    quotas[qt]["total_remaining"] = sub["remaining"] + quotas[qt].get("addon", {}).get("remaining", 0)
-                                                    print(f"[USAGE] Updated {qt}: limit={sub.get('limit')}, used={sub.get('used')}, remaining={quotas[qt]['total_remaining']}")
-                                except Exception as fallback_err:
-                                    print(f"[USAGE] Could not fetch fallback limits: {fallback_err}")
-
-                                api_data["quotas"] = quotas
                     except Exception as local_err:
                         import traceback
                         print(f"[USAGE] Could not fetch local data: {local_err}")
@@ -662,178 +542,30 @@ async def get_quota_status(
                         }
                     }
                 else:
-                    print(f"[USAGE] Admin API returned incomplete data, trying local fallback")
+                    print(f"[USAGE] Admin API returned incomplete data")
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Admin API returned incomplete quota data"
+                    )
             else:
-                print(f"[USAGE] Admin API returned {response.status_code}, trying local fallback")
+                print(f"[USAGE] Admin API returned {response.status_code}")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Admin API returned error: {response.status_code}"
+                )
 
+    except HTTPException:
+        raise
     except httpx.RequestError as e:
-        print(f"[USAGE] Admin API error: {e}, trying local fallback")
+        print(f"[USAGE] Admin API error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Cannot connect to Admin API: {str(e)}"
+        )
     except Exception as e:
-        print(f"[USAGE] Unexpected error: {e}, trying local fallback")
+        print(f"[USAGE] Unexpected error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected error: {str(e)}"
+        )
 
-    # FALLBACK: Get local trial quota data (for trial tenants or when external API fails)
-    try:
-        async with AsyncSessionLocal() as db:
-            result = await db.execute(
-                text("""
-                    SELECT
-                        t.trial_credits_ru, t.trial_credits_rs, t.trial_credits_as, t.trial_credits_aiu,
-                        t.trial_start_date, t.trial_end_date, t.status, t.plan_id,
-                        t.user_limit, t.storage_limit_gb, t.name,
-                        p.plan_name, p.plan_tier, p.base_price, p.billing_period,
-                        t.created_at
-                    FROM tenants t
-                    LEFT JOIN plans p ON t.plan_id = p.id
-                    WHERE t.id = :tenant_id
-                """),
-                {"tenant_id": current_user.tenant_id}
-            )
-            row = result.fetchone()
-
-            if row:
-                trial_ru = row[0] or 100
-                trial_rs = row[1] or 100
-                trial_as = row[2] or 50
-                trial_aiu = row[3] or 25
-                trial_start = row[4]
-                trial_end = row[5]
-                tenant_status = row[6] or 'trial'
-                plan_id = row[7] or 1
-                user_limit = row[8] or 5
-                storage_limit = row[9] or 10
-                created_at = row[15]  # created_at column
-
-                # Get plan info from joined plans table
-                plan_name = row[11] or "Free Trial"
-                plan_tier = row[12] or "TRIAL"
-                base_price = float(row[13]) if row[13] else 0.0
-                billing_period = row[14] or "MONTHLY"
-
-                # Try to get plan dates from tenant database (company_settings)
-                plan_start_date = None
-                plan_expiry_date = None
-                try:
-                    from app.tenant_db import TenantDatabaseManager
-                    async with TenantDatabaseManager.get_tenant_session_with_schema(
-                        current_user.database_name,
-                        current_user.schema_name,
-                        current_user.database_host,
-                        current_user.database_port,
-                        current_user.isolation_type or "DATABASE",
-                    ) as tenant_db:
-                        cs_result = await tenant_db.execute(
-                            text("SELECT plan_start_date, plan_expiry_date FROM company_settings LIMIT 1")
-                        )
-                        cs_row = cs_result.fetchone()
-                        if cs_row:
-                            plan_start_date = cs_row[0]
-                            plan_expiry_date = cs_row[1]
-                            print(f"[USAGE] Got plan dates from company_settings: start={plan_start_date}, end={plan_expiry_date}")
-                except Exception as cs_err:
-                    print(f"[USAGE] Could not fetch plan dates from tenant DB: {cs_err}")
-
-                # Calculate trial dates if not set (use created_at as fallback)
-                from datetime import timedelta
-                if not trial_start and created_at:
-                    trial_start = created_at
-                if not trial_end and trial_start:
-                    # Fetch trial days from Admin API
-                    trial_days = 14  # Default fallback
-                    try:
-                        if ADMIN_API_URL:
-                            async with httpx.AsyncClient(timeout=5.0, verify=False) as client:
-                                response = await client.get(f"{ADMIN_API_URL}/public/settings/free-trial")
-                                if response.status_code == 200:
-                                    trial_data = response.json()
-                                    trial_days = trial_data.get("data", {}).get("trial_days", 14)
-                    except Exception as e:
-                        print(f"[USAGE] Could not fetch trial days from Admin API: {e}, using default")
-                    trial_end = trial_start + timedelta(days=trial_days)
-
-                print(f"[USAGE] Using local fallback for tenant {tenant_id}, plan: {plan_name}")
-
-                # Determine subscription status
-                subscription_status = "trial" if plan_id == 1 else "active"
-                if tenant_status:
-                    subscription_status = tenant_status.lower()
-
-                return {
-                    "status": "success",
-                    "data": {
-                        "tenant_id": tenant_id,
-                        "is_trial": plan_id == 1,
-                        "quota_source": "FREE_TRIAL" if plan_id == 1 else "SUBSCRIPTION_PLAN",
-                        "plan_name": plan_name,
-                        "subscription_status": subscription_status,
-                        "plan_info": {
-                            "plan_id": plan_id,
-                            "plan_name": plan_name,
-                            "plan_tier": plan_tier,
-                            "base_price": base_price,
-                            "monthly_price": None,
-                            "annual_price": None,
-                            "billing_period": billing_period,
-                        },
-                        "trial_start_date": trial_start.isoformat() + "Z" if trial_start else None,
-                        "trial_end_date": trial_end.isoformat() + "Z" if trial_end else None,
-                        "plan_start_date": plan_start_date.isoformat() + "Z" if plan_start_date else None,
-                        "plan_expiry_date": plan_expiry_date.isoformat() + "Z" if plan_expiry_date else None,
-                        "billing_period": {
-                            "start": (plan_start_date.isoformat() + "Z" if plan_start_date else trial_start.isoformat() + "Z") if (plan_start_date or trial_start) else None,
-                            "end": (plan_expiry_date.isoformat() + "Z" if plan_expiry_date else trial_end.isoformat() + "Z") if (plan_expiry_date or trial_end) else None,
-                        },
-                        "quotas": {
-                            "RU": {
-                                "subscription": {"limit": trial_ru, "used": 0, "remaining": trial_ru, "percentage": 0},
-                                "addon": {"total_purchased": 0, "total_consumed": 0, "remaining": 0},
-                                "total_remaining": trial_ru,
-                                "status": "OK"
-                            },
-                            "RS": {
-                                "subscription": {"limit": trial_rs, "used": 0, "remaining": trial_rs, "percentage": 0},
-                                "addon": {"remaining": 0},
-                                "total_remaining": trial_rs,
-                                "status": "OK"
-                            },
-                            "AS": {
-                                "subscription": {"limit": trial_as, "used": 0, "remaining": trial_as, "percentage": 0},
-                                "total_remaining": trial_as,
-                                "status": "OK"
-                            },
-                            "AIU": {
-                                "subscription": {"limit": trial_aiu, "used": 0, "remaining": trial_aiu, "percentage": 0},
-                                "total_remaining": trial_aiu,
-                                "status": "OK"
-                            },
-                            "storage_gb": {
-                                "subscription": {"limit": storage_limit, "used": 0, "remaining": storage_limit, "percentage": 0},
-                                "total_remaining": storage_limit,
-                                "status": "OK"
-                            },
-                            "max_jobs": {
-                                "subscription": {"limit": 10, "used": 0, "remaining": 10, "percentage": 0},
-                                "total_remaining": 10,
-                                "status": "OK"
-                            },
-                            "max_seats": {
-                                "subscription": {"limit": user_limit, "used": 0, "remaining": user_limit, "percentage": 0},
-                                "total_remaining": user_limit,
-                                "status": "OK"
-                            },
-                        },
-                        "alerts": []
-                    },
-                    "meta": {
-                        "timestamp": datetime.utcnow().isoformat() + "Z",
-                        "source": "local_fallback",
-                    }
-                }
-
-    except Exception as e:
-        print(f"[USAGE] Local fallback error: {e}")
-
-    # Final fallback with defaults
-    raise HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail="Unable to fetch quota status"
-    )

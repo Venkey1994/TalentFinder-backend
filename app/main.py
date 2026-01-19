@@ -112,8 +112,9 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[STARTUP] Alembic landlord migration warning: {e}")
 
-    # Run auto-migrations for all tenants in background
-    asyncio.create_task(run_auto_migrations_for_all_tenants())
+    # Run auto-migrations for all tenants BEFORE serving requests
+    # This prevents deadlocks from concurrent migrations with user requests
+    await run_auto_migrations_for_all_tenants()
 
     yield
     # Shutdown logic (if needed)

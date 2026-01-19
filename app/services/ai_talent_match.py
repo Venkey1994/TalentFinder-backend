@@ -183,7 +183,7 @@ Only return the structured format above. No explanations."""
         jd_id: Optional[UUID] = None,
         search_query: Optional[str] = None,
         min_similarity: float = 0.5,
-        max_results: int = 50,
+        max_results: int = 9,
     ) -> AITalentMatchSession:
         """Create a new match session"""
         session = AITalentMatchSession(
@@ -204,7 +204,7 @@ Only return the structured format above. No explanations."""
         query_embedding: List[float],
         tenant_id: UUID,
         min_similarity: float = 0.5,
-        limit: int = 50,
+        limit: int = 9,
         exclude_ids: Optional[Set[UUID]] = None,
     ) -> List[Dict[str, Any]]:
         """
@@ -212,10 +212,11 @@ Only return the structured format above. No explanations."""
         Uses Python-based cosine similarity (embedding stored as JSONB).
         Based on rag12 search_json_documents approach.
         """
-        print(f"[AI-MATCH] Starting similarity search with threshold={min_similarity}, limit={limit}")
+        print(f"[AI-MATCH] Starting similarity search with threshold={min_similarity}, limit={limit}, tenant_id={tenant_id}")
 
-        # Get resumes with embeddings
+        # Get resumes with embeddings - FILTER BY TENANT_ID for tenant isolation
         query = select(Resume).where(
+            Resume.tenant_id == tenant_id,  # Only match resumes from this tenant
             Resume.is_active == True,
             Resume.embedding.isnot(None),
         )
@@ -432,7 +433,7 @@ Include ALL candidates. Return valid JSON only."""
         jd_id: Optional[UUID] = None,
         search_query: Optional[str] = None,
         min_similarity: float = 0.5,
-        limit: int = 50,
+        limit: int = 9,
     ) -> AITalentMatchSession:
         """
         Run AI talent match using RAG pipeline.
