@@ -15,7 +15,20 @@ from app.models.audit import AuditAction
 logger = logging.getLogger(__name__)
 
 
+# Default features for paid plans not in PLAN_FEATURES (e.g., Agency Starter, Agency Professional from Admin API)
+DEFAULT_PAID_PLAN = {
+    "plan_name": "Paid Plan",
+    "teams_enabled": True,
+    "max_teams": 10,
+    "max_team_size": 20,
+    "features": ["jd", "resumes", "assessments", "analytics", "internal_db", "ai_interview"],
+    "can_manage_users": True,
+    "can_view_billing": True,
+    "can_view_usage": True,
+}
+
 # Plan feature definitions - which features are available per plan
+# For plans not in this list (plan_id > 5), DEFAULT_PAID_PLAN is used
 PLAN_FEATURES = {
     1: {  # Free Trial
         "plan_name": "Free Trial",
@@ -216,7 +229,16 @@ class TenantAdminService:
                 except Exception as e2:
                     logger.debug(f"Error getting plan from tenants: {e2}")
 
-        return PLAN_FEATURES.get(plan_id, PLAN_FEATURES[1])
+        # For plan_id 1 (Free Trial), use PLAN_FEATURES[1]
+        # For other unknown plans (e.g., from Admin API like plan_id 62), use DEFAULT_PAID_PLAN
+        if plan_id in PLAN_FEATURES:
+            return PLAN_FEATURES[plan_id]
+        elif plan_id == 1:
+            return PLAN_FEATURES[1]
+        else:
+            # Unknown plan_id > 1 (likely a paid plan from Admin API)
+            logger.info(f"Using DEFAULT_PAID_PLAN for unknown plan_id: {plan_id}")
+            return DEFAULT_PAID_PLAN
 
     async def is_feature_available(self, feature: str, tenant_id: UUID = None) -> bool:
         """

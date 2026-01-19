@@ -26,8 +26,8 @@ email-validator==2.1.0
 # AI/ML
 openai>=1.40.0
 google-genai>=1.0.0
-sentence-transformers==2.2.2
-numpy==1.26.3
+#sentence-transformers==2.2.2
+#numpy==1.26.3
 agno>=2.0.0
 pypdf>=4.0.0
 

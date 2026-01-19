@@ -782,10 +782,83 @@ async def create_user(
             detail="Email already registered",
         )
 
+    # RBAC Integration: If role_id OR role is provided, fetch permissions
+    # Case 1: role_id is provided - fetch role code and permissions
+    # Case 2: role is provided but role_id is not - lookup role_id from role code, then fetch permissions
+    if request.role_id or request.role:
+        from sqlalchemy import text
+        try:
+            # If role_id is provided, use it directly
+            if request.role_id:
+                # Fetch role code
+                result = await db.execute(
+                    text("SELECT code FROM roles WHERE id = :role_id"),
+                    {"role_id": request.role_id}
+                )
+                role_row = result.fetchone()
+                if role_row:
+                    request.role = role_row[0]
+                    print(f"[DEBUG] Set role to '{request.role}' from role_id {request.role_id}")
+                else:
+                    print(f"[DEBUG] Role with id {request.role_id} not found, defaulting to 'recruiter'")
+            # If role is provided but role_id is not, lookup role_id from role code
+            elif request.role:
+                result = await db.execute(
+                    text("SELECT id, code FROM roles WHERE code = :role_code"),
+                    {"role_code": request.role}
+                )
+                role_row = result.fetchone()
+                if role_row:
+                    request.role_id = role_row[0]
+                    request.role = role_row[1]
+                    print(f"[DEBUG] Found role_id {request.role_id} for role '{request.role}'")
+                else:
+                    print(f"[DEBUG] Role '{request.role}' not found in roles table")
+
+            # Auto-fetch permissions for this role (if we have a role_id)
+            if request.role_id:
+                perm_result = await db.execute(
+                    text("""
+                        SELECT p.id FROM permissions p
+                        JOIN role_permissions rp ON p.id = rp.permission_id
+                        WHERE rp.role_id = :role_id
+                    """),
+                    {"role_id": request.role_id}
+                )
+                role_permission_ids = [row[0] for row in perm_result.fetchall()]
+                print(f"[DEBUG] Auto-fetched {len(role_permission_ids)} permissions for role '{request.role}'")
+
+                # MERGE LOGIC: Combine role defaults with manually selected extra permissions
+                if request.permission_ids:
+                    # Merge: start with role defaults, add extra permissions
+                    merged_permission_ids = list(set(role_permission_ids + request.permission_ids))
+                    request.permission_ids = merged_permission_ids
+                    print(f"[DEBUG] Merged {len(role_permission_ids)} role permissions + {len(request.permission_ids) - len(role_permission_ids)} extra = {len(merged_permission_ids)} total")
+                else:
+                    # No manual selection, use role's default permissions
+                    request.permission_ids = role_permission_ids
+                    print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
+        except Exception as e:
+            print(f"[DEBUG] Error fetching role/permissions: {e}")
+
     # RBAC Integration: Convert permission_ids to legacy booleans if provided
     if request.permission_ids:
         from sqlalchemy import text
         import json
+
+        # Reset all permissions to False first
+        request.can_create_jd = False
+        request.can_manage_jd = False
+        request.can_upload_resumes = False
+        request.can_view_resumes = False
+        request.can_access_internal_db = False
+        request.can_create_assessments = False
+        request.can_view_analytics = False
+        request.can_manage_settings = False
+        request.can_manage_users = False
+        request.can_view_billing = False
+        request.can_view_invoices = False
+        request.can_view_usage = False
 
         # Fetch permission codes for the selected permission IDs
         result = await db.execute(
@@ -886,6 +959,67 @@ async def update_user(
     Update a user's information and permissions.
     RBAC02: Validates role changes to ensure at least one Tenant Admin remains.
     """
+    # RBAC Integration: If role_id OR role is provided, fetch permissions
+    # Case 1: role_id is provided - fetch role code and permissions
+    # Case 2: role is provided but role_id is not - lookup role_id from role code, then fetch permissions
+    if request.role_id or request.role:
+        from sqlalchemy import text
+        try:
+            # If role_id is provided, use it directly
+            if request.role_id:
+                # Fetch role code
+                result = await db.execute(
+                    text("SELECT code FROM roles WHERE id = :role_id"),
+                    {"role_id": request.role_id}
+                )
+                role_row = result.fetchone()
+                if role_row:
+                    request.role = role_row[0]
+                    print(f"[DEBUG] Set role to '{request.role}' from role_id {request.role_id}")
+                else:
+                    print(f"[DEBUG] Role with id {request.role_id} not found")
+            # If role is provided but role_id is not, lookup role_id from role code
+            elif request.role:
+                # Handle enum or string
+                role_code = request.role.value if hasattr(request.role, 'value') else str(request.role)
+                result = await db.execute(
+                    text("SELECT id, code FROM roles WHERE code = :role_code"),
+                    {"role_code": role_code}
+                )
+                role_row = result.fetchone()
+                if role_row:
+                    request.role_id = role_row[0]
+                    request.role = role_row[1]
+                    print(f"[DEBUG] Found role_id {request.role_id} for role '{request.role}'")
+                else:
+                    print(f"[DEBUG] Role '{role_code}' not found in roles table")
+
+            # Auto-fetch permissions for this role (if we have a role_id)
+            if request.role_id:
+                perm_result = await db.execute(
+                    text("""
+                        SELECT p.id FROM permissions p
+                        JOIN role_permissions rp ON p.id = rp.permission_id
+                        WHERE rp.role_id = :role_id
+                    """),
+                    {"role_id": request.role_id}
+                )
+                role_permission_ids = [row[0] for row in perm_result.fetchall()]
+                print(f"[DEBUG] Auto-fetched {len(role_permission_ids)} permissions for role '{request.role}'")
+
+                # MERGE LOGIC: Combine role defaults with manually selected extra permissions
+                if request.permission_ids:
+                    # Merge: start with role defaults, add extra permissions
+                    merged_permission_ids = list(set(role_permission_ids + request.permission_ids))
+                    request.permission_ids = merged_permission_ids
+                    print(f"[DEBUG] Merged {len(role_permission_ids)} role permissions + {len(request.permission_ids) - len(role_permission_ids)} extra = {len(merged_permission_ids)} total")
+                else:
+                    # No manual selection, use role's default permissions
+                    request.permission_ids = role_permission_ids
+                    print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
+        except Exception as e:
+            print(f"[DEBUG] Error fetching role/permissions: {e}")
+
     # RBAC02: If role is being changed, validate it won't leave tenant without admin
     if request.role:
         new_role = request.role.value if hasattr(request.role, 'value') else str(request.role)
@@ -928,6 +1062,9 @@ async def update_user(
         request.can_view_analytics = False
         request.can_manage_settings = False
         request.can_manage_users = False
+        request.can_view_billing = False
+        request.can_view_invoices = False
+        request.can_view_usage = False
 
         # Map RBAC permissions to legacy booleans
         for perm_id, perm_code in permissions:
