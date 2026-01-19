@@ -86,12 +86,15 @@ class CurrentUser:
 class TenantSuspendedException(HTTPException):
     """Exception raised when tenant account is suspended (PS04)"""
     def __init__(self, reason: str = None, suspended_at: datetime = None):
+        # Standardized error format for UI
         detail = {
-            "error": "TENANT_SUSPENDED",
-            "message": "Your organization's account has been suspended.",
-            "reason": reason or "Please contact your administrator or support for more information.",
+            "error_code": "SUBSCRIPTION_INACTIVE",
+            "message": "Your subscription is inactive. Please renew to continue.",
+            # Additional context for detailed UI handling
+            "status": "SUSPENDED",
+            "reason": reason or "Account suspended. Please contact support.",
             "suspended_at": suspended_at.isoformat() if suspended_at else None,
-            "action_required": "Contact support to resolve the suspension and restore access.",
+            "action_required": "contact_support",
             "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
         }
         super().__init__(
@@ -104,12 +107,14 @@ class TenantSuspendedException(HTTPException):
 class TenantExpiredException(HTTPException):
     """Exception raised when tenant plan has expired (PS04)"""
     def __init__(self, expired_at: datetime = None):
+        # Standardized error format for UI
         detail = {
-            "error": "TENANT_EXPIRED",
-            "message": "Your organization's subscription plan has expired.",
+            "error_code": "SUBSCRIPTION_INACTIVE",
+            "message": "Your subscription is inactive. Please renew to continue.",
+            # Additional context for detailed UI handling
+            "status": "EXPIRED",
             "expired_at": expired_at.isoformat() if expired_at else None,
-            "action_required": "Please renew your subscription to restore access to platform features.",
-            "renewal_instructions": "Visit your billing settings or contact sales to renew your plan.",
+            "action_required": "renew_subscription",
             "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
         }
         super().__init__(
@@ -122,11 +127,13 @@ class TenantExpiredException(HTTPException):
 class TenantInactiveException(HTTPException):
     """Exception raised when tenant is in non-active state (PS04)"""
     def __init__(self, tenant_status: str):
+        # Standardized error format for UI
         detail = {
-            "error": "TENANT_INACTIVE",
-            "message": f"Your organization's account is currently {tenant_status.lower()}.",
+            "error_code": "SUBSCRIPTION_INACTIVE",
+            "message": "Your subscription is inactive. Please renew to continue.",
+            # Additional context for detailed UI handling
             "status": tenant_status,
-            "action_required": "Please wait for account activation or contact support.",
+            "action_required": "wait_activation" if tenant_status in ["PENDING_ACTIVATION", "PROVISIONING"] else "contact_support",
             "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
         }
         super().__init__(
@@ -156,7 +163,8 @@ async def log_blocked_access_audit(
         import json
         import uuid as uuid_module
 
-        # Determine the appropriate audit action
+        # Determine the appropriate audit action based on tenant status
+        # These enum values are added via migration: add_ps04_audit_enums
         if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
             audit_action = "access_blocked_suspended"
         elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
@@ -212,10 +220,18 @@ def check_tenant_status_and_raise(
     db: AsyncSession = None,
     request_path: str = None,
     tenant_status: str = None,
+    suspension_reason: str = None,
+    suspension_notes: str = None,
+    suspended_at: datetime = None,
+    expired_at: datetime = None,
 ):
     """
     Check tenant status and raise appropriate exception if not active (PS04).
     This is the core enforcement function called on every authenticated request.
+
+    IMPORTANT: All tenant attributes (suspension_reason, suspended_at, etc.) must be
+    passed as parameters to avoid lazy-loading issues that cause MissingGreenlet errors.
+    Do NOT access tenant.attribute inside this sync function.
     """
     # Use pre-extracted tenant_status to avoid lazy-loading issues
     if tenant_status is None:
@@ -233,7 +249,7 @@ def check_tenant_status_and_raise(
     # Suspended tenants - block with suspension reason
     if status_value == TenantStatus.SUSPENDED.value or status_value == "SUSPENDED":
         reason_text = None
-        if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
+        if suspension_reason:
             reason_map = {
                 "POLICY_VIOLATION": "Account suspended due to policy violation.",
                 "NON_PAYMENT": "Account suspended due to payment issues. Please update your payment method.",
@@ -242,18 +258,18 @@ def check_tenant_status_and_raise(
                 "REQUESTED_BY_TENANT": "Account suspended at your organization's request.",
                 "OTHER": "Account suspended. Please contact support for details.",
             }
-            reason_val = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
-            reason_text = reason_map.get(reason_val, tenant.suspension_notes or "Please contact support.")
+            reason_val = suspension_reason.value if hasattr(suspension_reason, 'value') else str(suspension_reason)
+            reason_text = reason_map.get(reason_val, suspension_notes or "Please contact support.")
 
         raise TenantSuspendedException(
             reason=reason_text,
-            suspended_at=tenant.suspended_at if hasattr(tenant, 'suspended_at') else None
+            suspended_at=suspended_at
         )
 
     # Expired tenants - block with renewal instructions
     if status_value == TenantStatus.EXPIRED.value or status_value == "EXPIRED":
         raise TenantExpiredException(
-            expired_at=tenant.expired_at if hasattr(tenant, 'expired_at') else None
+            expired_at=expired_at
         )
 
     # Other inactive states (PENDING_ACTIVATION, PROVISIONING, DELETED, FAILED)
@@ -314,7 +330,25 @@ async def get_current_user(
 
     # PS04: Check tenant status BEFORE allowing any access
     # This enforces status check on every authenticated request
+    # IMPORTANT: Extract ALL tenant attributes here (in async context) to avoid lazy-loading
+    # issues in the sync check_tenant_status_and_raise function
     tenant_status = tenant.status.value if hasattr(tenant.status, 'value') else str(tenant.status)
+    suspension_reason = None
+    suspension_notes = None
+    suspended_at = None
+    expired_at = None
+    try:
+        if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
+            suspension_reason = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
+        if hasattr(tenant, 'suspension_notes'):
+            suspension_notes = tenant.suspension_notes
+        if hasattr(tenant, 'suspended_at'):
+            suspended_at = tenant.suspended_at
+        if hasattr(tenant, 'expired_at'):
+            expired_at = tenant.expired_at
+    except Exception as e:
+        print(f"[PS04] Warning extracting tenant attributes: {e}")
+
     if tenant_status != TenantStatus.ACTIVE.value and tenant_status != "ACTIVE":
         # Log blocked access attempt
         await log_blocked_access_audit(
@@ -324,8 +358,16 @@ async def get_current_user(
             tenant_status=tenant_status,
             action_attempted="authenticated_request",
         )
-        # Raise appropriate exception based on status (pass pre-extracted status to avoid lazy-loading)
-        check_tenant_status_and_raise(tenant, tenant_status=tenant_status)
+        # Raise appropriate exception based on status
+        # Pass all pre-extracted attributes to avoid lazy-loading in sync function
+        check_tenant_status_and_raise(
+            tenant,
+            tenant_status=tenant_status,
+            suspension_reason=suspension_reason,
+            suspension_notes=suspension_notes,
+            suspended_at=suspended_at,
+            expired_at=expired_at,
+        )
 
     # Use database config from tenants table (not JWT token)
     db_name = tenant.database_name

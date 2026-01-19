@@ -359,8 +359,8 @@ class ScoringService:
         return self._parse_scoring_response(response.choices[0].message.content)
 
     def _get_scoring_system_prompt(self) -> str:
-        """Get the system prompt for resume scoring"""
-        return """You are an expert recruiter and resume evaluator. Your task is to score resumes against job descriptions using a multi-criteria evaluation system.
+        """Get the system prompt for resume scoring - 10 criteria system based on devrms-staging"""
+        return """You are an expert recruiter and resume evaluator. Your task is to score resumes against job descriptions using a 10-criteria evaluation system.
 
 SCORING PRINCIPLES:
 1. No resume matches 100% of a JD - focus on potential and transferable skills
@@ -370,29 +370,39 @@ SCORING PRINCIPLES:
 5. Resume screening is preliminary - interviews matter more
 6. Score each criterion 0-10, with 7+ being "Eligible" (passing)
 
-EVALUATION CRITERIA:
-- Essential Criteria (must score well to be considered):
-  * Job Title Match: Does their experience align with the role?
-  * Experience Level: Do they meet minimum experience requirements?
-  * Must-Have Skills: Do they possess required skills?
-  * Education: Do they meet educational requirements?
+10 EVALUATION CRITERIA:
 
-- Non-Essential Criteria (bonus points, don't disqualify):
-  * Nice-to-Have Skills: Do they have preferred skills?
-  * Industry Match: Have they worked in the same industry?
-  * Location: Can they work from the required location?
+ESSENTIAL CRITERIA (60% weight - must score well):
+1. Job Title Match: Does candidate's experience/title align with the role?
+2. Experience Level: Do they meet minimum experience requirements?
+3. Must-Have Skills: Do they possess required technical/functional skills?
+4. Must-Have Comments: Do they meet specific requirements mentioned in JD (certifications, domain knowledge)?
+5. Education: Do they meet educational requirements?
+6. Job Hopping: Career stability assessment (long tenures = good, frequent changes < 1-2 years = concern)
+   - Skip for freshers/interns
+   - Score 10: Stable (3-5+ years per role)
+   - Score 7: Moderate (2-3 years average)
+   - Score 4: Concerning (frequent changes < 1-2 years without justification)
+
+NON-ESSENTIAL CRITERIA (40% weight - bonus points):
+7. Nice-to-Have Skills: Do they have preferred/optional skills?
+8. Nice-to-Have Comments: Additional preferences (soft skills, language proficiency)?
+9. Industry/Domain Match: Have they worked in same/similar industry?
+10. Location Match: Can they work from required location? Willing to relocate?
 
 MATCH CLASSIFICATION:
-- "exact_match": Meets most essential criteria (scores >= 7 on essentials)
-- "partial_match": Has important qualifications but missing some skills/experience
-- "no_match": Does not meet fundamental essential criteria"""
+- "exact_match": Essential score >= 70% AND at least 4/6 essential criteria >= 7
+- "partial_match": Essential score >= 50% OR at least 2/6 essential criteria >= 7
+- "no_match": Essential score < 50% AND fewer than 2 essential criteria >= 7"""
 
     def _get_scoring_user_prompt(self, jd_data: Dict[str, Any], resume_text: str) -> str:
-        """Get the user prompt for resume scoring"""
+        """Get the user prompt for resume scoring - 10 criteria system"""
         skills_required = jd_data.get('skills_required', [])
         nice_to_have = jd_data.get('nice_to_have_skills', [])
+        must_have_comments = jd_data.get('must_have_comments', jd_data.get('requirements', ''))
+        nice_to_have_comments = jd_data.get('nice_to_have_comments', jd_data.get('preferred_qualifications', ''))
 
-        return f"""Evaluate this resume against the job description using multi-criteria scoring.
+        return f"""Evaluate this resume against the job description using the 10-criteria scoring system.
 
 === JOB DESCRIPTION ===
 Title: {jd_data.get('title', 'Unknown')}
@@ -400,15 +410,18 @@ Department: {jd_data.get('department', 'N/A')}
 Location: {jd_data.get('location', 'N/A')}
 Industry: {jd_data.get('industry_type', 'N/A')}
 Required Skills: {', '.join(skills_required) if skills_required else 'Not specified'}
+Must-Have Comments/Requirements: {must_have_comments or 'Not specified'}
 Nice-to-Have Skills: {', '.join(nice_to_have) if nice_to_have else 'Not specified'}
+Nice-to-Have Comments: {nice_to_have_comments or 'Not specified'}
 Experience Required: {jd_data.get('experience_required', 'N/A')}
+Education Required: {jd_data.get('education_required', 'N/A')}
 Description: {jd_data.get('description', 'N/A')[:1500]}
 
 === CANDIDATE RESUME ===
 {resume_text}
 
 === EVALUATION INSTRUCTIONS ===
-Score each criterion 0-10 (7+ is passing/eligible):
+Score ALL 10 criteria (0-10 scale, 7+ is passing/eligible):
 
 Return in this exact JSON format:
 {{
@@ -418,7 +431,7 @@ Return in this exact JSON format:
             "eligible": true,
             "reasoning": "Candidate's current role closely matches the position"
         }},
-        "experience": {{
+        "experience_level": {{
             "score": 7,
             "eligible": true,
             "reasoning": "Has sufficient years of experience"
@@ -426,55 +439,81 @@ Return in this exact JSON format:
         "must_have_skills": {{
             "score": 9,
             "eligible": true,
-            "reasoning": "Demonstrates proficiency in key skills"
+            "reasoning": "Demonstrates proficiency in required skills"
+        }},
+        "must_have_comments": {{
+            "score": 7,
+            "eligible": true,
+            "reasoning": "Meets specific JD requirements"
         }},
         "education": {{
             "score": 8,
             "eligible": true,
             "reasoning": "Education meets requirements"
         }},
+        "job_hopping": {{
+            "score": 8,
+            "eligible": true,
+            "reasoning": "Stable career with 3+ years per role average"
+        }},
         "nice_to_have_skills": {{
             "score": 6,
             "eligible": false,
             "reasoning": "Has some but not all preferred skills"
         }},
-        "industry": {{
+        "nice_to_have_comments": {{
             "score": 7,
             "eligible": true,
-            "reasoning": "Previous work is relevant"
+            "reasoning": "Meets additional preferences"
+        }},
+        "industry_domain": {{
+            "score": 7,
+            "eligible": true,
+            "reasoning": "Previous work is in relevant industry"
         }},
         "location": {{
             "score": 10,
             "eligible": true,
-            "reasoning": "Location compatible"
+            "reasoning": "Location compatible or willing to relocate"
         }}
     }},
-    "essential_score": 82.5,
-    "non_essential_score": 76.7,
-    "overall_score": 80.2,
+    "essential_score": 78.3,
+    "non_essential_score": 75.0,
+    "overall_score": 77.0,
     "match_status": "exact_match",
     "summary": "Strong candidate with solid technical foundation...",
-    "strengths": ["5+ years experience", "Strong skills", "Relevant background"],
+    "strengths": ["5+ years experience", "Strong skills match", "Stable career history"],
     "gaps": ["Limited Docker experience", "No Kubernetes exposure"],
     "breakdown": [
         {{"category": "Job Title Match", "score": 80, "reasoning": "Role alignment detected"}},
-        {{"category": "Experience", "score": 70, "reasoning": "Meets requirements"}},
+        {{"category": "Experience Level", "score": 70, "reasoning": "Meets requirements"}},
         {{"category": "Must-Have Skills", "score": 90, "reasoning": "Strong technical skills"}},
+        {{"category": "Must-Have Comments", "score": 70, "reasoning": "Meets specific requirements"}},
         {{"category": "Education", "score": 80, "reasoning": "Appropriate education"}},
+        {{"category": "Job Hopping", "score": 80, "reasoning": "Stable career trajectory"}},
         {{"category": "Nice-to-Have Skills", "score": 60, "reasoning": "Some preferred skills present"}},
-        {{"category": "Industry", "score": 70, "reasoning": "Relevant industry experience"}},
+        {{"category": "Nice-to-Have Comments", "score": 70, "reasoning": "Additional preferences met"}},
+        {{"category": "Industry/Domain", "score": 70, "reasoning": "Relevant industry experience"}},
         {{"category": "Location", "score": 100, "reasoning": "Location compatible"}}
     ]
 }}
 
 SCORING CALCULATION:
-1. Essential Score = (job_title + experience + must_have_skills + education) / 40 * 100
-2. Non-Essential Score = (nice_to_have_skills + industry + location) / 30 * 100
+1. Essential Score = (job_title + experience_level + must_have_skills + must_have_comments + education + job_hopping) / 60 * 100
+2. Non-Essential Score = (nice_to_have_skills + nice_to_have_comments + industry_domain + location) / 40 * 100
 3. Overall Score = (Essential Score * 0.6) + (Non-Essential Score * 0.4)
 4. Match Status:
-   - "exact_match" if essential_score >= 70 AND all essential criteria >= 7
-   - "partial_match" if essential_score >= 50 OR at least 2 essential criteria >= 7
+   - "exact_match" if essential_score >= 70 AND at least 4/6 essential criteria >= 7
+   - "partial_match" if essential_score >= 50 OR at least 2/6 essential criteria >= 7
    - "no_match" if essential_score < 50 AND fewer than 2 essential criteria >= 7
+
+JOB HOPPING RULES:
+- For freshers/interns with < 2 years total experience: Score 8 (neutral, skip evaluation)
+- 3-5+ years average tenure per role: Score 9-10 (excellent stability)
+- 2-3 years average tenure: Score 7-8 (good)
+- 1-2 years average tenure: Score 5-6 (moderate concern)
+- < 1 year average tenure with no justification: Score 3-4 (red flag)
+- Consider: contract work, layoffs, career growth promotions as valid reasons
 
 Respond ONLY with valid JSON, no markdown or explanation."""
 
@@ -514,25 +553,27 @@ Respond ONLY with valid JSON, no markdown or explanation."""
     ) -> Dict[str, Any]:
         """
         Fallback heuristic scoring when AI is unavailable.
-        Uses multi-criteria evaluation based on devrms-staging.
+        Uses 10-criteria evaluation based on devrms-staging.
         """
         strengths = []
         gaps = []
 
-        # Initialize criterion scores (0-10 scale)
-        job_title_score = 5  # Default moderate match
+        # Initialize all 10 criterion scores (0-10 scale)
+        job_title_score = 5
         experience_score = 5
         must_have_skills_score = 5
+        must_have_comments_score = 5
         education_score = 5
+        job_hopping_score = 8  # Default neutral for freshers
         nice_to_have_skills_score = 5
+        nice_to_have_comments_score = 5
         industry_score = 5
-        location_score = 7  # Default to eligible unless we know otherwise
+        location_score = 7
 
-        # Job Title Match
+        # 1. Job Title Match
         if resume.current_title:
             jd_title = jd_data.get("title", "").lower()
             resume_title = resume.current_title.lower()
-            # Simple title matching
             if any(word in resume_title for word in jd_title.split()):
                 job_title_score = 8
                 strengths.append(f"Current title '{resume.current_title}' aligns with role")
@@ -540,26 +581,13 @@ Respond ONLY with valid JSON, no markdown or explanation."""
                 job_title_score = 6
                 gaps.append("Job title may not directly match")
 
-        # Skills matching (Must-Have)
-        required_skills = set(s.lower() for s in jd_data.get("skills_required", []))
-        resume_skills = set(s.lower() for s in (resume.skills or []))
-        resume_skills.update(s.lower() for s in (resume.technical_skills or []))
-
-        if required_skills:
-            skill_match = len(required_skills & resume_skills) / len(required_skills)
-            must_have_skills_score = min(int(skill_match * 10), 10)
-            if skill_match >= 0.7:
-                strengths.append(f"Strong skills match ({int(skill_match * 100)}%)")
-            elif skill_match < 0.4:
-                gaps.append("Missing several required skills")
-
-        # Experience matching
+        # 2. Experience Level
+        exp_years = 0
         if resume.experience_years:
             exp_years = float(resume.experience_years)
-            # Parse expected experience from string like "3-5 years"
             exp_req = jd_data.get("experience_required", "0-0")
             try:
-                min_exp = int(exp_req.split("-")[0])
+                min_exp = int(str(exp_req).split("-")[0])
             except:
                 min_exp = 0
 
@@ -575,7 +603,27 @@ Respond ONLY with valid JSON, no markdown or explanation."""
                 experience_score = 3
                 gaps.append(f"Experience ({exp_years} years) below requirement")
 
-        # Education
+        # 3. Must-Have Skills
+        required_skills = set(s.lower() for s in jd_data.get("skills_required", []))
+        resume_skills = set(s.lower() for s in (resume.skills or []))
+        resume_skills.update(s.lower() for s in (resume.technical_skills or []))
+
+        if required_skills:
+            skill_match = len(required_skills & resume_skills) / len(required_skills)
+            must_have_skills_score = min(int(skill_match * 10), 10)
+            if skill_match >= 0.7:
+                strengths.append(f"Strong skills match ({int(skill_match * 100)}%)")
+            elif skill_match < 0.4:
+                gaps.append("Missing several required skills")
+
+        # 4. Must-Have Comments (certifications, specific requirements)
+        if resume.certifications:
+            must_have_comments_score = 7
+            strengths.append("Has relevant certifications")
+        else:
+            must_have_comments_score = 5
+
+        # 5. Education
         if resume.education:
             education_score = 7
             strengths.append("Educational background present")
@@ -583,7 +631,28 @@ Respond ONLY with valid JSON, no markdown or explanation."""
             education_score = 4
             gaps.append("Education details not found")
 
-        # Nice-to-Have Skills matching
+        # 6. Job Hopping (analyze experience history)
+        if exp_years < 2:
+            # Fresher - skip job hopping evaluation
+            job_hopping_score = 8
+        elif resume.experience:
+            exp_list = resume.experience if isinstance(resume.experience, list) else []
+            num_jobs = len(exp_list)
+            if num_jobs > 0 and exp_years > 0:
+                avg_tenure = exp_years / num_jobs
+                if avg_tenure >= 3:
+                    job_hopping_score = 9
+                    strengths.append("Stable career history")
+                elif avg_tenure >= 2:
+                    job_hopping_score = 7
+                elif avg_tenure >= 1:
+                    job_hopping_score = 5
+                    gaps.append("Moderate job changes observed")
+                else:
+                    job_hopping_score = 4
+                    gaps.append("Frequent job changes - potential concern")
+
+        # 7. Nice-to-Have Skills
         nice_to_have_skills = set(s.lower() for s in jd_data.get("nice_to_have_skills", []))
         if nice_to_have_skills:
             nice_match = len(nice_to_have_skills & resume_skills) / len(nice_to_have_skills)
@@ -591,42 +660,43 @@ Respond ONLY with valid JSON, no markdown or explanation."""
             if nice_match >= 0.5:
                 strengths.append(f"Has preferred skills ({int(nice_match * 100)}%)")
 
-        # Certifications boost nice-to-have score
-        if resume.certifications:
-            nice_to_have_skills_score = min(nice_to_have_skills_score + 2, 10)
-            strengths.append("Relevant certifications")
+        # 8. Nice-to-Have Comments (soft skills, languages)
+        if resume.languages:
+            nice_to_have_comments_score = 7
+        if resume.soft_skills:
+            nice_to_have_comments_score = min(nice_to_have_comments_score + 2, 10)
 
-        # Industry matching
+        # 9. Industry/Domain Match
         jd_industry = jd_data.get("industry_type", "").lower()
         if jd_industry and resume.current_company:
-            # Simple industry inference - can be enhanced
-            industry_score = 6  # Default moderate
+            industry_score = 6
 
-        # Location matching
+        # 10. Location Match
         jd_location = jd_data.get("location", "").lower()
         resume_location = (resume.location or "").lower()
         if jd_location and resume_location:
             if jd_location in resume_location or resume_location in jd_location:
                 location_score = 9
                 strengths.append("Location compatible")
-            elif "remote" in jd_location.lower():
+            elif "remote" in jd_location:
                 location_score = 8
 
-        # Calculate composite scores
-        # Essential: job_title, experience, must_have_skills, education
-        essential_sum = job_title_score + experience_score + must_have_skills_score + education_score
-        essential_score = round((essential_sum / 40) * 100, 2)
+        # Calculate composite scores (10 criteria system)
+        # Essential (6 criteria): job_title, experience, must_have_skills, must_have_comments, education, job_hopping
+        essential_sum = job_title_score + experience_score + must_have_skills_score + must_have_comments_score + education_score + job_hopping_score
+        essential_score = round((essential_sum / 60) * 100, 2)
 
-        # Non-Essential: nice_to_have_skills, industry, location
-        non_essential_sum = nice_to_have_skills_score + industry_score + location_score
-        non_essential_score = round((non_essential_sum / 30) * 100, 2)
+        # Non-Essential (4 criteria): nice_to_have_skills, nice_to_have_comments, industry, location
+        non_essential_sum = nice_to_have_skills_score + nice_to_have_comments_score + industry_score + location_score
+        non_essential_score = round((non_essential_sum / 40) * 100, 2)
 
         # Overall: 60% essential + 40% non-essential
         overall_score = round((essential_score * 0.6) + (non_essential_score * 0.4), 2)
 
-        # Determine match status
-        essential_eligible = sum(1 for s in [job_title_score, experience_score, must_have_skills_score, education_score] if s >= 7)
-        if essential_score >= 70 and essential_eligible >= 3:
+        # Determine match status (using 6 essential criteria)
+        essential_scores = [job_title_score, experience_score, must_have_skills_score, must_have_comments_score, education_score, job_hopping_score]
+        essential_eligible = sum(1 for s in essential_scores if s >= 7)
+        if essential_score >= 70 and essential_eligible >= 4:
             match_status = "exact_match"
         elif essential_score >= 50 or essential_eligible >= 2:
             match_status = "partial_match"
@@ -636,11 +706,14 @@ Respond ONLY with valid JSON, no markdown or explanation."""
         return {
             "criteria_scores": {
                 "job_title": {"score": job_title_score, "eligible": job_title_score >= 7, "reasoning": "Based on title analysis"},
-                "experience": {"score": experience_score, "eligible": experience_score >= 7, "reasoning": f"{resume.experience_years or 0} years"},
+                "experience_level": {"score": experience_score, "eligible": experience_score >= 7, "reasoning": f"{resume.experience_years or 0} years"},
                 "must_have_skills": {"score": must_have_skills_score, "eligible": must_have_skills_score >= 7, "reasoning": "Skills analysis"},
+                "must_have_comments": {"score": must_have_comments_score, "eligible": must_have_comments_score >= 7, "reasoning": "Requirements review"},
                 "education": {"score": education_score, "eligible": education_score >= 7, "reasoning": "Education review"},
+                "job_hopping": {"score": job_hopping_score, "eligible": job_hopping_score >= 7, "reasoning": "Career stability analysis"},
                 "nice_to_have_skills": {"score": nice_to_have_skills_score, "eligible": nice_to_have_skills_score >= 7, "reasoning": "Preferred skills"},
-                "industry": {"score": industry_score, "eligible": industry_score >= 7, "reasoning": "Industry match"},
+                "nice_to_have_comments": {"score": nice_to_have_comments_score, "eligible": nice_to_have_comments_score >= 7, "reasoning": "Additional qualifications"},
+                "industry_domain": {"score": industry_score, "eligible": industry_score >= 7, "reasoning": "Industry match"},
                 "location": {"score": location_score, "eligible": location_score >= 7, "reasoning": "Location compatibility"},
             },
             "essential_score": essential_score,
@@ -652,11 +725,14 @@ Respond ONLY with valid JSON, no markdown or explanation."""
             "gaps": gaps[:4] or ["Detailed AI evaluation unavailable"],
             "breakdown": [
                 {"category": "Job Title Match", "score": job_title_score * 10, "reasoning": "Based on title analysis"},
-                {"category": "Experience", "score": experience_score * 10, "reasoning": f"{resume.experience_years or 0} years of experience"},
+                {"category": "Experience Level", "score": experience_score * 10, "reasoning": f"{resume.experience_years or 0} years of experience"},
                 {"category": "Must-Have Skills", "score": must_have_skills_score * 10, "reasoning": "Skills matching analysis"},
+                {"category": "Must-Have Comments", "score": must_have_comments_score * 10, "reasoning": "Specific requirements review"},
                 {"category": "Education", "score": education_score * 10, "reasoning": "Educational background reviewed"},
+                {"category": "Job Hopping", "score": job_hopping_score * 10, "reasoning": "Career stability assessment"},
                 {"category": "Nice-to-Have Skills", "score": nice_to_have_skills_score * 10, "reasoning": "Preferred skills analysis"},
-                {"category": "Industry", "score": industry_score * 10, "reasoning": "Industry alignment"},
+                {"category": "Nice-to-Have Comments", "score": nice_to_have_comments_score * 10, "reasoning": "Additional qualifications"},
+                {"category": "Industry/Domain", "score": industry_score * 10, "reasoning": "Industry alignment"},
                 {"category": "Location", "score": location_score * 10, "reasoning": "Location compatibility"},
             ],
         }

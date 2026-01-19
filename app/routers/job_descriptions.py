@@ -501,33 +501,17 @@ async def generate_job_description_stream(
 
             safe_print(f"[DEBUG] Markdown streaming complete, accumulated {len(accumulated_markdown)} characters")
 
-            # Now extract parameters using the non-streaming method
-            # This runs the full prompt to get extracted_params
-            safe_print("[DEBUG] Extracting parameters from generated JD...")
-            try:
-                full_result = await openai_service.generate_jd_from_prompt(prompt)
-                extracted_params = full_result.get("extracted_params", {})
-                safe_print(f"[DEBUG] Parameter extraction complete")
-
-                # Send completion event with full data
-                complete_data = {
-                    'type': 'complete',
-                    'title': extracted_title or full_result.get("title", ""),
-                    'description': accumulated_markdown,
-                    'extracted_params': extracted_params
-                }
-                yield f"data: {json.dumps(complete_data)}\n\n"
-
-            except Exception as param_error:
-                safe_print(f"[ERROR] Parameter extraction failed: {param_error}")
-                # Still send complete event, but with empty params
-                complete_data = {
-                    'type': 'complete',
-                    'title': extracted_title or "Job Description",
-                    'description': accumulated_markdown,
-                    'extracted_params': {}
-                }
-                yield f"data: {json.dumps(complete_data)}\n\n"
+            # Send completion event immediately - don't wait for parameter extraction
+            # Parameters are extracted separately when user clicks "Next" button
+            # This avoids the 10-second delay from making another OpenAI call
+            complete_data = {
+                'type': 'complete',
+                'title': extracted_title or "Job Description",
+                'description': accumulated_markdown,
+                'extracted_params': {}  # Empty - will be extracted on "Next" click
+            }
+            yield f"data: {json.dumps(complete_data)}\n\n"
+            safe_print(f"[DEBUG] Stream complete event sent")
 
         except Exception as e:
             safe_print(f"[ERROR] JD Streaming failed: {type(e).__name__}: {e}")

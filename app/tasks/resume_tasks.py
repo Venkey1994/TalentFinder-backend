@@ -19,9 +19,25 @@ from app.services.embedding_service import EmbeddingService
 
 
 def get_sync_session(database_name: str, schema_name: str = None) -> Session:
-    """Create a synchronous database session for Celery tasks"""
-    db_url = settings.get_tenant_database_url(database_name, sync=True)
-    engine = create_engine(db_url)
+    """Create a synchronous database session for Celery tasks.
+
+    IMPORTANT: This function MUST use synchronous psycopg2 driver, NOT asyncpg.
+    Using asyncpg in Celery tasks causes MissingGreenlet errors.
+    """
+    # Build sync URL explicitly with psycopg2 driver
+    db_url = f"postgresql+psycopg2://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+
+    # Validate URL doesn't contain async driver (safety check)
+    if 'asyncpg' in db_url:
+        raise RuntimeError(f"[CELERY] CRITICAL: Async driver detected in sync session URL. This will cause MissingGreenlet errors. URL: {db_url[:50]}...")
+
+    print(f"[CELERY] Creating sync session for database: {database_name} (driver: psycopg2)")
+
+    engine = create_engine(
+        db_url,
+        pool_pre_ping=True,  # Verify connections before use
+        pool_recycle=300,    # Recycle connections after 5 minutes
+    )
     SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     session = SessionLocal()
 

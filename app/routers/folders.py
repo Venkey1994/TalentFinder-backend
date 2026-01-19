@@ -64,6 +64,7 @@ async def create_folder(
     """
     Create a new folder.
     Folders are user-specific (My Resumes).
+    Maximum nesting depth is 3 levels.
     """
     folder_service = FolderService(db)
     try:
@@ -72,6 +73,12 @@ async def create_folder(
             user_id=current_user.id,
             name=request.name,
             parent_id=request.parent_id,
+        )
+    except ValueError as e:
+        # Depth validation error
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
         )
     except Exception as e:
         raise HTTPException(

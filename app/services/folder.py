@@ -10,6 +10,9 @@ from sqlalchemy.orm import selectinload
 
 from app.models.resume import Folder, Resume
 
+# Maximum folder nesting depth (root → level1 → level2 → level3)
+MAX_FOLDER_DEPTH = 3
+
 
 class FolderService:
     def __init__(self, db: AsyncSession):
@@ -80,6 +83,25 @@ class FolderService:
 
         return root_folders
 
+    async def _get_folder_depth(
+        self, folder_id: UUID, tenant_id: UUID
+    ) -> int:
+        """
+        Calculate the depth of a folder in the hierarchy.
+        Root level = 0, first level subfolder = 1, etc.
+        """
+        depth = 0
+        current_id = folder_id
+
+        while current_id:
+            folder = await self.get_folder_by_id(current_id, tenant_id)
+            if not folder or not folder.parent_id:
+                break
+            current_id = folder.parent_id
+            depth += 1
+
+        return depth
+
     async def create_folder(
         self,
         tenant_id: UUID,
@@ -89,6 +111,16 @@ class FolderService:
     ) -> dict:
         from datetime import datetime
         import uuid as uuid_module
+
+        # Validate folder depth if creating a subfolder
+        if parent_id:
+            parent_depth = await self._get_folder_depth(parent_id, tenant_id)
+            # Parent at depth (MAX_FOLDER_DEPTH - 2) means child would be at max depth
+            if parent_depth >= MAX_FOLDER_DEPTH - 1:
+                raise ValueError(
+                    f"Maximum folder depth reached ({MAX_FOLDER_DEPTH} levels). "
+                    "Cannot create more nested subfolders."
+                )
 
         # Generate ID in Python to avoid refresh issues
         folder_id = uuid_module.uuid4()

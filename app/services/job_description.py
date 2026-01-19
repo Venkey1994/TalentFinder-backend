@@ -122,6 +122,7 @@ class JDService:
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
             "creation_stage": jd.creation_stage or "create",
             "creation_method": jd.creation_method or "manual",
+            "ai_prompt": jd.ai_prompt,  # Original AI prompt used to generate JD
             "current_version": jd.current_version or 0,
             "published_at": jd.published_at,
             "published_at_ist": published_at_ist,
@@ -1337,7 +1338,7 @@ class JDService:
         # Check if JD has been used
         usage = await self.check_jd_usage(jd_id)
         if usage["is_used"]:
-            raise ValueError("Cannot republish a JD that has been used in modules. Please create a new JD instead.")
+            raise ValueError("This JD has been used in modules and cannot be edited. Please create a new JD to make changes.")
 
         # Get the next version number
         next_version = await self._get_next_version_number(jd_id)

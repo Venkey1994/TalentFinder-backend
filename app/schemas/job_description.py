@@ -116,6 +116,9 @@ class JDCreate(BaseModel):
     # Creation method (manual or ai_generated)
     creation_method: Optional[str] = "manual"  # manual, ai_generated
 
+    # AI prompt used to generate JD (only for ai_generated method)
+    ai_prompt: Optional[str] = None
+
     # Status (draft, published, archived, disabled)
     status: Optional[str] = "draft"
 
@@ -163,6 +166,7 @@ class JDUpdate(BaseModel):
     status: Optional[str] = None
     creation_stage: Optional[str] = None  # create, extract, review
     creation_method: Optional[str] = None  # manual, ai_generated
+    ai_prompt: Optional[str] = None  # AI prompt used to generate JD
     locations: Optional[List[LocationSchema]] = None
 
     @field_validator('salary_min', 'salary_max', mode='before')
@@ -210,6 +214,7 @@ class JDResponse(BaseModel):
     allow_overqualified: bool = True
 
     creation_method: str = "manual"
+    ai_prompt: Optional[str] = None  # AI prompt used to generate JD
     status: str = "draft"
     creation_stage: str = "create"  # create, extract, review - where user left off
     published_at: Optional[datetime] = None

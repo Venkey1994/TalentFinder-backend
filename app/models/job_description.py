@@ -89,6 +89,7 @@ class JobDescription(Base):
 
     # Metadata
     creation_method = Column(String(50), default="manual")
+    ai_prompt = Column(Text, nullable=True)  # Original AI prompt used to generate JD
     status = Column(String(50), default="draft")
     creation_stage = Column(String(20), default="create")  # create, extract, review - tracks where user left off for drafts
     published_at = Column(DateTime)
