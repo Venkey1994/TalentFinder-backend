@@ -692,20 +692,9 @@ async def select_plan(
                 detail=f"Plan with ID {request.plan_id} not found"
             )
 
-        # Calculate pricing
-        base_price = plan_data["base_price"]
-        if request.billing_interval == "ANNUAL":
-            total_amount = int(base_price * 12 * 0.8)  # 20% discount
-        else:
-            total_amount = base_price
-
-        # Add database extra charge if selected
-        if request.database_per_tenant:
-            db_extra = 2000
-            if request.billing_interval == "ANNUAL":
-                total_amount += db_extra * 12
-            else:
-                total_amount += db_extra
+        # Use price directly from Admin API - no calculations
+        total_amount = int(plan_data["base_price"])
+        print(f"[SELECT-PLAN] Using price from Admin API: {total_amount} {plan_data.get('currency', 'INR')}")
 
         # Generate transaction IDs
         stripe_payment_intent = f"pi_{uuid.uuid4().hex[:24]}"
@@ -806,6 +795,11 @@ async def select_plan(
                                     "reason": f"User upgrade from {current_plan_name} to {plan_data['plan_name']}",
                                     "notes": f"Payment: {stripe_payment_intent}, Billing: {request.billing_interval}",
                                     "acknowledged_features": list(plan_data.get("quotas", {}).keys()) if plan_data.get("quotas") else None,
+                                    # Payment details for the queued upgrade
+                                    "payment_amount": total_amount,
+                                    "payment_currency": plan_data.get("currency", "INR"),
+                                    "billing_interval": request.billing_interval,
+                                    "invoice_number": invoice_number,
                                 }
                                 queue_response = await client.post(
                                     f"{ADMIN_API_URL}/plan-queue/upgrade",
@@ -1432,6 +1426,11 @@ async def list_queued_upgrades(
                     "notes": pending.get("notes"),
                     "can_cancel": pending.get("can_cancel", True),
                     "created_at": pending.get("created_at"),
+                    # Payment and billing details
+                    "payment_amount": pending.get("payment_amount") or pending.get("amount") or pending.get("total_amount"),
+                    "payment_currency": pending.get("payment_currency") or pending.get("currency", "INR"),
+                    "billing_interval": pending.get("billing_interval") or pending.get("billing_period"),
+                    "billing_invoice_number": pending.get("invoice_number") or pending.get("billing_invoice_number"),
                 })
 
             return {
