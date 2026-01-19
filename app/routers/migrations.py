@@ -81,7 +81,19 @@ MIGRATION_TABLES = {
             verification_token VARCHAR(255),
             last_login TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            can_create_jd BOOLEAN DEFAULT FALSE,
+            can_manage_jd BOOLEAN DEFAULT FALSE,
+            can_upload_resumes BOOLEAN DEFAULT FALSE,
+            can_view_resumes BOOLEAN DEFAULT FALSE,
+            can_access_internal_db BOOLEAN DEFAULT FALSE,
+            can_create_assessments BOOLEAN DEFAULT FALSE,
+            can_view_analytics BOOLEAN DEFAULT FALSE,
+            can_manage_settings BOOLEAN DEFAULT FALSE,
+            can_manage_users BOOLEAN DEFAULT FALSE,
+            can_view_billing BOOLEAN DEFAULT FALSE,
+            can_view_invoices BOOLEAN DEFAULT FALSE,
+            can_view_usage BOOLEAN DEFAULT FALSE
         )
     """,
 
@@ -2687,6 +2699,12 @@ class RBACMigrationRequest(BaseModel):
     tenant_id: str  # UUID string
 
 
+class BillingPermissionsRequest(BaseModel):
+    """Request to add billing permission columns to existing tenant"""
+    tenant_id: Optional[str] = None  # UUID string
+    database_name: Optional[str] = None  # Direct database name
+
+
 class ResumeFeaturesRequest(BaseModel):
     """Request to run resume features migration for a tenant"""
     tenant_id: str  # UUID string
@@ -3395,6 +3413,132 @@ async def run_rbac_migration(
         database_name=database_name,
         tables=all_results,
         message="RBAC migration completed successfully" if success else f"RBAC migration completed with {len(errors)} errors",
+        timestamp=datetime.utcnow()
+    )
+
+
+@router.post("/billing-permissions", response_model=MigrationResponse)
+async def add_billing_permissions(
+    request: BillingPermissionsRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add billing permission columns to existing tenant users table.
+    This migration adds the following columns to the users table:
+    - can_view_billing
+    - can_view_invoices
+    - can_view_usage
+
+    Use this for existing tenants that were created before billing permissions were added.
+
+    Example: POST /api/v1/migrations/billing-permissions
+    Body: {"tenant_id": "f8b26d56-d347-4c2c-a114-2f47a3b73a63"}
+    Or: {"database_name": "tenant_acme"}
+    """
+    database_name = request.database_name
+
+    # Lookup database_name from tenant_id if not provided
+    if not database_name and request.tenant_id:
+        result = await db.execute(
+            text("SELECT database_name, schema_name FROM tenants WHERE id = :id"),
+            {"id": UUID(request.tenant_id)}
+        )
+        row = result.fetchone()
+
+        if not row or not row[0]:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Tenant not found or database not configured"
+            )
+
+        database_name = row[0]
+        schema_name = row[1] if len(row) > 1 else None
+    else:
+        schema_name = None
+
+    if not database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Either tenant_id or database_name must be provided"
+        )
+
+    all_results = []
+
+    try:
+        tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+        engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+
+        async with engine.begin() as conn:
+            # Set search_path if schema_name is provided
+            if schema_name:
+                await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+            # Check if columns already exist
+            column_check_sql = """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_name = 'users'
+                AND column_name IN ('can_view_billing', 'can_view_invoices', 'can_view_usage')
+            """
+            if schema_name:
+                column_check_sql = f"""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = '{schema_name}'
+                    AND table_name = 'users'
+                    AND column_name IN ('can_view_billing', 'can_view_invoices', 'can_view_usage')
+                """
+
+            result = await conn.execute(text(column_check_sql))
+            existing_columns = [row[0] for row in result.fetchall()]
+
+            # Add missing columns
+            columns_to_add = {
+                'can_view_billing': 'BOOLEAN DEFAULT FALSE',
+                'can_view_invoices': 'BOOLEAN DEFAULT FALSE',
+                'can_view_usage': 'BOOLEAN DEFAULT FALSE',
+            }
+
+            for col_name, col_def in columns_to_add.items():
+                if col_name not in existing_columns:
+                    try:
+                        alter_sql = f"ALTER TABLE users ADD COLUMN {col_name} {col_def}"
+                        await conn.execute(text(alter_sql))
+                        all_results.append(TableInfo(
+                            name=f"users.{col_name}",
+                            status="created",
+                            message=f"Column {col_name} added successfully"
+                        ))
+                    except Exception as e:
+                        all_results.append(TableInfo(
+                            name=f"users.{col_name}",
+                            status="error",
+                            message=f"Failed to add column: {str(e)}"
+                        ))
+                else:
+                    all_results.append(TableInfo(
+                        name=f"users.{col_name}",
+                        status="exists",
+                        message=f"Column {col_name} already exists"
+                    ))
+
+        await engine.dispose()
+
+    except Exception as e:
+        all_results.append(TableInfo(
+            name="billing_permissions",
+            status="error",
+            message=f"Failed to add billing permission columns: {str(e)}"
+        ))
+
+    errors = [t for t in all_results if t.status == "error"]
+    success = len(errors) == 0
+
+    return MigrationResponse(
+        success=success,
+        database_name=database_name,
+        tables=all_results,
+        message="Billing permissions migration completed successfully" if success else f"Billing permissions migration completed with {len(errors)} errors",
         timestamp=datetime.utcnow()
     )
 

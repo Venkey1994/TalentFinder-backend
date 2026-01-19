@@ -62,6 +62,11 @@ class TenantUserService:
         "users:update": "can_manage_users",
         "users:delete": "can_manage_users",
         "users:manage": "can_manage_users",
+        # RBAC03: Billing Manager permissions
+        "billing:read": "can_view_billing",
+        "billing:update": "can_manage_billing",
+        "invoices:read": "can_view_invoices",
+        "usage:read": "can_view_usage",
     }
 
     async def _get_rbac_role_permissions(self, role_code: str) -> Dict[str, bool]:
@@ -80,6 +85,11 @@ class TenantUserService:
             'can_view_analytics': False,
             'can_manage_settings': False,
             'can_manage_users': False,
+            # RBAC03: Billing Manager permissions
+            'can_view_billing': False,
+            'can_manage_billing': False,
+            'can_view_invoices': False,
+            'can_view_usage': False,
         }
 
         try:
@@ -124,6 +134,9 @@ class TenantUserService:
                 'can_view_analytics': True,
                 'can_manage_settings': True,
                 'can_manage_users': True,
+                'can_view_billing': True,
+                'can_view_invoices': True,
+                'can_view_usage': True,
             }
         elif role_lower == "recruiter":
             return {
@@ -136,6 +149,24 @@ class TenantUserService:
                 'can_view_analytics': True,
                 'can_manage_settings': False,
                 'can_manage_users': False,
+                'can_view_billing': False,
+                'can_view_invoices': False,
+                'can_view_usage': False,
+            }
+        elif role_lower == "billing_manager":
+            return {
+                'can_create_jd': False,
+                'can_manage_jd': False,
+                'can_upload_resumes': False,
+                'can_view_resumes': False,
+                'can_access_internal_db': False,
+                'can_create_assessments': False,
+                'can_view_analytics': False,
+                'can_manage_settings': False,
+                'can_manage_users': False,
+                'can_view_billing': True,
+                'can_view_invoices': True,
+                'can_view_usage': True,
             }
         else:  # viewer or unknown
             return {
@@ -148,6 +179,9 @@ class TenantUserService:
                 'can_view_analytics': True,
                 'can_manage_settings': False,
                 'can_manage_users': False,
+                'can_view_billing': False,
+                'can_view_invoices': False,
+                'can_view_usage': False,
             }
 
     async def _get_current_schema(self) -> str:
@@ -273,7 +307,7 @@ class TenantUserService:
             # Map tenant DB roles back to main API roles
             if role_lower == "admin":
                 role_value = "tenant_admin"
-            elif role_lower in ["tenant_admin", "recruiter", "viewer"]:
+            elif role_lower in ["tenant_admin", "recruiter", "viewer", "billing_manager"]:
                 role_value = role_lower
             else:
                 role_value = "recruiter"  # Default
@@ -349,19 +383,49 @@ class TenantUserService:
         role_str = role.lower() if isinstance(role, str) else role.value.lower()
         if role_str == "tenant_admin":
             return "admin"
-        elif role_str in ["admin", "recruiter", "viewer"]:
+        elif role_str in ["admin", "recruiter", "viewer", "billing_manager"]:
             return role_str
         return "recruiter"  # Default
 
     def _build_permissions(self, data: UserCreate, rbac_permissions: Dict[str, bool] = None) -> dict:
         """
-        Build permissions JSON.
-        If rbac_permissions is provided, use those (from RBAC role).
-        Otherwise fall back to individual permission flags from request.
+        Build permissions JSON dynamically based on user selection.
+
+        PRIORITY:
+        1. If router has set permissions (from merged role defaults + extra permissions), use those
+        2. Otherwise, use rbac_permissions fetched from role defaults only
+        3. Final fallback: use whatever boolean flags are in data object
+
+        This ensures user selections (role + extra permissions) are respected dynamically.
         """
+        # If router has processed permission_ids (merged role + extra), rbac_permissions will be None
+        # In that case, use the boolean flags directly from data (router already converted them)
+        if rbac_permissions is None:
+            # Router has already merged role defaults + extra permissions and converted to booleans
+            print(f"[DEBUG] Using dynamic permissions from user selection (role + extra)")
+            return {
+                'can_create_jd': data.can_create_jd,
+                'can_manage_jd': data.can_manage_jd,
+                'can_upload_resumes': data.can_upload_resumes,
+                'can_view_resumes': data.can_view_resumes,
+                'can_access_internal_db': data.can_access_internal_db,
+                'can_create_assessments': data.can_create_assessments,
+                'can_view_analytics': data.can_view_analytics,
+                'can_manage_settings': data.can_manage_settings,
+                'can_manage_users': data.can_manage_users,
+                'can_view_billing': getattr(data, 'can_view_billing', False),
+                'can_view_invoices': getattr(data, 'can_view_invoices', False),
+                'can_view_usage': getattr(data, 'can_view_usage', False),
+            }
+
+        # Fallback: Use RBAC role permissions (only role defaults, no extra permissions)
+        # This happens when creating user without permission_ids (legacy flow)
         if rbac_permissions:
+            print(f"[DEBUG] Using RBAC role default permissions only")
             return rbac_permissions
 
+        # Final fallback: use whatever is in data
+        print(f"[DEBUG] Using data permission flags as final fallback")
         return {
             'can_create_jd': data.can_create_jd,
             'can_manage_jd': data.can_manage_jd,
@@ -372,6 +436,9 @@ class TenantUserService:
             'can_view_analytics': data.can_view_analytics,
             'can_manage_settings': data.can_manage_settings,
             'can_manage_users': data.can_manage_users,
+            'can_view_billing': getattr(data, 'can_view_billing', False),
+            'can_view_invoices': getattr(data, 'can_view_invoices', False),
+            'can_view_usage': getattr(data, 'can_view_usage', False),
         }
 
     async def create_user(self, data: UserCreate) -> Dict[str, Any]:
@@ -384,9 +451,20 @@ class TenantUserService:
         role_code = data.role.value if hasattr(data.role, 'value') else str(data.role)
         print(f"[DEBUG] User role: {role_code}")
 
-        # Fetch permissions from RBAC system based on role
-        rbac_permissions = await self._get_rbac_role_permissions(role_code)
-        print(f"[DEBUG] RBAC permissions for user: {rbac_permissions}")
+        # Check if router has already set permissions (from permission_ids)
+        # The router merges role defaults + extra permissions and converts to booleans
+        # We should NOT re-fetch role permissions if router has already done this
+        router_set_permissions = hasattr(data, 'permission_ids') and data.permission_ids is not None
+
+        if router_set_permissions:
+            # Router has already merged role defaults + extra permissions
+            # Use what's in data object (already converted from permission_ids)
+            print(f"[DEBUG] Using permissions from router (already merged role + extra)")
+            rbac_permissions = None  # Don't override with role defaults
+        else:
+            # Fallback: Fetch permissions from RBAC system based on role only
+            rbac_permissions = await self._get_rbac_role_permissions(role_code)
+            print(f"[DEBUG] RBAC permissions for role '{role_code}': {rbac_permissions}")
 
         # Check which password columns exist
         has_password_col = False
@@ -433,10 +511,12 @@ class TenantUserService:
             sql_str = """
                 INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
-                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
+                                   can_view_billing, can_view_invoices, can_view_usage)
                 VALUES (:id, :email, :password_plain, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
-                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
+                        :can_view_billing, :can_view_invoices, :can_view_usage)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -461,6 +541,10 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
+                # RBAC03: Billing permissions
+                "can_view_billing": permissions.get("can_view_billing", False),
+                "can_view_invoices": permissions.get("can_view_invoices", False),
+                "can_view_usage": permissions.get("can_view_usage", False),
             }
             print(f"[DEBUG] Storing BOTH: password (plain) and password_hash (bcrypt)")
         elif has_password_hash_col:
@@ -469,10 +553,12 @@ class TenantUserService:
             sql_str = f"""
                 INSERT INTO users (id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
-                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
+                                   can_view_billing, can_view_invoices, can_view_usage)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
-                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
+                        :can_view_billing, :can_view_invoices, :can_view_usage)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -496,6 +582,10 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
+                # RBAC03: Billing permissions
+                "can_view_billing": permissions.get("can_view_billing", False),
+                "can_view_invoices": permissions.get("can_view_invoices", False),
+                "can_view_usage": permissions.get("can_view_usage", False),
             }
             print(f"[DEBUG] Storing hash in {pwd_col}")
         else:
@@ -503,10 +593,12 @@ class TenantUserService:
             sql_str = """
                 INSERT INTO users (id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
-                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
+                                   can_view_billing, can_view_invoices, can_view_usage)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
-                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
+                        :can_view_billing, :can_view_invoices, :can_view_usage)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -530,6 +622,10 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
+                # RBAC03: Billing permissions
+                "can_view_billing": permissions.get("can_view_billing", False),
+                "can_view_invoices": permissions.get("can_view_invoices", False),
+                "can_view_usage": permissions.get("can_view_usage", False),
             }
             print(f"[DEBUG] Storing hash in password column")
 
@@ -637,7 +733,9 @@ class TenantUserService:
         permission_keys = [
             'can_create_jd', 'can_manage_jd', 'can_upload_resumes',
             'can_view_resumes', 'can_access_internal_db', 'can_create_assessments',
-            'can_view_analytics', 'can_manage_settings', 'can_manage_users'
+            'can_view_analytics', 'can_manage_settings', 'can_manage_users',
+            # RBAC03: Billing permissions
+            'can_view_billing', 'can_view_invoices', 'can_view_usage'
         ]
 
         current_perms = existing.get("permissions", {})
