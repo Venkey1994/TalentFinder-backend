@@ -1,0 +1,606 @@
+"""
+Authentication Service
+"""
+from datetime import datetime, timedelta
+from typing import Optional
+from uuid import UUID
+from jose import jwt, JWTError
+import bcrypt
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, update, text
+from sqlalchemy.orm import selectinload
+
+from app.config import settings
+from app.models.user import User, UserSession
+from app.models.tenant import Tenant, TenantStatus
+from app.models.tenant_user import TenantUser
+from app.schemas.auth import LoginResponse, TokenResponse, UserResponse, PermissionsResponse
+from app.tenant_db import TenantDatabaseManager
+
+
+class AuthService:
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    def verify_password(self, plain_password: str, hashed_password: str) -> bool:
+        """Verify password using bcrypt directly"""
+        print(f"[DEBUG] Login - plain_password: {plain_password}")
+        print(f"[DEBUG] Login - hashed_password: {hashed_password}")
+
+        try:
+            return bcrypt.checkpw(
+                plain_password.encode('utf-8'),
+                hashed_password.encode('utf-8')
+            )
+        except Exception:
+            return False
+
+    def hash_password(self, password: str) -> str:
+        """Hash password using bcrypt directly"""
+        salt = bcrypt.gensalt()
+        return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+
+    def create_access_token(
+        self,
+        user_id: UUID,
+        tenant_id: UUID,
+        database_name: str = None,
+        database_host: str = None,
+        database_port: int = None,
+        schema_name: str = None,
+        isolation_type: str = None,
+    ) -> str:
+        expire = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+        payload = {
+            "sub": str(user_id),
+            "tenant_id": str(tenant_id),
+            "exp": expire,
+            "type": "access",
+            "db_name": database_name,
+            "db_host": database_host,
+            "db_port": database_port,
+            "schema_name": schema_name,
+            "isolation_type": isolation_type,
+        }
+        return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+    def create_refresh_token(
+        self,
+        user_id: UUID,
+        tenant_id: UUID,
+        database_name: str = None,
+        database_host: str = None,
+        database_port: int = None,
+        schema_name: str = None,
+        isolation_type: str = None,
+    ) -> str:
+        expire = datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
+        payload = {
+            "sub": str(user_id),
+            "tenant_id": str(tenant_id),
+            "exp": expire,
+            "type": "refresh",
+            "db_name": database_name,
+            "db_host": database_host,
+            "db_port": database_port,
+            "schema_name": schema_name,
+            "isolation_type": isolation_type,
+        }
+        return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+    def decode_token(self, token: str) -> Optional[dict]:
+        try:
+            payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+            return payload
+        except JWTError:
+            return None
+
+    async def get_user_by_email(self, email: str) -> Optional[User]:
+        result = await self.db.execute(
+            select(User).where(User.email == email, User.is_active == True)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_user_by_id(self, user_id: UUID) -> Optional[User]:
+        result = await self.db.execute(
+            select(User).where(User.id == user_id, User.is_active == True)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_tenant_by_admin_email(self, email: str) -> Optional[Tenant]:
+        """Get tenant by admin_email for tenant login.
+        If multiple tenants have the same admin_email, returns the most recently created one.
+        """
+        result = await self.db.execute(
+            select(Tenant)
+            .where(Tenant.admin_email == email)
+            .order_by(Tenant.created_at.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
+    async def get_tenant_by_subdomain(self, subdomain: str) -> Optional[Tenant]:
+        """Get tenant by subdomain"""
+        result = await self.db.execute(
+            select(Tenant).where(Tenant.subdomain == subdomain.lower())
+        )
+        return result.scalar_one_or_none()
+
+    async def _find_tenant_by_user_email(self, email: str) -> Optional[Tenant]:
+        """
+        Search all tenants to find one that has a user with the given email.
+        Used for non-admin user login.
+        """
+        # Get all active tenants with databases
+        # Use raw SQL to handle PostgreSQL enum type properly
+        result = await self.db.execute(
+            text("""
+                SELECT * FROM tenants
+                WHERE database_name IS NOT NULL
+                AND status::text IN ('ACTIVE', 'PROVISIONING')
+            """)
+        )
+        rows = result.fetchall()
+
+        # Convert rows to Tenant objects
+        tenants = []
+        for row in rows:
+            tenant = Tenant()
+            tenant.id = row[0]
+            tenant.name = row[1]
+            tenant.subdomain = row[2]
+            tenant.status = row[3]
+            tenant.isolation_type = row[4]
+            tenant.database_name = row[5]
+            tenant.schema_name = row[6]
+            tenant.database_host = row[7]
+            tenant.database_port = row[8]
+            tenants.append(tenant)
+
+        for tenant in tenants:
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    tenant.database_name,
+                    tenant.database_host,
+                    tenant.database_port,
+                ) as tenant_db:
+                    # Set search_path if schema_name is configured
+                    if tenant.schema_name:
+                        await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+
+                    # Check if user exists in this tenant's users table
+                    sql = text("SELECT 1 FROM users WHERE email = :email AND is_active = true LIMIT 1")
+                    check_result = await tenant_db.execute(sql, {"email": email})
+                    if check_result.fetchone():
+                        print(f"[DEBUG] Found user {email} in tenant: {tenant.name}")
+                        return tenant
+            except Exception as e:
+                print(f"[DEBUG] Error checking tenant {tenant.name}: {e}")
+                continue
+
+        return None
+
+    async def _detect_password_column(self, tenant_db: AsyncSession, schema_name: str = None) -> str:
+        """Detect which password column exists in the users table"""
+        table_schema = schema_name if schema_name else 'public'
+        try:
+            result = await tenant_db.execute(text("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = :schema
+                AND table_name = 'users'
+                AND column_name IN ('password_hash', 'hashed_password', 'password')
+            """), {"schema": table_schema})
+            cols = [row[0] for row in result.fetchall()]
+            print(f"[DEBUG] Login - Found password columns: {cols}")
+
+            # Prefer password_hash, then hashed_password, then password
+            if 'password_hash' in cols:
+                return 'password_hash'
+            elif 'hashed_password' in cols:
+                return 'hashed_password'
+            elif 'password' in cols:
+                return 'password'
+        except Exception as e:
+            print(f"[DEBUG] Login - Error detecting password column: {e}")
+
+        return 'password'  # Default fallback
+
+    async def login(self, email: str, password: str) -> Optional[LoginResponse]:
+        """
+        Login with email + password.
+        1. Find tenant by admin_email - check tenant password first
+        2. If not found, search all tenants for user with this email
+        3. Authenticate against tenant DB users table
+        """
+        import json
+
+        print(f"[DEBUG] Login - Looking up tenant for email: {email}")
+
+        # Step 1: Find tenant by admin_email (for tenant admins)
+        tenant = await self.get_tenant_by_admin_email(email)
+        is_tenant_admin_login = False
+
+        # If found as tenant admin AND has password set, authenticate as tenant admin
+        if tenant and tenant.password:
+            print(f"[DEBUG] Login - Found tenant admin with password: {email}")
+            print(f"[DEBUG] Login - Authenticating against tenants.password")
+
+            # Verify password against tenant.password
+            if not self.verify_password(password, tenant.password):
+                print(f"[DEBUG] Login - Tenant admin password mismatch")
+                return None
+
+            print(f"[DEBUG] Login - Tenant admin authenticated successfully")
+            is_tenant_admin_login = True
+
+        if not tenant:
+            print(f"[DEBUG] Login - No tenant admin found for email: {email}, searching all tenants...")
+            # Step 2: Search all tenants for a user with this email
+            tenant = await self._find_tenant_by_user_email(email)
+
+        if not tenant:
+            print(f"[DEBUG] Login - No tenant found for email: {email}")
+            return None
+
+        if not tenant.database_name:
+            print(f"[DEBUG] Login - Tenant has no database configured")
+            return None
+
+        print(f"[DEBUG] Login - Found tenant: {tenant.name}")
+        print(f"[DEBUG] Login - database_name: {tenant.database_name}, schema_name: {tenant.schema_name}")
+
+        # Step 2: Connect to tenant DB and query users table for authentication
+        try:
+            async with TenantDatabaseManager.get_tenant_session(
+                tenant.database_name,
+                tenant.database_host,
+                tenant.database_port,
+            ) as tenant_db:
+                # Set search_path if schema_name is configured (for schema-based isolation)
+                if tenant.schema_name:
+                    try:
+                        await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+                        print(f"[DEBUG] Login - Set search_path to schema: {tenant.schema_name}")
+                    except Exception as e:
+                        print(f"[DEBUG] Login - Error setting search_path: {e}")
+
+                # Query user (with or without password depending on tenant admin status)
+                user_row = None
+                try:
+                    # For tenant admins, we just need user info (already authenticated)
+                    # For regular users, we need password to verify
+                    if is_tenant_admin_login:
+                        # Tenant admin - just get user info
+                        sql = text(f"""
+                            SELECT id, email, full_name, avatar_url, phone,
+                                   role, permissions, is_active, last_login, created_at
+                            FROM users
+                            WHERE email = :email AND is_active = true
+                            LIMIT 1
+                        """)
+                        result = await tenant_db.execute(sql, {"email": email})
+                        user_row = result.fetchone()
+                        if user_row:
+                            print(f"[DEBUG] Login - Found tenant admin user record in {tenant.database_name}.{tenant.schema_name or 'public'}")
+                    else:
+                        # Regular user - need to verify password
+                        pwd_column = await self._detect_password_column(tenant_db, tenant.schema_name)
+                        print(f"[DEBUG] Login - Using password column: {pwd_column}")
+
+                        sql = text(f"""
+                            SELECT id, email, {pwd_column} as password_hash, full_name, avatar_url, phone,
+                                   role, permissions, is_active, last_login, created_at
+                            FROM users
+                            WHERE email = :email AND is_active = true
+                            LIMIT 1
+                        """)
+                        result = await tenant_db.execute(sql, {"email": email})
+                        user_row = result.fetchone()
+                        if user_row:
+                            print(f"[DEBUG] Login - Found user in {tenant.database_name}.{tenant.schema_name or 'public'}")
+                except Exception as e:
+                    print(f"[DEBUG] Login - Query error: {e}")
+                    await tenant_db.rollback()
+
+                if not user_row:
+                    print(f"[DEBUG] Login - User not found in users table")
+                    return None
+
+                # Verify password (skip if already authenticated as tenant admin)
+                if not is_tenant_admin_login:
+                    stored_password = user_row[2]
+                    if not stored_password:
+                        print(f"[DEBUG] Login - No password stored for user")
+                        return None
+
+                    if not self.verify_password(password, stored_password):
+                        print(f"[DEBUG] Login - Password mismatch")
+                        return None
+
+                    print(f"[DEBUG] Login - User authenticated successfully")
+
+                # Parse user data based on login type (indices differ due to password column)
+                if is_tenant_admin_login:
+                    # Tenant admin: id, email, full_name, avatar_url, phone, role, permissions, is_active, last_login, created_at
+                    user_id = user_row[0]
+                    user_email = user_row[1]
+                    user_full_name = user_row[2]
+                    user_avatar_url = user_row[3]
+                    user_phone = user_row[4]
+                    user_role = user_row[5]
+                    user_permissions = user_row[6]
+                    user_is_active = user_row[7]
+                    user_last_login = user_row[8]
+                    user_created_at = user_row[9]
+                else:
+                    # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, permissions, is_active, last_login, created_at
+                    user_id = user_row[0]
+                    user_email = user_row[1]
+                    user_full_name = user_row[3]
+                    user_avatar_url = user_row[4]
+                    user_phone = user_row[5]
+                    user_role = user_row[6]
+                    user_permissions = user_row[7]
+                    user_is_active = user_row[8]
+                    user_last_login = user_row[9]
+                    user_created_at = user_row[10]
+
+                # Create tokens with schema info for proper isolation
+                access_token = self.create_access_token(
+                    user_id,
+                    tenant.id,
+                    database_name=tenant.database_name,
+                    database_host=tenant.database_host,
+                    database_port=tenant.database_port,
+                    schema_name=tenant.schema_name,
+                    isolation_type=tenant.isolation_type,
+                )
+                refresh_token = self.create_refresh_token(
+                    user_id,
+                    tenant.id,
+                    database_name=tenant.database_name,
+                    database_host=tenant.database_host,
+                    database_port=tenant.database_port,
+                    schema_name=tenant.schema_name,
+                    isolation_type=tenant.isolation_type,
+                )
+
+                # Update last login
+                try:
+                    await tenant_db.execute(
+                        text("UPDATE users SET last_login = :now WHERE id = :id"),
+                        {"now": datetime.utcnow(), "id": user_id}
+                    )
+                    await tenant_db.commit()
+                except Exception:
+                    pass
+
+                # Parse permissions
+                perms = user_permissions if user_permissions else {}
+                if isinstance(perms, str):
+                    perms = json.loads(perms)
+
+                # Map role
+                role_str = (user_role or 'recruiter').lower()
+                if role_str == "admin":
+                    role_str = "tenant_admin"
+                elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
+                    role_str = "recruiter"
+
+                return LoginResponse(
+                    user=UserResponse(
+                        id=user_id,
+                        tenant_id=tenant.id,
+                        email=user_email,
+                        name=user_full_name or user_email,
+                        role=role_str,
+                        phone=user_phone,
+                        avatar_url=user_avatar_url,
+                        is_active=user_is_active,
+                        permissions=PermissionsResponse(
+                            can_create_jd=perms.get('can_create_jd', False),
+                            can_manage_jd=perms.get('can_manage_jd', False),
+                            can_upload_resumes=perms.get('can_upload_resumes', False),
+                            can_view_resumes=perms.get('can_view_resumes', True),
+                            can_access_internal_db=perms.get('can_access_internal_db', False),
+                            can_create_assessments=perms.get('can_create_assessments', False),
+                            can_view_analytics=perms.get('can_view_analytics', False),
+                            can_manage_settings=perms.get('can_manage_settings', False),
+                            can_manage_users=perms.get('can_manage_users', False),
+                            # RBAC03: Billing permissions
+                            can_view_billing=perms.get('can_view_billing', False),
+                            can_view_invoices=perms.get('can_view_invoices', False),
+                            can_view_usage=perms.get('can_view_usage', False),
+                            # RBAC06: Feature flags permissions
+                            can_run_scoring=perms.get('can_run_scoring', False),
+                            can_run_ai_interviews=perms.get('can_run_ai_interviews', False),
+                            can_run_ai_match=perms.get('can_run_ai_match', False),
+                            can_bulk_operations=perms.get('can_bulk_operations', False),
+                            can_export=perms.get('can_export', False),
+                            can_api_access=perms.get('can_api_access', False),
+                        ),
+                        last_login=user_last_login,
+                        created_at=user_created_at,
+                    ),
+                    tenant_name=tenant.display_name or tenant.name,
+                    tokens=TokenResponse(
+                        access_token=access_token,
+                        refresh_token=refresh_token,
+                        token_type="bearer",
+                        expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+                    ),
+                )
+        except Exception as e:
+            print(f"[DEBUG] Login - Error: {e}")
+            return None
+
+    async def refresh_tokens(self, refresh_token: str) -> Optional[TokenResponse]:
+        payload = self.decode_token(refresh_token)
+        if not payload or payload.get("type") != "refresh":
+            return None
+
+        user_id = UUID(payload.get("sub"))
+        tenant_id = UUID(payload.get("tenant_id"))
+        db_name = payload.get("db_name")
+        db_host = payload.get("db_host") or settings.DATABASE_HOST
+        db_port = payload.get("db_port") or settings.DATABASE_PORT
+        schema_name = payload.get("schema_name")
+        isolation_type = payload.get("isolation_type")
+
+        # Override localhost with configured host
+        if db_host == "localhost" or db_host == "127.0.0.1":
+            db_host = settings.DATABASE_HOST
+
+        # For tenant users (with db_name), skip session validation
+        # Tenant users authenticate against tenant database, not main user_sessions table
+        if db_name:
+            # Just create new tokens - the JWT itself is the validation
+            new_access_token = self.create_access_token(
+                user_id, tenant_id,
+                database_name=db_name,
+                database_host=db_host,
+                database_port=db_port,
+                schema_name=schema_name,
+                isolation_type=isolation_type,
+            )
+            new_refresh_token = self.create_refresh_token(
+                user_id, tenant_id,
+                database_name=db_name,
+                database_host=db_host,
+                database_port=db_port,
+                schema_name=schema_name,
+                isolation_type=isolation_type,
+            )
+
+            return TokenResponse(
+                access_token=new_access_token,
+                refresh_token=new_refresh_token,
+                token_type="bearer",
+                expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+            )
+
+        # For main database users, verify session exists
+        result = await self.db.execute(
+            select(UserSession).where(
+                UserSession.refresh_token == refresh_token,
+                UserSession.is_valid == True,
+            )
+        )
+        session = result.scalar_one_or_none()
+        if not session:
+            return None
+
+        user = await self.get_user_by_id(user_id)
+        if not user:
+            return None
+
+        # Create new tokens
+        new_access_token = self.create_access_token(user.id, user.tenant_id)
+        new_refresh_token = self.create_refresh_token(user.id, user.tenant_id)
+
+        # Invalidate old session and create new one
+        session.is_valid = False
+        new_session = UserSession(
+            user_id=user.id,
+            refresh_token=new_refresh_token,
+            expires_at=datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS),
+        )
+        self.db.add(new_session)
+        await self.db.commit()
+
+        return TokenResponse(
+            access_token=new_access_token,
+            refresh_token=new_refresh_token,
+            token_type="bearer",
+            expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        )
+
+    async def logout(self, user_id: UUID) -> None:
+        await self.db.execute(
+            update(UserSession).where(
+                UserSession.user_id == user_id,
+                UserSession.is_valid == True,
+            ).values(is_valid=False)
+        )
+        await self.db.commit()
+
+    async def change_password(
+        self, user_id: UUID, current_password: str, new_password: str
+    ) -> bool:
+        user = await self.get_user_by_id(user_id)
+        if not user:
+            return False
+
+        if not self.verify_password(current_password, user.password_hash):
+            return False
+
+        hashed = self.hash_password(new_password)
+        await self.db.execute(
+            update(User).where(User.id == user_id).values(password_hash=hashed)
+        )
+        await self.db.commit()
+        return True
+
+    async def create_tokens_for_tenant_admin(self, tenant: Tenant) -> dict:
+        """
+        Create access and refresh tokens for a newly provisioned tenant's admin user.
+        Queries the admin user from the tenant database.
+        Handles both DATABASE and SCHEMA isolation modes.
+        """
+        from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession as AS
+        from sqlalchemy.orm import sessionmaker
+
+        try:
+            # Connect to tenant database to get admin user ID
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{tenant.database_name}"
+            engine = create_async_engine(tenant_url, connect_args={"prepared_statement_cache_size": 0})
+            async_session = sessionmaker(engine, class_=AS, expire_on_commit=False)
+
+            async with async_session() as session:
+                # For SCHEMA isolation, set search_path to tenant's schema first
+                if tenant.schema_name:
+                    await session.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+
+                result = await session.execute(
+                    text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                    {"email": tenant.admin_email}
+                )
+                row = result.fetchone()
+                if not row:
+                    await engine.dispose()
+                    print(f"[AUTH] User not found for email {tenant.admin_email} in schema {tenant.schema_name}")
+                    return {}
+
+                user_id = row[0]
+
+            await engine.dispose()
+
+            # Create tokens - include isolation_type and schema_name for proper tenant isolation
+            access_token = self.create_access_token(
+                user_id=user_id,
+                tenant_id=tenant.id,
+                database_name=tenant.database_name,
+                database_host=settings.DATABASE_HOST,
+                database_port=settings.DATABASE_PORT,
+                schema_name=tenant.schema_name,
+                isolation_type=tenant.isolation_type or "DATABASE",
+            )
+            refresh_token = self.create_refresh_token(
+                user_id=user_id,
+                tenant_id=tenant.id,
+                database_name=tenant.database_name,
+                database_host=settings.DATABASE_HOST,
+                database_port=settings.DATABASE_PORT,
+                schema_name=tenant.schema_name,
+                isolation_type=tenant.isolation_type or "DATABASE",
+            )
+
+            return {
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+            }
+
+        except Exception as e:
+            print(f"[AUTH] Error creating tokens for tenant admin: {e}")
+            return {}

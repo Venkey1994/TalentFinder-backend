@@ -1,0 +1,457 @@
+"""
+Assessment Models
+"""
+from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL
+from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.orm import relationship
+from datetime import datetime
+import uuid
+import enum
+
+from app.database import Base
+
+
+class AssessmentStatus(str, enum.Enum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+    CLOSED = "closed"
+    ARCHIVED = "archived"
+
+
+class InvitationStatus(str, enum.Enum):
+    PENDING = "pending"
+    SENT = "sent"
+    OPENED = "opened"
+    STARTED = "started"
+    COMPLETED = "completed"
+    EXPIRED = "expired"
+    ABANDONED = "abandoned"
+    FAILED = "failed"
+
+
+class RefundStatus(str, enum.Enum):
+    NONE = "none"
+    REQUESTED = "requested"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class QuestionType(str, enum.Enum):
+    MCQ = "mcq"
+    TEXT = "text"
+    CODING = "coding"
+    # New types for detailed assessment
+    BEHAVIORAL = "behavioral"
+    SITUATIONAL = "situational"
+    SINGLE_CHOICE = "single_choice"
+    MULTIPLE_CHOICE = "multiple_choice"
+    VIDEO = "video"
+
+
+class QuestionDifficulty(str, enum.Enum):
+    EASY = "easy"
+    MEDIUM = "medium"
+    HARD = "hard"
+
+
+class QuizStatus(str, enum.Enum):
+    PENDING = "pending"
+    ANSWERED = "answered"
+    SKIPPED = "skipped"
+    SCORED = "scored"
+
+
+class RoundType(str, enum.Enum):
+    HR = "hr"
+    TECHNICAL = "technical"
+    CODING = "coding"
+
+
+class HiringRecommendation(str, enum.Enum):
+    STRONG_YES = "strong_yes"
+    YES = "yes"
+    MAYBE = "maybe"
+    NO = "no"
+    STRONG_NO = "strong_no"
+
+
+class ProctoringSettings(Base):
+    """
+    Tenant-level proctoring settings.
+    Controls which proctoring features are enabled for all assessments.
+    """
+    __tablename__ = "proctoring_settings"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
+    # the tenants table is in the landlord DB, not the tenant schema
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, unique=True, index=True)
+
+    # Master toggle
+    proctoring_enabled = Column(Boolean, default=True)
+
+    # Individual features
+    webcam_monitoring = Column(Boolean, default=True)
+    screen_recording = Column(Boolean, default=True)
+    tab_switch_detection = Column(Boolean, default=True)
+    copy_paste_blocking = Column(Boolean, default=True)
+    browser_lockdown = Column(Boolean, default=False)
+    ai_cheating_prevention = Column(Boolean, default=True)
+
+    # Thresholds
+    max_tab_switches = Column(Integer, default=3)  # Max allowed before warning
+    max_violations_before_flag = Column(Integer, default=5)  # Max before flagging attempt
+
+    # Recording retention (days)
+    recording_retention_days = Column(Integer, default=90)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class ProctoringEvent(Base):
+    """
+    Individual proctoring events/violations during an assessment attempt.
+    """
+    __tablename__ = "proctoring_events"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False)
+    # Note: No ForeignKey to tenants.id because in schema-based multi-tenancy,
+    # the tenants table is in the landlord DB, not the tenant schema
+    tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
+
+    # Event details
+    event_type = Column(String(50), nullable=False)  # tab_switch, copy_attempt, paste_attempt, window_blur, camera_disabled, screen_share_stopped, fullscreen_exit
+    severity = Column(String(20), default="low")  # low, medium, high
+    timestamp = Column(DateTime, default=datetime.utcnow)
+
+    # Context
+    details = Column(JSONB, default={})  # Additional event-specific data
+    screenshot_url = Column(Text)  # Screenshot if captured
+    client_info = Column(JSONB)  # Browser, IP, etc.
+
+    # Review status
+    reviewed = Column(Boolean, default=False)
+    reviewed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    reviewed_at = Column(DateTime)
+    review_notes = Column(Text)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Assessment(Base):
+    __tablename__ = "assessments"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # No FK - tenants table is in landlord DB
+    jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="CASCADE"), nullable=False)
+    jd_version = Column(Integer, default=1)  # Tracks which JD version was used when assessment was created
+    created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+
+    # JD Metadata Snapshot - captured at assessment creation time
+    # These fields store the JD's metadata at the time of assessment creation
+    # so even if JD is modified later, assessment retains original context
+    jd_experience_level = Column(String(50))  # junior, mid, senior, lead, expert
+    jd_complexity = Column(String(50))  # low, medium, high, expert
+    jd_primary_domain = Column(String(100))  # Primary industry/domain
+    jd_skill_depth = Column(JSONB, default=[])  # Snapshot of must-have skills
+    jd_coding_required = Column(Boolean, default=False)  # Whether coding was required
+    jd_supported_languages = Column(JSONB, default=[])  # Snapshot of supported languages
+
+    title = Column(String(255), nullable=False)
+    description = Column(Text)
+
+    # Duration is FIXED at 30 minutes
+    duration_minutes = Column(Integer, default=30)
+
+    # Section Configuration
+    hr_enabled = Column(Boolean, default=True)
+    hr_percentage = Column(Integer, default=0)
+    hr_topics = Column(JSONB, default=[])
+
+    technical_enabled = Column(Boolean, default=True)
+    technical_percentage = Column(Integer, default=0)
+    technical_topics = Column(JSONB, default=[])
+
+    coding_enabled = Column(Boolean, default=False)
+    coding_percentage = Column(Integer, default=0)
+    coding_topics = Column(JSONB, default=[])
+    coding_languages = Column(JSONB, default=[])  # Supported: java, python, c, cpp, php
+
+    # Proctoring Configuration (per-assessment override)
+    proctoring_enabled = Column(Boolean, default=True)  # Enable/disable proctoring for this assessment
+
+    # Metadata
+    status = Column(Enum(AssessmentStatus, native_enum=False), default=AssessmentStatus.DRAFT)
+    published_at = Column(DateTime)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # Relationships
+    # tenant relationship removed for multi-db
+    job_description = relationship("JobDescription", back_populates="assessments")
+    invitations = relationship("AssessmentInvitation", back_populates="assessment", cascade="all, delete-orphan")
+
+
+class AssessmentInvitation(Base):
+    __tablename__ = "assessment_invitations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
+    tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # No FK - tenants table is in landlord DB
+    invited_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+
+    # Candidate Info
+    candidate_name = Column(String(255), nullable=False)
+    candidate_email = Column(String(255), nullable=False)
+    candidate_phone = Column(String(50))  # Optional phone number
+    invite_source = Column(String(100))  # Source of invitation (JD, Internal Database, Manual, etc.)
+    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
+
+    # Invitation
+    invitation_token = Column(UUID(as_uuid=True), default=uuid.uuid4)
+    invitation_link = Column(Text)
+    status = Column(Enum(InvitationStatus, native_enum=False), default=InvitationStatus.PENDING)
+
+    # Timestamps
+    sent_at = Column(DateTime)
+    opened_at = Column(DateTime)
+    started_at = Column(DateTime)
+    completed_at = Column(DateTime)
+    expires_at = Column(DateTime)
+
+    # Consent
+    consent_accepted = Column(Boolean, default=False)
+    consent_accepted_at = Column(DateTime)
+    consent_ip = Column(String(50))
+
+    # Refund tracking
+    refund_status = Column(Enum(RefundStatus, native_enum=False), default=RefundStatus.NONE)
+    refund_reason = Column(Text)
+    refund_requested_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    refund_requested_at = Column(DateTime)
+    refund_processed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    refund_processed_at = Column(DateTime)
+    refund_rejection_reason = Column(Text)
+    unit_consumed = Column(Boolean, default=False)
+
+    # Error tracking
+    errors = Column(JSONB, default=[])
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    assessment = relationship("Assessment", back_populates="invitations")
+    attempts = relationship("AssessmentAttempt", back_populates="invitation", cascade="all, delete-orphan")
+
+
+class AssessmentAttempt(Base):
+    __tablename__ = "assessment_attempts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    invitation_id = Column(UUID(as_uuid=True), ForeignKey("assessment_invitations.id", ondelete="CASCADE"), nullable=False)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
+
+    # Generated Questions (AI generates at start) - Legacy, now using assessment_quiz_ans
+    questions = Column(JSONB, default=[])
+
+    # Answers - Legacy
+    answers = Column(JSONB, default=[])
+
+    # Progress
+    current_round = Column(String(20))  # hr, technical, coding
+    current_round_order = Column(Integer, default=1)
+    current_question_index = Column(Integer, default=0)
+    total_questions = Column(Integer, default=0)
+    auto_saved_at = Column(DateTime)
+
+    # Round timing
+    round_start_times = Column(JSONB, default={})  # {"hr": "2024-01-01T10:00:00Z", ...}
+    round_end_times = Column(JSONB, default={})
+
+    # Timing
+    started_at = Column(DateTime)
+    completed_at = Column(DateTime)
+    time_spent_seconds = Column(Integer)
+
+    # Results
+    hr_score = Column(DECIMAL(5, 2))
+    technical_score = Column(DECIMAL(5, 2))
+    coding_score = Column(DECIMAL(5, 2))
+    overall_score = Column(DECIMAL(5, 2))
+    passed = Column(Boolean)
+
+    # AI Evaluation
+    ai_evaluation = Column(JSONB, default={})
+
+    # Proctoring Data
+    proctoring_enabled = Column(Boolean, default=True)
+    camera_enabled = Column(Boolean, default=False)
+    screen_share_enabled = Column(Boolean, default=False)
+    proctoring_snapshots = Column(JSONB, default=[])  # [{"type": "camera/screen", "url": "...", "timestamp": "..."}]
+    tab_switch_count = Column(Integer, default=0)
+    copy_paste_count = Column(Integer, default=0)
+    proctoring_violations = Column(JSONB, default=[])  # [{"type": "tab_switch", "timestamp": "...", "details": "..."}]
+
+    # Session Recovery
+    last_heartbeat = Column(DateTime)
+    browser_info = Column(JSONB)  # {"userAgent": "...", "platform": "...", "screenResolution": "..."}
+    ip_address = Column(String(50))
+    resumed_count = Column(Integer, default=0)
+
+    # System Check Results
+    system_check_passed = Column(Boolean, default=False)
+    system_check_results = Column(JSONB, default={})  # {"camera": true, "mic": true, "screen": true, "speed": 50}
+
+    # Attempt Status (for parallel question generation flow)
+    # pending_system_check: Created when "Begin Assessment" clicked, questions generating
+    # ready: Questions generated, waiting for user to start
+    # in_progress: User started the assessment
+    # completed: User finished the assessment
+    # abandoned: User left without completing (cleanup target)
+    status = Column(String(30), default="pending_system_check")
+    questions_generated_at = Column(DateTime)  # When AI finished generating questions
+
+    # AS-09/AS-83: AI model traceability
+    ai_model_version = Column(String(50))  # e.g., "gpt-4o-mini", "gpt-4-turbo"
+    ai_generation_params = Column(JSONB)  # Input params snapshot for audit
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # Relationships
+    invitation = relationship("AssessmentInvitation", back_populates="attempts")
+    quiz_answers = relationship("AssessmentQuizAns", back_populates="attempt", cascade="all, delete-orphan")
+    result = relationship("AssessmentResult", back_populates="attempt", uselist=False)
+
+
+class AssessmentQuizAns(Base):
+    """
+    Combined table for assessment questions and candidate answers.
+    Questions are generated by AI agent, answers are added when candidate responds.
+    """
+    __tablename__ = "assessment_quiz_ans"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False)
+
+    # ========== QUESTION INFO (Populated by Question Generation Agent) ==========
+    round_type = Column(String(20), nullable=False)  # hr, technical, coding
+    round_order = Column(Integer, nullable=False)  # 1, 2, 3
+    question_order = Column(Integer, nullable=False)  # Order within round
+    question_type = Column(String(30), nullable=False)  # behavioral, situational, single_choice, multiple_choice, coding, video
+    difficulty = Column(String(10), nullable=False, default="medium")  # easy, medium, hard
+    points = Column(Integer, nullable=False, default=10)
+    time_limit_seconds = Column(Integer)  # Per-question time limit (NULL = no limit)
+
+    # Question Content
+    question_text = Column(Text, nullable=False)
+    options = Column(JSONB)  # MCQ: [{"id": "a", "text": "Option A"}, ...]
+    correct_answer = Column(JSONB)  # "a" or ["a", "c"] or solution approach
+    expected_answer_points = Column(JSONB)  # ["point1", "point2"] for HR evaluation
+    evaluation_criteria = Column(Text)  # What to look for when scoring
+    follow_up_questions = Column(JSONB)  # For technical probing
+
+    # Coding Specific
+    problem_title = Column(String(255))
+    input_format = Column(Text)
+    output_format = Column(Text)
+    constraints = Column(JSONB)  # ["constraint1", "constraint2"]
+    sample_input = Column(Text)
+    sample_output = Column(Text)
+    test_cases = Column(JSONB)  # [{"input": "...", "expected_output": "...", "is_hidden": bool, "points": 10}]
+    expected_time_complexity = Column(String(50))
+    expected_space_complexity = Column(String(50))
+    starter_code = Column(JSONB)  # {"python": "def solve():", "java": "class Solution {...}"}
+
+    tags = Column(JSONB, default=[])  # ["arrays", "loops", "python"]
+
+    # ========== ANSWER INFO (Populated when candidate answers) ==========
+    candidate_answer_text = Column(Text)  # Text response (HR/Technical)
+    candidate_answer_video_url = Column(Text)  # Video response URL
+    candidate_selected_options = Column(JSONB)  # MCQ: ["a"] or ["a", "c"]
+    candidate_code_submission = Column(Text)  # Code submission
+    candidate_code_language = Column(String(30))  # Language used (python, java, etc.)
+    candidate_test_results = Column(JSONB)  # {"passed": 5, "failed": 1, "total": 6, "details": [...]}
+    time_taken_seconds = Column(Integer)  # How long candidate took
+    answered_at = Column(DateTime)  # When answered
+
+    # ========== SCORING INFO (Populated by Scoring Agent) ==========
+    score = Column(DECIMAL(5, 2))  # 0-100
+    points_earned = Column(DECIMAL(5, 2))
+    is_correct = Column(Boolean)
+    feedback = Column(Text)  # Agent feedback on answer
+    strengths = Column(JSONB)  # ["strength1", "strength2"]
+    improvements = Column(JSONB)  # ["area1", "area2"]
+    scored_at = Column(DateTime)
+
+    # ========== STATUS & FLAGS ==========
+    status = Column(String(20), default="pending")  # pending, answered, skipped, scored
+    is_flagged = Column(Boolean, default=False)
+    flag_reason = Column(Text)
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # Relationships
+    attempt = relationship("AssessmentAttempt", back_populates="quiz_answers")
+    assessment = relationship("Assessment")
+
+
+class AssessmentResult(Base):
+    """
+    Summary results from the Scoring Agent.
+    One result per attempt.
+    """
+    __tablename__ = "assessment_results"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False, unique=True)
+
+    # ========== SCORES ==========
+    overall_score = Column(DECIMAL(5, 2), nullable=False)
+    pass_status = Column(String(10), nullable=False)  # passed, failed
+    passing_threshold = Column(DECIMAL(5, 2))
+
+    # Round Breakdown
+    hr_score = Column(DECIMAL(5, 2))
+    hr_weightage = Column(Integer)
+    hr_questions_total = Column(Integer)
+    hr_questions_correct = Column(Integer)
+
+    technical_score = Column(DECIMAL(5, 2))
+    technical_weightage = Column(Integer)
+    technical_questions_total = Column(Integer)
+    technical_questions_correct = Column(Integer)
+
+    coding_score = Column(DECIMAL(5, 2))
+    coding_weightage = Column(Integer)
+    coding_questions_total = Column(Integer)
+    coding_tests_passed = Column(Integer)
+
+    # ========== DETAILED ANALYSIS ==========
+    round_scores = Column(JSONB, nullable=False)  # Detailed per-round breakdown
+    candidate_insights = Column(JSONB)  # {"strengths": [...], "weaknesses": [...], "summary": "..."}
+    skill_assessment = Column(JSONB)  # {"Python": "advanced", "SQL": "intermediate"}
+    hiring_recommendation = Column(String(20))  # strong_yes, yes, maybe, no, strong_no
+    recommendation_reason = Column(Text)
+    summary = Column(Text)  # 2-3 sentence assessment
+
+    # ========== TIME ANALYSIS ==========
+    total_time_taken_seconds = Column(Integer)
+    average_time_per_question = Column(Integer)
+    time_management_rating = Column(String(20))  # excellent, good, average, poor
+
+    # ========== PROCTORING SUMMARY ==========
+    proctoring_score = Column(DECIMAL(5, 2))  # Overall integrity score
+    proctoring_flags = Column(JSONB)  # [{"type": "tab_switch", "count": 3, "severity": "medium"}]
+    integrity_status = Column(String(20), default="clean")  # clean, flagged, suspicious
+
+    evaluated_at = Column(DateTime, default=datetime.utcnow)
+    evaluated_by = Column(String(50), default="scoring_agent")  # Agent identifier
+
+    # Relationships
+    attempt = relationship("AssessmentAttempt", back_populates="result")

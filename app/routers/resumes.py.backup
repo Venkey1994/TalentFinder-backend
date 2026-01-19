@@ -1,0 +1,1071 @@
+"""
+Resume Router
+"""
+import hashlib
+from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form
+from sqlalchemy.ext.asyncio import AsyncSession
+from typing import Optional, List
+from uuid import UUID
+
+from app.schemas.resume import (
+    ResumeResponse,
+    ResumeListResponse,
+    ResumeSearchRequest,
+    UploadBatchResponse,
+    DuplicateResolutionRequest,
+    ResumeVersionResponse,
+)
+from app.services.resume import ResumeService
+from app.services.folder import FolderService
+from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
+from app.services.usage_tracking import track_resume_upload
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.database import get_db as get_main_db
+
+# Import RAG assistant only if available
+try:
+    from app.services.rag_assistant import search_resumes_sync
+    RAG_AVAILABLE = True
+except ImportError:
+    RAG_AVAILABLE = False
+    search_resumes_sync = None
+
+router = APIRouter()
+
+
+@router.get("", response_model=ResumeListResponse)
+async def list_resumes(
+    source: Optional[str] = Query(None, description="my-resumes or internal-db"),
+    folder_id: Optional[UUID] = None,
+    search: Optional[str] = None,
+    skills: Optional[str] = Query(None, description="Comma-separated skills"),
+    experience_min: Optional[float] = None,
+    experience_max: Optional[float] = None,
+    location: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    List resumes with filtering and search.
+
+    - **source**: 'my-resumes' shows only user's uploads, 'internal-db' shows all tenant resumes
+    - **folder_id**: Filter by folder (only for my-resumes)
+    - **search**: Search by name, email, phone, skills
+    """
+    # Check internal DB access
+    if source == "internal-db" and not current_user.can_access_internal_db:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You don't have access to the internal database",
+        )
+
+    resume_service = ResumeService(db)
+    skills_list = skills.split(",") if skills else None
+
+    items, total = await resume_service.list_resumes(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id if source == "my-resumes" else None,
+        folder_id=folder_id,
+        search=search,
+        skills=skills_list,
+        page=page,
+        page_size=page_size,
+    )
+
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return ResumeListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get("/{resume_id}", response_model=ResumeResponse)
+async def get_resume(
+    resume_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get a specific resume by ID.
+    """
+    resume_service = ResumeService(db)
+    resume = await resume_service.get_resume(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id if not current_user.can_access_internal_db else None,
+    )
+
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    return resume
+
+
+@router.post("/upload", response_model=ResumeResponse)
+async def upload_single_resume(
+    file: UploadFile = File(...),
+    folder_id: Optional[UUID] = Form(None),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
+):
+    """
+    Upload a single resume file.
+    Supports PDF, DOC, DOCX formats.
+    **Consumes 1 Resume Upload Unit (RU)**
+    """
+    # Check quota before upload
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RU",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
+    # Validate file type
+    allowed_types = ['application/pdf', 'application/msword',
+                     'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
+    if file.content_type not in allowed_types:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid file type. Allowed: PDF, DOC, DOCX"
+        )
+
+    # Read file content
+    file_content = await file.read()
+    file_size_kb = len(file_content) // 1024
+
+    # Check for duplicate before uploading
+    file_hash = hashlib.sha256(file_content).hexdigest()
+    resume_service = ResumeService(db)
+
+    existing = await resume_service.check_duplicate(
+        tenant_id=current_user.tenant_id,
+        file_hash=file_hash,
+    )
+
+    if existing:
+        # Get folder info if exists
+        folder_name = None
+        folder_path = "My Resumes"
+        if existing.folder_id:
+            folder_service = FolderService(db)
+            folder = await folder_service.get_folder_by_id(existing.folder_id, current_user.tenant_id)
+            if folder:
+                folder_name = folder.name
+                folder_path = f"My Resumes / {folder.name}"
+
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "This resume already exists in the system",
+                "is_exact_duplicate": True,  # File hash matches exactly
+                "existing_resume": {
+                    "id": str(existing.id),
+                    "candidate_name": existing.candidate_name or existing.file_name,
+                    "email": existing.candidate_email or "",
+                    "file_name": existing.file_name,
+                    "file_size": existing.file_size or 0,
+                    "folder_id": str(existing.folder_id) if existing.folder_id else None,
+                    "folder_name": folder_name,
+                    "folder_path": folder_path,
+                    "upload_date": str(existing.created_at) if existing.created_at else None,
+                    "version": existing.version or 1,
+                },
+                "content_differences": []  # Empty for exact duplicates
+            }
+        )
+
+    resume_data, resume_id = await resume_service.upload_resume(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        file_name=file.filename,
+        file_content=file_content,
+        folder_id=folder_id,
+        database_name=current_user.database_name,
+    )
+
+    # Track usage in main database (based on plan)
+    # Use resume_id from service to avoid session expiry issues
+    await track_resume_upload(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        resume_id=str(resume_id),
+        user_id=current_user.id,
+        file_size_kb=file_size_kb,
+    )
+
+    # Track usage via external admin API
+    print(f"[USAGE-RESUME] ========== RESUME UPLOAD USAGE TRACKING ==========")
+    print(f"[USAGE-RESUME] Resume ID: {resume_id}")
+    print(f"[USAGE-RESUME] File: {file.filename}")
+    print(f"[USAGE-RESUME] Tenant ID: {current_user.tenant_id}")
+    print(f"[USAGE-RESUME] User ID: {current_user.id}")
+
+    try:
+        from app.services.usage_tracking import track_usage_external, UsageTrackingService, QuotaType
+
+        result = await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",  # Resume Upload quota
+            amount=1,
+            operation_type="resume_upload",
+            resource_id=str(resume_id),
+            tenant_id=str(current_user.tenant_id),
+            metadata={
+                "file_name": file.filename,
+                "file_size_kb": file_size_kb,
+            }
+        )
+
+        print(f"[USAGE-RESUME] API Response: {result}")
+        if result.get("status") == "success":
+            print(f"[USAGE-RESUME] SUCCESS - Usage recorded for resume upload (external)")
+        else:
+            print(f"[USAGE-RESUME] FAILED - {result.get('error', 'Unknown error')}")
+
+        # Also record locally for Recent Activity display
+        try:
+            service = UsageTrackingService(db)
+            await service.record_usage(
+                tenant_id=current_user.tenant_id,
+                quota_type=QuotaType.RESUME_UPLOAD,
+                amount=1,
+                operation_type="Resume Upload",
+                resource_id=str(resume_id),
+                user_id=current_user.id,
+                metadata={
+                    "file_name": file.filename,
+                    "file_size_kb": file_size_kb,
+                }
+            )
+            print(f"[USAGE-RESUME] SUCCESS - Usage recorded locally")
+        except Exception as local_e:
+            print(f"[USAGE-RESUME] Local recording failed: {local_e}")
+
+    except Exception as e:
+        print(f"[USAGE-RESUME] ERROR - Exception during usage tracking: {e}")
+        import traceback
+        traceback.print_exc()
+
+    print(f"[USAGE-RESUME] ================================================")
+
+    # Debug: Log resume_data before returning
+    print(f"[RESUME-API] Returning resume_data:")
+    print(f"[RESUME-API] candidate_name: {resume_data.get('candidate_name')}")
+    print(f"[RESUME-API] email: {resume_data.get('email')}")
+    print(f"[RESUME-API] phone: {resume_data.get('phone')}")
+
+    # resume_data is already a dict, can be directly serialized by FastAPI
+    return resume_data
+
+
+@router.post("/upload/bulk", response_model=UploadBatchResponse)
+async def upload_bulk_resumes(
+    files: List[UploadFile] = File(...),
+    folder_id: Optional[UUID] = Form(None),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
+):
+    """
+    Upload multiple resume files at once using async processing.
+    Returns a batch ID to track progress - files are processed in background.
+    **Consumes 1 Resume Upload Unit (RU) per file**
+    """
+    import os
+    import aiofiles
+    from uuid import uuid4
+    from app.config import settings
+    from app.models.resume import ResumeUploadItem
+    from app.tasks.resume_tasks import process_resume_task
+
+    # Check quota before bulk upload
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RU",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
+    # Check if remaining quota is enough for bulk upload
+    remaining = quota_check.get("remaining", 0)
+    if remaining < len(files):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Insufficient Resume Upload quota. Need {len(files)} units, only {remaining} remaining."
+        )
+
+    allowed_types = ['application/pdf', 'application/msword',
+                     'application/vnd.openxmlformats-officedocument.wordprocessingml.document']
+
+    resume_service = ResumeService(db)
+
+    # Filter valid files
+    valid_files = [f for f in files if f.content_type in allowed_types]
+    if not valid_files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No valid resume files provided. Allowed: PDF, DOC, DOCX"
+        )
+
+    # Create batch
+    batch = await resume_service.create_upload_batch(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        file_count=len(valid_files),
+    )
+
+    # Ensure upload directory exists
+    upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
+    os.makedirs(upload_dir, exist_ok=True)
+
+    # Check for duplicates first before processing
+    duplicates_found = []
+    files_to_process = []
+
+    for file in valid_files:
+        # Read file content
+        file_content = await file.read()
+
+        # Compute file hash
+        file_hash = hashlib.sha256(file_content).hexdigest()
+
+        # Check for existing resume with same hash
+        existing = await resume_service.check_duplicate(
+            tenant_id=current_user.tenant_id,
+            file_hash=file_hash,
+        )
+
+        if existing:
+            duplicates_found.append({
+                "file_name": file.filename,
+                "existing_id": str(existing.id),
+                "existing_name": existing.candidate_name or existing.file_name,
+            })
+        else:
+            files_to_process.append({
+                "file": file,
+                "content": file_content,
+                "hash": file_hash,
+            })
+
+    # If all files are duplicates, return error
+    if duplicates_found and not files_to_process:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "message": "All uploaded files are duplicates of existing resumes",
+                "duplicates": duplicates_found,
+            }
+        )
+
+    # Update batch count if some files were duplicates
+    if duplicates_found:
+        batch.duplicates = len(duplicates_found)
+        batch.total_files = len(files_to_process)
+        batch.pending = len(files_to_process)
+
+    # Save files and queue Celery tasks for non-duplicate files
+    for file_data in files_to_process:
+        file_content = file_data["content"]
+        original_file = file_data["file"]
+
+        # Generate unique file path
+        file_ext = os.path.splitext(original_file.filename)[1]
+        unique_name = f"{uuid4()}{file_ext}"
+        file_path = os.path.join(upload_dir, unique_name)
+
+        # Save file to disk
+        async with aiofiles.open(file_path, "wb") as f:
+            await f.write(file_content)
+
+        # Create batch item record
+        batch_item = ResumeUploadItem(
+            batch_id=batch.id,
+            file_name=original_file.filename,
+            status="processing",
+        )
+        db.add(batch_item)
+        await db.flush()
+
+        # Queue Celery task
+        process_resume_task.delay(
+            batch_id=str(batch.id),
+            batch_item_id=str(batch_item.id),
+            tenant_id=str(current_user.tenant_id),
+            user_id=str(current_user.id),
+            file_path=file_path,
+            file_name=original_file.filename,
+            folder_id=str(folder_id) if folder_id else None,
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            store_in_internal_db=True,
+        )
+
+        print(f"[BULK-UPLOAD] Queued task for: {original_file.filename} (batch: {batch.id})")
+
+    # Log duplicate info if any
+    if duplicates_found:
+        print(f"[BULK-UPLOAD] Skipped {len(duplicates_found)} duplicate files: {[d['file_name'] for d in duplicates_found]}")
+
+    await db.commit()
+
+    print(f"[BULK-UPLOAD] Batch {batch.id} created with {len(valid_files)} files queued for processing")
+
+    # Return batch status immediately - return the batch object directly
+    return batch
+
+
+@router.get("/upload/batch/{batch_id}", response_model=UploadBatchResponse)
+async def get_upload_batch_status(
+    batch_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get the status of a bulk upload batch.
+    """
+    resume_service = ResumeService(db)
+    batch = await resume_service.get_batch_status(
+        batch_id=batch_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not batch:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Batch not found",
+        )
+
+    return batch
+
+
+@router.post("/upload/resolve-duplicate")
+async def resolve_duplicate(
+    request: DuplicateResolutionRequest,
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Resolve a duplicate resume.
+    Actions: 'discard', 'overwrite', or 'version'
+    """
+    resume_service = ResumeService(db)
+    result = await resume_service.resolve_duplicate(
+        batch_item_id=request.batch_item_id,
+        action=request.action,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid duplicate resolution request",
+        )
+
+    return result
+
+
+@router.post("/upload/resolve-duplicate-upload", response_model=ResumeResponse)
+async def resolve_duplicate_and_upload(
+    file: UploadFile = File(...),
+    existing_resume_id: UUID = Form(...),
+    action: str = Form(...),  # 'discard', 'overwrite', 'version'
+    folder_id: Optional[UUID] = Form(None),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
+):
+    """
+    Resolve a duplicate and upload the resume.
+
+    Actions:
+    - 'discard': Don't upload, keep existing resume (returns existing resume)
+    - 'overwrite': Delete existing and save new (consumes 1 upload unit)
+    - 'version': Keep existing, save new as version (consumes 1 upload unit)
+    """
+    if action not in ['discard', 'overwrite', 'version']:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid action. Must be 'discard', 'overwrite', or 'version'"
+        )
+
+    resume_service = ResumeService(db)
+
+    # Get existing resume
+    existing = await resume_service.get_resume(
+        resume_id=existing_resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not existing:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Existing resume not found"
+        )
+
+    # Handle discard action
+    if action == 'discard':
+        return existing
+
+    # For overwrite and version, check quota
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="RU",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Resume upload quota exhausted. Used: {quota_check.get('used', 0)}/{quota_check.get('limit', 0)}. Please upgrade your plan."
+        )
+
+    # Read file content
+    file_content = await file.read()
+    file_size_kb = len(file_content) // 1024
+
+    if action == 'overwrite':
+        # Delete existing resume
+        await resume_service.delete_resume(
+            resume_id=existing_resume_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+        )
+
+        # Upload new resume
+        resume_data, resume_id = await resume_service.upload_resume(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_name=file.filename,
+            file_content=file_content,
+            folder_id=folder_id or existing.folder_id,
+            database_name=current_user.database_name,
+        )
+
+    elif action == 'version':
+        # Upload as new version (linked to existing resume)
+        resume_data, resume_id = await resume_service.upload_resume_version(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_name=file.filename,
+            file_content=file_content,
+            parent_resume_id=existing_resume_id,
+            folder_id=folder_id or existing.folder_id,
+            database_name=current_user.database_name,
+        )
+
+    # Track usage
+    await track_resume_upload(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        resume_id=str(resume_id),
+        user_id=current_user.id,
+        file_size_kb=file_size_kb,
+    )
+
+    # Track usage via external API
+    try:
+        from app.services.usage_tracking import track_usage_external
+
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="RU",
+            amount=1,
+            operation_type=f"resume_upload_{action}",
+            resource_id=str(resume_id),
+            tenant_id=str(current_user.tenant_id),
+            metadata={
+                "file_name": file.filename,
+                "file_size_kb": file_size_kb,
+                "action": action,
+                "existing_resume_id": str(existing_resume_id),
+            }
+        )
+    except Exception as e:
+        print(f"[USAGE-RESUME] Usage tracking error: {e}")
+
+    return resume_data
+
+
+@router.put("/{resume_id}/move")
+async def move_resume_to_folder(
+    resume_id: UUID,
+    folder_id: Optional[UUID] = None,
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Move a resume to a different folder.
+    Pass folder_id=None to move to root.
+    """
+    resume_service = ResumeService(db)
+    success = await resume_service.move_resume(
+        resume_id=resume_id,
+        folder_id=folder_id,
+        user_id=current_user.id,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not move resume",
+        )
+
+    return {"message": "Resume moved successfully"}
+
+
+@router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_resume(
+    resume_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Delete a resume.
+    """
+    resume_service = ResumeService(db)
+    success = await resume_service.delete_resume(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found or cannot be deleted",
+        )
+
+
+@router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])
+async def get_resume_versions(
+    resume_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get all versions of a resume.
+    """
+    resume_service = ResumeService(db)
+    return await resume_service.get_resume_versions(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+
+@router.get("/{resume_id}/download")
+async def download_resume(
+    resume_id: UUID,
+    token: Optional[str] = Query(None, description="Auth token for iframe/embed preview"),
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Download/preview the resume file.
+    Opens inline in browser for preview.
+    """
+    from fastapi.responses import FileResponse
+    import os
+
+    resume_service = ResumeService(db)
+    file_path = await resume_service.get_resume_file_path(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not file_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume file not found",
+        )
+
+    # Get filename for content disposition
+    filename = os.path.basename(file_path)
+
+    # Determine content type based on file extension
+    ext = os.path.splitext(filename)[1].lower()
+    content_type = "application/pdf" if ext == ".pdf" else "application/octet-stream"
+
+    # Return file with inline disposition so it opens in browser
+    return FileResponse(
+        file_path,
+        filename=filename,
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f"inline; filename=\"{filename}\"",
+            "Content-Type": content_type,
+        }
+    )
+
+
+@router.get("/{resume_id}/preview")
+async def preview_resume(
+    resume_id: UUID,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Preview resume file - converts DOCX/DOC to PDF for inline viewing.
+    """
+    from fastapi.responses import FileResponse
+    import os
+    import subprocess
+    import tempfile
+    import shutil
+
+    resume_service = ResumeService(db)
+
+    # First check if resume exists in database
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found in database",
+        )
+
+    file_path = await resume_service.get_resume_file_path(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not file_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Resume file not found on disk. Stored path: {resume.file_path}",
+        )
+
+    filename = os.path.basename(file_path)
+    ext = os.path.splitext(filename)[1].lower()
+
+    # If already PDF, return directly
+    if ext == ".pdf":
+        return FileResponse(
+            file_path,
+            filename=filename,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f"inline; filename=\"{filename}\"",
+                "Content-Type": "application/pdf",
+            }
+        )
+
+    # For DOCX/DOC, convert to PDF using LibreOffice
+    if ext in [".docx", ".doc"]:
+        # Check if LibreOffice is installed
+        libreoffice_path = "/usr/bin/libreoffice"
+        if not os.path.exists(libreoffice_path):
+            # Try alternative paths
+            for alt_path in ["/usr/bin/soffice", "/usr/local/bin/libreoffice", "/snap/bin/libreoffice"]:
+                if os.path.exists(alt_path):
+                    libreoffice_path = alt_path
+                    break
+            else:
+                # LibreOffice not installed - return original file for download
+                print(f"[PREVIEW] LibreOffice not installed, returning original DOCX for download")
+                return FileResponse(
+                    file_path,
+                    filename=filename,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={
+                        "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                        "X-Preview-Fallback": "true",
+                    }
+                )
+
+        try:
+            # Create temp directory for conversion
+            temp_dir = tempfile.mkdtemp()
+            pdf_filename = os.path.splitext(filename)[0] + ".pdf"
+
+            # Copy source file to temp dir to avoid path/permission issues
+            temp_source = os.path.join(temp_dir, filename)
+            shutil.copy2(file_path, temp_source)
+
+            print(f"[PREVIEW] Converting {temp_source} to PDF in {temp_dir}")
+            print(f"[PREVIEW] Source file exists: {os.path.exists(temp_source)}, size: {os.path.getsize(temp_source)}")
+
+            # Convert using LibreOffice (full path with proper env)
+            env = os.environ.copy()
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            env["HOME"] = temp_dir  # LibreOffice needs HOME directory
+
+            # Create a unique user profile for this conversion to avoid locking issues
+            user_profile = os.path.join(temp_dir, "profile")
+            os.makedirs(user_profile, exist_ok=True)
+
+            result = subprocess.run(
+                [
+                    libreoffice_path,
+                    "--headless",
+                    "--nofirststartwizard",
+                    "--nologo",
+                    "--norestore",
+                    f"-env:UserInstallation=file://{user_profile}",
+                    "--convert-to", "pdf",
+                    "--outdir", temp_dir,
+                    temp_source
+                ],
+                capture_output=True,
+                timeout=120,
+                env=env,
+                cwd=temp_dir  # Run from temp dir
+            )
+
+            print(f"[PREVIEW] LibreOffice stdout: {result.stdout.decode()}")
+            print(f"[PREVIEW] LibreOffice stderr: {result.stderr.decode()}")
+            print(f"[PREVIEW] LibreOffice return code: {result.returncode}")
+
+            pdf_path = os.path.join(temp_dir, pdf_filename)
+            print(f"[PREVIEW] Looking for PDF at: {pdf_path}")
+            print(f"[PREVIEW] PDF exists: {os.path.exists(pdf_path)}")
+
+            # List temp dir contents
+            print(f"[PREVIEW] Temp dir contents: {os.listdir(temp_dir)}")
+
+            if os.path.exists(pdf_path):
+                # Read the PDF content
+                with open(pdf_path, 'rb') as f:
+                    pdf_content = f.read()
+
+                print(f"[PREVIEW] PDF size: {len(pdf_content)} bytes")
+
+                # Clean up temp directory
+                shutil.rmtree(temp_dir, ignore_errors=True)
+
+                # Return PDF response
+                from fastapi.responses import Response
+                return Response(
+                    content=pdf_content,
+                    media_type="application/pdf",
+                    headers={
+                        "Content-Disposition": f"inline; filename=\"{pdf_filename}\"",
+                        "Content-Type": "application/pdf",
+                    }
+                )
+            else:
+                # Conversion failed - return original file for download
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                print(f"[PREVIEW] PDF conversion failed, returning original DOCX for download")
+                return FileResponse(
+                    file_path,
+                    filename=filename,
+                    media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    headers={
+                        "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                        "X-Preview-Fallback": "true",
+                        "X-Conversion-Error": result.stderr.decode()[:200] if result.stderr else "Unknown error",
+                    }
+                )
+        except subprocess.TimeoutExpired:
+            print(f"[PREVIEW] LibreOffice timed out, returning original file")
+            return FileResponse(
+                file_path,
+                filename=filename,
+                media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                headers={
+                    "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                    "X-Preview-Fallback": "true",
+                }
+            )
+        except HTTPException:
+            raise
+        except Exception as e:
+            import traceback
+            print(f"[PREVIEW] Error: {traceback.format_exc()}")
+            # Return original file instead of error
+            return FileResponse(
+                file_path,
+                filename=filename,
+                media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                headers={
+                    "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                    "X-Preview-Fallback": "true",
+                }
+            )
+
+    # For other formats, return as-is
+    return FileResponse(
+        file_path,
+        filename=filename,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f"inline; filename=\"{filename}\"",
+        }
+    )
+
+
+@router.get("/stats/summary")
+async def get_resume_stats(
+    source: Optional[str] = Query(None, description="my-resumes or internal-db"),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get resume statistics (total, by status).
+    """
+    resume_service = ResumeService(db)
+    stats = await resume_service.get_resume_stats(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id if source == "my-resumes" else None,
+    )
+    return stats
+
+
+@router.post("/{resume_id}/reprocess", response_model=ResumeResponse)
+async def reprocess_resume(
+    resume_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Reprocess a resume (re-parse and regenerate embedding).
+    Useful if parsing failed or needs refresh.
+    """
+    resume_service = ResumeService(db)
+    resume = await resume_service.reprocess_resume(
+        resume_id=resume_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found or could not be reprocessed",
+        )
+
+    return resume
+
+
+@router.post("/search/semantic")
+async def semantic_search_resumes(
+    query: str = Query(..., description="Job description or search query"),
+    num_results: int = Query(10, ge=1, le=50, description="Number of results to return"),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Search resumes using AI-powered semantic search.
+
+    Uses the Agno RAG assistant to find candidates matching the query.
+    Supports natural language queries like job descriptions or skill requirements.
+    """
+    if not RAG_AVAILABLE or not is_knowledge_base_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Semantic search is not available. Agno/Phi package not installed.",
+        )
+
+    try:
+        result = search_resumes_sync(
+            query=query,
+            tenant_id=str(current_user.tenant_id),
+            num_results=num_results,
+        )
+        return result
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Semantic search failed: {str(e)}",
+        )
+
+
+@router.post("/knowledge-base/reload")
+async def reload_knowledge_base(
+    recreate: bool = Query(False, description="Recreate vector tables (drops existing data)"),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+):
+    """
+    Reload all resumes into the knowledge base.
+
+    Use this to rebuild the vector index after bulk changes.
+    Warning: If recreate=True, all existing vector data will be deleted.
+    """
+    if not is_knowledge_base_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Knowledge base is not available. Agno/Phi package not installed.",
+        )
+
+    try:
+        kb_service = get_knowledge_base_service(str(current_user.tenant_id))
+        if kb_service:
+            kb_service.load_resumes(recreate=recreate)
+        return {"message": "Knowledge base reloaded successfully", "recreate": recreate}
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Knowledge base reload failed: {str(e)}",
+        )
+
+
+@router.get("/knowledge-base/search")
+async def search_knowledge_base(
+    query: str = Query(..., description="Search query"),
+    num_documents: int = Query(10, ge=1, le=100, description="Number of documents to return"),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Direct search on the knowledge base without AI interpretation.
+
+    Returns raw document chunks matching the query.
+    Faster than semantic search but less intelligent.
+    """
+    if not is_knowledge_base_available():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Knowledge base is not available. Agno/Phi package not installed.",
+        )
+
+    try:
+        kb_service = get_knowledge_base_service(str(current_user.tenant_id))
+        if not kb_service:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Knowledge base service not available.",
+            )
+
+        results = kb_service.search(query=query, num_documents=num_documents)
+
+        # Convert results to JSON-serializable format
+        formatted_results = []
+        for doc in results:
+            formatted_results.append({
+                "content": doc.content if hasattr(doc, 'content') else str(doc),
+                "metadata": doc.meta_data if hasattr(doc, 'meta_data') else {},
+            })
+
+        return {
+            "query": query,
+            "num_results": len(formatted_results),
+            "results": formatted_results,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Knowledge base search failed: {str(e)}",
+        )

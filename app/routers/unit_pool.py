@@ -1,0 +1,2658 @@
+"""
+UN01: Tenant-Level Shared Unit Pool API Endpoints
+
+Endpoints for:
+- Tenant Admin: View unit pool status and consumption history
+- Super Admin: Adjust unit balances, view audit logs
+- Feature Services: Consume units (internal)
+"""
+from typing import Optional, List
+from uuid import UUID
+from datetime import datetime, timedelta
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Body
+from sqlalchemy.ext.asyncio import AsyncSession
+from pydantic import BaseModel, Field
+
+from app.database import get_db
+from app.services.unit_pool import UnitPoolService, UnitPoolError, InsufficientUnitsError
+from app.dependencies import get_current_user, require_tenant_admin, CurrentUser
+from app.models.tenant import Tenant
+from app.models.unit_pool import UnitType
+
+router = APIRouter()
+
+
+# =============================================================================
+# PYDANTIC SCHEMAS
+# =============================================================================
+
+class UnitPoolStatus(BaseModel):
+    """Response schema for unit pool status"""
+    id: Optional[str]
+    unit_type: str
+    unit_name: str
+    total_allocated: float  # UN04: Changed to float to support fractional units
+    total_consumed: float    # UN04: Changed to float
+    total_adjusted: float    # UN04: Changed to float
+    available_units: float   # UN04: Changed to float
+    usage_percentage: float
+    billing_cycle_start: Optional[str]
+    billing_cycle_end: Optional[str]
+    # UN05: Subscription-type-based allocation fields
+    subscription_type: Optional[str]
+    allocation_type: Optional[str]
+    expiry_date: Optional[str]
+    last_reset_at: Optional[str]
+    rollover_allowed: Optional[bool]
+    # Timestamps
+    last_consumption_at: Optional[str]
+    last_adjustment_at: Optional[str]
+
+
+class AllPoolsResponse(BaseModel):
+    """Response with all unit pool statuses"""
+    tenant_id: str
+    pools: dict  # {RS: UnitPoolStatus, AS: UnitPoolStatus, AIU: UnitPoolStatus}
+    tenant_status: Optional[str]
+
+
+class ConsumptionLogEntry(BaseModel):
+    """Consumption log entry"""
+    id: str
+    unit_type: str
+    units_consumed: float  # UN04: Changed to float
+    status: str
+    user_id: str
+    user_email: Optional[str]
+    user_name: Optional[str]
+    entity_type: Optional[str]
+    entity_id: Optional[str]
+    entity_name: Optional[str]
+    balance_before: Optional[float]  # UN04: Changed to float
+    balance_after: Optional[float]   # UN04: Changed to float
+    failure_reason: Optional[str]
+    created_at: str
+
+
+class AdjustmentLogEntry(BaseModel):
+    """Adjustment log entry"""
+    id: str
+    unit_type: str
+    action_type: str
+    units_amount: float  # UN04: Changed to float
+    balance_before: float  # UN04: Changed to float
+    balance_after: float   # UN04: Changed to float
+    actor_type: str
+    actor_id: Optional[str]
+    actor_email: Optional[str]
+    actor_name: Optional[str]
+    reason: str
+    notes: Optional[str]
+    reference_type: Optional[str]
+    reference_id: Optional[str]
+    created_at: str
+
+
+class AdjustUnitsRequest(BaseModel):
+    """Request to adjust units"""
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    adjustment: float = Field(..., description="Positive to add, negative to deduct")  # UN04: Changed to float
+    reason: str = Field(..., min_length=3, max_length=100, description="Reason for adjustment")
+    notes: Optional[str] = Field(None, max_length=500, description="Additional notes")
+    reference_type: Optional[str] = Field(None, description="e.g., ticket, subscription")
+    reference_id: Optional[str] = Field(None, description="Reference ID")
+
+
+class SetUnitsRequest(BaseModel):
+    """Request to set absolute unit balance"""
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    new_balance: float = Field(..., ge=0, description="New unit balance")  # UN04: Changed to float
+    reason: str = Field(..., min_length=3, max_length=100, description="Reason for change")
+    notes: Optional[str] = Field(None, max_length=500, description="Additional notes")
+
+
+class InitializePoolRequest(BaseModel):
+    """Request to initialize unit pools"""
+    plan_name: str = Field(..., description="Plan name for defaults")
+    units_config: Optional[dict] = Field(None, description="Custom units {RS: x, AS: y, AIU: z}")
+    billing_cycle_days: int = Field(30, description="Billing cycle length in days")
+    # UN05: Subscription type
+    subscription_type: Optional[str] = Field("MONTHLY", description="MONTHLY or ANNUAL")
+
+
+class AllocateMonthlyUnitsRequest(BaseModel):
+    """UN05: Request to allocate monthly units"""
+    plan_name: str = Field(..., description="Plan name for logging")
+    units_config: dict = Field(..., description="Unit allocation {RS: x, AS: y, AIU: z}")
+    billing_cycle_days: int = Field(30, description="Billing cycle length in days")
+    is_renewal: bool = Field(False, description="True if this is a billing cycle renewal")
+
+
+class AllocateAnnualUnitsRequest(BaseModel):
+    """UN05: Request to allocate annual units"""
+    plan_name: str = Field(..., description="Plan name for logging")
+    units_config: dict = Field(..., description="FULL-YEAR unit allocation {RS: x, AS: y, AIU: z}")
+    plan_duration_days: int = Field(365, description="Plan duration in days (default 365)")
+    is_renewal: bool = Field(False, description="True if this is a plan renewal")
+
+
+class RequestAddonUnitsRequest(BaseModel):
+    """UN07: Tenant Admin requests additional units"""
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    requested_units: float = Field(..., gt=0, description="Number of units requested")
+    request_reason: Optional[str] = Field(None, max_length=500, description="Why additional units are needed")
+    unit_price: Optional[float] = Field(None, description="Optional price per unit for billing reference")
+
+
+class ApproveAddonRequest(BaseModel):
+    """UN07: Super Admin approves add-on purchase"""
+    approved_units: Optional[float] = Field(None, gt=0, description="Approved quantity (defaults to requested if not provided)")
+    approval_notes: Optional[str] = Field(None, max_length=500, description="Super Admin's approval notes")
+
+
+class RejectAddonRequest(BaseModel):
+    """UN07: Super Admin rejects add-on purchase"""
+    rejection_notes: Optional[str] = Field(None, max_length=500, description="Reason for rejection")
+
+
+class ConsumeUnitsRequest(BaseModel):
+    """Internal request to consume units"""
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    units: float = Field(1, ge=0, description="Number of units to consume (supports fractional like 0.5)")  # UN04: Changed to float
+    entity_type: Optional[str] = Field(None, description="e.g., resume, assessment, interview")
+    entity_id: Optional[str] = Field(None, description="Entity UUID")
+    entity_name: Optional[str] = Field(None, description="Entity name for logging")
+    job_description_id: Optional[str] = Field(None, description="Related JD if applicable")
+    candidate_id: Optional[str] = Field(None, description="Related candidate if applicable")
+
+
+class ConsumeUnitsResponse(BaseModel):
+    """Response from unit consumption"""
+    success: bool
+    remaining_units: float  # UN04: Changed to float
+    message: Optional[str]
+
+
+class CheckAvailabilityResponse(BaseModel):
+    """Response for availability check"""
+    available: bool
+    units_available: float  # UN04: Changed to float
+    units_required: float   # UN04: Changed to float
+    message: Optional[str]
+
+
+class UsageSummaryResponse(BaseModel):
+    """Usage summary response"""
+    period: dict
+    by_type: dict
+    current_balances: dict
+
+
+class UsageTransparencyEntry(BaseModel):
+    """Single entry in usage transparency data"""
+    id: str
+    unit_type: str
+    units_consumed: float
+    status: str
+    created_at: str
+    user_email: Optional[str]
+    user_name: Optional[str]
+    entity_type: Optional[str]
+    entity_name: Optional[str]
+    balance_before: Optional[float]
+    balance_after: Optional[float]
+    is_partial_deduction: bool
+    is_non_deduction: bool
+    deduction_category: str
+    # Full details (when requested)
+    team_id: Optional[str] = None
+    team_name: Optional[str] = None
+    job_description_id: Optional[str] = None
+    candidate_id: Optional[str] = None
+    overall_score: Optional[float] = None
+
+
+class UsageTransparencyResponse(BaseModel):
+    """Response for usage transparency data"""
+    items: List[dict]
+    total: int
+    limit: int
+    offset: int
+    summary: dict
+
+
+# =============================================================================
+# TENANT ADMIN ENDPOINTS (RBAC02)
+# =============================================================================
+
+@router.get("/status", tags=["Unit Pool - All Roles"])
+async def get_unit_pool_status(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    UN06 AC1: Get current unit pool status for the tenant with role-based filtering.
+
+    Role-Based Visibility:
+    - Tenant Admin: Full pool status (all fields)
+    - Billing Manager: Billing summary only (limited fields)
+    - Standard User: Restricted (redirected to own consumption)
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # UN06 AC7: Check tenant status
+    from sqlalchemy import select
+    from app.middleware.unit_visibility import (
+        filter_pool_status,
+        check_tenant_status_for_visibility,
+        log_data_access,
+    )
+
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # Get pool status
+    service = UnitPoolService(db)
+    pools = await service.get_pool_status(UUID(tenant_id))
+
+    # UN06 AC1 & AC4: Filter based on role
+    filtered_pools = filter_pool_status(pools, current_user.role)
+
+    # Check if filtering returned an error
+    if isinstance(filtered_pools, dict) and "error" in filtered_pools:
+        raise HTTPException(
+            status_code=403,
+            detail=filtered_pools
+        )
+
+    # UN06 AC6: Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="pool_status",
+        endpoint="/status",
+    )
+    await db.commit()
+
+    return {
+        "tenant_id": tenant_id,
+        "pools": filtered_pools,
+        "tenant_status": tenant_status,
+    }
+
+
+@router.get("/status/{unit_type}", tags=["Unit Pool - Tenant Admin"])
+async def get_unit_pool_by_type(
+    unit_type: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get unit pool status for a specific unit type.
+    """
+    if unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    service = UnitPoolService(db)
+    pools = await service.get_pool_status(UUID(tenant_id), unit_type)
+
+    return pools.get(unit_type, {})
+
+
+@router.get("/consumption-history", tags=["Unit Pool - All Roles"])
+async def get_consumption_history(
+    request: Request,
+    unit_type: Optional[str] = Query(None, description="Filter by unit type"),
+    user_id: Optional[str] = Query(None, description="Filter by user ID (Tenant Admin only)"),
+    start_date: Optional[datetime] = Query(None, description="Start date filter"),
+    end_date: Optional[datetime] = Query(None, description="End date filter"),
+    status: Optional[str] = Query(None, description="Filter by status"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    UN06 AC1 & AC4: Get consumption history with role-based filtering.
+
+    Role-Based Visibility:
+    - Tenant Admin: All users' consumption
+    - Standard User: Only own consumption
+    - Billing Manager: No access (use usage-summary instead)
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # UN06 AC7: Check tenant status
+    from sqlalchemy import select
+    from app.middleware.unit_visibility import (
+        can_view_user_level_consumption,
+        filter_consumption_logs,
+        check_tenant_status_for_visibility,
+        log_data_access,
+        get_visibility_level,
+        VisibilityLevel,
+    )
+
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # UN06 AC1: Check if Billing Manager (no access to consumption logs)
+    visibility = get_visibility_level(current_user.role)
+    if visibility == VisibilityLevel.BILLING_ONLY:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "INSUFFICIENT_PERMISSIONS",
+                "message": "Billing managers cannot view detailed consumption logs. Use /usage-summary for aggregated billing data.",
+            }
+        )
+
+    # UN06 AC1 & AC4: Standard users can only view their own consumption
+    if visibility == VisibilityLevel.OWN_AND_TEAM:
+        # Override user_id filter to current user
+        user_id = str(current_user.id)
+    # Tenant Admin: Can filter by any user_id or view all
+
+    service = UnitPoolService(db)
+    history = await service.get_consumption_history(
+        tenant_id=UUID(tenant_id),
+        unit_type=unit_type,
+        user_id=UUID(user_id) if user_id else None,
+        start_date=start_date,
+        end_date=end_date,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+
+    # UN06 AC6: Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="consumption_history",
+        endpoint="/consumption-history",
+        filters_applied={
+            "unit_type": unit_type,
+            "user_id": user_id,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
+        },
+    )
+    await db.commit()
+
+    return {
+        "items": history,
+        "total": len(history),
+        "limit": limit,
+        "offset": offset,
+        "visibility": visibility,
+        "note": "Standard users see only their own consumption" if visibility == VisibilityLevel.OWN_AND_TEAM else None,
+    }
+
+
+@router.get("/usage-summary", tags=["Unit Pool - Admin & Billing"])
+async def get_usage_summary(
+    request: Request,
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    UN06 AC1: Get aggregated usage summary with role-based filtering.
+
+    Role-Based Visibility:
+    - Tenant Admin: Full aggregated summary
+    - Billing Manager: Billing-focused summary (no operational details)
+    - Standard User: Restricted (use /consumption-history for own data)
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # UN06 AC7: Check tenant status
+    from sqlalchemy import select
+    from app.middleware.unit_visibility import (
+        filter_usage_summary,
+        check_tenant_status_for_visibility,
+        log_data_access,
+        get_visibility_level,
+        VisibilityLevel,
+    )
+
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # UN06 AC1: Check if Standard User (no access to tenant-wide summary)
+    visibility = get_visibility_level(current_user.role)
+    if visibility == VisibilityLevel.OWN_AND_TEAM:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "INSUFFICIENT_PERMISSIONS",
+                "message": "Standard users cannot view tenant-wide usage summary. Use /consumption-history to view your own consumption.",
+            }
+        )
+
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    service = UnitPoolService(db)
+    summary = await service.get_usage_summary(
+        tenant_id=UUID(tenant_id),
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    # UN06 AC1 & AC4: Filter summary based on role
+    filtered_summary = filter_usage_summary(summary, current_user.role, current_user.id)
+
+    # Check if filtering returned an error
+    if isinstance(filtered_summary, dict) and "error" in filtered_summary:
+        raise HTTPException(
+            status_code=403,
+            detail=filtered_summary
+        )
+
+    # UN06 AC6: Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="usage_summary",
+        endpoint="/usage-summary",
+        filters_applied={"days": days},
+    )
+    await db.commit()
+
+    return filtered_summary
+
+
+@router.get("/usage-transparency", response_model=UsageTransparencyResponse, tags=["Unit Pool - Usage Transparency"])
+async def get_usage_transparency(
+    request: Request,
+    unit_type: Optional[str] = Query(None, description="Filter by unit type (RS, AS, AIU)"),
+    start_date: Optional[datetime] = Query(None, description="Start date filter"),
+    end_date: Optional[datetime] = Query(None, description="End date filter"),
+    include_non_deductions: bool = Query(True, description="Include failed/abandoned actions (0 unit)"),
+    include_partial_deductions: bool = Query(True, description="Include partial deductions (0.5 AS, etc.)"),
+    deduction_category: Optional[str] = Query(None, description="Filter by category: FULL, PARTIAL, NON_DEDUCTION"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Feature Usage Transparency: Visibility of Unit Deductions in Dashboard.
+
+    Provides detailed visibility into unit consumption with categorization:
+    - **Full Deductions** (1.0 units): Resume Scoring (RS), Assessment invite sent (AS), AI Interview session (AIU)
+    - **Partial Deductions** (0.5 units): Partial assessment completion, session cutoff
+    - **Non-Deductions** (0 units): Failed operations, abandoned sessions, insufficient units
+
+    Role-Based Access:
+    - Tenant Admin: Full access to all consumption data with details
+    - Billing Manager: Summary only (use /usage-summary instead)
+    - Standard User: Own consumption only
+
+    Returns comprehensive usage data including:
+    - Deduction category classification
+    - Team/JD/Candidate associations
+    - Score results where applicable
+    - Summary statistics by unit type and status
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # Role-based access check
+    from app.middleware.unit_visibility import (
+        get_visibility_level,
+        log_data_access,
+        check_tenant_status_for_visibility,
+        VisibilityLevel,
+    )
+    from sqlalchemy import select
+
+    # Check tenant status
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # Billing Manager: No access to detailed transparency data
+    visibility = get_visibility_level(current_user.role)
+    if visibility == VisibilityLevel.BILLING_ONLY:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "INSUFFICIENT_PERMISSIONS",
+                "message": "Billing managers cannot view detailed usage transparency. Use /usage-summary for aggregated billing data.",
+            }
+        )
+
+    # Standard User: Only own consumption
+    user_filter = None
+    if visibility == VisibilityLevel.OWN_AND_TEAM:
+        user_filter = current_user.id
+
+    # Validate deduction_category if provided
+    if deduction_category and deduction_category not in ["FULL", "PARTIAL", "NON_DEDUCTION"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid deduction_category. Must be FULL, PARTIAL, or NON_DEDUCTION"
+        )
+
+    # Get transparency data from service
+    service = UnitPoolService(db)
+    data = await service.get_usage_transparency_data(
+        tenant_id=UUID(tenant_id),
+        unit_type=unit_type,
+        start_date=start_date,
+        end_date=end_date,
+        include_non_deductions=include_non_deductions,
+        include_partial_deductions=include_partial_deductions,
+        deduction_category=deduction_category,
+        user_id=user_filter,
+        limit=limit,
+        offset=offset,
+    )
+
+    # Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="usage_transparency",
+        endpoint="/usage-transparency",
+        filters_applied={
+            "unit_type": unit_type,
+            "start_date": start_date.isoformat() if start_date else None,
+            "end_date": end_date.isoformat() if end_date else None,
+            "include_non_deductions": include_non_deductions,
+            "include_partial_deductions": include_partial_deductions,
+            "deduction_category": deduction_category,
+        },
+    )
+    await db.commit()
+
+    return UsageTransparencyResponse(
+        items=data["items"],
+        total=data["total"],
+        limit=limit,
+        offset=offset,
+        summary=data["summary"],
+    )
+
+
+@router.get("/usage-transparency/summary", tags=["Unit Pool - Usage Transparency"])
+async def get_usage_transparency_summary(
+    request: Request,
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Feature Usage Transparency: Summary statistics for unit deductions.
+
+    Provides aggregated statistics:
+    - Total by unit type (RS, AS, AIU)
+    - Breakdown by deduction category (Full, Partial, Non-Deduction)
+    - Status distribution (SUCCESS, FAILED, ABANDONED, etc.)
+
+    Role-Based Access:
+    - Tenant Admin: Full summary
+    - Billing Manager: Billing-focused summary
+    - Standard User: Own consumption summary only
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    from app.middleware.unit_visibility import (
+        get_visibility_level,
+        log_data_access,
+        check_tenant_status_for_visibility,
+        VisibilityLevel,
+    )
+    from sqlalchemy import select
+
+    # Check tenant status
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    visibility = get_visibility_level(current_user.role)
+    user_filter = None
+    if visibility == VisibilityLevel.OWN_AND_TEAM:
+        user_filter = current_user.id
+
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    service = UnitPoolService(db)
+    data = await service.get_usage_transparency_data(
+        tenant_id=UUID(tenant_id),
+        start_date=start_date,
+        end_date=end_date,
+        include_non_deductions=True,
+        include_partial_deductions=True,
+        user_id=user_filter,
+        limit=10000,  # Get all for summary
+        offset=0,
+    )
+
+    # Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="usage_transparency_summary",
+        endpoint="/usage-transparency/summary",
+        filters_applied={"days": days},
+    )
+    await db.commit()
+
+    return {
+        "tenant_id": tenant_id,
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+            "days": days,
+        },
+        "summary": data["summary"],
+        "total_records": data["total"],
+        "visibility_scope": "own_consumption" if user_filter else "tenant_wide",
+    }
+
+
+# =============================================================================
+# EXPORT ENDPOINTS - Tenant Usage History View
+# =============================================================================
+
+@router.get("/export/consumption-history", tags=["Unit Pool - Export"])
+async def export_consumption_history(
+    request: Request,
+    format: str = Query("csv", description="Export format: csv or excel"),
+    unit_type: Optional[str] = Query(None, description="Filter by unit type (RS, AS, AIU)"),
+    user_id: Optional[str] = Query(None, description="Filter by user ID"),
+    status: Optional[str] = Query(None, description="Filter by status"),
+    start_date: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Tenant Usage History View: Export consumption history as CSV or Excel.
+
+    Role-Based Access:
+    - Tenant Admin: Can export all users' consumption
+    - Standard User: Can only export own consumption
+
+    Returns downloadable file with consumption data.
+    """
+    from fastapi.responses import StreamingResponse
+    from io import StringIO, BytesIO
+    import csv
+    from datetime import datetime as dt
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # Role-based filtering
+    from app.middleware.unit_visibility import (
+        get_visibility_level,
+        log_data_access,
+        VisibilityLevel,
+    )
+
+    visibility = get_visibility_level(current_user.role)
+
+    # Standard users can only export their own data
+    if visibility == VisibilityLevel.OWN_AND_TEAM:
+        user_id = str(current_user.id)
+
+    # Parse date filters
+    parsed_start = None
+    parsed_end = None
+    if start_date:
+        try:
+            parsed_start = dt.strptime(start_date, "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid start_date format. Use YYYY-MM-DD")
+    if end_date:
+        try:
+            parsed_end = dt.strptime(end_date, "%Y-%m-%d").replace(hour=23, minute=59, second=59)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid end_date format. Use YYYY-MM-DD")
+
+    # Get consumption history (no limit for export)
+    service = UnitPoolService(db)
+    history = await service.get_consumption_history(
+        tenant_id=UUID(tenant_id),
+        unit_type=unit_type,
+        user_id=UUID(user_id) if user_id else None,
+        start_date=parsed_start,
+        end_date=parsed_end,
+        status=status,
+        limit=10000,  # Maximum export limit
+        offset=0,
+    )
+
+    # Audit log the export
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="consumption_history_export",
+        endpoint="/export/consumption-history",
+        filters_applied={
+            "format": format,
+            "unit_type": unit_type,
+            "user_id": user_id,
+            "status": status,
+            "start_date": start_date,
+            "end_date": end_date,
+            "record_count": len(history),
+        },
+    )
+    await db.commit()
+
+    if format.lower() == "csv":
+        # Generate CSV
+        output = StringIO()
+        writer = csv.writer(output)
+
+        # Header row
+        writer.writerow([
+            "ID", "Date", "Unit Type", "Units Consumed", "Status",
+            "User Email", "User Name", "Entity Type", "Entity Name",
+            "Balance Before", "Balance After", "Failure Reason", "Score"
+        ])
+
+        # Data rows
+        for entry in history:
+            writer.writerow([
+                entry.get("id", ""),
+                entry.get("created_at", ""),
+                entry.get("unit_type", ""),
+                entry.get("units_consumed", 0),
+                entry.get("status", ""),
+                entry.get("user_email", ""),
+                entry.get("user_name", ""),
+                entry.get("entity_type", ""),
+                entry.get("entity_name", ""),
+                entry.get("balance_before", ""),
+                entry.get("balance_after", ""),
+                entry.get("failure_reason", ""),
+                entry.get("overall_score", ""),
+            ])
+
+        output.seek(0)
+        filename = f"consumption_history_{dt.now().strftime('%Y%m%d_%H%M%S')}.csv"
+
+        return StreamingResponse(
+            iter([output.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+
+    elif format.lower() == "excel":
+        # Generate Excel using openpyxl
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Font, PatternFill, Alignment
+        except ImportError:
+            raise HTTPException(
+                status_code=500,
+                detail="Excel export requires openpyxl library. Please install it."
+            )
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Consumption History"
+
+        # Header styling
+        header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+
+        # Header row
+        headers = [
+            "ID", "Date", "Unit Type", "Units Consumed", "Status",
+            "User Email", "User Name", "Entity Type", "Entity Name",
+            "Balance Before", "Balance After", "Failure Reason", "Score"
+        ]
+        for col, header in enumerate(headers, 1):
+            cell = ws.cell(row=1, column=col, value=header)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center")
+
+        # Data rows
+        for row_idx, entry in enumerate(history, 2):
+            ws.cell(row=row_idx, column=1, value=entry.get("id", ""))
+            ws.cell(row=row_idx, column=2, value=entry.get("created_at", ""))
+            ws.cell(row=row_idx, column=3, value=entry.get("unit_type", ""))
+            ws.cell(row=row_idx, column=4, value=entry.get("units_consumed", 0))
+            ws.cell(row=row_idx, column=5, value=entry.get("status", ""))
+            ws.cell(row=row_idx, column=6, value=entry.get("user_email", ""))
+            ws.cell(row=row_idx, column=7, value=entry.get("user_name", ""))
+            ws.cell(row=row_idx, column=8, value=entry.get("entity_type", ""))
+            ws.cell(row=row_idx, column=9, value=entry.get("entity_name", ""))
+            ws.cell(row=row_idx, column=10, value=entry.get("balance_before", ""))
+            ws.cell(row=row_idx, column=11, value=entry.get("balance_after", ""))
+            ws.cell(row=row_idx, column=12, value=entry.get("failure_reason", ""))
+            ws.cell(row=row_idx, column=13, value=entry.get("overall_score", ""))
+
+        # Auto-adjust column widths
+        for col in ws.columns:
+            max_length = 0
+            column = col[0].column_letter
+            for cell in col:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+            adjusted_width = min(max_length + 2, 50)
+            ws.column_dimensions[column].width = adjusted_width
+
+        # Save to BytesIO
+        output = BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        filename = f"consumption_history_{dt.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+        return StreamingResponse(
+            iter([output.getvalue()]),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+
+    else:
+        raise HTTPException(status_code=400, detail="Invalid format. Use 'csv' or 'excel'")
+
+
+@router.get("/export/usage-summary", tags=["Unit Pool - Export"])
+async def export_usage_summary(
+    request: Request,
+    format: str = Query("csv", description="Export format: csv or excel"),
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Tenant Usage History View: Export usage summary as CSV or Excel.
+
+    Role-Based Access:
+    - Tenant Admin: Full summary export
+    - Billing Manager: Billing-focused summary
+    - Standard User: Not allowed
+
+    Returns downloadable file with usage summary data.
+    """
+    from fastapi.responses import StreamingResponse
+    from io import StringIO, BytesIO
+    import csv
+    from datetime import datetime as dt
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # Role-based access check
+    from app.middleware.unit_visibility import (
+        get_visibility_level,
+        filter_usage_summary,
+        log_data_access,
+        VisibilityLevel,
+    )
+
+    visibility = get_visibility_level(current_user.role)
+    if visibility == VisibilityLevel.OWN_AND_TEAM:
+        raise HTTPException(
+            status_code=403,
+            detail="Standard users cannot export tenant-wide usage summary."
+        )
+
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    service = UnitPoolService(db)
+    summary = await service.get_usage_summary(
+        tenant_id=UUID(tenant_id),
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    # Filter based on role
+    filtered_summary = filter_usage_summary(summary, current_user.role, current_user.id)
+
+    # Audit log the export
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="usage_summary_export",
+        endpoint="/export/usage-summary",
+        filters_applied={"format": format, "days": days},
+    )
+    await db.commit()
+
+    if format.lower() == "csv":
+        output = StringIO()
+        writer = csv.writer(output)
+
+        # Header
+        writer.writerow(["Usage Summary Report"])
+        writer.writerow([f"Period: {start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}"])
+        writer.writerow([])
+
+        # Unit type breakdown
+        writer.writerow(["Unit Type", "Consumption Count", "Total Consumed"])
+        by_type = filtered_summary.get("by_type", {})
+        for unit_type, data in by_type.items():
+            writer.writerow([
+                unit_type,
+                data.get("consumption_count", 0),
+                data.get("total_consumed", 0),
+            ])
+
+        writer.writerow([])
+
+        # Current balances
+        writer.writerow(["Current Balances"])
+        writer.writerow(["Unit Type", "Total Allocated", "Total Consumed", "Available Units", "Usage %"])
+        balances = filtered_summary.get("current_balances", {})
+        for unit_type, data in balances.items():
+            writer.writerow([
+                unit_type,
+                data.get("total_allocated", 0),
+                data.get("total_consumed", 0),
+                data.get("available_units", 0),
+                f"{data.get('usage_percentage', 0):.1f}%",
+            ])
+
+        output.seek(0)
+        filename = f"usage_summary_{dt.now().strftime('%Y%m%d_%H%M%S')}.csv"
+
+        return StreamingResponse(
+            iter([output.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+
+    elif format.lower() == "excel":
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Font, PatternFill, Alignment
+        except ImportError:
+            raise HTTPException(status_code=500, detail="Excel export requires openpyxl library.")
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Usage Summary"
+
+        header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+        title_font = Font(bold=True, size=14)
+
+        # Title
+        ws.cell(row=1, column=1, value="Usage Summary Report").font = title_font
+        ws.cell(row=2, column=1, value=f"Period: {start_date.strftime('%Y-%m-%d')} to {end_date.strftime('%Y-%m-%d')}")
+
+        # Unit type breakdown
+        row = 4
+        headers = ["Unit Type", "Consumption Count", "Total Consumed"]
+        for col, header in enumerate(headers, 1):
+            cell = ws.cell(row=row, column=col, value=header)
+            cell.font = header_font
+            cell.fill = header_fill
+
+        by_type = filtered_summary.get("by_type", {})
+        for unit_type, data in by_type.items():
+            row += 1
+            ws.cell(row=row, column=1, value=unit_type)
+            ws.cell(row=row, column=2, value=data.get("consumption_count", 0))
+            ws.cell(row=row, column=3, value=data.get("total_consumed", 0))
+
+        # Current balances
+        row += 2
+        ws.cell(row=row, column=1, value="Current Balances").font = Font(bold=True, size=12)
+        row += 1
+        headers = ["Unit Type", "Total Allocated", "Total Consumed", "Available Units", "Usage %"]
+        for col, header in enumerate(headers, 1):
+            cell = ws.cell(row=row, column=col, value=header)
+            cell.font = header_font
+            cell.fill = header_fill
+
+        balances = filtered_summary.get("current_balances", {})
+        for unit_type, data in balances.items():
+            row += 1
+            ws.cell(row=row, column=1, value=unit_type)
+            ws.cell(row=row, column=2, value=data.get("total_allocated", 0))
+            ws.cell(row=row, column=3, value=data.get("total_consumed", 0))
+            ws.cell(row=row, column=4, value=data.get("available_units", 0))
+            ws.cell(row=row, column=5, value=f"{data.get('usage_percentage', 0):.1f}%")
+
+        # Auto-adjust columns
+        for col in ws.columns:
+            max_length = 0
+            column = col[0].column_letter
+            for cell in col:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+            ws.column_dimensions[column].width = min(max_length + 2, 50)
+
+        output = BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        filename = f"usage_summary_{dt.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+        return StreamingResponse(
+            iter([output.getvalue()]),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+
+    else:
+        raise HTTPException(status_code=400, detail="Invalid format. Use 'csv' or 'excel'")
+
+
+@router.get("/check-availability/{unit_type}", response_model=CheckAvailabilityResponse, tags=["Unit Pool - Tenant Admin"])
+async def check_unit_availability(
+    unit_type: str,
+    units_required: int = Query(1, ge=1),
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    UN02: Pre-action validation - Check if units are available before starting an operation.
+    Does NOT consume units. Use this before Resume Scoring, Assessment, or AI Interview.
+    """
+    if unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    service = UnitPoolService(db)
+    available, units, message = await service.check_availability(
+        tenant_id=UUID(tenant_id),
+        unit_type=unit_type,
+        units_required=units_required,
+    )
+
+    return CheckAvailabilityResponse(
+        available=available,
+        units_available=units,
+        units_required=units_required,
+        message=message,
+    )
+
+
+@router.post("/validate-before-action", tags=["Unit Pool - Validation"])
+async def validate_before_action(
+    unit_type: str = Body(..., description="RS, AS, or AIU"),
+    units_required: int = Body(1, ge=1, description="Number of units needed"),
+    action_type: str = Body(..., description="resume_scoring, assessment, ai_interview"),
+    entity_id: Optional[str] = Body(None, description="ID of entity being processed"),
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    UN02 AC1: Pre-action validation endpoint for frontend
+    Validates unit availability and tenant status before user starts an operation.
+    Returns detailed validation result with clear messaging.
+
+    Use this before:
+    - Starting Resume Scoring
+    - Sending Assessment Invites
+    - Initiating AI Interviews
+    """
+    if unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # UN02: Use validation helper
+    from app.middleware.unit_validation import validate_unit_availability
+
+    try:
+        is_available, available_units, error_msg = await validate_unit_availability(
+            db=db,
+            tenant_id=UUID(tenant_id),
+            unit_type=unit_type,
+            units_required=units_required,
+            user_id=current_user.id,
+            action_description=action_type,
+        )
+
+        return {
+            "valid": True,
+            "can_proceed": True,
+            "unit_type": unit_type,
+            "unit_name": {"RS": "Resume Scoring", "AS": "Assessment", "AIU": "AI Interview"}.get(unit_type),
+            "units_required": units_required,
+            "units_available": available_units,
+            "tenant_status": "ACTIVE",
+            "message": f"Sufficient units available. You can proceed with {action_type}.",
+        }
+
+    except HTTPException as e:
+        # Return validation failure details
+        detail = e.detail if isinstance(e.detail, dict) else {"message": str(e.detail)}
+
+        return {
+            "valid": False,
+            "can_proceed": False,
+            "unit_type": unit_type,
+            "unit_name": {"RS": "Resume Scoring", "AS": "Assessment", "AIU": "AI Interview"}.get(unit_type),
+            "units_required": units_required,
+            "units_available": detail.get("available_units", 0),
+            "tenant_status": detail.get("tenant_status", "UNKNOWN"),
+            "error": detail.get("error", "VALIDATION_FAILED"),
+            "message": detail.get("message", "Cannot proceed with this action"),
+            "action_required": detail.get("action_required", "Contact your administrator"),
+        }
+
+
+# =============================================================================
+# SUPER ADMIN ENDPOINTS
+# =============================================================================
+
+@router.get("/admin/tenant/{tenant_id}/status", tags=["Unit Pool - Super Admin"])
+async def admin_get_tenant_pool_status(
+    tenant_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Get unit pool status for any tenant (Super Admin only).
+    """
+    service = UnitPoolService(db)
+    pools = await service.get_pool_status(UUID(tenant_id))
+
+    # Get tenant info
+    from sqlalchemy import select
+    result = await db.execute(
+        select(Tenant.name, Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant = result.first()
+
+    return {
+        "tenant_id": tenant_id,
+        "tenant_name": tenant.name if tenant else None,
+        "tenant_status": tenant.status if tenant else None,
+        "pools": pools,
+    }
+
+
+@router.post("/admin/tenant/{tenant_id}/adjust", tags=["Unit Pool - Super Admin"])
+async def admin_adjust_units(
+    tenant_id: str,
+    data: AdjustUnitsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Adjust unit balance for a tenant (Super Admin only).
+    Positive adjustment adds units, negative deducts.
+    """
+    if data.unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    service = UnitPoolService(db)
+
+    try:
+        balance_before, balance_after = await service.adjust_units(
+            tenant_id=UUID(tenant_id),
+            unit_type=data.unit_type,
+            adjustment=data.adjustment,
+            actor_id=UUID(str(current_user.id)),
+            actor_email=current_user.email,
+            actor_name=current_user.name,
+            reason=data.reason,
+            notes=data.notes,
+            reference_type=data.reference_type,
+            reference_id=data.reference_id,
+            ip_address=request.client.host if request.client else None,
+        )
+
+        return {
+            "success": True,
+            "unit_type": data.unit_type,
+            "adjustment": data.adjustment,
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "message": f"Successfully {'added' if data.adjustment > 0 else 'deducted'} {abs(data.adjustment)} {data.unit_type} units",
+        }
+    except UnitPoolError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/admin/tenant/{tenant_id}/set", tags=["Unit Pool - Super Admin"])
+async def admin_set_units(
+    tenant_id: str,
+    data: SetUnitsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Set absolute unit balance for a tenant (Super Admin only).
+    """
+    if data.unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    service = UnitPoolService(db)
+
+    try:
+        balance_before, balance_after = await service.set_units(
+            tenant_id=UUID(tenant_id),
+            unit_type=data.unit_type,
+            new_balance=data.new_balance,
+            actor_id=UUID(str(current_user.id)),
+            actor_email=current_user.email,
+            actor_name=current_user.name,
+            reason=data.reason,
+            notes=data.notes,
+            ip_address=request.client.host if request.client else None,
+        )
+
+        return {
+            "success": True,
+            "unit_type": data.unit_type,
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "message": f"Successfully set {data.unit_type} units to {data.new_balance}",
+        }
+    except UnitPoolError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/admin/tenant/{tenant_id}/initialize", tags=["Unit Pool - Super Admin"])
+async def admin_initialize_pool(
+    tenant_id: str,
+    data: InitializePoolRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Initialize or reinitialize unit pools for a tenant (Super Admin only).
+    """
+    from uuid import uuid4
+
+    service = UnitPoolService(db)
+
+    now = datetime.utcnow()
+    billing_end = now + timedelta(days=data.billing_cycle_days)
+
+    try:
+        pools = await service.initialize_unit_pool(
+            tenant_id=UUID(tenant_id),
+            plan_id=uuid4(),  # Generate new plan reference
+            plan_name=data.plan_name,
+            units_config=data.units_config,
+            billing_cycle_start=now,
+            billing_cycle_end=billing_end,
+            actor_id=UUID(str(current_user.id)),
+            actor_email=current_user.email,
+        )
+
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "pools_initialized": list(pools.keys()),
+            "billing_cycle_start": now.isoformat(),
+            "billing_cycle_end": billing_end.isoformat(),
+        }
+    except UnitPoolError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/admin/tenant/{tenant_id}/adjustments", tags=["Unit Pool - Super Admin"])
+async def admin_get_adjustment_history(
+    tenant_id: str,
+    unit_type: Optional[str] = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Get adjustment history for a tenant (Super Admin only).
+    """
+    service = UnitPoolService(db)
+    history = await service.get_adjustment_history(
+        tenant_id=UUID(tenant_id),
+        unit_type=unit_type,
+        limit=limit,
+        offset=offset,
+    )
+
+    return {
+        "items": history,
+        "total": len(history),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.post("/admin/tenant/{tenant_id}/allocate-monthly", tags=["Unit Pool - Super Admin"])
+async def admin_allocate_monthly_units(
+    tenant_id: str,
+    data: AllocateMonthlyUnitsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN05 AC2 & AC4: Allocate units for MONTHLY subscription.
+    Called by control plane when:
+    - Tenant subscribes to monthly plan (is_renewal=False)
+    - Monthly billing cycle renews (is_renewal=True)
+
+    Monthly behavior:
+    - Units allocated PER billing cycle
+    - Unused units do NOT roll over (reset to 0)
+    - Fresh allocation at each cycle
+    """
+    from uuid import uuid4
+
+    service = UnitPoolService(db)
+    now = datetime.utcnow()
+    billing_end = now + timedelta(days=data.billing_cycle_days)
+
+    try:
+        pools = await service.allocate_monthly_units(
+            tenant_id=UUID(tenant_id),
+            plan_id=uuid4(),
+            plan_name=data.plan_name,
+            units_config=data.units_config,
+            billing_cycle_start=now,
+            billing_cycle_end=billing_end,
+            actor_id=UUID(str(current_user.id)),
+            actor_email=current_user.email,
+            is_renewal=data.is_renewal,
+        )
+
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "subscription_type": "MONTHLY",
+            "allocation_type": "RENEWAL" if data.is_renewal else "INITIAL",
+            "pools_allocated": {k: float(v.available_units) for k, v in pools.items()},
+            "billing_cycle_start": now.isoformat(),
+            "billing_cycle_end": billing_end.isoformat(),
+            "message": f"Monthly units {'renewed' if data.is_renewal else 'allocated'} successfully",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/admin/tenant/{tenant_id}/allocate-annual", tags=["Unit Pool - Super Admin"])
+async def admin_allocate_annual_units(
+    tenant_id: str,
+    data: AllocateAnnualUnitsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN05 AC3 & AC4: Allocate units for ANNUAL subscription.
+    Called by control plane when:
+    - Tenant subscribes to annual plan (is_renewal=False)
+    - Annual plan renews (is_renewal=True)
+
+    Annual behavior:
+    - Full-year unit pool allocated UPFRONT
+    - Units valid for entire plan duration
+    - Unused units EXPIRE at plan end
+    """
+    from uuid import uuid4
+
+    service = UnitPoolService(db)
+    now = datetime.utcnow()
+    plan_end = now + timedelta(days=data.plan_duration_days)
+
+    try:
+        pools = await service.allocate_annual_units(
+            tenant_id=UUID(tenant_id),
+            plan_id=uuid4(),
+            plan_name=data.plan_name,
+            units_config=data.units_config,
+            plan_start_date=now,
+            plan_end_date=plan_end,
+            actor_id=UUID(str(current_user.id)),
+            actor_email=current_user.email,
+            is_renewal=data.is_renewal,
+        )
+
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "subscription_type": "ANNUAL",
+            "allocation_type": "RENEWAL" if data.is_renewal else "INITIAL",
+            "pools_allocated": {k: float(v.available_units) for k, v in pools.items()},
+            "plan_start_date": now.isoformat(),
+            "plan_end_date": plan_end.isoformat(),
+            "expiry_date": plan_end.isoformat(),
+            "message": f"Annual units {'renewed' if data.is_renewal else 'allocated'} successfully. Units expire on {plan_end.date()}",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/admin/tenant/{tenant_id}/expire-annual", tags=["Unit Pool - Super Admin"])
+async def admin_expire_annual_units(
+    tenant_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN05 AC3: Expire unused units at annual plan end.
+    Called by control plane when annual plan reaches end date.
+    Sets all remaining units to 0 with audit logging.
+    """
+    service = UnitPoolService(db)
+    now = datetime.utcnow()
+
+    try:
+        expired_counts = await service.expire_annual_units(
+            tenant_id=UUID(tenant_id),
+            plan_end_date=now,
+        )
+
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "expired_at": now.isoformat(),
+            "expired_units": expired_counts,
+            "message": f"Expired {sum(expired_counts.values())} total units across all types",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# =============================================================================
+# UN07: MANUAL UNIT ADD-ON PURCHASE ENDPOINTS
+# =============================================================================
+
+@router.post("/addon/request", tags=["Unit Pool - Add-On Purchase"])
+async def request_addon_units(
+    data: RequestAddonUnitsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN07 AC1: Tenant Admin requests manual add-on unit purchase.
+
+    Creates a pending purchase request that requires Super Admin approval.
+    Add-on units are valid only until current plan expiry.
+    """
+    if data.unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    service = UnitPoolService(db)
+
+    try:
+        addon = await service.request_addon_units(
+            tenant_id=UUID(tenant_id),
+            unit_type=data.unit_type,
+            requested_units=data.requested_units,
+            requested_by=current_user.id,
+            requested_by_email=current_user.email,
+            requested_by_name=current_user.name,
+            request_reason=data.request_reason,
+            unit_price=data.unit_price,
+        )
+
+        return {
+            "success": True,
+            "addon_request_id": str(addon.id),
+            "tenant_id": tenant_id,
+            "unit_type": data.unit_type,
+            "requested_units": float(data.requested_units),
+            "status": addon.status,
+            "valid_until": addon.valid_until.isoformat(),
+            "message": f"Add-on purchase request submitted. Awaiting Super Admin approval. Units will be valid until {addon.valid_until.date()}",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/addon/history", tags=["Unit Pool - Add-On Purchase"])
+async def get_addon_purchase_history(
+    request: Request,
+    unit_type: Optional[str] = Query(None, description="Filter by unit type"),
+    status: Optional[str] = Query(None, description="Filter by status (PENDING, APPROVED, REJECTED, EXPIRED)"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    UN07 AC7: Get add-on purchase history for the tenant.
+
+    Tenant Admin can view all add-on purchases for their tenant.
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    service = UnitPoolService(db)
+    history = await service.get_addon_history(
+        tenant_id=UUID(tenant_id),
+        unit_type=unit_type,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+
+    return {
+        "items": history,
+        "total": len(history),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.post("/admin/addon/{addon_id}/approve", tags=["Unit Pool - Super Admin"])
+async def admin_approve_addon_request(
+    addon_id: str,
+    data: ApproveAddonRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN07 AC2 & AC3: Super Admin approves add-on purchase request.
+
+    Approves the request and immediately adds units to tenant's shared pool.
+    Super Admin can modify the requested quantity if needed.
+    """
+    service = UnitPoolService(db)
+
+    try:
+        addon = await service.approve_addon_request(
+            addon_id=UUID(addon_id),
+            approved_by=current_user.id,
+            approved_by_email=current_user.email,
+            approved_by_name=current_user.name,
+            approved_units=data.approved_units,
+            approval_notes=data.approval_notes,
+        )
+
+        return {
+            "success": True,
+            "addon_id": str(addon.id),
+            "tenant_id": str(addon.tenant_id),
+            "unit_type": addon.unit_type,
+            "requested_units": float(addon.requested_units),
+            "approved_units": float(addon.approved_units) if addon.approved_units else float(addon.requested_units),
+            "status": addon.status,
+            "applied_to_pool": addon.applied_to_pool,
+            "applied_at": addon.applied_at.isoformat() if addon.applied_at else None,
+            "valid_until": addon.valid_until.isoformat(),
+            "message": f"Add-on purchase approved. {addon.approved_units} {addon.unit_type} units added to tenant's pool. Valid until {addon.valid_until.date()}",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/admin/addon/{addon_id}/reject", tags=["Unit Pool - Super Admin"])
+async def admin_reject_addon_request(
+    addon_id: str,
+    data: RejectAddonRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN07 AC2: Super Admin rejects add-on purchase request.
+
+    Rejects the request with notes explaining the reason.
+    """
+    service = UnitPoolService(db)
+
+    try:
+        addon = await service.reject_addon_request(
+            addon_id=UUID(addon_id),
+            rejected_by=current_user.id,
+            rejected_by_email=current_user.email,
+            rejected_by_name=current_user.name,
+            rejection_notes=data.rejection_notes,
+        )
+
+        return {
+            "success": True,
+            "addon_id": str(addon.id),
+            "tenant_id": str(addon.tenant_id),
+            "unit_type": addon.unit_type,
+            "requested_units": float(addon.requested_units),
+            "status": addon.status,
+            "rejected_at": addon.rejected_at.isoformat() if addon.rejected_at else None,
+            "rejection_notes": addon.approval_notes,  # Reused field
+            "message": f"Add-on purchase request rejected",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/admin/addon/pending", tags=["Unit Pool - Super Admin"])
+async def admin_get_pending_addon_requests(
+    request: Request,
+    unit_type: Optional[str] = Query(None, description="Filter by unit type"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN07: Super Admin views all pending add-on purchase requests across all tenants.
+
+    Use this to see which tenants are requesting additional units.
+    """
+    from app.models.unit_pool import UnitAddon, AddonStatus
+
+    query = select(UnitAddon).where(UnitAddon.status == AddonStatus.PENDING.value)
+
+    if unit_type:
+        query = query.where(UnitAddon.unit_type == unit_type)
+
+    query = query.order_by(UnitAddon.created_at.desc())
+    query = query.limit(limit).offset(offset)
+
+    result = await db.execute(query)
+    addons = result.scalars().all()
+
+    service = UnitPoolService(db)
+    items = [service._addon_to_dict(addon) for addon in addons]
+
+    return {
+        "items": items,
+        "total": len(items),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.post("/admin/tenant/{tenant_id}/expire-addons", tags=["Unit Pool - Super Admin"])
+async def admin_expire_addon_units(
+    tenant_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    UN07 AC4: Expire add-on units at plan end.
+
+    Called by control plane when tenant's plan expires or renews.
+    All unused add-on units are expired and removed from the pool.
+    """
+    service = UnitPoolService(db)
+    now = datetime.utcnow()
+
+    try:
+        expired_counts = await service.expire_addon_units(
+            tenant_id=UUID(tenant_id),
+            plan_end_date=now,
+        )
+
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "expired_at": now.isoformat(),
+            "expired_addon_units": expired_counts,
+            "message": f"Expired {sum(expired_counts.values())} total add-on units across all types",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/admin/tenant/{tenant_id}/consumption", tags=["Unit Pool - Super Admin"])
+async def admin_get_consumption_history(
+    tenant_id: str,
+    unit_type: Optional[str] = Query(None),
+    user_id: Optional[str] = Query(None),
+    start_date: Optional[datetime] = Query(None),
+    end_date: Optional[datetime] = Query(None),
+    status: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+):
+    """
+    Get consumption history for any tenant (Super Admin only).
+    """
+    service = UnitPoolService(db)
+    history = await service.get_consumption_history(
+        tenant_id=UUID(tenant_id),
+        unit_type=unit_type,
+        user_id=UUID(user_id) if user_id else None,
+        start_date=start_date,
+        end_date=end_date,
+        status=status,
+        limit=limit,
+        offset=offset,
+    )
+
+    return {
+        "items": history,
+        "total": len(history),
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+# =============================================================================
+# INTERNAL CONSUMPTION ENDPOINTS (For Feature Services)
+# =============================================================================
+
+@router.post("/consume", response_model=ConsumeUnitsResponse, tags=["Unit Pool - Internal"])
+async def consume_units(
+    data: ConsumeUnitsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Consume units from the tenant's pool.
+    Called internally by feature services (Resume Scoring, Assessment, AI Interview).
+    """
+    if data.unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    service = UnitPoolService(db)
+
+    success, remaining, message = await service.consume_units(
+        tenant_id=UUID(tenant_id),
+        unit_type=data.unit_type,
+        units=data.units,
+        user_id=UUID(str(current_user.id)),
+        user_email=current_user.email,
+        user_name=current_user.name,
+        entity_type=data.entity_type,
+        entity_id=UUID(data.entity_id) if data.entity_id else None,
+        entity_name=data.entity_name,
+        job_description_id=UUID(data.job_description_id) if data.job_description_id else None,
+        candidate_id=UUID(data.candidate_id) if data.candidate_id else None,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
+        request_id=request.headers.get("x-request-id"),
+    )
+
+    if not success:
+        # Return 402 Payment Required for insufficient units
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "success": False,
+                "remaining_units": remaining,
+                "message": message,
+                "code": "INSUFFICIENT_UNITS",
+            }
+        )
+
+    return ConsumeUnitsResponse(
+        success=True,
+        remaining_units=remaining,
+        message=None,
+    )
+
+
+@router.post("/refund", tags=["Unit Pool - Internal"])
+async def refund_units(
+    unit_type: str = Body(...),
+    units: int = Body(1, ge=1),
+    reason: str = Body(...),
+    entity_type: Optional[str] = Body(None),
+    entity_id: Optional[str] = Body(None),
+    request: Request = None,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Refund units back to the pool (for failed operations).
+    """
+    if unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type")
+
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    service = UnitPoolService(db)
+
+    try:
+        new_balance = await service.refund_units(
+            tenant_id=UUID(tenant_id),
+            unit_type=unit_type,
+            units=units,
+            user_id=UUID(str(current_user.id)),
+            reason=reason,
+            entity_type=entity_type,
+            entity_id=UUID(entity_id) if entity_id else None,
+        )
+
+        return {
+            "success": True,
+            "units_refunded": units,
+            "new_balance": new_balance,
+        }
+    except UnitPoolError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# =============================================================================
+# FAILED & ABANDONED ACTION LOGGING ENDPOINTS
+# =============================================================================
+
+class LogAbandonedActionRequest(BaseModel):
+    """Request to log an abandoned action"""
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    entity_type: str = Field(..., description="Entity type: resume_scoring, assessment_attempt, etc.")
+    entity_id: Optional[str] = Field(None, description="Entity UUID")
+    entity_name: Optional[str] = Field(None, description="Entity name")
+    reason: Optional[str] = Field(None, description="Reason for abandonment")
+    job_description_id: Optional[str] = Field(None, description="JD UUID (for RS)")
+    candidate_id: Optional[str] = Field(None, description="Candidate UUID (for AS)")
+
+
+class LogInterruptedActionRequest(BaseModel):
+    """Request to log an interrupted action"""
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    entity_type: str = Field(..., description="Entity type: resume_scoring, assessment_attempt, etc.")
+    entity_id: Optional[str] = Field(None, description="Entity UUID")
+    entity_name: Optional[str] = Field(None, description="Entity name")
+    reason: Optional[str] = Field(None, description="Reason for interruption")
+    job_description_id: Optional[str] = Field(None, description="JD UUID (for RS)")
+    candidate_id: Optional[str] = Field(None, description="Candidate UUID (for AS)")
+
+
+@router.post("/log-abandoned", tags=["Unit Pool - Failed & Abandoned"])
+async def log_abandoned_action_endpoint(
+    request_body: LogAbandonedActionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Failed & Abandoned Action Logging: Log an abandoned action with 0 units.
+
+    Called when a user abandons an action mid-process (e.g., closes browser,
+    navigates away, cancels operation).
+
+    No units are deducted. Creates audit trail for reporting.
+    """
+    from app.middleware.unit_validation import log_abandoned_action
+
+    tenant_id = current_user.tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    log_id = await log_abandoned_action(
+        db=db,
+        tenant_id=tenant_id,
+        user_id=current_user.id,
+        unit_type=request_body.unit_type,
+        entity_type=request_body.entity_type,
+        entity_id=UUID(request_body.entity_id) if request_body.entity_id else None,
+        entity_name=request_body.entity_name,
+        reason=request_body.reason,
+        job_description_id=UUID(request_body.job_description_id) if request_body.job_description_id else None,
+        candidate_id=UUID(request_body.candidate_id) if request_body.candidate_id else None,
+    )
+
+    return {
+        "success": True,
+        "log_id": str(log_id) if log_id else None,
+        "status": "ABANDONED",
+        "units_consumed": 0,
+        "message": "Abandoned action logged successfully",
+    }
+
+
+@router.post("/log-interrupted", tags=["Unit Pool - Failed & Abandoned"])
+async def log_interrupted_action_endpoint(
+    request_body: LogInterruptedActionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Failed & Abandoned Action Logging: Log an interrupted action with 0 units.
+
+    Called when an action is interrupted due to connection loss, session timeout,
+    or system issues that prevent completion.
+
+    No units are deducted. Creates audit trail for reporting.
+    """
+    from app.middleware.unit_validation import log_interrupted_action
+
+    tenant_id = current_user.tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    log_id = await log_interrupted_action(
+        db=db,
+        tenant_id=tenant_id,
+        user_id=current_user.id,
+        unit_type=request_body.unit_type,
+        entity_type=request_body.entity_type,
+        entity_id=UUID(request_body.entity_id) if request_body.entity_id else None,
+        entity_name=request_body.entity_name,
+        reason=request_body.reason,
+        job_description_id=UUID(request_body.job_description_id) if request_body.job_description_id else None,
+        candidate_id=UUID(request_body.candidate_id) if request_body.candidate_id else None,
+    )
+
+    return {
+        "success": True,
+        "log_id": str(log_id) if log_id else None,
+        "status": "INTERRUPTED",
+        "units_consumed": 0,
+        "message": "Interrupted action logged successfully",
+    }
+
+
+# =============================================================================
+# TEAM-LEVEL USAGE VISIBILITY ENDPOINTS
+# =============================================================================
+
+class TeamUsageSummaryResponse(BaseModel):
+    """Response for team usage summary"""
+    team_id: str
+    team_name: Optional[str]
+    reporting_scope: str
+    period: dict
+    by_type: dict
+    note: str
+
+
+@router.get("/teams/{team_id}/usage", tags=["Unit Pool - Team Usage"])
+async def get_team_usage_summary(
+    team_id: str,
+    request: Request,
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Team-Level Usage Visibility: Get usage summary for a specific team.
+
+    Role-Based Access:
+    - Tenant Admin: Can view any team's usage
+    - Standard User/Viewer: Can only view their own team's usage
+    - Billing Manager: No access to team-level details
+
+    Returns aggregated usage without exposing individual user consumption.
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    from app.middleware.unit_visibility import (
+        can_user_view_team,
+        get_team_consumption_summary,
+        log_data_access,
+        check_tenant_status_for_visibility,
+        get_visibility_level,
+        VisibilityLevel,
+    )
+    from sqlalchemy import select
+
+    # Check tenant status
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # Check if Billing Manager (no team-level access)
+    visibility = get_visibility_level(current_user.role)
+    if visibility == VisibilityLevel.BILLING_ONLY:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "INSUFFICIENT_PERMISSIONS",
+                "message": "Billing managers cannot view team-level usage details. Use /usage-summary for aggregated billing data.",
+            }
+        )
+
+    # Check if user can view this team's data
+    can_view = await can_user_view_team(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        target_team_id=UUID(team_id),
+    )
+
+    if not can_view:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "TEAM_ACCESS_DENIED",
+                "message": "You can only view usage data for teams you belong to.",
+            }
+        )
+
+    # Get team usage summary
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    summary = await get_team_consumption_summary(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        team_id=UUID(team_id),
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    # Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="team_usage",
+        endpoint=f"/teams/{team_id}/usage",
+        filters_applied={"days": days, "team_id": team_id},
+    )
+    await db.commit()
+
+    return summary
+
+
+@router.get("/teams/usage", tags=["Unit Pool - Team Usage"])
+async def get_all_teams_usage_summary(
+    request: Request,
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Team-Level Usage Visibility: Get usage summary for all teams (Tenant Admin only).
+
+    Returns aggregated usage for all teams in the tenant.
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    from app.middleware.unit_visibility import (
+        get_all_teams_consumption_summary,
+        log_data_access,
+        check_tenant_status_for_visibility,
+        get_visibility_level,
+        VisibilityLevel,
+    )
+    from sqlalchemy import select
+
+    # Check tenant status
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # Only Tenant Admin can view all teams
+    visibility = get_visibility_level(current_user.role)
+    if visibility != VisibilityLevel.FULL:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "INSUFFICIENT_PERMISSIONS",
+                "message": "Only Tenant Admin can view usage for all teams. Use /teams/{team_id}/usage to view your team's usage.",
+            }
+        )
+
+    # Get all teams usage
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    summaries = await get_all_teams_consumption_summary(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    # Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="all_teams_usage",
+        endpoint="/teams/usage",
+        filters_applied={"days": days},
+    )
+    await db.commit()
+
+    return {
+        "tenant_id": tenant_id,
+        "reporting_scope": "all_teams",
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+        },
+        "teams": summaries,
+        "total_teams": len(summaries),
+    }
+
+
+@router.get("/my-teams/usage", tags=["Unit Pool - Team Usage"])
+async def get_my_teams_usage_summary(
+    request: Request,
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Team-Level Usage Visibility: Get usage summary for teams the current user belongs to.
+
+    Available for Standard Users and Viewers to see their team's usage.
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    from app.middleware.unit_visibility import (
+        get_user_teams,
+        get_team_consumption_summary,
+        log_data_access,
+        check_tenant_status_for_visibility,
+        get_visibility_level,
+        VisibilityLevel,
+    )
+    from sqlalchemy import select
+
+    # Check tenant status
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # Check if Billing Manager (no team-level access)
+    visibility = get_visibility_level(current_user.role)
+    if visibility == VisibilityLevel.BILLING_ONLY:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "INSUFFICIENT_PERMISSIONS",
+                "message": "Billing managers cannot view team-level usage details.",
+            }
+        )
+
+    # Get user's teams
+    user_teams = await get_user_teams(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+    )
+
+    if not user_teams:
+        return {
+            "tenant_id": tenant_id,
+            "reporting_scope": "my_teams",
+            "period": {
+                "start": None,
+                "end": None,
+            },
+            "teams": [],
+            "total_teams": 0,
+            "note": "You are not a member of any team.",
+        }
+
+    # Get usage for each team
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    summaries = []
+    for team in user_teams:
+        summary = await get_team_consumption_summary(
+            db=db,
+            tenant_id=UUID(tenant_id),
+            team_id=team["team_id"],
+            start_date=start_date,
+            end_date=end_date,
+            include_team_name=False,
+        )
+        summary["team_name"] = team["team_name"]
+        summaries.append(summary)
+
+    # Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="my_teams_usage",
+        endpoint="/my-teams/usage",
+        filters_applied={"days": days},
+    )
+    await db.commit()
+
+    return {
+        "tenant_id": tenant_id,
+        "reporting_scope": "my_teams",
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+        },
+        "teams": summaries,
+        "total_teams": len(summaries),
+    }
+
+
+# =============================================================================
+# MANUAL REFUND & CORRECTION LOGGING ENDPOINTS
+# =============================================================================
+
+class ManualRefundRequest(BaseModel):
+    """Request for processing a manual refund (called by Control Plane)"""
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    units: float = Field(..., gt=0, description="Number of units to refund")
+    reason: str = Field(..., min_length=5, description="Mandatory reason for refund")
+    bi_staff_id: str = Field(..., description="BI Staff user ID from Control Plane")
+    bi_staff_email: str = Field(..., description="BI Staff email")
+    bi_staff_name: Optional[str] = Field(None, description="BI Staff name")
+    acknowledgement_reference: Optional[str] = Field(None, description="External reference (ticket ID, etc.)")
+
+
+class RefundCorrectionRequest(BaseModel):
+    """Request for creating a refund correction (called by Control Plane)"""
+    original_refund_id: str = Field(..., description="The refund being corrected")
+    unit_type: str = Field(..., description="Unit type: RS, AS, or AIU")
+    corrected_units: float = Field(..., description="Adjustment amount (positive adds, negative deducts)")
+    correction_reason: str = Field(..., min_length=5, description="Why correction is needed")
+    bi_staff_id: str = Field(..., description="BI Staff user ID from Control Plane")
+    bi_staff_email: str = Field(..., description="BI Staff email")
+    bi_staff_name: Optional[str] = Field(None, description="BI Staff name")
+    acknowledgement_reference: Optional[str] = Field(None, description="External reference")
+
+
+class AcknowledgeRefundRequest(BaseModel):
+    """Request for tenant to acknowledge a refund"""
+    notes: Optional[str] = Field(None, description="Optional acknowledgement notes")
+
+
+@router.post("/admin/tenant/{tenant_id}/manual-refund", tags=["Unit Pool - Manual Refund (Control Plane)"])
+async def process_manual_refund(
+    tenant_id: str,
+    request_body: ManualRefundRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manual Refund & Correction Logging: Process a manual refund from BI Staff.
+
+    **This endpoint is called by Control Plane when BI Staff processes a manual refund.**
+
+    Requirements fulfilled:
+    - Log entry with tenant ID, BI Staff ID, units, reason, timestamp, acknowledgement
+    - Refund flagged as PENDING_ACKNOWLEDGEMENT until tenant confirms
+    - Immutable records (no updates, corrections create new records)
+    - Tenant-level isolation
+
+    Note: This endpoint does NOT require tenant user authentication as it's called
+    by Control Plane on behalf of BI Staff. Control Plane must handle BI Staff
+    authentication/authorization.
+    """
+    if request_body.unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    service = UnitPoolService(db)
+
+    # Get request metadata
+    request_ip = request.client.host if request.client else None
+    request_id = request.headers.get("X-Request-ID")
+
+    try:
+        result = await service.process_manual_refund(
+            tenant_id=UUID(tenant_id),
+            unit_type=request_body.unit_type,
+            units=request_body.units,
+            reason=request_body.reason,
+            bi_staff_id=UUID(request_body.bi_staff_id),
+            bi_staff_email=request_body.bi_staff_email,
+            bi_staff_name=request_body.bi_staff_name,
+            acknowledgement_reference=request_body.acknowledgement_reference,
+            request_ip=request_ip,
+            request_id=request_id,
+        )
+
+        return {
+            "success": True,
+            "refund_log": result,
+            "message": f"Manual refund of {request_body.units} {request_body.unit_type} units processed. Pending tenant acknowledgement.",
+        }
+    except UnitPoolError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/admin/tenant/{tenant_id}/refund-logs", tags=["Unit Pool - Manual Refund (Control Plane)"])
+async def get_refund_logs(
+    tenant_id: str,
+    request: Request,
+    status: Optional[str] = Query(None, description="Filter by acknowledgement status"),
+    unit_type: Optional[str] = Query(None, description="Filter by unit type"),
+    start_date: Optional[str] = Query(None, description="Filter from date (YYYY-MM-DD)"),
+    end_date: Optional[str] = Query(None, description="Filter to date (YYYY-MM-DD)"),
+    limit: int = Query(50, ge=1, le=100, description="Max records to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manual Refund & Correction Logging: Get refund logs for a tenant.
+
+    **This endpoint is called by Control Plane to query refund logs.**
+
+    Access Control: Only Super Admin or BI Staff can view logs (enforced by Control Plane).
+    Tenant isolation is enforced by filtering on tenant_id.
+    """
+    service = UnitPoolService(db)
+
+    # Parse dates
+    start_dt = None
+    end_dt = None
+    if start_date:
+        try:
+            start_dt = datetime.fromisoformat(start_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid start_date format. Use YYYY-MM-DD")
+    if end_date:
+        try:
+            end_dt = datetime.fromisoformat(end_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid end_date format. Use YYYY-MM-DD")
+
+    logs, total = await service.get_refund_logs(
+        tenant_id=UUID(tenant_id),
+        acknowledgement_status=status,
+        unit_type=unit_type,
+        start_date=start_dt,
+        end_date=end_dt,
+        limit=limit,
+        offset=offset,
+    )
+
+    return {
+        "items": logs,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
+@router.post("/admin/tenant/{tenant_id}/refund-correction", tags=["Unit Pool - Manual Refund (Control Plane)"])
+async def create_refund_correction(
+    tenant_id: str,
+    request_body: RefundCorrectionRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Manual Refund & Correction Logging: Create a correction for an existing refund.
+
+    **This endpoint is called by Control Plane when BI Staff needs to correct a refund.**
+
+    Immutability: Original records are never modified. Corrections create a new
+    record that references the original. This ensures full audit trail.
+    """
+    if request_body.unit_type not in ["RS", "AS", "AIU"]:
+        raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
+
+    service = UnitPoolService(db)
+
+    # Get request metadata
+    request_ip = request.client.host if request.client else None
+    request_id = request.headers.get("X-Request-ID")
+
+    try:
+        result = await service.create_refund_correction(
+            original_refund_id=UUID(request_body.original_refund_id),
+            tenant_id=UUID(tenant_id),
+            unit_type=request_body.unit_type,
+            corrected_units=request_body.corrected_units,
+            correction_reason=request_body.correction_reason,
+            bi_staff_id=UUID(request_body.bi_staff_id),
+            bi_staff_email=request_body.bi_staff_email,
+            bi_staff_name=request_body.bi_staff_name,
+            acknowledgement_reference=request_body.acknowledgement_reference,
+            request_ip=request_ip,
+            request_id=request_id,
+        )
+
+        return {
+            "success": True,
+            "correction_log": result,
+            "message": f"Refund correction of {request_body.corrected_units} units created. Pending tenant acknowledgement.",
+        }
+    except UnitPoolError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/refunds/{refund_id}/acknowledge", tags=["Unit Pool - Manual Refund (Tenant)"])
+async def acknowledge_refund(
+    refund_id: str,
+    request_body: AcknowledgeRefundRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Manual Refund & Correction Logging: Tenant user acknowledges a refund.
+
+    Role-Based Access:
+    - Tenant Admin: Can acknowledge any refund
+    - Billing Manager: Can acknowledge any refund (billing-related)
+    - Standard User: Cannot acknowledge refunds
+    - Viewer: Cannot acknowledge refunds
+
+    Tenant Acknowledgement Tracking: This confirms the tenant has reviewed
+    and accepted the refund.
+    """
+    tenant_id = current_user.tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # Role check - only Tenant Admin and Billing Manager can acknowledge
+    if current_user.role not in ["Tenant Admin", "Billing Manager"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Tenant Admin or Billing Manager can acknowledge refunds"
+        )
+
+    service = UnitPoolService(db)
+
+    try:
+        result = await service.acknowledge_refund(
+            refund_id=UUID(refund_id),
+            tenant_id=tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            user_name=getattr(current_user, 'full_name', None),
+            notes=request_body.notes,
+        )
+
+        return {
+            "success": True,
+            "refund_log": result,
+            "message": "Refund acknowledged successfully",
+        }
+    except UnitPoolError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/refunds/pending", tags=["Unit Pool - Manual Refund (Tenant)"])
+async def get_pending_refund_acknowledgements(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Manual Refund & Correction Logging: Get refunds pending acknowledgement.
+
+    Returns all refunds for the tenant that have not yet been acknowledged.
+    Displayed on tenant dashboard to notify admins of pending actions.
+
+    Role-Based Access:
+    - Tenant Admin: Can view pending refunds
+    - Billing Manager: Can view pending refunds
+    - Standard User: Limited visibility (own-related only)
+    - Viewer: No access
+    """
+    tenant_id = current_user.tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # Role check
+    if current_user.role not in ["Tenant Admin", "Billing Manager"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Tenant Admin or Billing Manager can view pending refunds"
+        )
+
+    service = UnitPoolService(db)
+
+    pending = await service.get_pending_acknowledgements(tenant_id=tenant_id)
+
+    return {
+        "items": pending,
+        "total": len(pending),
+        "message": f"{len(pending)} refund(s) pending acknowledgement" if pending else "No pending refunds",
+    }
+
+
+@router.get("/refunds/history", tags=["Unit Pool - Manual Refund (Tenant)"])
+async def get_tenant_refund_history(
+    request: Request,
+    status: Optional[str] = Query(None, description="Filter by acknowledgement status"),
+    unit_type: Optional[str] = Query(None, description="Filter by unit type"),
+    limit: int = Query(50, ge=1, le=100, description="Max records to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Manual Refund & Correction Logging: Get refund history for the current tenant.
+
+    Role-Based Access:
+    - Tenant Admin: Full access to all refund history
+    - Billing Manager: Full access to all refund history
+    - Standard User: No access
+    - Viewer: No access
+    """
+    tenant_id = current_user.tenant_id
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    # Role check
+    if current_user.role not in ["Tenant Admin", "Billing Manager"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Only Tenant Admin or Billing Manager can view refund history"
+        )
+
+    service = UnitPoolService(db)
+
+    logs, total = await service.get_refund_logs(
+        tenant_id=tenant_id,
+        acknowledgement_status=status,
+        unit_type=unit_type,
+        limit=limit,
+        offset=offset,
+    )
+
+    return {
+        "items": logs,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    }

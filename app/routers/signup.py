@@ -1,0 +1,863 @@
+"""
+Tenant Signup/Registration Router
+Handles new tenant registration and provisioning
+"""
+from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi.responses import JSONResponse
+from fastapi import Response
+from sqlalchemy.ext.asyncio import AsyncSession
+from datetime import datetime, timedelta
+from typing import Optional, Union, Tuple
+from pydantic import BaseModel, EmailStr, model_validator
+import httpx
+import logging
+
+from app.database import get_db
+from app.schemas.tenant import (
+    TenantRegisterRequest,
+    TenantRegisterResponse,
+    SubdomainCheckRequest,
+    SubdomainCheckResponse,
+    TenantStatus,
+    IsolationType,
+    RESERVED_SUBDOMAINS,
+)
+from app.services.provisioning import ProvisioningService
+from app.services.auth import AuthService
+from app.services.email import send_otp_email_db, verify_otp_db
+from app.config import settings
+from app.models.pending_registration import PendingRegistration
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+# DEPRECATED: In-memory storage - now using database (pending_registrations table)
+# pending_registrations: dict[str, dict] = {}
+
+# Valid plan IDs for PS01 compliance
+# Plans: Free Trial (1), Starter (2), Professional (3), Enterprise (4), Custom (5)
+# Note: This is kept for backward compatibility, but validation now accepts any positive integer
+VALID_PLAN_IDS = {1, 2, 3, 4, 5}
+PLAN_NAMES = {
+    1: "Free Trial",
+    2: "Starter",
+    3: "Professional",
+    4: "Enterprise",
+    5: "Custom"
+}
+
+
+async def validate_plan_id(plan_id: Optional[int], db: AsyncSession) -> Tuple[bool, str, int]:
+    """
+    Validate plan ID selection (PS01 Requirement).
+    Returns (is_valid, message, validated_plan_id)
+    Now validates against actual plans in database.
+    """
+    if plan_id is None:
+        # Default to Free Trial if no plan selected
+        return True, "Defaulting to Free Trial plan", 1
+
+    # Allow any positive integer plan ID (will be validated against database later)
+    if not isinstance(plan_id, int) or plan_id <= 0:
+        return False, f"Invalid plan ID: {plan_id}. Plan ID must be a positive integer.", 0
+
+    # Check if plan exists in database
+    from sqlalchemy import select, text
+    try:
+        result = await db.execute(
+            text("SELECT id, plan_name FROM plans WHERE id = :plan_id AND is_active = true"),
+            {"plan_id": plan_id}
+        )
+        plan = result.fetchone()
+
+        if plan:
+            plan_name = plan.plan_name if plan.plan_name else "Unknown Plan"
+            return True, f"Selected plan: {plan_name}", plan_id
+        else:
+            # Plan doesn't exist, default to Free Trial
+            logger.warning(f"Plan ID {plan_id} not found in database, defaulting to Free Trial")
+            return True, "Plan not found, defaulting to Free Trial", 1
+    except Exception as e:
+        logger.error(f"Error validating plan ID {plan_id}: {e}")
+        # On error, allow signup with Free Trial
+        return True, "Plan validation error, defaulting to Free Trial", 1
+
+
+class SignupPayload(BaseModel):
+    """Signup payload model with validation for free trial vs paid plans"""
+    company_name: str
+    subdomain: str
+    email: EmailStr
+    full_name: str
+    phone_number: Optional[str] = None
+    password: str
+    terms_accepted: bool
+    privacy_accepted: bool
+    plan_id: Optional[Union[str, int]] = None
+    payment_method_id: Optional[str] = None
+
+
+class VerifyEmailRequest(BaseModel):
+    """Email verification request"""
+    email: EmailStr
+    code: str
+
+
+class ResendVerificationRequest(BaseModel):
+    """Resend verification code request"""
+    email: EmailStr
+
+    # Temporarily disabled - will strip plan_id in the endpoint if no payment_method_id
+    # @model_validator(mode='after')
+    # def validate_payment_for_plan(self):
+    #     """Ensure payment_method_id is provided when plan_id is specified"""
+    #     if self.plan_id and not self.payment_method_id:
+    #         raise ValueError(
+    #             "payment_method_id is required when plan_id is provided. "
+    #             "Omit both plan_id and payment_method_id for free trial."
+    #         )
+    #     return self
+
+
+@router.post("/check-subdomain", response_model=SubdomainCheckResponse)
+async def check_subdomain_availability(
+    request: SubdomainCheckRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Check if a subdomain is available for registration.
+    Returns availability status and message.
+    """
+    subdomain = request.subdomain.lower().strip()
+
+    # Check reserved words
+    if subdomain in RESERVED_SUBDOMAINS:
+        return SubdomainCheckResponse(
+            subdomain=subdomain,
+            available=False,
+            message=f"'{subdomain}' is a reserved subdomain and cannot be used"
+        )
+
+    # Check length
+    if len(subdomain) < 3:
+        return SubdomainCheckResponse(
+            subdomain=subdomain,
+            available=False,
+            message="Subdomain must be at least 3 characters long"
+        )
+
+    # Check in database
+    provisioning_service = ProvisioningService(db)
+    available, message = await provisioning_service.check_subdomain_available(subdomain)
+
+    return SubdomainCheckResponse(
+        subdomain=subdomain,
+        available=available,
+        message=message
+    )
+
+
+@router.post(
+    "/register",
+    status_code=status.HTTP_201_CREATED
+)
+async def register_tenant(
+    payload: SignupPayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Step 1: Register tenant and send verification email.
+    The actual tenant creation happens after email verification.
+    OTP is stored in database (email_verifications table).
+    """
+    email_lower = payload.email.lower()
+
+    # Get the user's real IP address
+    client_ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent", "")
+
+    logger.info(f"Registration request from IP: {client_ip} for email: {payload.email}")
+
+    # Store registration data in database (survives backend restarts)
+    from sqlalchemy import select, delete
+
+    # Delete any existing pending registration for this email
+    await db.execute(
+        delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    await db.commit()
+
+    # Create new pending registration
+    pending_reg = PendingRegistration(
+        email=email_lower,
+        company_name=payload.company_name,
+        subdomain=payload.subdomain,
+        full_name=payload.full_name,
+        phone_number=payload.phone_number,
+        password=payload.password,
+        terms_accepted=payload.terms_accepted,
+        privacy_accepted=payload.privacy_accepted,
+        plan_id=str(payload.plan_id) if payload.plan_id else None,
+        payment_method_id=payload.payment_method_id,
+        ip_address=client_ip,
+        user_agent=user_agent,
+        expires_at=datetime.utcnow() + timedelta(hours=24),
+    )
+    db.add(pending_reg)
+    await db.commit()
+    await db.refresh(pending_reg)
+
+    logger.info(f"Stored pending registration in database for {email_lower}")
+
+    # Tenant Agreement Acceptance Logging: Log agreement acceptances during signup
+    if payload.terms_accepted or payload.privacy_accepted:
+        from app.services.agreement import AgreementService
+        agreement_service = AgreementService(db)
+
+        agreements_to_log = []
+        if payload.terms_accepted:
+            agreements_to_log.append({"type": "TERMS_OF_SERVICE", "version": "v1.0"})
+        if payload.privacy_accepted:
+            agreements_to_log.append({"type": "PRIVACY_POLICY", "version": "v1.0"})
+
+        try:
+            await agreement_service.log_multiple_agreements(
+                user_email=email_lower,
+                agreements=agreements_to_log,
+                ip_address=client_ip,
+                user_agent=user_agent,
+                pending_registration_id=pending_reg.id,
+                user_name=payload.full_name,
+                context_type="signup",
+            )
+            logger.info(f"Agreement acceptance logged for {email_lower}")
+        except Exception as e:
+            # Don't fail registration if agreement logging fails
+            logger.warning(f"Failed to log agreement acceptance for {email_lower}: {e}")
+
+    # Get request info for tracking
+    ip_address = client_ip
+
+    # Send verification email (stores OTP in database)
+    success, message = await send_otp_email_db(
+        db=db,
+        email=payload.email,
+        full_name=payload.full_name,
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+    if not success:
+        # Clean up pending registration from database
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send verification email: {message}"
+        )
+
+    logger.info(f"Verification email sent to {payload.email}")
+
+    return {
+        "message": "Verification email sent. Please check your inbox.",
+        "email": payload.email,
+        "requires_verification": True
+    }
+
+
+@router.post("/verify-email")
+async def verify_email(
+    request: VerifyEmailRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Step 2: Verify email with OTP code.
+    OTP is verified against database (email_verifications table).
+    Registration completion happens separately after terms acceptance.
+    """
+    email_lower = request.email.lower()
+
+    # Verify OTP from database
+    success, message = await verify_otp_db(db, request.email, request.code)
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=message
+        )
+
+    # Check if we have pending registration data in database
+    from sqlalchemy import select
+    result = await db.execute(
+        select(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    registration_data = result.scalar_one_or_none()
+
+    if not registration_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data not found. Please register again."
+        )
+
+    # Check if registration data has expired
+    if registration_data.is_expired():
+        # Clean up expired registration
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data has expired. Please register again."
+        )
+
+    logger.info(f"Email verified successfully for {request.email}")
+
+    return {
+        "message": "Email verified successfully",
+        "email": request.email,
+        "verified": True
+    }
+
+
+@router.post("/resend-verification")
+async def resend_verification(
+    request: ResendVerificationRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Resend verification code to email.
+    OTP is stored in database (email_verifications table).
+    """
+    email_lower = request.email.lower()
+
+    # Check if there's a pending registration in database
+    from sqlalchemy import select
+    result = await db.execute(
+        select(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    registration_data = result.scalar_one_or_none()
+
+    if not registration_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No pending registration found for this email. Please register first."
+        )
+
+    # Check if registration data has expired
+    if registration_data.is_expired():
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data has expired. Please register again."
+        )
+
+    # Get request info for tracking
+    ip_address = req.client.host if req.client else None
+    user_agent = req.headers.get("user-agent")
+
+    # Send new verification email (stores OTP in database)
+    success, message = await send_otp_email_db(
+        db=db,
+        email=request.email,
+        full_name=registration_data.full_name or "",
+        ip_address=ip_address,
+        user_agent=user_agent,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to send verification email: {message}"
+        )
+
+    logger.info(f"Verification email resent to {request.email}")
+
+    return {
+        "message": "Verification code sent successfully",
+        "email": request.email
+    }
+
+
+class CompleteRegistrationRequest(BaseModel):
+    """Complete registration request after email verification"""
+    email: EmailStr
+    password: Optional[str] = None
+    full_name: Optional[str] = None
+    company_name: Optional[str] = None
+    phone_number: Optional[str] = None
+
+
+def get_client_ip(request: Request) -> str:
+    """Get the real client IP address, considering proxy headers"""
+    # Check for X-Forwarded-For header (common when behind proxy/load balancer)
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        # X-Forwarded-For can contain multiple IPs, first one is the client
+        return forwarded_for.split(",")[0].strip()
+
+    # Check for X-Real-IP header
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip()
+
+    # Fall back to direct client IP
+    if request.client:
+        return request.client.host
+
+    return "unknown"
+
+
+@router.post("/complete-registration")
+async def complete_registration(
+    request_body: CompleteRegistrationRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Step 3: Complete registration after email verification and terms acceptance.
+    Forwards to upstream TalentFlow API to create tenant.
+    """
+    email_lower = request_body.email.lower()
+
+    # Get the user's real IP address
+    client_ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent", "")
+
+    logger.info(f"Complete registration request from IP: {client_ip}")
+
+    # Check if email was verified in database
+    # DEV MODE: Skip verification check if DEBUG=True
+    from app.services.email import EmailVerificationService
+    verification_service = EmailVerificationService(db)
+    is_verified = await verification_service.is_email_verified(email_lower)
+
+    if not is_verified:
+        if settings.DEBUG:
+            logger.warning(f"DEV MODE: Skipping email verification for {email_lower}")
+            print(f"[DEV MODE] Skipping email verification for {email_lower}")
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Email not verified. Please verify your email first."
+            )
+
+    # Get pending registration data from database
+    from sqlalchemy import select
+    result = await db.execute(
+        select(PendingRegistration).where(PendingRegistration.email == email_lower)
+    )
+    registration_data = result.scalar_one_or_none()
+
+    if not registration_data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data not found. Please register again."
+        )
+
+    # Check if registration data has expired
+    if registration_data.is_expired():
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Registration data has expired. Please register again."
+        )
+
+    # Forward to upstream TalentFlow API to complete registration
+    target_url = f"{settings.ADMIN_API_URL}/signup/public-register"
+
+    try:
+        # Use stored IP from registration, fallback to current IP
+        registration_ip = registration_data.ip_address or client_ip
+        registration_user_agent = registration_data.user_agent or user_agent
+
+        # Prepare payload for upstream TalentFlow API with IP address
+        # Use password from request_body if provided (frontend sends actual password)
+        # Otherwise fallback to registration_data (for backwards compatibility)
+        actual_password = request_body.password if request_body.password else registration_data.password
+        actual_full_name = request_body.full_name if request_body.full_name else registration_data.full_name
+        actual_company_name = request_body.company_name if request_body.company_name else registration_data.company_name
+        actual_phone = request_body.phone_number if request_body.phone_number else registration_data.phone_number
+
+        # Generate subdomain from ACTUAL company name (the current value, not stored value)
+        import re
+        subdomain = re.sub(r'[^a-z0-9]', '', actual_company_name.lower())[:20]
+        if len(subdomain) < 3:
+            # Fallback: use email domain
+            email_domain = registration_data.email.split('@')[1].split('.')[0]
+            subdomain = re.sub(r'[^a-z0-9]', '', email_domain.lower())[:20]
+        if len(subdomain) < 3:
+            subdomain = "tenant"  # Final fallback
+
+        # Use selected plan_id from registration, default to 1 (free trial)
+        # Validate plan ID (PS01 Requirement - Access Restriction Before Plan Selection)
+        selected_plan_id = registration_data.plan_id
+        if selected_plan_id:
+            try:
+                selected_plan_id = int(selected_plan_id)
+            except (ValueError, TypeError):
+                selected_plan_id = 1
+
+        # Validate the plan ID
+        is_valid, validation_msg, selected_plan_id = await validate_plan_id(selected_plan_id, db)
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=validation_msg
+            )
+        logger.info(f"Plan validation: {validation_msg}")
+
+        payload_dict = {
+            "company_name": actual_company_name,
+            "subdomain": subdomain,
+            "email": registration_data.email,
+            "full_name": actual_full_name,
+            "password": actual_password,
+            "terms_accepted": registration_data.terms_accepted,
+            "privacy_accepted": registration_data.privacy_accepted,
+            "ip_address": registration_ip,
+            "user_agent": registration_user_agent,
+            "plan_id": selected_plan_id,
+        }
+
+        # Add phone number if provided
+        if actual_phone:
+            payload_dict["phone_number"] = actual_phone
+
+        logger.info(f"Completing registration for {registration_data.email} from IP {client_ip}")
+        logger.info(f"Calling external API: {target_url}")
+        logger.info(f"Payload: {payload_dict}")
+        print(f"\n[DEBUG] Calling external API: {target_url}")
+        print(f"[DEBUG] Payload: {payload_dict}\n")
+
+        async with httpx.AsyncClient(timeout=120, verify=False) as client:
+            response = await client.post(
+                target_url,
+                json=payload_dict,
+                headers={"Content-Type": "application/json"},
+            )
+            print(f"[DEBUG] Response status: {response.status_code}")
+            print(f"[DEBUG] Response body: {response.text}")
+            logger.info(f"External API response: status={response.status_code}, body={response.text[:500]}")
+
+        if response.status_code >= 400:
+            error_detail = "Registration failed"
+            try:
+                error_data = response.json()
+                error_detail = error_data.get("detail", str(error_data))
+                logger.error(f"Upstream registration failed: status={response.status_code}, response={error_data}")
+                print(f"[DEBUG] [ERROR] UPSTREAM ERROR: status={response.status_code}, detail={error_detail}")
+            except Exception as e:
+                logger.error(f"Upstream registration failed: status={response.status_code}, body={response.text}, parse_error={e}")
+                print(f"[DEBUG] [ERROR] UPSTREAM ERROR: status={response.status_code}, body={response.text}")
+                error_detail = response.text or "Registration failed"
+            raise HTTPException(
+                status_code=response.status_code,
+                detail=error_detail
+            )
+
+        # After successful registration, create tables and copy admin user
+        try:
+            data = response.json()
+            tenant_id_str = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
+
+            print(f"[SIGNUP] Setting up tenant database for tenant_id: {tenant_id_str}")
+            logger.info(f"Setting up tenant database for tenant_id: {tenant_id_str}")
+
+            if tenant_id_str:
+                # Convert string to UUID
+                from uuid import UUID as PyUUID
+                try:
+                    tenant_uuid = PyUUID(tenant_id_str)
+                except ValueError:
+                    tenant_uuid = tenant_id_str
+
+                # Lookup tenant info from landlord database
+                from sqlalchemy import text
+                result = await db.execute(
+                    text("SELECT database_name, schema_name, admin_email, admin_name, password FROM tenants WHERE id = :id"),
+                    {"id": tenant_uuid}
+                )
+                tenant_row = result.fetchone()
+
+                print(f"[SIGNUP] Tenant lookup result: {tenant_row}")
+
+                if tenant_row and tenant_row[0]:
+                    database_name = tenant_row[0]
+                    schema_name = tenant_row[1]
+                    admin_email = tenant_row[2] or registration_data.email
+                    admin_name = tenant_row[3] or registration_data.full_name
+                    password_hash = tenant_row[4]
+
+                    # STEP 1: Create all tables in tenant schema
+                    print(f"[SIGNUP] Creating tables for {database_name}.{schema_name}")
+                    from app.routers.migrations import run_migrations
+
+                    try:
+                        table_results = await run_migrations(database_name, schema_name)
+                        print(f"[SIGNUP] Created {len(table_results)} tables")
+                        logger.info(f"Created {len(table_results)} tables for tenant {subdomain}")
+                    except Exception as e:
+                        print(f"[SIGNUP] Error creating tables: {e}")
+                        logger.error(f"Error creating tables for tenant {subdomain}: {e}")
+                        raise
+
+                    # STEP 2: Copy admin user to tenant's users table
+                    if password_hash:
+                        print(f"[SIGNUP] Copying admin user {admin_email}")
+                        from app.routers.migrations import copy_tenant_admin_to_users
+
+                        admin_result = await copy_tenant_admin_to_users(
+                            database_name=database_name,
+                            schema_name=schema_name,
+                            admin_email=admin_email,
+                            admin_name=admin_name,
+                            password_hash=password_hash,
+                        )
+                        logger.info(f"Admin copy result: {admin_result.status} - {admin_result.message}")
+                        print(f"[SIGNUP] Admin copy result: {admin_result.status} - {admin_result.message}")
+                    else:
+                        print(f"[SIGNUP] No password hash found, skipping admin copy")
+                else:
+                    logger.warning(f"Could not find tenant info: tenant_id={tenant_id_str}, row={tenant_row}")
+                    print(f"[SIGNUP] Could not find tenant info: tenant_id={tenant_id_str}, row={tenant_row}")
+            else:
+                print(f"[SIGNUP] No tenant_id in response: {data}")
+        except Exception as e:
+            import traceback
+            logger.error(f"Error setting up tenant database after registration: {e}")
+            print(f"[SIGNUP] Error setting up tenant: {e}")
+            print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
+            # Don't fail the registration if setup fails - tenant can manually trigger migration
+
+        # Clean up pending registration ONLY after successful registration
+        from sqlalchemy import delete
+        await db.execute(
+            delete(PendingRegistration).where(PendingRegistration.email == email_lower)
+        )
+        await db.commit()
+        logger.info(f"Cleaned up pending registration for {email_lower}")
+
+        # Return success with tokens if available
+        try:
+            data = response.json()
+            return {
+                "message": "Account created successfully",
+                "email": registration_data.email,
+                "full_name": registration_data.full_name,
+                "tenant_id": data.get("data", {}).get("tenant_id") or data.get("tenant_id"),
+                "subdomain": registration_data.subdomain,
+                "access_token": data.get("access_token"),
+                "refresh_token": data.get("refresh_token"),
+            }
+        except:
+            return {
+                "message": "Account created successfully",
+                "email": registration_data.email,
+                "full_name": registration_data.full_name,
+                "subdomain": registration_data.subdomain,
+            }
+
+    except httpx.RequestError as exc:
+        import traceback
+        print(f"[DEBUG] [ERROR] HTTPX RequestError: {type(exc).__name__}: {exc}")
+        print(f"[DEBUG] [ERROR] Traceback: {traceback.format_exc()}")
+        logger.error(f"HTTPX RequestError during registration: {type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Signup service unreachable: {type(exc).__name__} - {str(exc) or 'Connection failed'}"
+        )
+
+
+class PublicRegisterPayload(BaseModel):
+    """Public registration payload - creates tenant directly"""
+    company_name: str
+    subdomain: str
+    email: EmailStr
+    full_name: str
+    password: str
+    terms_accepted: bool
+    privacy_accepted: bool
+    plan_id: Optional[int] = 1
+
+
+@router.post("/public-register")
+async def public_register_tenant(
+    payload: PublicRegisterPayload,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Public endpoint to register and provision a new tenant.
+    Called after email verification is complete.
+    Logs tenant signup and plan selection events for audit (PS01 Requirement).
+    """
+    from app.schemas.tenant import TenantRegisterRequest, IsolationType
+    from app.services.auth import AuthService
+
+    # Get client IP and user agent for audit logging
+    client_ip = get_client_ip(request)
+    user_agent = request.headers.get("user-agent", "")
+
+    logger.info(f"Public registration for {payload.email} from IP: {client_ip}")
+
+    # Validate plan ID (PS01 Requirement - Access Restriction Before Plan Selection)
+    is_valid, validation_message, validated_plan_id = await validate_plan_id(payload.plan_id, db)
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=validation_message
+        )
+
+    logger.info(f"Plan validation: {validation_message}")
+
+    # Create tenant registration request
+    register_request = TenantRegisterRequest(
+        company_name=payload.company_name,
+        subdomain=payload.subdomain.lower(),
+        admin_email=payload.email,
+        admin_name=payload.full_name,
+        admin_password=payload.password,
+        plan_id=validated_plan_id,
+    )
+
+    # Provision tenant
+    provisioning_service = ProvisioningService(db)
+    tenant, success, message = await provisioning_service.provision_tenant(
+        data=register_request,
+        isolation_type=IsolationType.DATABASE,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=message
+        )
+
+    # Log tenant signup audit event with IP/user agent (PS01 Audit Requirement)
+    plan_name = PLAN_NAMES.get(validated_plan_id, "Free Trial")
+    await provisioning_service.log_tenant_signup_audit(
+        tenant_id=tenant.id,
+        plan_id=validated_plan_id,
+        plan_name=plan_name,
+        billing_cycle="MONTHLY",
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+
+    # Log plan selection event separately (PS01 Audit Requirement)
+    await provisioning_service.log_plan_selection_audit(
+        tenant_id=tenant.id,
+        plan_id=validated_plan_id,
+        plan_name=plan_name,
+        billing_cycle="MONTHLY",
+        ip_address=client_ip,
+        user_agent=user_agent,
+    )
+
+    # Generate tokens for the new user
+    auth_service = AuthService(db)
+    tokens = await auth_service.create_tokens_for_tenant_admin(tenant)
+
+    logger.info(f"Tenant provisioned successfully: {tenant.subdomain}")
+
+    return {
+        "message": "Account created successfully",
+        "tenant_id": str(tenant.id),
+        "subdomain": tenant.subdomain,
+        "access_token": tokens.get("access_token"),
+        "refresh_token": tokens.get("refresh_token"),
+    }
+
+
+@router.get("/plans")
+async def get_available_plans(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get available subscription plans for new tenants.
+    """
+    # Return hardcoded plans for now
+    # In production, query from plans table
+    return {
+        "plans": [
+            {
+                "id": 1,
+                "name": "Free Trial",
+                "description": "14-day free trial with limited features",
+                "price_monthly": 0,
+                "features": {
+                    "user_limit": 5,
+                    "storage_gb": 5,
+                    "resume_uploads": 100,
+                    "ai_interviews": 10,
+                }
+            },
+            {
+                "id": 2,
+                "name": "Starter",
+                "description": "For small teams getting started",
+                "price_monthly": 49,
+                "features": {
+                    "user_limit": 10,
+                    "storage_gb": 25,
+                    "resume_uploads": 500,
+                    "ai_interviews": 50,
+                }
+            },
+            {
+                "id": 3,
+                "name": "Professional",
+                "description": "For growing recruitment teams",
+                "price_monthly": 149,
+                "features": {
+                    "user_limit": 50,
+                    "storage_gb": 100,
+                    "resume_uploads": 2000,
+                    "ai_interviews": 200,
+                }
+            },
+            {
+                "id": 4,
+                "name": "Enterprise",
+                "description": "For large organizations",
+                "price_monthly": None,  # Custom pricing
+                "features": {
+                    "user_limit": -1,  # Unlimited
+                    "storage_gb": -1,
+                    "resume_uploads": -1,
+                    "ai_interviews": -1,
+                }
+            },
+            {
+                "id": 5,
+                "name": "Custom",
+                "description": "Tailored solutions with custom quotas and pricing",
+                "price_monthly": None,  # Contact sales
+                "contact_sales": True,
+                "features": {
+                    "user_limit": -1,  # Unlimited
+                    "storage_gb": -1,
+                    "resume_uploads": -1,
+                    "ai_interviews": -1,
+                    "custom_quotas": True,
+                    "white_label": True,
+                    "on_premise": True,
+                }
+            },
+        ]
+    }

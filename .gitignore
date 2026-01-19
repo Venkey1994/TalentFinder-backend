@@ -1,0 +1,19 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment variables
+.env
+.env.example
+.env.local
+.env.*.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+start_celery.sh
+
+/uploads/*

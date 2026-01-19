@@ -1,0 +1,129 @@
+"""
+TalentFlow Configuration
+All values should be set via environment variables (.env file)
+No hardcoded secrets or URLs - use .env.example as reference
+"""
+from pydantic_settings import BaseSettings
+from functools import lru_cache
+from typing import Optional
+from pathlib import Path
+import os
+
+# Get the directory where this config file is located
+CONFIG_DIR = Path(__file__).resolve().parent
+# The .env file should be in the parent directory (project root)
+ENV_FILE_PATH = CONFIG_DIR.parent / ".env"
+print(f"[CONFIG] Looking for .env at: {ENV_FILE_PATH}")
+print(f"[CONFIG] .env exists: {ENV_FILE_PATH.exists()}")
+
+
+class Settings(BaseSettings):
+    # Application
+    APP_NAME: str = "TalentFlow API"
+    APP_VERSION: str = "1.0.0"
+    DEBUG: bool = False
+    ENVIRONMENT: str = "development"
+    FRONTEND_URL: str = "http://localhost:3000"  # Frontend URL for email links
+
+    # Database - ALL values MUST come from environment
+    DATABASE_HOST: str = ""  # Required: Set in .env
+    DATABASE_PORT: int = 5432
+    DATABASE_NAME: str = "landlord_stg"
+    DATABASE_USER: str = ""  # Required: Set in .env
+    DATABASE_PASSWORD: str = ""  # Required: Set in .env
+
+    @property
+    def DATABASE_URL(self) -> str:
+        if not all([self.DATABASE_HOST, self.DATABASE_USER, self.DATABASE_PASSWORD]):
+            raise ValueError("Database configuration missing. Set DATABASE_HOST, DATABASE_USER, DATABASE_PASSWORD in .env")
+        return f"postgresql+asyncpg://{self.DATABASE_USER}:{self.DATABASE_PASSWORD}@{self.DATABASE_HOST}:{self.DATABASE_PORT}/{self.DATABASE_NAME}"
+
+    @property
+    def DATABASE_URL_SYNC(self) -> str:
+        if not all([self.DATABASE_HOST, self.DATABASE_USER, self.DATABASE_PASSWORD]):
+            raise ValueError("Database configuration missing. Set DATABASE_HOST, DATABASE_USER, DATABASE_PASSWORD in .env")
+        return f"postgresql://{self.DATABASE_USER}:{self.DATABASE_PASSWORD}@{self.DATABASE_HOST}:{self.DATABASE_PORT}/{self.DATABASE_NAME}"
+
+    def get_tenant_database_url(self, database_name: str, sync: bool = False) -> str:
+        """Build database URL for a specific tenant database"""
+        if not all([self.DATABASE_HOST, self.DATABASE_USER, self.DATABASE_PASSWORD]):
+            raise ValueError("Database configuration missing. Set DATABASE_HOST, DATABASE_USER, DATABASE_PASSWORD in .env")
+        driver = "postgresql" if sync else "postgresql+asyncpg"
+        return f"{driver}://{self.DATABASE_USER}:{self.DATABASE_PASSWORD}@{self.DATABASE_HOST}:{self.DATABASE_PORT}/{database_name}"
+
+    # JWT Authentication - Secret MUST come from environment
+    JWT_SECRET_KEY: str = ""  # Required: Set in .env (generate with: openssl rand -hex 32)
+    JWT_ALGORITHM: str = "HS256"
+    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8 hours (increased from 1 hour)
+    JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 30  # 30 days (increased from 7 days)
+
+    # OpenAI / LLM
+    OPENAI_API_KEY: Optional[str] = None  # Required for resume parsing/embeddings
+    GEMINI_API_KEY: Optional[str] = None  # Required for AI Talent Match filtering
+    EMBEDDING_MODEL: str = "text-embedding-3-large"
+    LLM_MODEL: str = "gpt-4o-mini"
+
+    # Redis (for Celery)
+    REDIS_URL: str = ""  # Optional: Set in .env for background tasks
+
+    # Admin/Upstream API
+    ADMIN_API_URL: str = ""  # Required: Set in .env
+
+    # File Storage
+    UPLOAD_DIR: str = "./uploads"
+    MAX_FILE_SIZE_MB: int = 3
+    ALLOWED_FILE_TYPES: str = "pdf,doc,docx,rtf,txt"
+
+    @property
+    def ALLOWED_FILE_TYPES_LIST(self) -> list:
+        return [ft.strip() for ft in self.ALLOWED_FILE_TYPES.split(",")]
+
+    # SMTP Email Configuration - All credentials MUST come from environment
+    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""  # Required: Set in .env
+    SMTP_PASSWORD: str = ""  # Required: Set in .env (use app password for Gmail)
+    SMTP_FROM_NAME: str = "TalentFlow"
+    SMTP_FROM_EMAIL: str = ""  # Required: Set in .env
+
+    # CORS (comma-separated string in .env, converted to list)
+    CORS_ORIGINS: str = ""  # Required: Set in .env (e.g., "http://localhost:3000,https://app.example.com")
+
+    @property
+    def CORS_ORIGINS_LIST(self) -> list:
+        if not self.CORS_ORIGINS:
+            # Default for development if not set
+            return ["http://localhost:3000", "http://localhost:3001", "http://localhost:5173"]
+        return [origin.strip() for origin in self.CORS_ORIGINS.split(",")]
+
+    # Frontend App URL (for generating links)
+    APP_URL: str = ""  # Required: Set in .env (e.g., "https://app.talentflow.com")
+
+    class Config:
+        env_file = str(ENV_FILE_PATH)  # Use explicit path to .env
+        case_sensitive = True
+
+    def validate_required(self) -> None:
+        """Validate that required environment variables are set"""
+        required = {
+            "DATABASE_HOST": self.DATABASE_HOST,
+            "DATABASE_USER": self.DATABASE_USER,
+            "DATABASE_PASSWORD": self.DATABASE_PASSWORD,
+            "JWT_SECRET_KEY": self.JWT_SECRET_KEY,
+        }
+        missing = [k for k, v in required.items() if not v]
+        if missing:
+            raise ValueError(f"Missing required environment variables: {', '.join(missing)}. Check your .env file.")
+
+
+@lru_cache()
+def get_settings() -> Settings:
+    s = Settings()
+    # Debug: Print loaded API keys
+    print(f"[CONFIG] Settings loaded successfully")
+    print(f"[CONFIG] OPENAI_API_KEY: {'Set (' + s.OPENAI_API_KEY[:10] + '...)' if s.OPENAI_API_KEY else 'NOT SET'}")
+    print(f"[CONFIG] GEMINI_API_KEY: {'Set' if s.GEMINI_API_KEY else 'NOT SET'}")
+    return s
+
+
+settings = get_settings()

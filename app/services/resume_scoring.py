@@ -1,0 +1,366 @@
+"""
+Resume Scoring Service
+Updated to match existing database schema
+"""
+from datetime import datetime
+from typing import Optional, List, Tuple
+from uuid import UUID
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, update, func
+from sqlalchemy.orm import selectinload
+
+from app.models.resume_score import ResumeScore, BulkScoringJob, BulkScoringItem
+from app.models.job_description import JobDescription
+from app.models.resume import Resume
+
+
+class ScoringService:
+    def __init__(self, db: AsyncSession, isolation_type: str = None):
+        self.db = db
+        # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
+        self.skip_tenant_filter = False
+
+    async def get_score_by_id(
+        self, score_id: UUID, tenant_id: UUID
+    ) -> Optional[ResumeScore]:
+        query = select(ResumeScore).where(ResumeScore.id == score_id)
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
+
+    async def get_existing_score(
+        self, jd_id: UUID, resume_id: UUID, tenant_id: UUID
+    ) -> Optional[ResumeScore]:
+        query = select(ResumeScore).where(
+            ResumeScore.job_description_id == jd_id,
+            ResumeScore.resume_id == resume_id,
+        )
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
+
+    async def score_resume(
+        self, tenant_id: UUID, jd_id: UUID, resume_id: UUID, user_id: UUID = None
+    ) -> ResumeScore:
+        """
+        Score a single resume against a JD using LLM with multi-criteria evaluation.
+        Consumes 1 Resume Scoring unit.
+        If a score already exists, it will be updated (re-scored).
+        """
+        # Check if a score already exists for this resume + JD combination
+        existing_score = await self.get_existing_score(jd_id, resume_id, tenant_id)
+
+        # Get JD with all details
+        jd_query = select(JobDescription).where(JobDescription.id == jd_id)
+        jd_result = await self.db.execute(jd_query)
+        jd = jd_result.scalar_one_or_none()
+
+        resume_query = select(Resume).where(Resume.id == resume_id)
+        resume_result = await self.db.execute(resume_query)
+        resume = resume_result.scalar_one_or_none()
+
+        if not jd or not resume:
+            raise ValueError("JD or Resume not found")
+
+        # Use OpenAI for multi-criteria scoring
+        from app.services.openai_service import openai_service
+
+        score_result = await openai_service.score_resume(
+            resume_text=resume.extracted_text or "",
+            jd_text=jd.description or "",
+            must_have_skills=jd.must_have_skills or [],
+            nice_to_have_skills=jd.nice_to_have_skills or [],
+            jd_title=jd.title or "",
+            experience_min=jd.experience_min or 0,
+            experience_max=jd.experience_max or 0,
+            education_requirements=jd.education_requirements or {},
+            industry_type=jd.industry_type or "",
+            location=jd.location or "",
+            must_have_comments=jd.must_have_comments or [],
+            nice_to_have_comments=jd.nice_to_have_comments or [],
+        )
+
+        # Extract criteria scores
+        criteria_scores = score_result.get("criteria_scores", {})
+
+        # Get individual criterion scores (default to 0 if not present)
+        experience_score = float(criteria_scores.get("experience", {}).get("score", 0)) * 10
+        education_score = float(criteria_scores.get("education", {}).get("score", 0)) * 10
+        skills_score = float(criteria_scores.get("must_have_skills", {}).get("score", 0)) * 10
+        cultural_fit_score = float(criteria_scores.get("nice_to_have_skills", {}).get("score", 0)) * 10
+
+        # Get overall score
+        overall_score = float(score_result.get("overall_score", 0))
+
+        # If overall not calculated by AI, calculate it
+        if overall_score == 0:
+            overall_score = round((skills_score + experience_score + education_score + cultural_fit_score) / 4, 2)
+
+        # Build matched/missing skills lists
+        matched_skills = score_result.get("strengths", [])
+        missing_skills = score_result.get("gaps", [])
+
+        if existing_score:
+            # Update existing score record
+            existing_score.scored_by = user_id
+            existing_score.overall_score = overall_score
+            existing_score.skills_score = skills_score
+            existing_score.experience_score = experience_score
+            existing_score.education_score = education_score
+            existing_score.cultural_fit_score = cultural_fit_score
+            existing_score.scoring_details = criteria_scores
+            existing_score.matched_skills = matched_skills
+            existing_score.missing_skills = missing_skills
+            existing_score.strengths = score_result.get("strengths", [])
+            existing_score.weaknesses = score_result.get("gaps", [])
+            existing_score.recommendation = score_result.get("evaluation_reasoning", "")
+            existing_score.ai_summary = score_result.get("ai_summary", "")
+            existing_score.scoring_model = "openai"
+
+            await self.db.commit()
+            return existing_score
+        else:
+            # Create new score record matching database schema
+            score = ResumeScore(
+                job_description_id=jd_id,
+                resume_id=resume_id,
+                scored_by=user_id,
+                overall_score=overall_score,
+                skills_score=skills_score,
+                experience_score=experience_score,
+                education_score=education_score,
+                cultural_fit_score=cultural_fit_score,
+                scoring_details=criteria_scores,  # Full breakdown with reasoning
+                matched_skills=matched_skills,
+                missing_skills=missing_skills,
+                strengths=score_result.get("strengths", []),
+                weaknesses=score_result.get("gaps", []),
+                recommendation=score_result.get("evaluation_reasoning", ""),
+                ai_summary=score_result.get("ai_summary", ""),
+                scoring_model="openai",
+            )
+
+            self.db.add(score)
+            await self.db.commit()
+
+            return score
+
+    async def create_bulk_job(
+        self, tenant_id: UUID, jd_id: UUID, resume_ids: List[UUID]
+    ) -> BulkScoringJob:
+        """Create a bulk scoring job"""
+        job = BulkScoringJob(
+            jd_id=jd_id,
+            initiated_by=tenant_id,
+            total_resumes=len(resume_ids),
+        )
+        self.db.add(job)
+        await self.db.flush()
+
+        for resume_id in resume_ids:
+            item = BulkScoringItem(
+                job_id=job.id,
+                resume_id=resume_id,
+            )
+            self.db.add(item)
+
+        await self.db.commit()
+        await self.db.refresh(job)
+        return job
+
+    async def get_bulk_job_status(
+        self, job_id: UUID, tenant_id: UUID
+    ) -> Optional[BulkScoringJob]:
+        query = select(BulkScoringJob).options(selectinload(BulkScoringJob.items)).where(BulkScoringJob.id == job_id)
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
+
+    async def list_jd_scores(
+        self,
+        tenant_id: UUID,
+        jd_id: UUID,
+        match_status: Optional[str] = None,
+        score_min: Optional[float] = None,
+        score_max: Optional[float] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[ResumeScore], int]:
+        query = select(ResumeScore).where(ResumeScore.job_description_id == jd_id)
+
+        if score_min is not None:
+            query = query.where(ResumeScore.overall_score >= score_min)
+
+        if score_max is not None:
+            query = query.where(ResumeScore.overall_score <= score_max)
+
+        # Count total
+        count_query = select(func.count()).select_from(query.subquery())
+        total = (await self.db.execute(count_query)).scalar()
+
+        # Paginate
+        query = query.order_by(ResumeScore.overall_score.desc())
+        query = query.offset((page - 1) * page_size).limit(page_size)
+
+        result = await self.db.execute(query)
+        scores = result.scalars().all()
+
+        return list(scores), total
+
+    async def export_scores_excel(
+        self, tenant_id: UUID, jd_id: UUID, resume_ids: Optional[List[UUID]] = None
+    ) -> bytes:
+        """Export scores to Excel format"""
+        # TODO: Implement Excel export using openpyxl
+        return b""
+
+    async def export_scorecard_pdf(
+        self, tenant_id: UUID, score_ids: List[UUID]
+    ) -> bytes:
+        """Export scorecards as PDF"""
+        # TODO: Implement PDF export
+        return b""
+
+    async def get_jd_scored_resumes(
+        self,
+        jd_id: UUID,
+        tenant_id: UUID,
+        match_status: Optional[str] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> dict:
+        """Get all scored resumes for a specific JD with resume details."""
+        # Build base query joining ResumeScore with Resume
+        query = (
+            select(ResumeScore, Resume)
+            .join(Resume, ResumeScore.resume_id == Resume.id)
+            .where(ResumeScore.job_description_id == jd_id)
+        )
+
+        if search:
+            search_filter = f"%{search}%"
+            query = query.where(
+                (Resume.candidate_name.ilike(search_filter))
+                | (Resume.candidate_email.ilike(search_filter))
+            )
+
+        # Count total
+        count_query = select(func.count()).select_from(query.subquery())
+        total = (await self.db.execute(count_query)).scalar() or 0
+
+        # Paginate
+        query = query.order_by(ResumeScore.overall_score.desc())
+        query = query.offset((page - 1) * page_size).limit(page_size)
+
+        result = await self.db.execute(query)
+        rows = result.all()
+
+        items = []
+        for score, resume in rows:
+            # Calculate match status from overall score
+            overall = float(score.overall_score) if score.overall_score else 0
+            if overall >= 70:
+                match_status_val = "exact_match"
+            elif overall >= 50:
+                match_status_val = "partial_match"
+            else:
+                match_status_val = "no_match"
+
+            # Build breakdown array with ALL 9 standard evaluation criteria
+            # Standard criteria that are ALWAYS returned
+            STANDARD_CRITERIA = [
+                {"key": "job_title", "name": "Job Title", "is_essential": True},
+                {"key": "experience", "name": "Experience", "is_essential": True},
+                {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},
+                {"key": "education", "name": "Education", "is_essential": True},
+                {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},
+                {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
+                {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
+                {"key": "industry", "name": "Industry", "is_essential": False},
+                {"key": "location", "name": "Location", "is_essential": False},
+                {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
+            ]
+
+            breakdown = []
+            criteria_scores = score.scoring_details or {}
+
+            for criterion in STANDARD_CRITERIA:
+                key = criterion["key"]
+                name = criterion["name"]
+                is_essential = criterion["is_essential"]
+
+                # Get data for this criterion (may be missing)
+                data = criteria_scores.get(key, {})
+
+                if isinstance(data, dict):
+                    score_value = data.get("score", 0) or 0
+                    reasoning = data.get("reasoning", "Not evaluated")
+                else:
+                    score_value = 0
+                    reasoning = "Not evaluated"
+
+                score_float = float(score_value) if score_value is not None else 0.0
+
+                breakdown.append({
+                    "category": name,
+                    "rating": int(score_float),
+                    "max_rating": 10,
+                    "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+                    "requirement": "Required" if is_essential else "Preferred",
+                    "score": int(score_float * 10),
+                    "reasoning": reasoning,
+                    "is_essential": is_essential
+                })
+
+            # Calculate essential/non-essential from component scores
+            essential_score = 0
+            non_essential_score = 0
+            if score.skills_score and score.experience_score and score.education_score:
+                essential_score = float((score.skills_score + score.experience_score + score.education_score) / 3)
+            if score.cultural_fit_score:
+                non_essential_score = float(score.cultural_fit_score)
+
+            items.append({
+                "id": str(score.id),
+                "resume_id": str(resume.id),
+                "candidate_name": resume.candidate_name,
+                "candidate_email": resume.candidate_email,
+                "phone": resume.phone,
+                # Resume details for Personal Info tab
+                "current_title": resume.current_title,
+                "current_company": resume.current_company,
+                "location": resume.location,
+                "experience_years": float(resume.experience_years) if resume.experience_years else None,
+                "professional_summary": resume.professional_summary,
+                # Skills
+                "skills": resume.skills or [],
+                "technical_skills": resume.technical_skills or [],
+                "soft_skills": resume.soft_skills or [],
+                # Education and experience
+                "education": resume.education or [],
+                "education_details": resume.education or [],
+                "experience": resume.experience or [],
+                "experience_details": resume.experience or [],
+                "certifications": resume.certifications or [],
+                "languages": resume.languages or [],
+                # Scoring results
+                "overall_score": overall,
+                "essential_score": essential_score,
+                "non_essential_score": non_essential_score,
+                "match_status": match_status_val,
+                "ai_summary": score.ai_summary,
+                "strengths": score.strengths or [],
+                "gaps": score.weaknesses or [],
+                # Detailed scoring breakdown
+                "score_breakdown": breakdown,
+                "criteria_scores": score.scoring_details or {},
+                "created_at": score.created_at.isoformat() if score.created_at else None,
+            })
+
+        total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+        }

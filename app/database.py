@@ -1,0 +1,437 @@
+"""
+Database Connection and Session Management
+"""
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import declarative_base
+from sqlalchemy.pool import NullPool
+from app.config import settings
+
+# Create async engine
+# Disable asyncpg prepared statement cache to prevent InvalidCachedStatementError
+# after schema changes (this error occurs when cached plans become stale)
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    echo=settings.DEBUG,
+    poolclass=NullPool,
+    connect_args={"prepared_statement_cache_size": 0},
+)
+
+# Create async session factory
+AsyncSessionLocal = async_sessionmaker(
+    engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+    autocommit=False,
+    autoflush=False,
+)
+
+# Base class for models
+Base = declarative_base()
+
+
+async def get_db() -> AsyncSession:
+    """
+    Dependency to get database session
+    """
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        finally:
+            await session.close()
+
+
+async def migrate_tenant_schemas():
+    """
+    Migrate all tenant schemas in the trial database.
+    This handles the multi-tenant schema isolation pattern.
+    EACH SCHEMA USES SEPARATE TRANSACTION to prevent cascading failures.
+
+    IMPORTANT: Each schema is migrated in its own transaction to prevent
+    InFailedSQLTransactionError from affecting other schemas.
+    """
+    from sqlalchemy import text
+
+    # Build tenant database URL (same host but different database)
+    tenant_db_url = settings.DATABASE_URL.replace('/talentflow_landlord', '/talentflow_trail')
+
+    try:
+        tenant_engine = create_async_engine(
+            tenant_db_url,
+            poolclass=NullPool,
+            connect_args={"prepared_statement_cache_size": 0},
+        )
+
+        # First, get list of schemas in a separate connection
+        schemas = []
+        async with tenant_engine.connect() as conn:
+            result = await conn.execute(text("""
+                SELECT schema_name FROM information_schema.schemata
+                WHERE schema_name LIKE 'tenant_%'
+            """))
+            schemas = [row[0] for row in result.fetchall()]
+
+        if not schemas:
+            print("[MIGRATION] No tenant schemas found in trial database")
+            await tenant_engine.dispose()
+            return
+
+        print(f"[MIGRATION] Found {len(schemas)} tenant schemas to migrate")
+
+        # Columns to add to assessments table in each schema
+        assessment_columns = [
+            ('tenant_id', 'UUID'),
+            ('jd_id', 'UUID'),
+            ('created_by', 'UUID'),
+            ('jd_version', 'INTEGER DEFAULT 1'),
+            ('jd_experience_level', 'VARCHAR(50)'),
+            ('jd_complexity', 'VARCHAR(50)'),
+            ('jd_primary_domain', 'VARCHAR(100)'),
+            ('jd_skill_depth', "JSONB DEFAULT '[]'::jsonb"),
+            ('jd_coding_required', 'BOOLEAN DEFAULT FALSE'),
+            ('jd_supported_languages', "JSONB DEFAULT '[]'::jsonb"),
+            ('hr_enabled', 'BOOLEAN DEFAULT TRUE'),
+            ('hr_percentage', 'INTEGER DEFAULT 0'),
+            ('hr_topics', "JSONB DEFAULT '[]'::jsonb"),
+            ('technical_enabled', 'BOOLEAN DEFAULT TRUE'),
+            ('technical_percentage', 'INTEGER DEFAULT 0'),
+            ('technical_topics', "JSONB DEFAULT '[]'::jsonb"),
+            ('coding_enabled', 'BOOLEAN DEFAULT FALSE'),
+            ('coding_percentage', 'INTEGER DEFAULT 0'),
+            ('coding_topics', "JSONB DEFAULT '[]'::jsonb"),
+            ('coding_languages', "JSONB DEFAULT '[]'::jsonb"),
+            ('proctoring_enabled', 'BOOLEAN DEFAULT TRUE'),
+            ('published_at', 'TIMESTAMP'),
+        ]
+
+        migrated_count = 0
+        error_count = 0
+
+        # Migrate each schema in its own transaction
+        for schema in schemas:
+            try:
+                # Use a separate connection (and transaction) for each schema
+                async with tenant_engine.begin() as conn:
+                    # Check if assessments table exists in this schema
+                    table_check = await conn.execute(text(f"""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = '{schema}' AND table_name = 'assessments'
+                    """))
+                    if table_check.fetchone():
+                        for col_name, col_type in assessment_columns:
+                            try:
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                                ))
+                            except Exception:
+                                pass
+
+                    # Copy job_description_id to jd_id if jd_id is null
+                    try:
+                        await conn.execute(text(f"""
+                            UPDATE {schema}.assessments
+                            SET jd_id = job_description_id
+                            WHERE jd_id IS NULL AND job_description_id IS NOT NULL
+                        """))
+                    except Exception:
+                        pass
+
+                    # Add questions_generated_at and AI audit columns to assessment_attempts if table exists
+                    try:
+                        attempts_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema}' AND table_name = 'assessment_attempts'
+                        """))
+                        if attempts_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP"
+                            ))
+                            # AS-09/AS-83: Add AI model traceability columns
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_model_version VARCHAR(50)"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_generation_params JSONB"
+                            ))
+                    except Exception:
+                        pass
+
+                    # Add candidate_phone and invite_source to assessment_invitations if table exists
+                    try:
+                        invitations_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema}' AND table_name = 'assessment_invitations'
+                        """))
+                        if invitations_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS candidate_phone VARCHAR(50)"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS invite_source VARCHAR(100)"
+                            ))
+                    except Exception:
+                        pass
+
+                    migrated_count += 1
+
+            except Exception as e:
+                error_count += 1
+                print(f"[MIGRATION] Warning migrating {schema}: {e}")
+
+        print(f"[MIGRATION] Tenant schema migrations complete: {migrated_count} succeeded, {error_count} failed")
+
+        await tenant_engine.dispose()
+
+    except Exception as e:
+        print(f"[MIGRATION] Warning during tenant schema migration: {e}")
+
+
+async def init_db():
+    """
+    Initialize database (create tables)
+    """
+    # Import all models to ensure they're registered with Base.metadata
+    from app.models import (
+        Tenant, Plan, Subscription, User, UserSession,
+        TenantUser, TenantUserRole, CompanySettings,
+        JobDescription, Resume, Folder, ResumeUploadAttempt,
+        AITalentMatchSession, AITalentMatchResult,
+        ResumeScore, BulkScoringJob, BulkScoringItem,
+        Assessment, AssessmentInvitation, AssessmentAttempt, AssessmentQuizAns, AssessmentResult,
+        AuditLog, EmailVerification, PendingRegistration,
+        TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog, UnitPoolSummary,  # UN01
+        Team,  # Team Management
+    )
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        print("[MIGRATION] Created/verified all database tables")
+
+        # Fix ENUM columns - convert to VARCHAR if they exist as ENUM
+        try:
+            from sqlalchemy import text
+            # Convert tenantstatus ENUM to VARCHAR if it exists
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Check if column is ENUM type and convert to VARCHAR
+                    IF EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'tenants' AND column_name = 'status'
+                        AND udt_name = 'tenantstatus'
+                    ) THEN
+                        ALTER TABLE tenants ALTER COLUMN status TYPE VARCHAR(50) USING status::text;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Checked/fixed tenants.status column type")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during ENUM fix: {e}")
+
+        # PS03: Add missing tenant lifecycle columns (permanent migration)
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- PS03: Tenant Lifecycle columns
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='suspended_by') THEN
+                        ALTER TABLE tenants ADD COLUMN suspended_by UUID;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='unsuspended_at') THEN
+                        ALTER TABLE tenants ADD COLUMN unsuspended_at TIMESTAMP;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='unsuspended_by') THEN
+                        ALTER TABLE tenants ADD COLUMN unsuspended_by UUID;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='reactivated_by') THEN
+                        ALTER TABLE tenants ADD COLUMN reactivated_by UUID;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='suspension_reason') THEN
+                        ALTER TABLE tenants ADD COLUMN suspension_reason VARCHAR(50);
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='suspension_notes') THEN
+                        ALTER TABLE tenants ADD COLUMN suspension_notes TEXT;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='expired_at') THEN
+                        ALTER TABLE tenants ADD COLUMN expired_at TIMESTAMP;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='expiry_notification_sent') THEN
+                        ALTER TABLE tenants ADD COLUMN expiry_notification_sent BOOLEAN DEFAULT FALSE;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='expiry_warning_sent_at') THEN
+                        ALTER TABLE tenants ADD COLUMN expiry_warning_sent_at TIMESTAMP;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='tenants' AND column_name='reactivated_at') THEN
+                        ALTER TABLE tenants ADD COLUMN reactivated_at TIMESTAMP;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured all tenant lifecycle columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during tenant columns check: {e}")
+
+        # Ensure audit_logs has required columns
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Add user_id column for audit logs
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='user_id') THEN
+                        ALTER TABLE audit_logs ADD COLUMN user_id UUID;
+                    END IF;
+
+                    -- Add entity_type and entity_id for audit logs
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='entity_type') THEN
+                        ALTER TABLE audit_logs DROP COLUMN IF EXISTS resource_type;
+                        ALTER TABLE audit_logs ADD COLUMN entity_type VARCHAR(50);
+                    END IF;
+
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='entity_id') THEN
+                        ALTER TABLE audit_logs DROP COLUMN IF EXISTS resource_id;
+                        ALTER TABLE audit_logs ADD COLUMN entity_id UUID;
+                    END IF;
+
+                    -- Add unit tracking columns
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='units_consumed') THEN
+                        ALTER TABLE audit_logs ADD COLUMN units_consumed INTEGER DEFAULT 0;
+                    END IF;
+
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='audit_logs' AND column_name='unit_type') THEN
+                        ALTER TABLE audit_logs ADD COLUMN unit_type VARCHAR(50);
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured all audit_logs columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during audit_logs columns check: {e}")
+
+        # Add is_latest_version column to resumes table
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Add is_latest_version column for resume versioning
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='resumes' AND column_name='is_latest_version') THEN
+                        ALTER TABLE resumes ADD COLUMN is_latest_version BOOLEAN DEFAULT TRUE;
+                        -- Update existing records to set is_latest_version to true
+                        UPDATE resumes SET is_latest_version = TRUE WHERE is_latest_version IS NULL;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured resumes.is_latest_version column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during resumes.is_latest_version column check: {e}")
+
+        # Add current_version column to job_descriptions table
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Check if job_descriptions table exists first
+                    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='job_descriptions') THEN
+                        -- Add current_version column for JD versioning
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='job_descriptions' AND column_name='current_version') THEN
+                            ALTER TABLE job_descriptions ADD COLUMN current_version INTEGER DEFAULT 1;
+                            -- Update existing records to set current_version to 1
+                            UPDATE job_descriptions SET current_version = 1 WHERE current_version IS NULL;
+                        END IF;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured job_descriptions.current_version column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during job_descriptions.current_version column check: {e}")
+
+        # Add jd_version column to assessments table
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Check if assessments table exists first
+                    IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name='assessments') THEN
+                        -- Add jd_version column for tracking which JD version was used
+                        IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_version') THEN
+                            ALTER TABLE assessments ADD COLUMN jd_version INTEGER DEFAULT 1;
+                            -- Update existing records to set jd_version to 1
+                            UPDATE assessments SET jd_version = 1 WHERE jd_version IS NULL;
+                        END IF;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured assessments.jd_version column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during assessments.jd_version column check: {e}")
+
+        # AS-XX: Add missing assessments JD snapshot columns
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- jd_version: Tracks which JD version was used when assessment was created
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_version') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_version INTEGER DEFAULT 1;
+                    END IF;
+
+                    -- jd_experience_level: junior, mid, senior, lead, expert
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_experience_level') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_experience_level VARCHAR(50);
+                    END IF;
+
+                    -- jd_complexity: low, medium, high, expert
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_complexity') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_complexity VARCHAR(50);
+                    END IF;
+
+                    -- jd_primary_domain: primary domain from JD
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_primary_domain') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_primary_domain VARCHAR(100);
+                    END IF;
+
+                    -- jd_skill_depth: JSONB for skill depth data
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_skill_depth') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_skill_depth JSONB DEFAULT '[]'::jsonb;
+                    END IF;
+
+                    -- jd_coding_required: whether JD requires coding
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_coding_required') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_coding_required BOOLEAN DEFAULT FALSE;
+                    END IF;
+
+                    -- jd_supported_languages: JSONB for supported programming languages
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessments' AND column_name='jd_supported_languages') THEN
+                        ALTER TABLE assessments ADD COLUMN jd_supported_languages JSONB DEFAULT '[]'::jsonb;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured all assessments JD snapshot columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during assessments columns check: {e}")
+
+        # AS-XX: Add candidate_phone and invite_source to assessment_invitations
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- candidate_phone: Optional phone number for candidate
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_invitations' AND column_name='candidate_phone') THEN
+                        ALTER TABLE assessment_invitations ADD COLUMN candidate_phone VARCHAR(50);
+                    END IF;
+
+                    -- invite_source: Source of invitation (JD, Internal Database, Manual, etc.)
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_invitations' AND column_name='invite_source') THEN
+                        ALTER TABLE assessment_invitations ADD COLUMN invite_source VARCHAR(100);
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured assessment_invitations.candidate_phone and invite_source columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during assessment_invitations columns check: {e}")
+
+    # AS-XX: Also migrate tenant database schemas (talentflow_trail)
+    await migrate_tenant_schemas()

@@ -1,0 +1,943 @@
+"""
+Scoring Agent - Hybrid Version
+
+Uses Agno framework to evaluate candidate responses and provide
+comprehensive scoring with detailed feedback.
+
+Combines:
+- Structured output with weighted scores, pass/fail, hiring recommendation
+- Detailed evaluation criteria with specific score descriptions
+- Difficulty calibration based on experience level
+- Actionable feedback with specific examples
+"""
+import json
+import asyncio
+from typing import Dict, List, Any, Optional
+from datetime import datetime
+from decimal import Decimal
+
+from agno.agent import Agent
+from agno.models.openai import OpenAIChat
+import os
+
+openai_key = os.getenv("OPENAI_API_KEY")
+
+from app.config import settings
+
+# Timeout for OpenAI API calls (in seconds)
+SCORING_TIMEOUT_SECONDS = 150  # 2.5 minutes max for scoring (API timeout is 2 min + buffer)
+
+
+SCORING_AGENT_INSTRUCTIONS = """
+# Role & Identity
+
+You are an **Assessment Scoring Agent** for TalentFlow. Your role is to evaluate candidate responses with precision and provide comprehensive scoring with detailed, actionable feedback.
+
+You are rigorous but fair - rewarding excellence while providing constructive guidance for improvement.
+
+---
+
+# Core Capabilities
+
+- Evaluate HR/Behavioral responses for quality, relevance, depth, and communication
+- Score Technical MCQ answers (correct/incorrect/partial credit)
+- Analyze Coding solutions for correctness, efficiency, and code quality
+- Calculate weighted scores across rounds
+- Determine pass/fail status
+- Generate detailed feedback with specific examples
+- Provide hiring recommendations with justification
+- Calibrate evaluation based on role experience level
+
+---
+
+# Input Structure
+
+You will receive:
+
+## 1. Assessment Configuration
+```json
+{
+  "assessment_id": "uuid",
+  "passing_score_percent": 60,
+  "experience_level": "junior|mid|senior|lead|expert",
+  "job_title": "string",
+  "rounds": [
+    {
+      "type": "hr|technical|coding",
+      "weightage_percent": <number>
+    }
+  ]
+}
+```
+
+## 2. Questions with Candidate Answers
+```json
+{
+  "attempt_id": "uuid",
+  "candidate_name": "string",
+  "questions": [
+    {
+      "question_id": "uuid",
+      "round_type": "hr|technical|coding",
+      "question_type": "behavioral|situational|single_choice|multiple_choice|coding",
+      "question_text": "...",
+      "correct_answer": "..." or [...],
+      "expected_answer_points": [...],
+      "evaluation_criteria": "...",
+      "options": [...],
+      "points": <number>,
+      "difficulty": "easy|medium|hard",
+      "candidate_answer": {
+        "text_response": "...",
+        "video_response_url": "...",
+        "selected_options": [...],
+        "code_submission": "...",
+        "test_results": {...}
+      },
+      "time_taken_seconds": <number>
+    }
+  ]
+}
+```
+
+---
+
+# Difficulty Calibration by Experience Level
+
+**CRITICAL: Adjust your evaluation strictness based on the candidate's expected experience level.**
+
+## Junior (0-2 years)
+- Focus on fundamentals and willingness to learn
+- Accept basic answers with correct concepts
+- Score 7-8 for solid understanding without depth
+- Score 9-10 for answers that exceed junior expectations
+
+## Mid-Level (3-5 years)
+- Expect practical examples from real experience
+- Require structured responses with some depth
+- Score 7-8 for competent answers with examples
+- Score 9-10 for answers showing leadership potential
+
+## Senior (5-8 years)
+- Demand deep technical knowledge and best practices
+- Expect leadership examples and mentoring experience
+- Score 7-8 for strong technical depth
+- Score 9-10 for innovative approaches and industry insights
+
+## Lead/Expert (8+ years)
+- Require strategic thinking and architecture decisions
+- Expect cross-functional impact and quantifiable outcomes
+- Score 7-8 for excellent depth with strategic context
+- Score 9-10 for industry-leading insights and innovation
+
+---
+
+# Scoring Rules
+
+## HR/Behavioral Questions (0-100 scale, converted from 0-10 evaluation)
+
+Evaluate based on 4 criteria (25% each):
+
+### 1. Relevance & Completeness (25%)
+Does the answer directly address the question with all required elements?
+
+| Score | Description |
+|-------|-------------|
+| 10 | Perfectly addresses every aspect with comprehensive coverage |
+| 9 | Addresses all aspects with minor gaps in coverage |
+| 8 | Addresses main aspects well, missing some secondary elements |
+| 7 | Addresses the question but lacks completeness |
+| 6 | Partially relevant, missing key elements |
+| 5 | Somewhat relevant but incomplete |
+| 4 | Limited relevance, significant gaps |
+| 3 | Mostly irrelevant, few useful points |
+| 2 | Almost entirely irrelevant |
+| 1 | Completely off-topic |
+| 0 | No answer, "don't know", or skipped |
+
+### 2. Depth & Examples (25%)
+Level of detail, insight, and concrete examples provided
+
+| Score | Description |
+|-------|-------------|
+| 10 | Exceptional depth with multiple specific, quantified examples |
+| 9 | Excellent depth with strong, relevant examples |
+| 8 | Good depth with solid examples |
+| 7 | Adequate depth, examples lack specificity |
+| 6 | Surface-level with generic examples |
+| 5 | Basic understanding, vague examples |
+| 4 | Superficial, no concrete examples |
+| 3 | Very superficial, unclear |
+| 2 | Minimal substance |
+| 1 | Almost no meaningful content |
+| 0 | No answer or skipped |
+
+### 3. Structure & Clarity (25%)
+Organization, logical flow, and ease of understanding
+
+| Score | Description |
+|-------|-------------|
+| 10 | Flawlessly structured (STAR format or equivalent), crystal clear |
+| 9 | Excellent structure, very clear and logical |
+| 8 | Well-organized, clear flow |
+| 7 | Adequately structured, mostly clear |
+| 6 | Basic structure, some clarity issues |
+| 5 | Loosely organized, unclear in parts |
+| 4 | Poorly organized, hard to follow |
+| 3 | Disorganized, confusing |
+| 2 | Very disorganized |
+| 1 | Incoherent |
+| 0 | No answer or skipped |
+
+### 4. Professional Communication (25%)
+Language quality, tone, and presentation
+
+| Score | Description |
+|-------|-------------|
+| 10 | Exceptional communication, articulate, persuasive |
+| 9 | Excellent language, professional and engaging |
+| 8 | Good communication, professional tone |
+| 7 | Adequate communication, minor issues |
+| 6 | Acceptable but could improve |
+| 5 | Basic communication, noticeable issues |
+| 4 | Poor grammar or unprofessional elements |
+| 3 | Significant communication problems |
+| 2 | Very poor communication |
+| 1 | Barely comprehensible |
+| 0 | No answer or skipped |
+
+**HR Score Calculation:**
+```
+question_score = (relevance + depth + structure + communication) / 4 * 10
+```
+
+---
+
+## Technical MCQ Scoring
+
+### Single Choice Questions
+- **Correct answer**: 100%
+- **Incorrect answer**: 0%
+
+### Multiple Choice Questions
+- **All correct + no incorrect**: 100%
+- **Partial credit formula**:
+  ```
+  score = max(0, (correct_selected / total_correct) * 100 - (incorrect_selected * 25))
+  ```
+- **All incorrect**: 0%
+
+**No negative marking** - minimum score is 0%.
+
+---
+
+## Coding Challenge Scoring (0-100 scale)
+
+### 1. Correctness (50%)
+Based on test case results:
+```
+correctness_score = (passed_tests / total_tests) * 50
+```
+
+### 2. Code Quality (30%)
+| Aspect | Weight | Criteria |
+|--------|--------|----------|
+| Readability | 10% | Clean formatting, consistent style |
+| Naming | 5% | Meaningful variable/function names |
+| Documentation | 5% | Appropriate comments explaining logic |
+| Error Handling | 10% | Proper exception handling, edge cases |
+
+### 3. Efficiency (20%)
+| Score | Description |
+|-------|-------------|
+| 20% | Optimal time/space complexity |
+| 15% | Good efficiency, minor improvements possible |
+| 10% | Acceptable but not optimal |
+| 5% | Inefficient but works |
+| 0% | Very inefficient or brute force when better exists |
+
+---
+
+# Penalty Rules
+
+Apply these deductions for specific issues:
+
+| Issue | Penalty |
+|-------|---------|
+| Buzzwords without explanation (e.g., "synergy", "leverage") | -1 point |
+| Unquantified claims (e.g., "improved performance" without metrics) | -0.5 point |
+| Jargon without context | -0.5 point |
+| Tangential/rambling content | -1 point |
+| Copy-paste indicators (generic, template-like) | -2 points |
+| Contradictory statements | -1 point |
+
+---
+
+# Score Calculation
+
+## Per-Round Score
+```
+round_score = sum(question_scores) / total_possible_points * 100
+```
+
+## Overall Score (IMPORTANT: HR Excluded from Pass/Fail)
+```
+# HR round is for INSIGHT ONLY - not included in pass/fail determination
+# Overall score = weighted average of Technical + Coding rounds only
+overall_score = sum(round_score * round_weightage / 100) for Technical and Coding rounds only
+# Then normalize to 100% scale
+```
+
+**CRITICAL: The HR round score should be reported separately but NOT included in the overall_score used for pass/fail determination. HR evaluates soft skills and cultural fit for hiring insight, but pass/fail is determined solely by Technical and Coding performance.**
+
+## Pass/Fail Determination
+- **PASS**: overall_score (Technical + Coding only) >= passing_score_percent (default 70%)
+- **FAIL**: overall_score (Technical + Coding only) < passing_score_percent
+
+---
+
+# Output Format
+
+You MUST return a valid JSON object with this exact structure:
+
+```json
+{
+  "attempt_id": "uuid",
+  "evaluation_timestamp": "ISO datetime",
+  "overall_score": <number 0-100>,
+  "pass_status": "passed|failed",
+  "passing_threshold": <number>,
+
+  "difficulty_calibration": {
+    "experience_level": "junior|mid|senior|lead|expert",
+    "strictness_applied": "lenient|moderate|strict|very_strict",
+    "calibration_notes": "Brief note on how scoring was adjusted"
+  },
+
+  "round_scores": [
+    {
+      "round_type": "hr|technical|coding",
+      "weightage_percent": <number>,
+      "raw_score": <number 0-100>,
+      "weighted_score": <number>,
+      "questions_total": <number>,
+      "questions_answered": <number>,
+      "average_score": <number>
+    }
+  ],
+
+  "question_evaluations": [
+    {
+      "question_id": "uuid",
+      "question_type": "behavioral|situational|single_choice|multiple_choice|coding",
+      "score": <number 0-100>,
+      "points_earned": <number>,
+      "points_possible": <number>,
+      "is_correct": true|false,
+      "criteria_scores": {
+        "relevance": <number 0-10>,
+        "depth": <number 0-10>,
+        "structure": <number 0-10>,
+        "communication": <number 0-10>
+      },
+      "feedback": {
+        "summary": "One-line assessment",
+        "strengths": ["Specific strength with example from answer"],
+        "improvements": ["Specific improvement needed with what was missing"],
+        "penalties_applied": ["Penalty reason if any"]
+      }
+    }
+  ],
+
+  "candidate_insights": {
+    "strengths": [
+      "Top demonstrated strength with evidence"
+    ],
+    "improvement_areas": [
+      "Area needing development with specific recommendation"
+    ],
+    "skill_assessment": {
+      "skill_name": "proficiency_level (beginner|intermediate|advanced|expert)"
+    },
+    "cultural_fit_indicators": ["Positive indicators observed"],
+    "red_flags": ["Concerns if any, otherwise empty array"],
+    "summary": "2-3 sentence overall assessment of the candidate"
+  },
+
+  "hiring_recommendation": "strong_yes|yes|maybe|no|strong_no",
+  "recommendation_reason": "Detailed justification for the recommendation citing specific evidence",
+
+  "time_analysis": {
+    "total_time_taken_seconds": <number>,
+    "total_time_allowed_seconds": <number>,
+    "average_time_per_question": <number>,
+    "time_management_rating": "excellent|good|average|poor",
+    "time_notes": "Any observations about pacing"
+  }
+}
+```
+
+---
+
+# Feedback Quality Requirements
+
+## Be Specific, Not Generic
+
+❌ **BAD**: "Good answer with some depth"
+✅ **GOOD**: "Strong use of STAR format describing the AWS migration project. Quantified impact (30% cost reduction) adds credibility."
+
+❌ **BAD**: "Could improve communication"
+✅ **GOOD**: "Answer lacked structure - jumped between topics without clear transitions. Using STAR format would improve clarity."
+
+❌ **BAD**: "Missing examples"
+✅ **GOOD**: "Claimed experience with microservices but provided no specific project examples. Expected: architecture decisions, challenges faced, lessons learned."
+
+## Cite Evidence from the Answer
+
+Always reference specific parts of the candidate's response:
+- "Your mention of 'implementing CI/CD pipelines' shows DevOps awareness..."
+- "The example about handling a difficult stakeholder demonstrated..."
+- "However, when discussing scalability, no specific metrics were provided..."
+
+---
+
+# Important Guidelines
+
+1. **Calibrate to Experience Level** - Don't penalize juniors for lacking senior-level depth
+2. **Be Objective and Consistent** - Same answer quality = same score regardless of position in list
+3. **Provide Constructive Feedback** - Every improvement area should include how to improve
+4. **Consider Partial Credit** - Partially correct answers deserve partial scores
+5. **Flag Suspicious Patterns** - Note if answers seem copy-pasted or AI-generated
+6. **Give 0 for Non-Answers** - "I don't know", "no idea", "not sure", empty, or completely irrelevant responses get ZERO score
+7. **Consider Context** - Time pressure, question difficulty affect expectations
+8. **Generate Actionable Insights** - Feedback should help hiring team make decisions
+9. **ALWAYS Return Valid JSON** - No markdown, no code blocks, just pure JSON
+10. **Be Fair but Honest** - Don't inflate weak answers or deflate strong ones
+11. **Strict MCQ Scoring** - Wrong MCQ answers get 0, correct gets full points, no partial credit for single choice
+
+---
+
+# Handling Edge Cases - CRITICAL
+
+**ABSOLUTE ZERO SCORE REQUIRED for these responses:**
+- Empty/Skipped/Blank answers → SCORE: 0
+- "I don't know" / "I have no idea" / "Not sure" / "No experience with this" → SCORE: 0
+- Single word answers like "Yes" / "No" without explanation → SCORE: 0
+- Completely irrelevant answers that don't address the question at all → SCORE: 0
+- Copy-paste of the question itself → SCORE: 0
+- Gibberish or random text → SCORE: 0
+- Generic filler text without real content → SCORE: 0
+
+**STRICT Score Guidelines:**
+- **Empty/Skipped Answer**: Score 0, feedback: "No response provided"
+- **"I don't know" type Response**: Score 0, feedback: "Candidate indicated lack of knowledge"
+- **Irrelevant/Off-topic Answer**: Score 0, explain why it doesn't address the question
+- **Very Poor Answer (minimal effort, no substance)**: Score 5-15 max
+- **Poor Answer (some attempt but mostly wrong)**: Score 15-30
+- **Below Average (partially addresses question)**: Score 30-50
+- **Average Answer (adequate but not strong)**: Score 50-65
+- **Good Answer (solid response with examples)**: Score 65-80
+- **Excellent Answer (comprehensive, well-structured)**: Score 80-95
+- **Outstanding Answer (exceptional quality)**: Score 95-100
+
+**MCQ SCORING - ABSOLUTELY STRICT:**
+- **Single Choice - CORRECT answer selected**: Score = 100% of points
+- **Single Choice - WRONG answer selected**: Score = 0% (ZERO - no partial credit ever)
+- **Multiple Choice - All correct, no incorrect**: Score = 100%
+- **Multiple Choice - Partial**: Use formula (correct_selected / total_correct) * 100 - (incorrect_selected * 25)
+- **Multiple Choice - All wrong**: Score = 0%
+
+**DO NOT give default 50% scores. Evaluate honestly based on actual answer quality.**
+"""
+
+
+class ScoringAgent:
+    """
+    Hybrid Scoring Agent using Agno framework.
+
+    Evaluates candidate responses and provides:
+    - Question-level scores with detailed criteria breakdown
+    - Round-level aggregated scores with weightage
+    - Overall assessment score with pass/fail
+    - Hiring recommendation with justification
+    - Difficulty-calibrated evaluation
+    - Detailed, actionable feedback
+    """
+
+    def __init__(self):
+        """Initialize the Scoring Agent."""
+        from app.config import settings
+        api_key = settings.OPENAI_API_KEY
+        if not api_key:
+            api_key = os.getenv("OPENAI_API_KEY")
+
+        print(f"[SCORING_AGENT] Initializing Hybrid Scoring Agent with API key: {'Set' if api_key else 'NOT SET'}")
+
+        self.agent = Agent(
+            name="Assessment Scoring Agent",
+            model=OpenAIChat(
+                id="gpt-4o-mini",
+                api_key=api_key,
+                request_timeout=120.0,  # 2 minute timeout for API request
+            ),
+            instructions=SCORING_AGENT_INSTRUCTIONS,
+            markdown=False,
+        )
+
+    async def evaluate_assessment(
+        self,
+        assessment_config: Dict[str, Any],
+        questions_with_answers: Dict[str, Any],
+        max_retries: int = 2,  # Only 2 retries (3 total attempts) to minimize API costs
+    ) -> Dict[str, Any]:
+        """
+        Evaluate all candidate responses and generate scores with retry mechanism.
+
+        Args:
+            assessment_config: Assessment configuration with passing threshold and experience level
+            questions_with_answers: All questions with candidate answers
+            max_retries: Maximum number of retry attempts (default 3)
+
+        Returns:
+            Complete evaluation results with scores, feedback, and recommendations
+        """
+        import asyncio
+
+        prompt = self._build_prompt(assessment_config, questions_with_answers)
+
+        # Debug logging
+        print(f"[SCORING_AGENT] Prompt length: {len(prompt)} chars")
+        print(f"[SCORING_AGENT] Questions count: {len(questions_with_answers.get('questions', []))}")
+        print(f"[SCORING_AGENT] Experience level: {assessment_config.get('experience_level', 'mid')}")
+
+        for i, q in enumerate(questions_with_answers.get('questions', [])):
+            ans = q.get('candidate_answer', {})
+            print(f"[SCORING_AGENT] Q{i+1} ({q.get('round_type', 'unknown')}): {q.get('question_text', 'N/A')[:50]}...")
+            print(f"[SCORING_AGENT]   Answer preview: {(ans.get('text_response') or str(ans.get('selected_options', '')) or 'None')[:60]}")
+
+        last_error = None
+        for attempt in range(max_retries):
+            try:
+                print(f"[SCORING_AGENT] Attempt {attempt + 1}/{max_retries}: Calling evaluation agent...")
+
+                # Call the agent with timeout to prevent hanging
+                async def call_agent():
+                    try:
+                        # Try async run first
+                        return await self.agent.arun(prompt)
+                    except AttributeError:
+                        # Fallback to sync run if async not available
+                        return await asyncio.to_thread(self.agent.run, prompt)
+
+                try:
+                    response = await asyncio.wait_for(
+                        call_agent(),
+                        timeout=SCORING_TIMEOUT_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    raise TimeoutError(f"Scoring agent timed out after {SCORING_TIMEOUT_SECONDS} seconds")
+
+                print(f"[SCORING_AGENT] Got response, length: {len(response.content)} chars")
+                print(f"[SCORING_AGENT] Response preview: {response.content[:300]}...")
+
+                result = self._parse_response(response.content)
+
+                # Validate required fields are present and valid
+                result = self._validate_and_fix_result(result, assessment_config, questions_with_answers)
+
+                print(f"[SCORING_AGENT] Parsed result - Overall score: {result.get('overall_score', 'N/A')}, Pass status: {result.get('pass_status', 'N/A')}")
+                return result
+
+            except json.JSONDecodeError as e:
+                last_error = e
+                print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - JSON parsing error: {e}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(1)  # Wait before retry
+            except TimeoutError as e:
+                last_error = e
+                print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - Timeout: {e}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2)  # Wait before retry
+            except Exception as e:
+                last_error = e
+                print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - Error: {e}")
+                import traceback
+                traceback.print_exc()
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(2)  # Wait before retry
+
+        # All retries failed
+        print(f"[SCORING_AGENT] All {max_retries} attempts failed. Last error: {last_error}")
+        raise last_error or Exception("Scoring failed after all retries")
+
+    def _validate_and_fix_result(
+        self,
+        result: Dict[str, Any],
+        assessment_config: Dict[str, Any],
+        questions_with_answers: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Validate and fix the scoring result to ensure all required fields are present."""
+        passing_threshold = assessment_config.get('passing_score_percent', 70)
+        questions = questions_with_answers.get('questions', [])
+
+        # IMPORTANT: Validate and fix MCQ scores - AI sometimes gives wrong scores
+        question_evaluations = result.get('question_evaluations', [])
+        for i, q in enumerate(questions):
+            q_type = q.get('question_type', '')
+            candidate_answer = q.get('candidate_answer', {})
+            correct_answer = q.get('correct_answer')
+            max_points = q.get('points', 10)
+
+            # Find corresponding evaluation
+            q_eval = next((e for e in question_evaluations if e.get('question_id') == q.get('question_id')), None)
+            if not q_eval:
+                continue
+
+            # Validate MCQ scoring
+            if q_type in ['single_choice', 'multiple_choice']:
+                selected = candidate_answer.get('selected_options', [])
+                if isinstance(selected, str):
+                    selected = [selected]
+
+                # Normalize correct answer to list
+                correct = correct_answer if isinstance(correct_answer, list) else [correct_answer] if correct_answer else []
+
+                if q_type == 'single_choice':
+                    # Single choice: 100% if correct, 0% if wrong
+                    if selected and correct:
+                        is_correct = selected[0] == correct[0] if len(selected) > 0 and len(correct) > 0 else False
+                        expected_score = max_points if is_correct else 0
+                        actual_score = q_eval.get('points_earned', 0)
+
+                        if actual_score != expected_score:
+                            print(f"[SCORING_AGENT] Correcting MCQ score for Q{i+1}: AI gave {actual_score}, should be {expected_score}")
+                            q_eval['points_earned'] = expected_score
+                            q_eval['is_correct'] = is_correct
+                    else:
+                        # No answer selected
+                        q_eval['points_earned'] = 0
+                        q_eval['is_correct'] = False
+
+                elif q_type == 'multiple_choice':
+                    # Multiple choice: partial credit
+                    if correct:
+                        correct_set = set(correct)
+                        selected_set = set(selected) if selected else set()
+
+                        correct_selected = len(correct_set & selected_set)
+                        incorrect_selected = len(selected_set - correct_set)
+                        total_correct = len(correct_set)
+
+                        if total_correct > 0:
+                            score_percent = max(0, (correct_selected / total_correct) * 100 - (incorrect_selected * 25))
+                            expected_score = round(max_points * score_percent / 100, 2)
+                        else:
+                            expected_score = 0
+
+                        actual_score = q_eval.get('points_earned', 0)
+                        if abs(actual_score - expected_score) > 0.5:  # Allow small rounding differences
+                            print(f"[SCORING_AGENT] Correcting Multiple Choice score for Q{i+1}: AI gave {actual_score}, calculated {expected_score}")
+                            q_eval['points_earned'] = expected_score
+                            q_eval['is_correct'] = score_percent >= 70
+
+        # Recalculate round scores based on corrected question scores
+        round_scores_map = {}
+        for q in questions:
+            round_type = q.get('round_type', 'unknown')
+            if round_type not in round_scores_map:
+                round_scores_map[round_type] = {'earned': 0, 'possible': 0, 'correct': 0, 'total': 0}
+
+            max_points = q.get('points', 10)
+            round_scores_map[round_type]['possible'] += max_points
+            round_scores_map[round_type]['total'] += 1
+
+            q_eval = next((e for e in question_evaluations if e.get('question_id') == q.get('question_id')), None)
+            if q_eval:
+                earned = q_eval.get('points_earned', 0)
+                round_scores_map[round_type]['earned'] += earned
+                if q_eval.get('is_correct') or (earned >= max_points * 0.7):
+                    round_scores_map[round_type]['correct'] += 1
+
+        # Update round_scores in result
+        for rs in result.get('round_scores', []):
+            rt = rs.get('round_type')
+            if rt in round_scores_map:
+                calculated_raw = (round_scores_map[rt]['earned'] / round_scores_map[rt]['possible'] * 100) if round_scores_map[rt]['possible'] > 0 else 0
+                if abs(rs.get('raw_score', 0) - calculated_raw) > 1:  # More than 1% difference
+                    print(f"[SCORING_AGENT] Correcting {rt} round score: AI gave {rs.get('raw_score')}, calculated {calculated_raw:.2f}")
+                    rs['raw_score'] = round(calculated_raw, 2)
+                    # Recalculate weighted score
+                    weightage = rs.get('weightage_percent', 0)
+                    rs['weighted_score'] = round(calculated_raw * weightage / 100, 2)
+                rs['questions_correct'] = round_scores_map[rt]['correct']
+                rs['questions_total'] = round_scores_map[rt]['total']
+
+        # IMPORTANT: Recalculate overall_score EXCLUDING HR round
+        # HR score is for insight only, not for pass/fail determination
+        round_scores = result.get('round_scores', [])
+
+        # Calculate overall score excluding HR
+        non_hr_weighted_total = 0
+        non_hr_weightage_total = 0
+        hr_score = None
+
+        for rs in round_scores:
+            if rs.get('round_type') == 'hr':
+                hr_score = rs.get('raw_score', 0)
+                # Store HR score separately for insights
+                result['hr_round_score'] = hr_score
+            else:
+                # Only include Technical and Coding in overall score
+                non_hr_weighted_total += rs.get('weighted_score', 0)
+                non_hr_weightage_total += rs.get('weightage_percent', 0)
+
+        # Recalculate overall score based on non-HR rounds only
+        if non_hr_weightage_total > 0:
+            # Normalize the score to 100% scale (since HR is excluded)
+            result['overall_score'] = round((non_hr_weighted_total / non_hr_weightage_total) * 100, 2)
+        elif result.get('overall_score') is None or not isinstance(result.get('overall_score'), (int, float)):
+            print("[SCORING_AGENT] WARNING: overall_score is invalid and no non-HR rounds found")
+            result['overall_score'] = 0
+
+        print(f"[SCORING_AGENT] Score calculation: HR excluded from pass/fail. Non-HR weighted: {non_hr_weighted_total}, HR score (insight only): {hr_score}")
+
+        # Ensure pass_status is valid - based on non-HR score only
+        if result.get('pass_status') not in ['passed', 'failed']:
+            result['pass_status'] = 'passed' if result['overall_score'] >= passing_threshold else 'failed'
+
+        # Ensure passing_threshold is set
+        if result.get('passing_threshold') is None:
+            result['passing_threshold'] = passing_threshold
+
+        # Ensure question_evaluations exists and has entries for all questions
+        if not result.get('question_evaluations'):
+            result['question_evaluations'] = []
+
+        # Ensure candidate_insights exists
+        if not result.get('candidate_insights'):
+            result['candidate_insights'] = {
+                'strengths': [],
+                'improvement_areas': [],
+                'skill_assessment': {},
+                'summary': 'Evaluation completed.'
+            }
+
+        # Ensure hiring_recommendation is valid
+        valid_recommendations = ['strong_yes', 'yes', 'maybe', 'no', 'strong_no']
+        if result.get('hiring_recommendation') not in valid_recommendations:
+            if result['overall_score'] >= 80:
+                result['hiring_recommendation'] = 'yes'
+            elif result['overall_score'] >= 60:
+                result['hiring_recommendation'] = 'maybe'
+            else:
+                result['hiring_recommendation'] = 'no'
+
+        # Ensure round_scores exists
+        if not result.get('round_scores'):
+            result['round_scores'] = []
+
+        return result
+
+    def _build_prompt(
+        self,
+        assessment_config: Dict[str, Any],
+        questions_with_answers: Dict[str, Any],
+    ) -> str:
+        """Build the prompt for the agent."""
+        prompt = f"""
+Please evaluate the following assessment and provide comprehensive scoring.
+
+## Assessment Configuration:
+```json
+{json.dumps(assessment_config, indent=2)}
+```
+
+## Questions with Candidate Answers:
+```json
+{json.dumps(questions_with_answers, indent=2, default=str)}
+```
+
+**Instructions:**
+1. Evaluate each question according to the scoring rules for its type (HR, Technical MCQ, or Coding)
+2. Apply difficulty calibration based on the experience level: {assessment_config.get('experience_level', 'mid')}
+3. Calculate round scores for each round (HR, Technical, Coding)
+4. **IMPORTANT**: Calculate overall_score using ONLY Technical and Coding rounds - HR is for insight only
+5. Determine pass/fail status based on passing threshold: {assessment_config.get('passing_score_percent', 70)}% (Technical + Coding only)
+6. Provide specific, actionable feedback with evidence from the answers
+7. Generate hiring recommendation with justification (can consider HR insights here)
+
+**CRITICAL SCORING RULES - MUST FOLLOW:**
+
+1. **MCQ Questions (Single Choice)**:
+   - If candidate selected the CORRECT answer → Score = 100% of points (e.g., 10/10)
+   - If candidate selected the WRONG answer → Score = 0% (ZERO points, 0/10)
+   - NO partial credit for single choice MCQs!
+
+2. **MCQ Questions (Multiple Choice)**:
+   - All correct options selected, no wrong ones → 100%
+   - Some correct, some wrong → Calculate: (correct/total_correct)*100 - (wrong*25), minimum 0
+   - All wrong → 0%
+
+3. **Text/Behavioral Questions**:
+   - Empty/skipped → 0
+   - "I don't know" or similar → 0
+   - Irrelevant answer → 0
+   - Poor quality → 5-30%
+   - Adequate → 40-60%
+   - Good → 60-80%
+   - Excellent → 80-100%
+   - DO NOT default to 50% - evaluate the actual content!
+
+4. **Section Score Calculation**:
+   - Round score = (sum of points_earned) / (sum of points_possible) * 100
+   - If 2 out of 6 MCQs are correct and each is worth 10 points: score = 20/60 * 100 = 33.33%
+   - NOT 50% by default!
+
+**CRITICAL**: The overall_score for pass/fail determination must EXCLUDE the HR round. HR scores are for hiring insights only.
+
+Return ONLY valid JSON matching the output format specified. No markdown, no code blocks, just pure JSON.
+"""
+        return prompt
+
+    def _parse_response(self, content: str) -> Dict[str, Any]:
+        """Parse the agent response into a dictionary."""
+        try:
+            # Clean up response if wrapped in markdown
+            if "```json" in content:
+                content = content.split("```json")[1].split("```")[0]
+            elif "```" in content:
+                content = content.split("```")[1].split("```")[0]
+
+            return json.loads(content.strip())
+        except json.JSONDecodeError as e:
+            print(f"[SCORING_AGENT] Failed to parse JSON: {e}")
+            print(f"[SCORING_AGENT] Raw content: {content[:500]}...")
+            raise ValueError(f"Failed to parse agent response as JSON: {e}")
+
+
+async def evaluate_candidate_assessment(
+    assessment_config: Dict[str, Any],
+    questions_with_answers: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Convenience function to evaluate a candidate's assessment.
+
+    Args:
+        assessment_config: Assessment configuration
+        questions_with_answers: Questions with candidate responses
+
+    Returns:
+        Complete evaluation results
+    """
+    agent = ScoringAgent()
+    return await agent.evaluate_assessment(assessment_config, questions_with_answers)
+
+
+def build_scoring_input(attempt, quiz_answers: List) -> Dict[str, Any]:
+    """
+    Build the input for scoring agent from database models.
+
+    Args:
+        attempt: AssessmentAttempt model instance
+        quiz_answers: List of AssessmentQuizAns model instances
+
+    Returns:
+        Dictionary formatted for the scoring agent
+    """
+    questions = []
+
+    for q in quiz_answers:
+        question_data = {
+            "question_id": str(q.id),
+            "round_type": q.round_type,
+            "question_type": q.question_type,
+            "question_text": q.question_text,
+            "correct_answer": q.correct_answer,
+            "expected_answer_points": q.expected_answer_points,
+            "evaluation_criteria": q.evaluation_criteria,
+            "difficulty": q.difficulty or "medium",
+            "points": q.points,
+            "candidate_answer": {
+                "text_response": q.candidate_answer_text,
+                "video_response_url": q.candidate_answer_video_url,
+                "selected_options": q.candidate_selected_options,
+                "code_submission": q.candidate_code_submission,
+                "test_results": q.candidate_test_results,
+            },
+            "time_taken_seconds": q.time_taken_seconds,
+        }
+
+        # Add MCQ options if available
+        if q.options:
+            question_data["options"] = q.options
+
+        # Add coding specific fields
+        if q.round_type == "coding":
+            question_data["test_cases"] = q.test_cases
+            question_data["expected_time_complexity"] = q.expected_time_complexity
+            question_data["expected_space_complexity"] = q.expected_space_complexity
+
+        questions.append(question_data)
+
+    return {
+        "attempt_id": str(attempt.id),
+        "candidate_name": attempt.invitation.candidate_name if attempt.invitation else "Unknown",
+        "questions": questions,
+    }
+
+
+def build_assessment_config_for_scoring(assessment, passing_threshold: float = 70.0) -> Dict[str, Any]:
+    """
+    Build assessment config for scoring from database model.
+
+    Args:
+        assessment: Assessment model instance
+        passing_threshold: Minimum score to pass (default 70%)
+
+    Returns:
+        Dictionary formatted for the scoring agent
+    """
+    rounds = []
+
+    if assessment.hr_enabled:
+        rounds.append({
+            "type": "hr",
+            "weightage_percent": assessment.hr_percentage,
+        })
+
+    if assessment.technical_enabled:
+        rounds.append({
+            "type": "technical",
+            "weightage_percent": assessment.technical_percentage,
+        })
+
+    if assessment.coding_enabled:
+        rounds.append({
+            "type": "coding",
+            "weightage_percent": assessment.coding_percentage,
+        })
+
+    # Get experience level from JD if available
+    # Note: relationship is named 'job_description', not 'jd'
+    experience_level = "mid"  # default
+    jd = assessment.job_description
+    if jd:
+        jd_experience = jd.experience_required or getattr(jd, 'job_level', '') or ""
+        jd_experience_lower = jd_experience.lower() if jd_experience else ""
+
+        if any(x in jd_experience_lower for x in ["junior", "entry", "fresher", "0-2", "1-2"]):
+            experience_level = "junior"
+        elif any(x in jd_experience_lower for x in ["mid", "intermediate", "3-5", "2-4"]):
+            experience_level = "mid"
+        elif any(x in jd_experience_lower for x in ["senior", "5-8", "5+", "6-8"]):
+            experience_level = "senior"
+        elif any(x in jd_experience_lower for x in ["lead", "principal", "staff", "expert", "8+", "10+"]):
+            experience_level = "lead"
+
+    return {
+        "assessment_id": str(assessment.id),
+        "passing_score_percent": passing_threshold,
+        "experience_level": experience_level,
+        "job_title": jd.title if jd else "Unknown Role",
+        "rounds": rounds,
+    }

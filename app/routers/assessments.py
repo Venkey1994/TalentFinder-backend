@@ -1,0 +1,1995 @@
+"""
+Assessment Router
+"""
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
+from typing import Optional, List
+from uuid import UUID
+from datetime import datetime
+import io
+
+from app.database import get_db
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+from app.schemas.assessment import (
+    AssessmentCreate,
+    AssessmentUpdate,
+    AssessmentResponse,
+    AssessmentListResponse,
+    InvitationCreate,
+    BulkInvitationCreate,
+    InvitationResponse,
+    InvitationListResponse,
+    AssessmentAttemptResponse,
+    AssessmentResultsListResponse,
+    CandidateAssessmentInfo,
+    CandidateAssessmentStart,
+    AssessmentProgressResponse,
+    CandidateAnswerSubmit,
+    # New schemas for 6 APIs
+    AssessmentStatsResponse,
+    AssessmentCloneRequest,
+    AssessmentCloneResponse,
+    ExportFormat,
+    AuditTrailListResponse,
+    RefundRequestCreate,
+    RefundRequestResponse,
+    RefundProcessRequest,
+    RefundProcessResponse,
+    # AS-ACCESS: Pre-flight validation schemas
+    AssessmentAccessCheckResponse,
+    AssessmentSubscriptionValidation,
+    AssessmentAuthenticationValidation,
+    AssessmentAuthorizationValidation,
+    AssessmentUnitsValidation,
+    AssessmentUnitAvailability,
+    AssessmentQuotaValidation,
+)
+from app.services.assessment import AssessmentService
+from app.services.usage_tracking import track_assessment
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, require_assessment_access
+from app.models.user import User
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent
+
+router = APIRouter()
+
+
+# ==========================================
+# AS-ACCESS: PRE-FLIGHT ACCESS VALIDATION
+# ==========================================
+
+@router.get("/access-check", response_model=AssessmentAccessCheckResponse)
+async def check_assessment_access_preconditions(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    AS-ACCESS: Pre-flight validation for Assessment module access.
+
+    Validates ALL required pre-conditions before user can access or create an Assessment:
+    1. Tenant has active subscription (not SUSPENDED/EXPIRED)
+    2. User is authenticated (valid JWT token)
+    3. User is authorized (has can_create_assessments permission)
+    4. Assessment quota (AS) is available
+
+    Returns a consolidated response with all validation statuses.
+    Frontend should call this when:
+    - User navigates to Assessment module
+    - User clicks "Create New Assessment"
+
+    If any validation fails, the blocking error is returned with a specific message.
+    """
+    from app.models.tenant import Tenant, TenantStatus
+    from app.services.usage_tracking import check_quota_external
+
+    failed_checks = []
+    warnings = []
+    blocking_error = None
+    blocking_error_code = None
+
+    # ==========================================
+    # 1. AUTHENTICATION VALIDATION
+    # (Already passed if we reached this point - get_current_user succeeded)
+    # ==========================================
+    auth_validation = AssessmentAuthenticationValidation(
+        passed=True,
+        message="User authenticated successfully",
+        user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    # ==========================================
+    # 2. SUBSCRIPTION/TENANT STATUS VALIDATION
+    # ==========================================
+    tenant_result = await db.execute(
+        select(Tenant).where(Tenant.id == current_user.tenant_id)
+    )
+    tenant = tenant_result.scalar_one_or_none()
+
+    subscription_validation = AssessmentSubscriptionValidation(
+        passed=True,
+        status="ACTIVE",
+    )
+
+    if tenant:
+        tenant_status = tenant.status.value if hasattr(tenant.status, 'value') else str(tenant.status)
+        subscription_validation.status = tenant_status
+
+        if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
+            subscription_validation.passed = False
+            subscription_validation.message = "Your organization's account has been suspended."
+            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
+
+            # Get suspension reason
+            if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
+                reason_val = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
+                subscription_validation.suspended_reason = reason_val
+
+            failed_checks.append("Subscription Inactive")
+            blocking_error = "Subscription Inactive"
+            blocking_error_code = "SUBSCRIPTION_INACTIVE"
+
+        elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
+            subscription_validation.passed = False
+            subscription_validation.message = "Your organization's subscription plan has expired."
+            subscription_validation.code = "SUBSCRIPTION_EXPIRED"
+            subscription_validation.expired_at = tenant.expired_at if hasattr(tenant, 'expired_at') else None
+
+            failed_checks.append("Subscription Expired")
+            blocking_error = "Subscription Expired"
+            blocking_error_code = "SUBSCRIPTION_EXPIRED"
+
+        elif tenant_status not in [TenantStatus.ACTIVE.value, "ACTIVE"]:
+            subscription_validation.passed = False
+            subscription_validation.message = f"Your organization's account is {tenant_status.lower()}."
+            subscription_validation.code = "TENANT_INACTIVE"
+
+            failed_checks.append("Account Inactive")
+            blocking_error = f"Account {tenant_status}"
+            blocking_error_code = "TENANT_INACTIVE"
+    else:
+        subscription_validation.passed = False
+        subscription_validation.message = "Tenant not found"
+        subscription_validation.code = "TENANT_NOT_FOUND"
+        failed_checks.append("Tenant Not Found")
+        blocking_error = "Tenant not found"
+        blocking_error_code = "TENANT_NOT_FOUND"
+
+    # ==========================================
+    # 3. AUTHORIZATION VALIDATION (can_create_assessments permission)
+    # ==========================================
+    has_permission = current_user.is_tenant_admin or getattr(current_user, 'can_create_assessments', False)
+
+    authorization_validation = AssessmentAuthorizationValidation(
+        passed=has_permission,
+        permission="can_create_assessments",
+        role=current_user.role,
+        is_tenant_admin=current_user.is_tenant_admin,
+    )
+
+    if not has_permission:
+        authorization_validation.message = "You do not have permission to create Assessments."
+        authorization_validation.code = "USER_NOT_AUTHORIZED"
+        failed_checks.append("User Not Authorized")
+        if not blocking_error:
+            blocking_error = "User Not Authorized"
+            blocking_error_code = "USER_NOT_AUTHORIZED"
+    else:
+        authorization_validation.message = "User has Assessment creation permission"
+
+    # ==========================================
+    # 4. ASSESSMENT QUOTA VALIDATION (AS)
+    # ==========================================
+    as_unit = AssessmentUnitAvailability(available=0, required=1, sufficient=False)
+    assessment_quota_validation = AssessmentQuotaValidation(
+        passed=True,
+        used=0,
+        limit=0,
+        remaining=0,
+        is_unlimited=False,
+    )
+
+    try:
+        # Check AS (Assessment) quota
+        as_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="AS",
+        )
+
+        as_limit = as_quota.get("limit", 0)
+        as_used = as_quota.get("used", 0)
+        as_remaining = as_quota.get("remaining", 0)
+        as_is_unlimited = as_quota.get("is_unlimited", False) or as_limit == -1 or as_remaining == -1
+        as_allowed = as_quota.get("allowed", True)
+
+        as_unit = AssessmentUnitAvailability(
+            available=as_remaining if as_remaining != -1 else 999999,
+            required=1,
+            sufficient=as_is_unlimited or as_remaining >= 1,
+            is_unlimited=as_is_unlimited,
+        )
+
+        assessment_quota_validation = AssessmentQuotaValidation(
+            passed=as_allowed or as_is_unlimited,
+            used=as_used if as_used != -1 else 0,
+            limit=as_limit if as_limit != -1 else 999999,
+            remaining=as_remaining if as_remaining != -1 else 999999,
+            is_unlimited=as_is_unlimited,
+        )
+
+        if not assessment_quota_validation.passed:
+            assessment_quota_validation.message = f"Assessment quota exhausted. Used: {as_used}/{as_limit}."
+            assessment_quota_validation.code = "ASSESSMENT_QUOTA_EXHAUSTED"
+            failed_checks.append("Assessment Quota Exhausted")
+            if not blocking_error:
+                blocking_error = f"Assessment Quota Exhausted ({as_used}/{as_limit})"
+                blocking_error_code = "ASSESSMENT_QUOTA_EXHAUSTED"
+        else:
+            assessment_quota_validation.message = f"Assessment quota available: {as_remaining} remaining"
+
+            # Add warning if quota is low (< 20%)
+            if not as_is_unlimited and as_limit > 0:
+                quota_percentage = (as_remaining / as_limit) * 100
+                if quota_percentage < 20:
+                    warnings.append(f"Assessment quota running low: {as_remaining}/{as_limit} remaining")
+
+    except Exception as e:
+        print(f"[AS-ACCESS] Error checking assessment quota: {e}")
+        # On error, allow access (fail-open)
+        assessment_quota_validation = AssessmentQuotaValidation(
+            passed=True,
+            message="Could not verify assessment quota - allowing access",
+        )
+        as_unit = AssessmentUnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
+        warnings.append("Could not verify assessment quota")
+
+    units_validation = AssessmentUnitsValidation(
+        passed=as_unit.sufficient,
+        AS=as_unit,
+    )
+
+    if not as_unit.sufficient:
+        units_validation.message = "Insufficient Assessment units"
+        units_validation.code = "INSUFFICIENT_UNITS"
+    else:
+        units_validation.message = "Assessment units available"
+
+    # ==========================================
+    # FINAL RESULT
+    # ==========================================
+    all_checks_passed = (
+        subscription_validation.passed and
+        auth_validation.passed and
+        authorization_validation.passed and
+        assessment_quota_validation.passed
+    )
+
+    # Can create assessment if all critical checks pass
+    can_create = (
+        subscription_validation.passed and
+        auth_validation.passed and
+        authorization_validation.passed and
+        assessment_quota_validation.passed
+    )
+
+    # Log the access check
+    print(f"[AS-ACCESS] Access check for tenant {current_user.tenant_id}: passed={all_checks_passed}, can_create={can_create}")
+    if failed_checks:
+        print(f"[AS-ACCESS] Failed checks: {failed_checks}")
+
+    return AssessmentAccessCheckResponse(
+        all_checks_passed=all_checks_passed,
+        can_create_assessment=can_create,
+        blocking_error=blocking_error,
+        blocking_error_code=blocking_error_code,
+        subscription=subscription_validation,
+        authentication=auth_validation,
+        authorization=authorization_validation,
+        units=units_validation,
+        assessment_quota=assessment_quota_validation,
+        failed_checks=failed_checks,
+        warnings=warnings,
+    )
+
+
+# ==================== RECRUITER ENDPOINTS ====================
+
+# 1. Stats Summary API (Must be before /{assessment_id} route)
+@router.get("/stats", response_model=AssessmentStatsResponse)
+async def get_assessment_stats(
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get dashboard statistics for assessments.
+
+    Returns:
+    - Total/Active/Draft/Closed/Archived assessment counts
+    - Total invitations and candidates tested
+    - Pass/Fail counts and average pass rate
+    - Units consumed and refunded
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    stats = await assessment_service.get_stats(tenant_id=current_user.tenant_id)
+    return AssessmentStatsResponse(**stats)
+
+
+# ==================== TOPIC SETTINGS ENDPOINTS ====================
+
+from pydantic import BaseModel
+
+class TopicSettingsResponse(BaseModel):
+    """Response model for assessment topic settings"""
+    hr_enabled: bool = True
+    hr_scoring_type: str = "informational"  # "informational" or "scored"
+    technical_enabled: bool = True
+    technical_scoring_type: str = "scored"
+    coding_enabled: bool = True
+    coding_scoring_type: str = "scored"
+
+class TopicSettingsUpdate(BaseModel):
+    """Update model for assessment topic settings"""
+    hr_enabled: Optional[bool] = None
+    hr_scoring_type: Optional[str] = None
+    technical_enabled: Optional[bool] = None
+    technical_scoring_type: Optional[str] = None
+    coding_enabled: Optional[bool] = None
+    coding_scoring_type: Optional[str] = None
+
+
+@router.get("/settings/topics", response_model=TopicSettingsResponse)
+async def get_topic_settings(
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get assessment topic settings for the tenant.
+    These settings control which topics are available when creating assessments.
+    """
+    try:
+        # First, ensure the columns exist (add them if missing)
+        await db.execute(text("""
+            DO $$
+            BEGIN
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored';
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+        """))
+        await db.commit()
+    except Exception as e:
+        print(f"[TOPICS] Could not add columns (may already exist): {e}")
+        await db.rollback()
+
+    try:
+        # Try to get existing settings from company_settings table
+        result = await db.execute(
+            text("""
+                SELECT assessment_hr_enabled, assessment_hr_scoring_type,
+                       assessment_technical_enabled, assessment_technical_scoring_type,
+                       assessment_coding_enabled, assessment_coding_scoring_type
+                FROM company_settings
+                WHERE tenant_id = :tenant_id
+            """),
+            {"tenant_id": str(current_user.tenant_id)}
+        )
+        row = result.fetchone()
+
+        if row and row[0] is not None:
+            return TopicSettingsResponse(
+                hr_enabled=row[0] if row[0] is not None else True,
+                hr_scoring_type=row[1] or "informational",
+                technical_enabled=row[2] if row[2] is not None else True,
+                technical_scoring_type=row[3] or "scored",
+                coding_enabled=row[4] if row[4] is not None else True,
+                coding_scoring_type=row[5] or "scored",
+            )
+    except Exception as e:
+        print(f"[TOPICS] Error fetching settings: {e}")
+
+    # Return defaults if no settings exist or columns missing
+    return TopicSettingsResponse()
+
+
+@router.put("/settings/topics", response_model=TopicSettingsResponse)
+async def update_topic_settings(
+    settings_update: TopicSettingsUpdate,
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Update assessment topic settings for the tenant.
+    Controls which topics are available when creating assessments.
+    """
+    try:
+        # First, ensure the columns exist (add them if missing)
+        await db.execute(text("""
+            DO $$
+            BEGIN
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_hr_scoring_type VARCHAR(50) DEFAULT 'informational';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_technical_scoring_type VARCHAR(50) DEFAULT 'scored';
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_enabled BOOLEAN DEFAULT TRUE;
+                ALTER TABLE company_settings ADD COLUMN IF NOT EXISTS assessment_coding_scoring_type VARCHAR(50) DEFAULT 'scored';
+            EXCEPTION WHEN OTHERS THEN NULL;
+            END $$;
+        """))
+        await db.commit()
+    except Exception as e:
+        print(f"[TOPICS] Could not add columns (may already exist): {e}")
+        await db.rollback()
+
+    # Build the update query dynamically based on what fields are provided
+    update_fields = []
+    params = {"tenant_id": str(current_user.tenant_id)}
+
+    if settings_update.hr_enabled is not None:
+        update_fields.append("assessment_hr_enabled = :hr_enabled")
+        params["hr_enabled"] = settings_update.hr_enabled
+    if settings_update.hr_scoring_type is not None:
+        update_fields.append("assessment_hr_scoring_type = :hr_scoring_type")
+        params["hr_scoring_type"] = settings_update.hr_scoring_type
+    if settings_update.technical_enabled is not None:
+        update_fields.append("assessment_technical_enabled = :technical_enabled")
+        params["technical_enabled"] = settings_update.technical_enabled
+    if settings_update.technical_scoring_type is not None:
+        update_fields.append("assessment_technical_scoring_type = :technical_scoring_type")
+        params["technical_scoring_type"] = settings_update.technical_scoring_type
+    if settings_update.coding_enabled is not None:
+        update_fields.append("assessment_coding_enabled = :coding_enabled")
+        params["coding_enabled"] = settings_update.coding_enabled
+    if settings_update.coding_scoring_type is not None:
+        update_fields.append("assessment_coding_scoring_type = :coding_scoring_type")
+        params["coding_scoring_type"] = settings_update.coding_scoring_type
+
+    if update_fields:
+        update_fields.append("updated_at = NOW()")
+        update_query = f"UPDATE company_settings SET {', '.join(update_fields)} WHERE tenant_id = :tenant_id"
+        await db.execute(text(update_query), params)
+        await db.commit()
+
+    # Return the updated settings
+    return await get_topic_settings(current_user, db)
+
+
+# 4. Audit Trail API (Must be before /{assessment_id} route)
+@router.get("/audit-trail", response_model=AuditTrailListResponse)
+async def get_audit_trail(
+    assessment_id: Optional[UUID] = None,
+    status: Optional[str] = None,
+    refund_status: Optional[str] = None,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
+    search: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get audit trail for all assessment invitations.
+
+    Provides compliance logging including:
+    - Candidate info and invitation status
+    - Consent tracking
+    - Unit consumption
+    - Refund status and history
+    - Error logs
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    items, total, stats = await assessment_service.get_audit_trail(
+        tenant_id=current_user.tenant_id,
+        assessment_id=assessment_id,
+        status=status,
+        refund_status=refund_status,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    return AuditTrailListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        **stats,
+    )
+
+
+# 5. Request Refund API (Must be before /{assessment_id} route)
+@router.post("/audit-trail/{invitation_id}/refund", response_model=RefundRequestResponse)
+async def request_refund(
+    invitation_id: UUID,
+    request: RefundRequestCreate,
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Request a refund for a failed assessment.
+
+    Requirements:
+    - Assessment must have status 'failed'
+    - Unit must have been consumed
+    - No existing refund request
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        invitation = await assessment_service.request_refund(
+            invitation_id=invitation_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            reason=request.reason,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    if not invitation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found",
+        )
+
+    return RefundRequestResponse(
+        invitation_id=invitation.id,
+        refund_status=invitation.refund_status,
+        refund_reason=invitation.refund_reason,
+        refund_requested_at=invitation.refund_requested_at,
+    )
+
+
+# 6. Process Refund API (Approve/Reject) - Must be before /{assessment_id} route
+@router.put("/audit-trail/{invitation_id}/refund", response_model=RefundProcessResponse)
+async def process_refund(
+    invitation_id: UUID,
+    request: RefundProcessRequest,
+    current_user: CurrentUser = Depends(require_permission("can_manage_refunds")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Approve or reject a refund request.
+
+    Requires 'can_manage_refunds' permission.
+
+    Actions:
+    - 'approve': Restores 1 assessment unit to tenant quota
+    - 'reject': Requires rejection_reason
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        invitation, units_restored = await assessment_service.process_refund(
+            invitation_id=invitation_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=request.action.value,
+            rejection_reason=request.rejection_reason,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        )
+
+    if not invitation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found",
+        )
+
+    message = (
+        f"Refund approved. {units_restored} unit(s) restored."
+        if request.action.value == "approve"
+        else "Refund request rejected."
+    )
+
+    return RefundProcessResponse(
+        invitation_id=invitation.id,
+        refund_status=invitation.refund_status,
+        units_restored=units_restored,
+        message=message,
+    )
+
+
+@router.get("", response_model=AssessmentListResponse)
+async def list_assessments(
+    jd_id: Optional[UUID] = None,
+    status: Optional[AssessmentStatus] = None,
+    search: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    List all assessments for the tenant.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    assessments, total = await assessment_service.list_assessments(
+        tenant_id=current_user.tenant_id,
+        jd_id=jd_id,
+        status=status,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return AssessmentListResponse(
+        items=[AssessmentResponse(**a) for a in assessments],
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+    )
+
+
+@router.get("/{assessment_id}", response_model=AssessmentResponse)
+async def get_assessment(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get a specific assessment by ID.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    assessment = await assessment_service.get_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    from sqlalchemy import func
+
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    # Count invitations for this assessment
+    invitations_count_result = await db.execute(
+        select(func.count(AssessmentInvitation.id))
+        .where(AssessmentInvitation.assessment_id == assessment_id)
+    )
+    invitations_count = invitations_count_result.scalar() or 0
+
+    # Count completed invitations
+    completed_count_result = await db.execute(
+        select(func.count(AssessmentInvitation.id))
+        .where(
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.status == "COMPLETED"
+        )
+    )
+    completed_count = completed_count_result.scalar() or 0
+
+    # Count passed assessments and calculate average score (from results table)
+    passed_count_result = await db.execute(
+        select(func.count(AssessmentResult.id))
+        .join(AssessmentAttempt, AssessmentResult.attempt_id == AssessmentAttempt.id)
+        .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+        .where(
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentResult.pass_status == "passed"
+        )
+    )
+    passed_count = passed_count_result.scalar() or 0
+
+    # Calculate average score from all results for this assessment
+    avg_score_result = await db.execute(
+        select(func.avg(AssessmentResult.overall_score))
+        .join(AssessmentAttempt, AssessmentResult.attempt_id == AssessmentAttempt.id)
+        .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
+        .where(AssessmentInvitation.assessment_id == assessment_id)
+    )
+    average_score = avg_score_result.scalar()
+    # Round to 1 decimal place if not None
+    if average_score is not None:
+        average_score = round(float(average_score), 1)
+
+    # Calculate pass rate (passed / completed * 100)
+    pass_rate = None
+    if completed_count > 0:
+        pass_rate = round((passed_count / completed_count) * 100, 1)
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=invitations_count,
+        completed_count=completed_count,
+        passed_count=passed_count,
+        average_score=average_score,
+        pass_rate=pass_rate,
+        candidates=invitations_count,  # Alias for frontend compatibility
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.post("", response_model=AssessmentResponse, status_code=status.HTTP_201_CREATED)
+async def create_assessment(
+    request: AssessmentCreate,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Create a new assessment.
+
+    - Duration is fixed at 30 minutes
+    - Section percentages must sum to 100%
+    - Coding is enabled only if JD requires coding skills
+    """
+    # Validate percentages
+    total = 0
+    if request.hr_enabled:
+        total += request.hr_percentage
+    if request.technical_enabled:
+        total += request.technical_percentage
+    if request.coding_enabled:
+        total += request.coding_percentage
+
+    if total != 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Section percentages must sum to 100%",
+        )
+
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    assessment = await assessment_service.create_assessment(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        data=request,
+    )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=current_user.name,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.put("/{assessment_id}", response_model=AssessmentResponse)
+async def update_assessment(
+    assessment_id: UUID,
+    request: AssessmentUpdate,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Update an assessment (only drafts can be updated).
+
+    AS-07: Published assessments cannot be edited.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        assessment = await assessment_service.update_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            data=request,
+        )
+    except ValueError as e:
+        # AS-07: Handle attempt to edit published assessment
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "ASSESSMENT_LOCKED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found or cannot be updated",
+        )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.post("/{assessment_id}/publish", response_model=AssessmentResponse)
+async def publish_assessment(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Publish an assessment, making it available for invitations.
+
+    AS-07: Pre-publish validation ensures:
+    - Assessment has a title
+    - At least one section (HR, Technical, Coding) is enabled
+    - Section percentages total 100%
+    - Enabled sections have proper configuration
+    - Duration is at least 5 minutes
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        assessment = await assessment_service.publish_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+        )
+    except ValueError as e:
+        # AS-07: Handle pre-publish validation errors
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "PUBLISH_VALIDATION_FAILED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.delete("/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_assessment(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Delete an assessment.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    success = await assessment_service.delete_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+
+# ==================== INVITATION ENDPOINTS ====================
+
+# DEBUG: Test endpoint to check auth without quota
+@router.get("/debug/auth-test")
+async def debug_auth_test(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Debug endpoint to test authentication"""
+    return {
+        "status": "authenticated",
+        "user_email": current_user.email,
+        "user_role": current_user.role,
+        "is_tenant_admin": current_user.is_tenant_admin,
+        "can_create_assessments": current_user.can_create_assessments,
+        "tenant_id": str(current_user.tenant_id),
+    }
+
+
+@router.post("/{assessment_id}/invite", response_model=InvitationResponse)
+async def invite_candidate(
+    assessment_id: UUID,
+    request: InvitationCreate,
+    http_request: Request,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Invite a single candidate for an assessment.
+
+    **Consumes 1 Assessment Unit upon completion**
+    """
+    print(f"[INVITE] User: {current_user.email}, Role: {current_user.role}, is_tenant_admin: {current_user.is_tenant_admin}")
+
+    # Check quota before inviting
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="AS",
+    )
+    print(f"[INVITE] Quota check result: {quota_check}")
+
+    if not quota_check.get("allowed"):
+        print(f"[INVITE] QUOTA DENIED - allowed={quota_check.get('allowed')}, remaining={quota_check.get('remaining')}")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "AS",
+                "quota_name": "Assessment",
+                "message": f"Assessment quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available assessments.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue sending assessment invitations.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
+        )
+
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    # Get assessment to fetch title
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    try:
+        invitation = await assessment_service.create_invitation(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            data=request,
+        )
+    except ValueError as e:
+        # AS-19: Handle duplicate invitation error
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "DUPLICATE_INVITATION",
+                "message": str(e),
+                "candidate_email": request.candidate_email,
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    # AS-27: Log audit trail for invitation
+    await log_audit(
+        db=db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action=AuditAction.ASSESSMENT_INVITE,
+        entity_type="assessment_invitation",
+        entity_id=invitation.id,
+        details={
+            "assessment_id": str(assessment_id),
+            "assessment_title": assessment.title,
+            "candidate_email": invitation.candidate_email,
+            "candidate_name": invitation.candidate_name,
+            "invitation_status": invitation.status.value if invitation.status else "pending",
+        },
+        ip_address=http_request.client.host if http_request.client else None,
+        user_agent=http_request.headers.get("user-agent"),
+    )
+
+    # Build proper response with assessment_title
+    return InvitationResponse(
+        id=invitation.id,
+        assessment_id=invitation.assessment_id,
+        assessment_title=assessment.title,
+        candidate_name=invitation.candidate_name,
+        candidate_email=invitation.candidate_email,
+        resume_id=invitation.resume_id,
+        invitation_token=invitation.invitation_token,
+        invitation_link=f"/assessment/take/{invitation.invitation_token}",
+        status=invitation.status,
+        sent_at=invitation.sent_at,
+        opened_at=invitation.opened_at,
+        started_at=invitation.started_at,
+        completed_at=invitation.completed_at,
+        expires_at=invitation.expires_at,
+        consent_accepted=invitation.consent_accepted or False,
+        created_at=invitation.created_at,
+    )
+
+
+@router.post("/{assessment_id}/invite/bulk", response_model=List[InvitationResponse])
+async def bulk_invite_candidates(
+    assessment_id: UUID,
+    request: BulkInvitationCreate,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Invite multiple candidates for an assessment.
+    **Consumes 1 Assessment Unit per candidate**
+    """
+    # Check quota before inviting
+    from app.services.usage_tracking import check_quota_external
+
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="AS",
+    )
+
+    if not quota_check.get("allowed"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "QUOTA_EXHAUSTED",
+                "quota_type": "AS",
+                "quota_name": "Assessment",
+                "message": f"Assessment quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available assessments.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": 0,
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue sending assessment invitations.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
+        )
+
+    # Also check if remaining quota is enough for bulk invite
+    remaining = quota_check.get("remaining", 0)
+    if remaining != -1 and remaining < len(request.candidates):  # -1 means unlimited
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "QUOTA_INSUFFICIENT",
+                "quota_type": "AS",
+                "quota_name": "Assessment",
+                "message": f"Insufficient Assessment quota for bulk invite. You need {len(request.candidates)} units, but only {remaining} remaining.",
+                "used": quota_check.get('used', 0),
+                "limit": quota_check.get('limit', 0),
+                "remaining": remaining,
+                "required": len(request.candidates),
+                "action_required": "upgrade_or_addon",
+                "action_message": "Please upgrade your plan or purchase addon credits to continue sending assessment invitations.",
+                "upgrade_url": "/subscription/current-plan",
+                "addon_url": "/subscription/addons"
+            }
+        )
+
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    # Get assessment to fetch title
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    invitations = await assessment_service.create_bulk_invitations(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        candidates=request.candidates,
+    )
+
+    # Build proper responses with assessment_title
+    return [
+        InvitationResponse(
+            id=inv.id,
+            assessment_id=inv.assessment_id,
+            assessment_title=assessment.title,
+            candidate_name=inv.candidate_name,
+            candidate_email=inv.candidate_email,
+            resume_id=inv.resume_id,
+            invitation_token=inv.invitation_token,
+            invitation_link=f"/assessment/take/{inv.invitation_token}",
+            status=inv.status,
+            sent_at=inv.sent_at,
+            opened_at=inv.opened_at,
+            started_at=inv.started_at,
+            completed_at=inv.completed_at,
+            expires_at=inv.expires_at,
+            consent_accepted=inv.consent_accepted or False,
+            created_at=inv.created_at,
+        )
+        for inv in invitations
+    ]
+
+
+@router.get("/{assessment_id}/invitations", response_model=InvitationListResponse)
+async def list_invitations(
+    assessment_id: UUID,
+    status: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    List all invitations for an assessment.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    # Get the assessment to get title
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    assessment_title = assessment.title or "Untitled Assessment"
+
+    invitations, total = await assessment_service.list_invitations(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        status=status,
+        page=page,
+        page_size=page_size,
+    )
+
+    # Build response items
+    items = [
+        InvitationResponse(
+            id=inv.id,
+            assessment_id=inv.assessment_id,
+            assessment_title=assessment_title,
+            candidate_name=inv.candidate_name,
+            candidate_email=inv.candidate_email,
+            resume_id=inv.resume_id,
+            invitation_token=inv.invitation_token,
+            invitation_link=f"/assessment/take/{inv.invitation_token}",
+            status=inv.status,
+            sent_at=inv.sent_at,
+            opened_at=inv.opened_at,
+            started_at=inv.started_at,
+            completed_at=inv.completed_at,
+            expires_at=inv.expires_at,
+            consent_accepted=inv.consent_accepted or False,
+            created_at=inv.created_at,
+        )
+        for inv in invitations
+    ]
+
+    return InvitationListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get("/{assessment_id}/results", response_model=AssessmentResultsListResponse)
+async def list_assessment_results(
+    assessment_id: UUID,
+    passed: Optional[bool] = None,
+    score_min: Optional[float] = None,
+    score_max: Optional[float] = None,
+    search: Optional[str] = None,
+    status_filter: Optional[str] = None,  # "completed", "in_progress", "pending"
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    List assessment results including in-progress attempts.
+
+    Returns candidate results with:
+    - Phone number and invite source
+    - Status (completed, in_progress, pending)
+    - Stats: passed, failed, in_progress counts
+    """
+    from sqlalchemy import func
+
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    # Get the assessment to get title and JD info
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    assessment_title = assessment.title or "Untitled Assessment"
+    jd_title = "General Assessment"
+    if assessment.job_description:
+        jd_title = assessment.job_description.title or jd_title
+
+    attempts, total = await assessment_service.list_results(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        passed=passed,
+        score_min=score_min,
+        score_max=score_max,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    # Calculate stats including in_progress
+    passed_count = 0
+    failed_count = 0
+    in_progress_count = 0
+    scores = []
+
+    # Build response items
+    items = []
+    for attempt in attempts:
+        # Get invitation info for candidate details
+        invitation = attempt.invitation
+
+        # Determine status
+        if attempt.completed_at:
+            attempt_status = "completed"
+            if attempt.passed:
+                passed_count += 1
+            elif attempt.passed is False:
+                failed_count += 1
+            if attempt.overall_score is not None:
+                scores.append(float(attempt.overall_score))
+        elif attempt.started_at:
+            attempt_status = "in_progress"
+            in_progress_count += 1
+        else:
+            attempt_status = "pending"
+
+        # Apply status filter if provided
+        if status_filter and attempt_status != status_filter:
+            continue
+
+        items.append(AssessmentAttemptResponse(
+            id=attempt.id,
+            invitation_id=attempt.invitation_id,
+            candidate_name=invitation.candidate_name if invitation else "Unknown",
+            candidate_email=invitation.candidate_email if invitation else "",
+            candidate_phone=invitation.candidate_phone if invitation else None,
+            invite_source=invitation.invite_source if invitation else None,
+            assessment_title=assessment_title,
+            jd_title=jd_title,
+            started_at=attempt.started_at,
+            completed_at=attempt.completed_at,
+            time_spent_seconds=attempt.time_spent_seconds,
+            hr_score=attempt.hr_score,
+            technical_score=attempt.technical_score,
+            coding_score=attempt.coding_score,
+            overall_score=attempt.overall_score,
+            passed=attempt.passed,
+            status=attempt_status,
+        ))
+
+    average_score = sum(scores) / len(scores) if scores else None
+
+    return AssessmentResultsListResponse(
+        items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        completed_count=passed_count + failed_count,
+        passed_count=passed_count,
+        failed_count=failed_count,
+        in_progress_count=in_progress_count,
+        average_score=average_score,
+    )
+
+
+# Export Results API - MUST be before /{result_id} route to avoid route conflict
+@router.get("/{assessment_id}/results/export")
+async def export_assessment_results(
+    assessment_id: UUID,
+    format: ExportFormat = Query(ExportFormat.CSV),
+    include_details: bool = Query(False),
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Export assessment results to CSV, Excel, or JSON.
+
+    Formats:
+    - csv: Standard CSV file
+    - excel: Excel-compatible file
+    - json: JSON array of results
+
+    Options:
+    - include_details: Include individual question responses (default: false)
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    content_type, data = await assessment_service.export_results(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        format=format.value,
+        include_details=include_details,
+    )
+
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found or no results to export",
+        )
+
+    # Determine file extension
+    extension_map = {
+        "csv": "csv",
+        "excel": "xlsx",
+        "json": "json",
+    }
+    extension = extension_map.get(format.value, "csv")
+
+    # Get assessment title for filename
+    assessment = await assessment_service.get_assessment(assessment_id, current_user.tenant_id)
+    filename = f"{assessment.title.replace(' ', '_')}_results.{extension}" if assessment else f"results.{extension}"
+
+    return StreamingResponse(
+        io.BytesIO(data),
+        media_type=content_type,
+        headers={
+            "Content-Disposition": f"attachment; filename={filename}",
+        },
+    )
+
+
+# NEW: Get detailed result for a specific candidate (for recruiter view)
+from app.models.assessment import AssessmentQuizAns
+
+@router.get("/{assessment_id}/results/{result_id}")
+async def get_result_details(
+    assessment_id: UUID,
+    result_id: UUID,
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get detailed results for a specific candidate attempt.
+    Returns question evaluations, scores, and agent processing status.
+    """
+    from sqlalchemy.orm import joinedload
+
+    # Get the attempt with invitation
+    result = await db.execute(
+        select(AssessmentAttempt)
+        .options(joinedload(AssessmentAttempt.invitation))
+        .where(
+            AssessmentAttempt.id == result_id,
+            AssessmentAttempt.assessment_id == assessment_id,
+        )
+    )
+    attempt = result.unique().scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(status_code=404, detail="Result not found")
+
+    # Get the assessment separately
+    assessment_query = await db.execute(
+        select(Assessment).where(Assessment.id == assessment_id)
+    )
+    assessment = assessment_query.scalar_one_or_none()
+
+    # Get the assessment result (scoring data)
+    assessment_result_query = await db.execute(
+        select(AssessmentResult)
+        .where(AssessmentResult.attempt_id == result_id)
+    )
+    assessment_result = assessment_result_query.scalar_one_or_none()
+
+    # Get all questions and answers for this attempt
+    questions_result = await db.execute(
+        select(AssessmentQuizAns)
+        .where(AssessmentQuizAns.attempt_id == result_id)
+        .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+    )
+    questions = questions_result.scalars().all()
+
+    # Determine scoring status
+    scoring_status = "pending"
+    if assessment_result and assessment_result.overall_score is not None:
+        scoring_status = "completed"
+    elif attempt.completed_at and not assessment_result:
+        scoring_status = "processing"
+
+    # Build question evaluations
+    question_evaluations = []
+    for q in questions:
+        question_evaluations.append({
+            "question_id": str(q.id),
+            "round_type": q.round_type,
+            "question_type": q.question_type,
+            "question_text": q.question_text,
+            "candidate_answer_text": q.candidate_answer_text,
+            "candidate_selected_options": q.candidate_selected_options,
+            "candidate_code_submission": q.candidate_code_submission,
+            "options": q.options,
+            "correct_answer": q.correct_answer,
+            "points_possible": q.points or 10,
+            "points_earned": float(q.score) if q.score is not None else 0,
+            "is_correct": q.is_correct if q.is_correct is not None else (q.score is not None and float(q.score) >= (q.points or 10) * 0.7),
+            "feedback": q.feedback,
+            "strengths": q.strengths or [],
+            "areas_for_improvement": q.improvements or [],
+        })
+
+    # Build round scores
+    round_scores = []
+    if assessment:
+        if assessment.hr_enabled:
+            hr_questions = [q for q in questions if q.round_type == "hr"]
+            hr_total = sum(q.points or 10 for q in hr_questions)
+            hr_earned = sum(q.score or 0 for q in hr_questions)
+            round_scores.append({
+                "round_type": "hr",
+                "questions_total": len(hr_questions),
+                "questions_correct": sum(1 for q in hr_questions if q.score and q.score >= (q.points or 10) * 0.7),
+                "raw_score": (hr_earned / hr_total * 100) if hr_total > 0 else 0,
+                "weighted_score": float(attempt.hr_score or 0),
+                "weightage_percent": assessment.hr_percentage or 0,
+            })
+        if assessment.technical_enabled:
+            tech_questions = [q for q in questions if q.round_type == "technical"]
+            tech_total = sum(q.points or 10 for q in tech_questions)
+            tech_earned = sum(q.score or 0 for q in tech_questions)
+            round_scores.append({
+                "round_type": "technical",
+                "questions_total": len(tech_questions),
+                "questions_correct": sum(1 for q in tech_questions if q.score and q.score >= (q.points or 10) * 0.7),
+                "raw_score": (tech_earned / tech_total * 100) if tech_total > 0 else 0,
+                "weighted_score": float(attempt.technical_score or 0),
+                "weightage_percent": assessment.technical_percentage or 0,
+            })
+        if assessment.coding_enabled:
+            coding_questions = [q for q in questions if q.round_type == "coding"]
+            coding_total = sum(q.points or 10 for q in coding_questions)
+            coding_earned = sum(q.score or 0 for q in coding_questions)
+            round_scores.append({
+                "round_type": "coding",
+                "questions_total": len(coding_questions),
+                "questions_correct": sum(1 for q in coding_questions if q.score and q.score >= (q.points or 10) * 0.7),
+                "raw_score": (coding_earned / coding_total * 100) if coding_total > 0 else 0,
+                "weighted_score": float(attempt.coding_score or 0),
+                "weightage_percent": assessment.coding_percentage or 0,
+            })
+
+    return {
+        "id": str(attempt.id),
+        "assessment_id": str(assessment_id),
+        "candidate_name": attempt.invitation.candidate_name if attempt.invitation else "Unknown",
+        "candidate_email": attempt.invitation.candidate_email if attempt.invitation else "",
+        "assessment_title": assessment.title if assessment else "Assessment",
+        "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
+        "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
+        "time_spent_seconds": attempt.time_spent_seconds,
+        "overall_score": float(attempt.overall_score) if attempt.overall_score else None,
+        "passed": attempt.passed,
+        "scoring_status": scoring_status,  # "pending", "processing", or "completed"
+        "round_scores": round_scores,
+        "question_evaluations": question_evaluations,
+        "candidate_insights": assessment_result.candidate_insights if assessment_result else None,
+        "hiring_recommendation": assessment_result.hiring_recommendation if assessment_result else None,
+    }
+
+
+# DELETE: Delete a specific result/attempt
+@router.delete("/{assessment_id}/results/{result_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_assessment_result(
+    assessment_id: UUID,
+    result_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Delete a specific assessment result/attempt.
+
+    This will:
+    - Delete the attempt record
+    - Delete associated quiz answers
+    - Delete associated result record
+    - Delete proctoring events
+
+    Note: This does NOT refund consumed units.
+    """
+    from sqlalchemy import delete as sql_delete
+
+    # Verify the attempt exists and belongs to this assessment
+    result = await db.execute(
+        select(AssessmentAttempt)
+        .where(
+            AssessmentAttempt.id == result_id,
+            AssessmentAttempt.assessment_id == assessment_id,
+        )
+    )
+    attempt = result.scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Result not found",
+        )
+
+    # Delete associated quiz answers
+    await db.execute(
+        sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
+    )
+
+    # Delete associated result record
+    await db.execute(
+        sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
+    )
+
+    # Delete proctoring events
+    await db.execute(
+        sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
+    )
+
+    # Delete the attempt itself
+    await db.execute(
+        sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
+    )
+
+    await db.commit()
+
+    return None
+
+
+# 2. Clone Assessment API
+@router.post("/{assessment_id}/clone", response_model=AssessmentCloneResponse)
+async def clone_assessment(
+    assessment_id: UUID,
+    request: AssessmentCloneRequest = None,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Clone/duplicate an existing assessment.
+
+    - Creates a new assessment with all settings copied from the original
+    - New assessment is created in 'draft' status
+    - Optionally provide a new title (defaults to "Original Title (Copy)")
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    new_title = request.new_title if request else None
+
+    cloned = await assessment_service.clone_assessment(
+        assessment_id=assessment_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        new_title=new_title,
+    )
+
+    if not cloned:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    return AssessmentCloneResponse(
+        original_id=assessment_id,
+        cloned_id=cloned.id,
+        cloned_title=cloned.title,
+    )
+
+
+# ==================== CANDIDATE ENDPOINTS (PUBLIC) ====================
+
+@router.get("/candidate/{token}", response_model=CandidateAssessmentInfo)
+async def get_candidate_assessment_info(
+    token: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get assessment info for candidate (before starting).
+    This is a PUBLIC endpoint - no auth required.
+    """
+    assessment_service = AssessmentService(db)
+    info = await assessment_service.get_candidate_assessment_info(token)
+
+    if not info:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found or expired",
+        )
+
+    return info
+
+
+@router.post("/candidate/start", response_model=AssessmentProgressResponse)
+async def start_candidate_assessment(
+    request: CandidateAssessmentStart,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Start the assessment (candidate accepts consent).
+    Generates questions in real-time using AI.
+    This is a PUBLIC endpoint.
+    """
+    assessment_service = AssessmentService(db)
+    progress = await assessment_service.start_assessment(
+        token=request.invitation_token,
+        consent_accepted=request.consent_accepted,
+    )
+
+    if not progress:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not start assessment",
+        )
+
+    return progress
+
+
+@router.post("/candidate/answer")
+async def submit_candidate_answer(
+    request: CandidateAnswerSubmit,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Submit answer for a question.
+    Auto-saves progress.
+    """
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.submit_answer(
+        question_id=request.question_id,
+        answer=request.answer,
+    )
+
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not submit answer",
+        )
+
+    return result
+
+
+@router.post("/candidate/{attempt_id}/complete")
+async def complete_candidate_assessment(
+    attempt_id: UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Complete the assessment (manual submit or auto-submit at 30 min).
+    **Consumes 0, 0.5, or 1 Assessment Unit (AS) based on completion** - UN04
+
+    UN04 Pattern: Complete → Evaluate completion → Consume based on completion %
+    - 0% completion → 0 units
+    - 1-99% completion → 0.5 units (partial)
+    - 100% completion → 1 unit (full)
+    """
+    # Get attempt and assessment
+    attempt_result = await db.execute(
+        select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
+    )
+    attempt = attempt_result.scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment attempt not found",
+        )
+
+    assessment_result = await db.execute(
+        select(Assessment).where(Assessment.id == attempt.assessment_id)
+    )
+    assessment = assessment_result.scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # UN04 AC8: Validate unit availability before finalizing
+    # Pre-validate that tenant has units available (don't consume yet)
+    from app.middleware.unit_validation import (
+        validate_unit_availability,
+        calculate_completion_percentage,
+        determine_unit_deduction,
+        consume_assessment_units,
+        log_assessment_attempt,
+    )
+
+    try:
+        # Quick pre-check for at least 1 unit (we'll consume actual amount later)
+        is_available, available_units, error_msg = await validate_unit_availability(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            unit_type="AS",
+            units_required=1,  # Pre-check for max possible consumption
+            user_id=assessment.created_by,
+            action_description="assessment completion",
+        )
+    except Exception as validation_error:
+        # UN04 AC9: Tenant status enforcement (SUSPENDED/EXPIRED blocks)
+        # Log blocked attempt
+        await log_assessment_attempt(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            assessment_id=assessment.id,
+            attempt_id=attempt_id,
+            candidate_id=None,
+            candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+            assessment_status="BLOCKED",
+            completion_percentage=0.0,
+            units_consumed=0.0,
+            error_message=str(validation_error),
+        )
+        raise
+
+    # UN04 AC6: Idempotency check - if already completed, return existing result
+    if attempt.completed_at is not None:
+        print(f"[UN04] Assessment already completed (idempotent request)")
+        print(f"[UN04] Returning existing result without additional unit consumption")
+
+        # Calculate completion info from existing attempt
+        total_questions = len(attempt.questions) if attempt.questions else 0
+        answered_questions = len(attempt.answers) if attempt.answers else 0
+        completion_percentage = calculate_completion_percentage(total_questions, answered_questions)
+        units_deducted = determine_unit_deduction(completion_percentage)
+
+        return {
+            "id": str(attempt.id),
+            "assessment_id": str(attempt.assessment_id),
+            "overall_score": float(attempt.overall_score) if attempt.overall_score else None,
+            "passed": attempt.passed,
+            "completed_at": attempt.completed_at.isoformat(),
+            # UN04: Unit consumption tracking (from previous completion)
+            "completion_percentage": completion_percentage,
+            "units_consumed": units_deducted,
+            "remaining_units": available_units,
+            "answered_questions": answered_questions,
+            "total_questions": total_questions,
+            "idempotent": True,
+        }
+
+    # UN04 AC3: Complete the assessment FIRST
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.complete_assessment(attempt_id)
+
+    if not result:
+        # Assessment completion failed
+        await log_assessment_attempt(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            assessment_id=assessment.id,
+            attempt_id=attempt_id,
+            candidate_id=None,
+            candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+            assessment_status="FAILED",
+            completion_percentage=0.0,
+            units_consumed=0.0,
+            error_message="Assessment completion failed",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not complete assessment",
+        )
+
+    # UN04 AC2: Calculate completion percentage
+    # Count answered questions vs total questions
+    total_questions = len(attempt.questions) if attempt.questions else 0
+    answered_questions = len(attempt.answers) if attempt.answers else 0
+
+    completion_percentage = calculate_completion_percentage(
+        total_questions=total_questions,
+        answered_questions=answered_questions,
+    )
+
+    # UN04 AC1 & AC2: Determine unit deduction based on completion
+    units_to_deduct = determine_unit_deduction(completion_percentage)
+
+    print(f"[UN04] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
+    print(f"[UN04] Units to deduct: {units_to_deduct} AS")
+
+    # UN04 AC3 & AC5: Consume units AFTER completion evaluation (atomic)
+    if units_to_deduct > 0:
+        unit_consumed, remaining_units = await consume_assessment_units(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            assessment_id=assessment.id,
+            attempt_id=attempt_id,
+            candidate_id=None,
+            candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+            completion_percentage=completion_percentage,
+            units_to_deduct=units_to_deduct,
+            overall_score=float(result.overall_score) if result.overall_score else None,
+            passed=result.passed,
+        )
+    else:
+        # UN04 AC4: No deduction on zero completion
+        print(f"[UN04] Zero completion - no units consumed")
+        unit_consumed = True  # Consider it successful (just 0 units)
+        remaining_units = available_units
+
+    # UN04 AC7: Log assessment attempt
+    await log_assessment_attempt(
+        db=db,
+        tenant_id=assessment.tenant_id,
+        user_id=assessment.created_by,
+        assessment_id=assessment.id,
+        attempt_id=attempt_id,
+        candidate_id=None,
+        candidate_email=getattr(attempt, 'candidate_email', 'unknown'),
+        assessment_status="COMPLETED",
+        completion_percentage=completion_percentage,
+        units_consumed=units_to_deduct,
+        overall_score=float(result.overall_score) if result.overall_score else None,
+        passed=result.passed,
+    )
+
+    # Track assessment usage (legacy local tracking)
+    await track_assessment(
+        db=db,
+        tenant_id=assessment.tenant_id,
+        assessment_id=str(attempt_id),
+        assessment_type="online_assessment",
+        candidate_id=str(getattr(attempt, 'candidate_email', 'unknown')),
+    )
+
+    # Track to Admin API
+    if units_to_deduct > 0:
+        try:
+            from app.services.usage_tracking import track_usage_external
+            await track_usage_external(
+                api_key=str(assessment.tenant_id),
+                quota_type="AS",  # Assessment quota
+                amount=int(units_to_deduct),  # 0, 0.5, or 1 (Admin API may need int, will handle fractional separately)
+                operation_type="assessment_completion",
+                resource_id=str(attempt_id),
+                tenant_id=str(assessment.tenant_id),
+                metadata={
+                    "assessment_id": str(assessment.id),
+                    "candidate_email": getattr(attempt, 'candidate_email', 'unknown'),
+                    "completion_percentage": completion_percentage,
+                    "overall_score": float(result.overall_score) if result.overall_score else None,
+                    "passed": result.passed,
+                    "units_consumed": units_to_deduct,
+                }
+            )
+            print(f"[USAGE-ASSESSMENT] Tracked AS usage to Admin API: {units_to_deduct} units")
+        except Exception as e:
+            print(f"[USAGE-ASSESSMENT] Failed to track to Admin API: {e}")
+
+    # Add completion info to response
+    result_dict = {
+        "id": str(result.id),
+        "assessment_id": str(result.assessment_id),
+        "overall_score": float(result.overall_score) if result.overall_score else None,
+        "passed": result.passed,
+        "completed_at": result.completed_at.isoformat() if result.completed_at else None,
+        # UN04: Unit consumption tracking
+        "completion_percentage": completion_percentage,
+        "units_consumed": units_to_deduct,
+        "remaining_units": remaining_units,
+        "answered_questions": answered_questions,
+        "total_questions": total_questions,
+    }
+
+    return result_dict

@@ -1,0 +1,1649 @@
+"""
+Tenant Database Provisioning Service
+Handles creation of tenant databases/schemas and initial setup
+"""
+from typing import Optional, Tuple
+from uuid import UUID, uuid4
+from datetime import datetime, timedelta
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy import text
+import bcrypt
+import json
+import logging
+
+from app.config import settings
+from app.models.tenant import Tenant, TenantStatus, IsolationType
+from app.schemas.tenant import TenantRegisterRequest
+
+logger = logging.getLogger(__name__)
+
+
+class ProvisioningService:
+    """
+    Service for provisioning tenant databases and schemas.
+    Supports both DATABASE isolation (separate database) and SCHEMA isolation.
+    """
+
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    def _hash_password(self, password: str) -> str:
+        """Hash password using bcrypt"""
+        salt = bcrypt.gensalt()
+        return bcrypt.hashpw(password.encode('utf-8'), salt).decode('utf-8')
+
+    def _generate_database_name(self, subdomain: str) -> str:
+        """Generate unique database name from subdomain"""
+        # Clean subdomain and add prefix
+        clean_name = subdomain.replace('-', '_').lower()
+        return f"tenant_{clean_name}"
+
+    def _generate_schema_name(self, subdomain: str) -> str:
+        """Generate schema name from subdomain"""
+        clean_name = subdomain.replace('-', '_').lower()
+        return f"tenant_{clean_name}"
+
+    async def log_tenant_signup_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        billing_cycle: str = "MONTHLY",
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log tenant signup event to audit_logs table (PS01 Audit Requirement).
+        Logs: Tenant ID, Selected plan, Billing cycle, Timestamp
+        """
+        try:
+            audit_details = {
+                "event": "tenant_signup",
+                "selected_plan": plan_name,
+                "plan_id": plan_id,
+                "billing_cycle": billing_cycle,
+                "signup_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'tenant_signup',
+                        'tenant', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged tenant signup: tenant_id={tenant_id}, plan={plan_name}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log tenant signup: {e}")
+            # Don't fail the signup if audit logging fails
+
+    async def log_plan_selection_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        billing_cycle: str = "MONTHLY",
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log plan selection event to audit_logs table (PS01 Audit Requirement).
+        """
+        try:
+            audit_details = {
+                "event": "plan_selection",
+                "selected_plan": plan_name,
+                "plan_id": plan_id,
+                "billing_cycle": billing_cycle,
+                "selection_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'plan_selection',
+                        'subscription', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged plan selection: tenant_id={tenant_id}, plan={plan_name}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log plan selection: {e}")
+
+    async def log_subscription_activation_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        billing_cycle: str,
+        resources: dict,
+        payment_status: str = "confirmed",
+        invoice_number: str = None,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log subscription activation event to audit_logs table (PS02 Audit Requirement).
+        Logs: Tenant ID, Plan details, Timestamp, Provisioned resources
+        """
+        try:
+            audit_details = {
+                "event": "subscription_activation",
+                "plan_id": plan_id,
+                "plan_name": plan_name,
+                "billing_cycle": billing_cycle,
+                "payment_status": payment_status,
+                "invoice_number": invoice_number,
+                "provisioned_resources": resources,
+                "activation_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'subscription_activation',
+                        'subscription', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged subscription activation: tenant_id={tenant_id}, plan={plan_name}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log subscription activation: {e}")
+
+    async def log_resource_provisioning_audit(
+        self,
+        tenant_id: UUID,
+        plan_name: str,
+        resources: dict,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log resource provisioning event to audit_logs table (PS02 Audit Requirement).
+        Logs detailed resource allocation: seats, storage, unit pools
+        """
+        try:
+            audit_details = {
+                "event": "resource_provisioning",
+                "plan_name": plan_name,
+                "resources": {
+                    "max_seats": resources.get("max_seats"),
+                    "storage_limit_gb": resources.get("storage_limit_gb"),
+                    "max_resume_uploads": resources.get("max_resume_uploads"),
+                    "max_resume_searches": resources.get("max_resume_searches"),
+                    "max_assessments": resources.get("max_assessments"),
+                    "max_ai_interviews": resources.get("max_ai_interviews"),
+                    "max_jobs": resources.get("max_jobs"),
+                },
+                "provisioning_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'resource_provisioning',
+                        'tenant', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged resource provisioning: tenant_id={tenant_id}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log resource provisioning: {e}")
+
+    async def log_payment_confirmation_audit(
+        self,
+        tenant_id: UUID,
+        plan_id: int,
+        plan_name: str,
+        amount: float,
+        currency: str,
+        payment_intent_id: str = None,
+        invoice_number: str = None,
+        status: str = "confirmed",
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log payment confirmation event to audit_logs table (PS02 Audit Requirement).
+        """
+        try:
+            action = "payment_confirmed" if status == "confirmed" else "payment_failed"
+            audit_details = {
+                "event": action,
+                "plan_id": plan_id,
+                "plan_name": plan_name,
+                "amount": amount,
+                "currency": currency,
+                "payment_intent_id": payment_intent_id,
+                "invoice_number": invoice_number,
+                "status": status,
+                "timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, :action,
+                        'payment', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "action": action,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.info(f"[AUDIT] Logged payment {status}: tenant_id={tenant_id}, amount={amount} {currency}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log payment confirmation: {e}")
+
+    async def log_activation_failure_audit(
+        self,
+        tenant_id: UUID,
+        plan_name: str,
+        failed_step: str,
+        error_message: str,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> None:
+        """
+        Log activation failure event to audit_logs table (PS02 Audit Requirement).
+        """
+        try:
+            audit_details = {
+                "event": "activation_failed",
+                "plan_name": plan_name,
+                "failed_step": failed_step,
+                "error_message": error_message,
+                "failure_timestamp": datetime.utcnow().isoformat(),
+            }
+
+            await self.db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action,
+                        entity_type, entity_id, details,
+                        ip_address, user_agent, created_at
+                    ) VALUES (
+                        :id, :tenant_id, NULL, 'activation_failed',
+                        'subscription', :entity_id, :details,
+                        :ip_address, :user_agent, :created_at
+                    )
+                """),
+                {
+                    "id": uuid4(),
+                    "tenant_id": tenant_id,
+                    "entity_id": tenant_id,
+                    "details": json.dumps(audit_details),
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "created_at": datetime.utcnow(),
+                }
+            )
+            await self.db.commit()
+            logger.error(f"[AUDIT] Logged activation failure: tenant_id={tenant_id}, step={failed_step}")
+
+        except Exception as e:
+            logger.error(f"[AUDIT] Failed to log activation failure: {e}")
+
+    async def check_subdomain_available(self, subdomain: str) -> Tuple[bool, str]:
+        """
+        Check if subdomain is available.
+        Returns (available, message)
+        """
+        subdomain = subdomain.lower().strip()
+
+        # Check in database
+        result = await self.db.execute(
+            text("SELECT id FROM tenants WHERE subdomain = :subdomain"),
+            {"subdomain": subdomain}
+        )
+        if result.fetchone():
+            return False, f"Subdomain '{subdomain}' is already taken"
+
+        return True, f"Subdomain '{subdomain}' is available"
+
+    async def check_email_available(self, email: str) -> Tuple[bool, str]:
+        """
+        Check if admin email is available.
+        """
+        # Check in tenants table
+        result = await self.db.execute(
+            text("SELECT id FROM tenants WHERE admin_email = :email"),
+            {"email": email}
+        )
+        if result.fetchone():
+            return False, "Email is already registered"
+
+        return True, "Email is available"
+
+    async def create_tenant_record(
+        self,
+        data: TenantRegisterRequest,
+        isolation_type: IsolationType = IsolationType.DATABASE,
+    ) -> Tenant:
+        """
+        Create tenant record with PROVISIONING status.
+        """
+        tenant_id = uuid4()
+        database_name = self._generate_database_name(data.subdomain)
+        schema_name = self._generate_schema_name(data.subdomain) if isolation_type == IsolationType.SCHEMA else None
+        password_hash = self._hash_password(data.admin_password)
+
+        # Set trial dates (14 days trial)
+        trial_start = datetime.utcnow()
+        trial_end = trial_start + timedelta(days=14)
+
+        result = await self.db.execute(
+            text("""
+                INSERT INTO tenants (
+                    id, name, subdomain, status, isolation_type,
+                    database_name, schema_name, database_host, database_port,
+                    s3_bucket_name, admin_email, admin_name, password,
+                    phone_number, company_size, plan_id,
+                    trial_start_date, trial_end_date,
+                    user_limit, storage_limit_gb,
+                    created_at, updated_at
+                ) VALUES (
+                    :id, :name, :subdomain, :status, :isolation_type,
+                    :database_name, :schema_name, :database_host, :database_port,
+                    :s3_bucket_name, :admin_email, :admin_name, :password,
+                    :phone_number, :company_size, :plan_id,
+                    :trial_start_date, :trial_end_date,
+                    :user_limit, :storage_limit_gb,
+                    :created_at, :updated_at
+                )
+                RETURNING id, name, subdomain, status, admin_email, admin_name
+            """),
+            {
+                "id": tenant_id,
+                "name": data.company_name,
+                "subdomain": data.subdomain.lower(),
+                "status": TenantStatus.PROVISIONING.value,
+                "isolation_type": isolation_type.value,
+                "database_name": database_name,
+                "schema_name": schema_name,
+                "database_host": settings.DATABASE_HOST,
+                "database_port": settings.DATABASE_PORT,
+                "s3_bucket_name": f"talentflow-{data.subdomain.lower()}",
+                "admin_email": data.admin_email,
+                "admin_name": data.admin_name,
+                "password": password_hash,
+                "phone_number": data.phone_number,
+                "company_size": data.company_size,
+                "plan_id": data.plan_id or 1,  # Default plan
+                "trial_start_date": trial_start,
+                "trial_end_date": trial_end,
+                "user_limit": 50,  # Default
+                "storage_limit_gb": 50,  # Default
+                "created_at": datetime.utcnow(),
+                "updated_at": datetime.utcnow(),
+            }
+        )
+        await self.db.commit()
+
+        row = result.fetchone()
+        tenant = Tenant()
+        tenant.id = row[0]
+        tenant.name = row[1]
+        tenant.subdomain = row[2]
+        tenant.status = row[3]
+        tenant.admin_email = row[4]
+        tenant.admin_name = row[5]
+        tenant.database_name = database_name
+        tenant.schema_name = schema_name  # CRITICAL: Must set schema_name for create_admin_user
+        tenant.isolation_type = isolation_type.value
+
+        return tenant
+
+    async def provision_database(self, tenant: Tenant) -> bool:
+        """
+        Create dedicated database for tenant (DATABASE isolation).
+        """
+        database_name = tenant.database_name
+        if not database_name:
+            return False
+
+        try:
+            # Connect to postgres database to create new database
+            admin_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/postgres"
+            engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+
+            async with engine.connect() as conn:
+                # Check if database exists
+                result = await conn.execute(
+                    text("SELECT 1 FROM pg_database WHERE datname = :db_name"),
+                    {"db_name": database_name}
+                )
+                if not result.fetchone():
+                    # Create database
+                    await conn.execute(text(f'CREATE DATABASE "{database_name}"'))
+                    print(f"[PROVISIONING] Created database: {database_name}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error creating database {database_name}: {e}")
+            return False
+
+    async def provision_schema(self, tenant: Tenant) -> bool:
+        """
+        Create schema for tenant in shared database (SCHEMA isolation).
+        Creates the schema in the TENANT database, not the control plane database.
+        """
+        schema_name = tenant.schema_name
+        database_name = tenant.database_name
+        if not schema_name or not database_name:
+            return False
+
+        try:
+            # Connect to the TENANT database to create the schema
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                await conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
+                print(f"[PROVISIONING] Created schema: {schema_name} in database: {database_name}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error creating schema {schema_name} in {database_name}: {e}")
+            return False
+
+    async def apply_migrations(self, tenant: Tenant) -> bool:
+        """
+        Apply database migrations to tenant database/schema.
+        Creates the users table and other necessary tables.
+        """
+        database_name = tenant.database_name
+        if not database_name:
+            return False
+
+        try:
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                # Enable required extensions
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "uuid-ossp"'))
+                await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
+
+                # Set search_path for SCHEMA isolation
+                # IMPORTANT: Set ONLY to schema (not public) so CREATE TABLE IF NOT EXISTS
+                # creates tables in tenant schema, not finding public.table and skipping
+                schema_name = getattr(tenant, 'schema_name', None)
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                    print(f"[PROVISIONING] Set search_path to schema: {schema_name}")
+
+                # Create users table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        email VARCHAR(255) NOT NULL UNIQUE,
+                        password VARCHAR(255),
+                        password_hash VARCHAR(255),
+                        full_name VARCHAR(255) NOT NULL,
+                        avatar_url TEXT,
+                        phone VARCHAR(50),
+                        job_title VARCHAR(255),
+                        department VARCHAR(255),
+                        role VARCHAR(50) NOT NULL DEFAULT 'recruiter',
+                        permissions JSONB DEFAULT '{}',
+                        is_active BOOLEAN DEFAULT TRUE,
+                        is_verified BOOLEAN DEFAULT FALSE,
+                        verification_token VARCHAR(255),
+                        last_login TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create folders table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS folders (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        created_by UUID NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        parent_id UUID REFERENCES folders(id) ON DELETE CASCADE,
+                        resume_count INTEGER DEFAULT 0,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create job_descriptions table (full schema)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS job_descriptions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        created_by UUID NOT NULL,
+                        title VARCHAR(500) NOT NULL,
+                        description TEXT,
+                        requirements TEXT,
+                        department VARCHAR(100),
+                        location VARCHAR(255),
+                        employment_type VARCHAR(100),
+                        remote_type VARCHAR(50),
+                        experience_level VARCHAR(100),
+                        experience_min INTEGER,
+                        experience_max INTEGER,
+                        salary_min DECIMAL(12, 2),
+                        salary_max DECIMAL(12, 2),
+                        salary_currency VARCHAR(10) DEFAULT 'USD',
+                        skills JSONB DEFAULT '[]',
+                        must_have_skills JSONB DEFAULT '[]',
+                        nice_to_have_skills JSONB DEFAULT '[]',
+                        education_requirements JSONB DEFAULT '{}',
+                        certifications JSONB DEFAULT '[]',
+                        domain_keywords JSONB DEFAULT '[]',
+                        boolean_string TEXT,
+                        embedding JSONB,
+                        status VARCHAR(50) DEFAULT 'draft',
+                        published_at TIMESTAMP,
+                        applicants_count INTEGER DEFAULT 0,
+                        current_version INTEGER DEFAULT 1,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create jd_locations table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS jd_locations (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        jd_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        location VARCHAR(255) NOT NULL,
+                        city VARCHAR(100),
+                        state VARCHAR(100),
+                        country VARCHAR(100),
+                        is_primary BOOLEAN DEFAULT FALSE,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)"))
+
+                # Create resumes table (full schema with embedding)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resumes (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        uploaded_by UUID NOT NULL,
+                        folder_id UUID REFERENCES folders(id) ON DELETE SET NULL,
+                        candidate_name VARCHAR(255),
+                        candidate_email VARCHAR(255),
+                        phone VARCHAR(50),
+                        current_title VARCHAR(255),
+                        current_company VARCHAR(255),
+                        previous_company VARCHAR(255),
+                        location VARCHAR(255),
+                        notice_period VARCHAR(50),
+                        professional_summary TEXT,
+                        skills JSONB DEFAULT '[]',
+                        technical_skills JSONB DEFAULT '[]',
+                        soft_skills JSONB DEFAULT '[]',
+                        education JSONB DEFAULT '[]',
+                        experience JSONB DEFAULT '[]',
+                        certifications JSONB DEFAULT '[]',
+                        languages JSONB DEFAULT '[]',
+                        experience_years DECIMAL(4, 1),
+                        file_name VARCHAR(500) NOT NULL,
+                        file_path TEXT NOT NULL,
+                        file_size INTEGER,
+                        file_type VARCHAR(20),
+                        file_hash VARCHAR(64),
+                        extracted_text TEXT,
+                        embedding JSONB,
+                        status VARCHAR(50) DEFAULT 'processing',
+                        source VARCHAR(50) DEFAULT 'manual_upload',
+                        version INTEGER DEFAULT 1,
+                        parent_resume_id UUID,
+                        is_duplicate BOOLEAN DEFAULT FALSE,
+                        duplicate_of UUID,
+                        is_valid_resume BOOLEAN DEFAULT FALSE,
+                        is_active BOOLEAN DEFAULT TRUE,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create resume_upload_batches table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resume_upload_batches (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        uploaded_by UUID NOT NULL,
+                        batch_name VARCHAR(255),
+                        total_files INTEGER NOT NULL,
+                        completed INTEGER DEFAULT 0,
+                        pending INTEGER DEFAULT 0,
+                        duplicates INTEGER DEFAULT 0,
+                        versions INTEGER DEFAULT 0,
+                        errors INTEGER DEFAULT 0,
+                        source VARCHAR(50),
+                        status VARCHAR(20) DEFAULT 'processing',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        completed_at TIMESTAMP
+                    )
+                """))
+
+                # Create resume_upload_items table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resume_upload_items (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        batch_id UUID NOT NULL REFERENCES resume_upload_batches(id) ON DELETE CASCADE,
+                        resume_id UUID,
+                        file_name VARCHAR(255) NOT NULL,
+                        status VARCHAR(20) DEFAULT 'pending',
+                        error_message TEXT,
+                        candidate_name VARCHAR(255),
+                        existing_location TEXT,
+                        version_info TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        processed_at TIMESTAMP
+                    )
+                """))
+
+                # Create ai_talent_match_sessions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS ai_talent_match_sessions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        run_by UUID NOT NULL,
+                        jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        search_query TEXT,
+                        min_similarity DECIMAL(3, 2) DEFAULT 0.5,
+                        max_results INTEGER DEFAULT 50,
+                        total_matches INTEGER DEFAULT 0,
+                        shortlisted INTEGER DEFAULT 0,
+                        rejected INTEGER DEFAULT 0,
+                        status VARCHAR(20) DEFAULT 'processing',
+                        error_message TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        completed_at TIMESTAMP
+                    )
+                """))
+
+                # Create ai_talent_match_results table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS ai_talent_match_results (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        session_id UUID NOT NULL REFERENCES ai_talent_match_sessions(id) ON DELETE CASCADE,
+                        resume_id UUID NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+                        similarity_score DECIMAL(5, 4) NOT NULL,
+                        ai_score DECIMAL(5, 2),
+                        final_score DECIMAL(5, 2),
+                        match_reasons JSONB DEFAULT '[]',
+                        concerns JSONB DEFAULT '[]',
+                        recommendation TEXT,
+                        candidate_name VARCHAR(255),
+                        candidate_title VARCHAR(255),
+                        candidate_skills JSONB,
+                        experience_years DECIMAL(4, 1),
+                        rank INTEGER,
+                        status VARCHAR(20) DEFAULT 'pending',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create resume_scores table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS resume_scores (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        resume_id UUID NOT NULL REFERENCES resumes(id) ON DELETE CASCADE,
+                        job_description_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        overall_score DECIMAL(5, 2),
+                        skills_score DECIMAL(5, 2),
+                        experience_score DECIMAL(5, 2),
+                        education_score DECIMAL(5, 2),
+                        cultural_fit_score DECIMAL(5, 2),
+                        scoring_details JSONB DEFAULT '{}',
+                        matched_skills JSONB DEFAULT '[]',
+                        missing_skills JSONB DEFAULT '[]',
+                        strengths JSONB DEFAULT '[]',
+                        weaknesses JSONB DEFAULT '[]',
+                        recommendation TEXT,
+                        ai_summary TEXT,
+                        scored_by UUID,
+                        scoring_model VARCHAR(100),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(resume_id, job_description_id)
+                    )
+                """))
+
+                # Create bulk_scoring_jobs table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS bulk_scoring_jobs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID,
+                        jd_id UUID NOT NULL REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        initiated_by UUID NOT NULL,
+                        total_resumes INTEGER NOT NULL,
+                        completed INTEGER DEFAULT 0,
+                        failed INTEGER DEFAULT 0,
+                        status VARCHAR(20) DEFAULT 'queued',
+                        estimated_completion TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        completed_at TIMESTAMP
+                    )
+                """))
+
+                # Create bulk_scoring_items table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS bulk_scoring_items (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        job_id UUID NOT NULL REFERENCES bulk_scoring_jobs(id) ON DELETE CASCADE,
+                        resume_id UUID NOT NULL REFERENCES resumes(id),
+                        score_id UUID REFERENCES resume_scores(id),
+                        status VARCHAR(20) DEFAULT 'queued',
+                        error_message TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        processed_at TIMESTAMP
+                    )
+                """))
+
+                # Create assessments table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessments (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        created_by UUID NOT NULL,
+                        title VARCHAR(500) NOT NULL,
+                        description TEXT,
+                        duration_minutes INTEGER DEFAULT 30,
+                        hr_enabled BOOLEAN DEFAULT TRUE,
+                        hr_percentage INTEGER DEFAULT 0,
+                        hr_topics JSONB DEFAULT '[]',
+                        technical_enabled BOOLEAN DEFAULT TRUE,
+                        technical_percentage INTEGER DEFAULT 0,
+                        technical_topics JSONB DEFAULT '[]',
+                        coding_enabled BOOLEAN DEFAULT FALSE,
+                        coding_percentage INTEGER DEFAULT 0,
+                        coding_topics JSONB DEFAULT '[]',
+                        coding_languages JSONB DEFAULT '[]',
+                        status VARCHAR(50) DEFAULT 'draft',
+                        published_at TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create assessment_invitations table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_invitations (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        assessment_id UUID NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
+                        tenant_id UUID NOT NULL,
+                        invited_by UUID NOT NULL,
+                        candidate_name VARCHAR(255) NOT NULL,
+                        candidate_email VARCHAR(255) NOT NULL,
+                        resume_id UUID REFERENCES resumes(id),
+                        invitation_token UUID DEFAULT gen_random_uuid(),
+                        invitation_link TEXT,
+                        status VARCHAR(20) DEFAULT 'pending',
+                        sent_at TIMESTAMP,
+                        opened_at TIMESTAMP,
+                        started_at TIMESTAMP,
+                        completed_at TIMESTAMP,
+                        expires_at TIMESTAMP,
+                        consent_accepted BOOLEAN DEFAULT FALSE,
+                        consent_accepted_at TIMESTAMP,
+                        consent_ip VARCHAR(50),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create assessment_attempts table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_attempts (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        invitation_id UUID NOT NULL REFERENCES assessment_invitations(id) ON DELETE CASCADE,
+                        assessment_id UUID NOT NULL REFERENCES assessments(id),
+                        questions JSONB DEFAULT '[]',
+                        answers JSONB DEFAULT '[]',
+                        current_section VARCHAR(20),
+                        current_question INTEGER DEFAULT 0,
+                        auto_saved_at TIMESTAMP,
+                        started_at TIMESTAMP,
+                        completed_at TIMESTAMP,
+                        time_spent_seconds INTEGER,
+                        hr_score DECIMAL(5, 2),
+                        technical_score DECIMAL(5, 2),
+                        coding_score DECIMAL(5, 2),
+                        overall_score DECIMAL(5, 2),
+                        passed BOOLEAN,
+                        ai_evaluation JSONB DEFAULT '{}',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create assessment_questions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_questions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        attempt_id UUID NOT NULL REFERENCES assessment_attempts(id) ON DELETE CASCADE,
+                        section VARCHAR(20) NOT NULL,
+                        question_type VARCHAR(20) NOT NULL,
+                        sequence INTEGER NOT NULL,
+                        question_text TEXT NOT NULL,
+                        options JSONB,
+                        correct_answer TEXT,
+                        coding_language VARCHAR(20),
+                        coding_starter_code TEXT,
+                        test_cases JSONB,
+                        candidate_answer TEXT,
+                        code_output TEXT,
+                        score DECIMAL(4, 2),
+                        ai_feedback TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create indexes
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resumes_tenant ON resumes(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resumes_folder ON resumes(folder_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_tenant ON job_descriptions(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_match_sessions_tenant ON ai_talent_match_sessions(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_match_results_session ON ai_talent_match_results(session_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resume_scores_resume ON resume_scores(resume_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resume_scores_jd ON resume_scores(job_description_id)"))
+
+                # ============================================
+                # RBAC Tables
+                # ============================================
+
+                # Create permissions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS permissions (
+                        id SERIAL PRIMARY KEY,
+                        code VARCHAR(100) NOT NULL UNIQUE,
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT,
+                        module VARCHAR(50) NOT NULL,
+                        action VARCHAR(50) NOT NULL,
+                        is_system BOOLEAN DEFAULT TRUE,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create roles table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS roles (
+                        id SERIAL PRIMARY KEY,
+                        code VARCHAR(100) NOT NULL UNIQUE,
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT,
+                        is_system BOOLEAN DEFAULT FALSE,
+                        is_default BOOLEAN DEFAULT FALSE,
+                        priority INTEGER DEFAULT 0,
+                        parent_role_id INTEGER REFERENCES roles(id) ON DELETE SET NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create role_permissions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS role_permissions (
+                        id SERIAL PRIMARY KEY,
+                        role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+                        permission_id INTEGER NOT NULL REFERENCES permissions(id) ON DELETE CASCADE,
+                        granted_by UUID,
+                        granted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(role_id, permission_id)
+                    )
+                """))
+
+                # Create user_roles table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS user_roles (
+                        id SERIAL PRIMARY KEY,
+                        user_id UUID NOT NULL,
+                        role_id INTEGER NOT NULL REFERENCES roles(id) ON DELETE CASCADE,
+                        assigned_by UUID,
+                        assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TIMESTAMP,
+                        is_active BOOLEAN DEFAULT TRUE,
+                        UNIQUE(user_id, role_id)
+                    )
+                """))
+
+                # Create rbac_audit_log table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS rbac_audit_log (
+                        id SERIAL PRIMARY KEY,
+                        action VARCHAR(50) NOT NULL,
+                        entity_type VARCHAR(50) NOT NULL,
+                        entity_id VARCHAR(100) NOT NULL,
+                        entity_name VARCHAR(255),
+                        changes JSONB,
+                        performed_by UUID NOT NULL,
+                        performed_by_name VARCHAR(255),
+                        performed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        ip_address VARCHAR(50),
+                        user_agent TEXT
+                    )
+                """))
+
+                # Create indexes for RBAC tables
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_permissions_module ON permissions(module)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_permissions_code ON permissions(code)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_roles_code ON roles(code)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_roles_parent ON roles(parent_role_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_role_permissions_role ON role_permissions(role_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_role_permissions_permission ON role_permissions(permission_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_user_roles_user ON user_roles(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_user_roles_active ON user_roles(user_id, is_active)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_rbac_audit_entity ON rbac_audit_log(entity_type, entity_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_rbac_audit_user ON rbac_audit_log(performed_by)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_rbac_audit_date ON rbac_audit_log(performed_at)"))
+
+                # ============================================
+                # Unit Pool Tables (PS02 - Resource Provisioning)
+                # ============================================
+
+                # Create tenant_unit_pools table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS tenant_unit_pools (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        unit_type VARCHAR(10) NOT NULL,
+                        total_allocated NUMERIC(10, 2) NOT NULL DEFAULT 0,
+                        total_consumed NUMERIC(10, 2) NOT NULL DEFAULT 0,
+                        total_adjusted NUMERIC(10, 2) NOT NULL DEFAULT 0,
+                        addon_units_allocated NUMERIC(10, 2) NOT NULL DEFAULT 0,
+                        addon_units_consumed NUMERIC(10, 2) NOT NULL DEFAULT 0,
+                        addon_units_expired NUMERIC(10, 2) NOT NULL DEFAULT 0,
+                        available_units NUMERIC(10, 2) NOT NULL DEFAULT 0,
+                        plan_id UUID,
+                        billing_cycle_start TIMESTAMP,
+                        billing_cycle_end TIMESTAMP,
+                        subscription_type VARCHAR(20) DEFAULT 'MONTHLY',
+                        allocation_type VARCHAR(20),
+                        expiry_date TIMESTAMP,
+                        rollover_allowed BOOLEAN DEFAULT FALSE,
+                        last_reset_at TIMESTAMP,
+                        last_consumption_at TIMESTAMP,
+                        last_adjustment_at TIMESTAMP,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT ck_available_units_non_negative CHECK (available_units >= 0)
+                    )
+                """))
+
+                # Create unit_consumption_logs table
+                # Includes Team-Level Usage Visibility (team_id, team_name),
+                # Resume Scoring Usage Logging (overall_score),
+                # and Feature-Level Unit Deduction Recording (audit_log_id) columns
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS unit_consumption_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        unit_type VARCHAR(10) NOT NULL,
+                        units_consumed NUMERIC(10, 2) NOT NULL DEFAULT 1.0,
+                        status VARCHAR(30) NOT NULL,
+                        user_id UUID NOT NULL,
+                        user_email VARCHAR(255),
+                        user_name VARCHAR(255),
+                        team_id UUID,
+                        team_name VARCHAR(255),
+                        entity_type VARCHAR(50),
+                        entity_id UUID,
+                        entity_name VARCHAR(255),
+                        job_description_id UUID,
+                        candidate_id UUID,
+                        balance_before NUMERIC(10, 2),
+                        balance_after NUMERIC(10, 2),
+                        ip_address VARCHAR(50),
+                        user_agent VARCHAR(500),
+                        request_id VARCHAR(100),
+                        failure_reason TEXT,
+                        overall_score NUMERIC(5, 2),
+                        audit_log_id UUID,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create unit_adjustment_logs table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS unit_adjustment_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        unit_type VARCHAR(10) NOT NULL,
+                        action_type VARCHAR(20) NOT NULL,
+                        units_amount NUMERIC(10, 2) NOT NULL,
+                        balance_before NUMERIC(10, 2) NOT NULL,
+                        balance_after NUMERIC(10, 2) NOT NULL,
+                        actor_type VARCHAR(20) NOT NULL,
+                        actor_id UUID,
+                        actor_email VARCHAR(255),
+                        actor_name VARCHAR(255),
+                        reason VARCHAR(100) NOT NULL,
+                        notes TEXT,
+                        reference_type VARCHAR(50),
+                        reference_id VARCHAR(100),
+                        ip_address VARCHAR(50),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create unit_pool_summaries table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS unit_pool_summaries (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        unit_type VARCHAR(10) NOT NULL,
+                        summary_date TIMESTAMP NOT NULL,
+                        units_consumed INTEGER DEFAULT 0,
+                        units_adjusted INTEGER DEFAULT 0,
+                        consumption_count INTEGER DEFAULT 0,
+                        blocked_attempts INTEGER DEFAULT 0,
+                        closing_balance INTEGER DEFAULT 0,
+                        top_users JSONB,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create unit_addons table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS unit_addons (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        unit_type VARCHAR(10) NOT NULL,
+                        requested_units NUMERIC(10, 2) NOT NULL,
+                        approved_units NUMERIC(10, 2),
+                        status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+                        unit_price NUMERIC(10, 2),
+                        total_amount NUMERIC(10, 2),
+                        valid_from TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        valid_until TIMESTAMP NOT NULL,
+                        expired_at TIMESTAMP,
+                        requested_by UUID NOT NULL,
+                        requested_by_email VARCHAR(255),
+                        requested_by_name VARCHAR(255),
+                        request_reason TEXT,
+                        approved_by UUID,
+                        approved_by_email VARCHAR(255),
+                        approved_by_name VARCHAR(255),
+                        approval_notes TEXT,
+                        approved_at TIMESTAMP,
+                        rejected_at TIMESTAMP,
+                        applied_to_pool BOOLEAN DEFAULT FALSE,
+                        applied_at TIMESTAMP,
+                        adjustment_log_id UUID,
+                        payment_reference VARCHAR(100),
+                        invoice_id VARCHAR(100),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create candidate_consent_logs table (Candidate Consent Logging)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS candidate_consent_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        candidate_id UUID,
+                        candidate_email VARCHAR(255) NOT NULL,
+                        candidate_name VARCHAR(255),
+                        feature_name VARCHAR(50) NOT NULL,
+                        feature_context_id UUID,
+                        feature_context_type VARCHAR(50),
+                        invitation_id UUID,
+                        consent_status BOOLEAN NOT NULL,
+                        consent_action VARCHAR(20) NOT NULL,
+                        terms_version VARCHAR(50),
+                        proctoring_consent BOOLEAN,
+                        data_processing_consent BOOLEAN,
+                        ip_address VARCHAR(50) NOT NULL,
+                        user_agent TEXT,
+                        device_type VARCHAR(50),
+                        browser_name VARCHAR(50),
+                        browser_version VARCHAR(50),
+                        os_name VARCHAR(50),
+                        os_version VARCHAR(50),
+                        screen_resolution VARCHAR(50),
+                        device_fingerprint VARCHAR(255),
+                        audit_log_id UUID,
+                        request_id VARCHAR(100),
+                        session_id VARCHAR(255),
+                        consent_text_snapshot TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_tenant_candidate ON candidate_consent_logs(tenant_id, candidate_email)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_tenant_feature ON candidate_consent_logs(tenant_id, feature_name, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_invitation ON candidate_consent_logs(invitation_id, feature_name)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_date_range ON candidate_consent_logs(tenant_id, created_at)"))
+
+                # Create consent_audit_logs table (Candidate Consent Logging - Audit Trail)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS consent_audit_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        action VARCHAR(50) NOT NULL,
+                        consent_log_id UUID,
+                        actor_type VARCHAR(50) NOT NULL,
+                        actor_id UUID,
+                        actor_email VARCHAR(255),
+                        actor_name VARCHAR(255),
+                        actor_role VARCHAR(50),
+                        feature_name VARCHAR(50),
+                        candidate_email VARCHAR(255),
+                        ip_address VARCHAR(50),
+                        user_agent TEXT,
+                        details JSONB DEFAULT '{}',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_audit_tenant_date ON consent_audit_logs(tenant_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consent_audit_action ON consent_audit_logs(action, created_at)"))
+
+                # ============================================
+                # CRITICAL: Drop problematic FK constraints
+                # These FKs fail in multi-tenant schema isolation because they may reference wrong schema
+                # ============================================
+                if schema_name:
+                    fk_to_drop = [
+                        ("job_descriptions", "job_descriptions_created_by_fkey"),
+                        ("job_descriptions", "job_descriptions_tenant_id_fkey"),
+                        ("assessments", "assessments_created_by_fkey"),
+                        ("assessments", "assessments_tenant_id_fkey"),
+                        ("assessment_invitations", "assessment_invitations_invited_by_fkey"),
+                        ("assessment_invitations", "assessment_invitations_tenant_id_fkey"),
+                        ("audit_logs", "audit_logs_user_id_fkey"),
+                        ("audit_logs", "audit_logs_tenant_id_fkey"),
+                        ("resumes", "resumes_uploaded_by_fkey"),
+                        ("users", "users_tenant_id_fkey"),
+                    ]
+                    for table, fk_name in fk_to_drop:
+                        try:
+                            await conn.execute(text(f'ALTER TABLE "{table}" DROP CONSTRAINT IF EXISTS "{fk_name}"'))
+                        except Exception:
+                            pass  # Constraint may not exist
+                    print(f"[PROVISIONING] Dropped problematic FK constraints in schema {schema_name}")
+
+                # Create manual_refund_logs table (Manual Refund & Correction Logging)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS manual_refund_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        unit_type VARCHAR(10) NOT NULL,
+                        units_refunded NUMERIC(10, 2) NOT NULL,
+                        reason TEXT NOT NULL,
+                        bi_staff_id UUID NOT NULL,
+                        bi_staff_email VARCHAR(255) NOT NULL,
+                        bi_staff_name VARCHAR(255),
+                        balance_before NUMERIC(10, 2) NOT NULL,
+                        balance_after NUMERIC(10, 2) NOT NULL,
+                        acknowledgement_status VARCHAR(30) NOT NULL DEFAULT 'PENDING_ACKNOWLEDGEMENT',
+                        acknowledgement_reference VARCHAR(100),
+                        acknowledged_at TIMESTAMP,
+                        acknowledged_by_user_id UUID,
+                        acknowledged_by_email VARCHAR(255),
+                        acknowledged_by_name VARCHAR(255),
+                        acknowledgement_notes TEXT,
+                        adjustment_log_id UUID,
+                        is_correction BOOLEAN DEFAULT FALSE,
+                        corrects_refund_id UUID,
+                        correction_reason TEXT,
+                        request_ip VARCHAR(50),
+                        request_id VARCHAR(100),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_tenant_date ON manual_refund_logs(tenant_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_bi_staff ON manual_refund_logs(bi_staff_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_status ON manual_refund_logs(acknowledgement_status, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_manual_refund_correction ON manual_refund_logs(corrects_refund_id) WHERE corrects_refund_id IS NOT NULL"))
+
+                # Create team_membership_history table (Team-Level Usage Visibility)
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS team_membership_history (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        team_id UUID NOT NULL,
+                        user_id UUID NOT NULL,
+                        team_name VARCHAR(255) NOT NULL,
+                        event_type VARCHAR(20) NOT NULL,
+                        event_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                        changed_by UUID,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_user ON team_membership_history(user_id, event_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_team ON team_membership_history(team_id, event_at)"))
+
+                # Create indexes for unit pool tables
+                await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_tenant_unit_pools_tenant_type ON tenant_unit_pools(tenant_id, unit_type)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_tenant_date ON unit_consumption_logs(tenant_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_user_date ON unit_consumption_logs(user_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_type_status ON unit_consumption_logs(unit_type, status)"))
+                # Team-Level Usage Visibility: Index for team-based filtering
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_team_date ON unit_consumption_logs(team_id, created_at)"))
+                # Resume Scoring Usage Logging: Index for score filtering in reports
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_score ON unit_consumption_logs(overall_score) WHERE unit_type = 'RS' AND overall_score IS NOT NULL"))
+                # Feature-Level Unit Deduction Recording: Index for audit log linkage
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_audit_log ON unit_consumption_logs(audit_log_id) WHERE audit_log_id IS NOT NULL"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_adjustment_tenant_date ON unit_adjustment_logs(tenant_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_adjustment_actor ON unit_adjustment_logs(actor_id, created_at)"))
+                await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_summary_tenant_date ON unit_pool_summaries(tenant_id, summary_date)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_summary_type_date ON unit_pool_summaries(unit_type, summary_date)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_addons_tenant_status ON unit_addons(tenant_id, status)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_addons_status_created ON unit_addons(status, created_at)"))
+
+                print(f"[PROVISIONING] Applied migrations to database: {database_name}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error applying migrations to {database_name}: {e}")
+            return False
+
+    async def seed_rbac_data(self, tenant: Tenant) -> bool:
+        """
+        Seed default permissions and roles in tenant database.
+        """
+        database_name = tenant.database_name
+        if not database_name:
+            return False
+
+        try:
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                # Set search_path for SCHEMA isolation
+                schema_name = getattr(tenant, 'schema_name', None)
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # ============================================
+                # Seed Default Permissions
+                # ============================================
+                await conn.execute(text("""
+                    INSERT INTO permissions (code, name, description, module, action, is_system) VALUES
+                    -- Job Descriptions
+                    ('jd:create', 'Create Job Description', 'Create new job descriptions', 'jd', 'create', TRUE),
+                    ('jd:read', 'View Job Description', 'View job descriptions', 'jd', 'read', TRUE),
+                    ('jd:update', 'Update Job Description', 'Edit existing job descriptions', 'jd', 'update', TRUE),
+                    ('jd:delete', 'Delete Job Description', 'Delete job descriptions', 'jd', 'delete', TRUE),
+                    -- Resumes
+                    ('resumes:create', 'Upload Resumes', 'Upload and create resume records', 'resumes', 'create', TRUE),
+                    ('resumes:read', 'View Resumes', 'View resume details', 'resumes', 'read', TRUE),
+                    ('resumes:update', 'Update Resumes', 'Edit resume information', 'resumes', 'update', TRUE),
+                    ('resumes:delete', 'Delete Resumes', 'Delete resumes from system', 'resumes', 'delete', TRUE),
+                    -- Internal Database
+                    ('internal_db:read', 'Access Internal Database', 'Access internal candidate database', 'internal_db', 'read', TRUE),
+                    -- Assessments
+                    ('assessments:create', 'Create Assessments', 'Create new assessments', 'assessments', 'create', TRUE),
+                    ('assessments:read', 'View Assessments', 'View assessment details', 'assessments', 'read', TRUE),
+                    ('assessments:update', 'Update Assessments', 'Edit assessments', 'assessments', 'update', TRUE),
+                    ('assessments:delete', 'Delete Assessments', 'Delete assessments', 'assessments', 'delete', TRUE),
+                    -- Analytics
+                    ('analytics:read', 'View Analytics', 'Access analytics dashboard', 'analytics', 'read', TRUE),
+                    -- Settings
+                    ('settings:read', 'View Settings', 'View system settings', 'settings', 'read', TRUE),
+                    ('settings:update', 'Update Settings', 'Modify system settings', 'settings', 'update', TRUE),
+                    -- Users
+                    ('users:create', 'Create Users', 'Invite and create new users', 'users', 'create', TRUE),
+                    ('users:read', 'View Users', 'View user list and details', 'users', 'read', TRUE),
+                    ('users:update', 'Update Users', 'Edit user information', 'users', 'update', TRUE),
+                    ('users:delete', 'Delete Users', 'Remove users from system', 'users', 'delete', TRUE),
+                    -- Roles
+                    ('roles:create', 'Create Roles', 'Create custom roles', 'roles', 'create', TRUE),
+                    ('roles:read', 'View Roles', 'View role list and permissions', 'roles', 'read', TRUE),
+                    ('roles:update', 'Update Roles', 'Modify role permissions', 'roles', 'update', TRUE),
+                    ('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE)
+                    ON CONFLICT (code) DO NOTHING
+                """))
+
+                # ============================================
+                # Seed Default Roles
+                # ============================================
+
+                # Create Viewer role first (lowest priority, no parent) - NOT system, can be edited
+                await conn.execute(text("""
+                    INSERT INTO roles (code, name, description, is_system, is_default, priority)
+                    VALUES ('viewer', 'Viewer', 'Read-only access to view data', FALSE, FALSE, 10)
+                    ON CONFLICT (code) DO NOTHING
+                """))
+
+                # Create Recruiter role (medium priority, inherits from Viewer) - NOT system, can be edited
+                await conn.execute(text("""
+                    INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
+                    SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
+                    FROM roles WHERE code = 'viewer'
+                    ON CONFLICT (code) DO NOTHING
+                """))
+
+                # RBAC03: Create Billing Manager role (no parent, specialized role) - IS system, cannot be edited
+                await conn.execute(text("""
+                    INSERT INTO roles (code, name, description, is_system, is_default, priority)
+                    VALUES ('billing_manager', 'Billing Manager', 'Read-only access to billing, invoices, and usage. Cannot access operational features unless explicitly granted.', TRUE, FALSE, 40)
+                    ON CONFLICT (code) DO NOTHING
+                """))
+
+                # Create Admin role (highest priority, inherits from Recruiter) - IS system, cannot be edited
+                await conn.execute(text("""
+                    INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
+                    SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
+                    FROM roles WHERE code = 'recruiter'
+                    ON CONFLICT (code) DO NOTHING
+                """))
+
+                # ============================================
+                # Assign Permissions to Default Roles
+                # ============================================
+
+                # Admin gets all permissions
+                await conn.execute(text("""
+                    INSERT INTO role_permissions (role_id, permission_id)
+                    SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
+                    ON CONFLICT (role_id, permission_id) DO NOTHING
+                """))
+
+                # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB permissions
+                await conn.execute(text("""
+                    INSERT INTO role_permissions (role_id, permission_id)
+                    SELECT r.id, p.id FROM roles r, permissions p
+                    WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+                    ON CONFLICT (role_id, permission_id) DO NOTHING
+                """))
+
+                # Viewer gets read-only permissions for JD, Resumes, Analytics
+                await conn.execute(text("""
+                    INSERT INTO role_permissions (role_id, permission_id)
+                    SELECT r.id, p.id FROM roles r, permissions p
+                    WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
+                    ON CONFLICT (role_id, permission_id) DO NOTHING
+                """))
+
+                # RBAC03: Billing Manager gets billing, invoices, and usage read permissions only
+                await conn.execute(text("""
+                    INSERT INTO role_permissions (role_id, permission_id)
+                    SELECT r.id, p.id FROM roles r, permissions p
+                    WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
+                    ON CONFLICT (role_id, permission_id) DO NOTHING
+                """))
+
+                print(f"[PROVISIONING] Seeded RBAC data (4 roles: admin, recruiter, billing_manager, viewer) in database: {database_name}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error seeding RBAC data in {database_name}: {e}")
+            return False
+
+    async def create_admin_user(self, tenant: Tenant, password: str) -> bool:
+        """
+        Create admin user in tenant's database.
+        Sets search_path to tenant's schema if schema_name is configured.
+
+        IMPORTANT: Uses tenant.id as the user ID to ensure:
+        1. The token will have user_id == tenant_id
+        2. get_current_user returns tenant admin without database lookup
+        3. The created_by FK constraint is satisfied (user exists in tenant schema)
+        """
+        database_name = tenant.database_name
+        schema_name = getattr(tenant, 'schema_name', None)
+        if not database_name:
+            return False
+
+        try:
+            password_hash = self._hash_password(password)
+
+            # Default admin permissions
+            permissions = {
+                'can_create_jd': True,
+                'can_manage_jd': True,
+                'can_upload_resumes': True,
+                'can_view_resumes': True,
+                'can_access_internal_db': True,
+                'can_create_assessments': True,
+                'can_view_analytics': True,
+                'can_manage_settings': True,
+                'can_manage_users': True,
+            }
+
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                # Set search_path to ONLY tenant's schema (not public)
+                # This ensures INSERT goes into tenant's schema, not public
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                    print(f"[PROVISIONING] Set search_path to schema: {schema_name}")
+
+                # CRITICAL: Use tenant.id as user ID so:
+                # 1. Token will have user_id == tenant_id
+                # 2. get_current_user recognizes tenant admin without DB lookup
+                # 3. FK constraint on created_by is satisfied (this user ID exists in users table)
+                await conn.execute(
+                    text("""
+                        INSERT INTO users (id, email, password, password_hash, full_name, role, permissions, is_active, is_verified, tenant_id)
+                        VALUES (:id, :email, :password, :password_hash, :full_name, :role, :permissions, TRUE, TRUE, :tenant_id)
+                        ON CONFLICT (email) DO UPDATE SET
+                            id = EXCLUDED.id,
+                            password = EXCLUDED.password,
+                            password_hash = EXCLUDED.password_hash,
+                            full_name = EXCLUDED.full_name,
+                            tenant_id = EXCLUDED.tenant_id,
+                            updated_at = CURRENT_TIMESTAMP
+                    """),
+                    {
+                        "id": tenant.id,  # Use tenant.id as admin user ID
+                        "email": tenant.admin_email,
+                        "password": password_hash,  # Store hash in both columns
+                        "password_hash": password_hash,  # Bcrypt hash
+                        "full_name": tenant.admin_name,
+                        "role": "admin",
+                        "permissions": json.dumps(permissions),
+                        "tenant_id": tenant.id,
+                    }
+                )
+                print(f"[PROVISIONING] Created admin user with ID={tenant.id}: {tenant.admin_email} in {database_name}.{schema_name or 'public'}")
+
+            await engine.dispose()
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error creating admin user: {e}")
+            return False
+
+    async def update_tenant_status(self, tenant_id: UUID, status: TenantStatus, error_message: str = None) -> None:
+        """
+        Update tenant status after provisioning.
+        """
+        if error_message:
+            await self.db.execute(
+                text("""
+                    UPDATE tenants
+                    SET status = :status, onboarding_data = :onboarding_data, updated_at = :updated_at
+                    WHERE id = :id
+                """),
+                {
+                    "id": tenant_id,
+                    "status": status.value,
+                    "onboarding_data": json.dumps({"error": error_message}),
+                    "updated_at": datetime.utcnow(),
+                }
+            )
+        else:
+            await self.db.execute(
+                text("""
+                    UPDATE tenants
+                    SET status = :status, activated_at = :activated_at, updated_at = :updated_at
+                    WHERE id = :id
+                """),
+                {
+                    "id": tenant_id,
+                    "status": status.value,
+                    "activated_at": datetime.utcnow() if status == TenantStatus.ACTIVE else None,
+                    "updated_at": datetime.utcnow(),
+                }
+            )
+        await self.db.commit()
+
+    async def provision_tenant(
+        self,
+        data: TenantRegisterRequest,
+        isolation_type: IsolationType = IsolationType.DATABASE,
+    ) -> Tuple[Tenant, bool, str]:
+        """
+        Full provisioning flow for a new tenant.
+        Returns (tenant, success, message)
+        """
+        # 1. Validate subdomain
+        available, msg = await self.check_subdomain_available(data.subdomain)
+        if not available:
+            return None, False, msg
+
+        # 2. Validate email
+        available, msg = await self.check_email_available(data.admin_email)
+        if not available:
+            return None, False, msg
+
+        # 3. Create tenant record
+        tenant = await self.create_tenant_record(data, isolation_type)
+
+        try:
+            # 4. Provision database or schema
+            if isolation_type == IsolationType.DATABASE:
+                if not await self.provision_database(tenant):
+                    await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create database")
+                    return tenant, False, "Failed to create database"
+            else:
+                if not await self.provision_schema(tenant):
+                    await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create schema")
+                    return tenant, False, "Failed to create schema"
+
+            # 5. Apply migrations
+            if not await self.apply_migrations(tenant):
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to apply migrations")
+                return tenant, False, "Failed to apply migrations"
+
+            # 6. Seed RBAC data (permissions and roles)
+            if not await self.seed_rbac_data(tenant):
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to seed RBAC data")
+                return tenant, False, "Failed to seed RBAC data"
+
+            # 7. Create admin user
+            if not await self.create_admin_user(tenant, data.admin_password):
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create admin user")
+                return tenant, False, "Failed to create admin user"
+
+            # 8. Mark as ACTIVE
+            await self.update_tenant_status(tenant.id, TenantStatus.ACTIVE)
+            tenant.status = TenantStatus.ACTIVE.value
+
+            # 9. Log tenant signup audit event (PS01 Requirement)
+            plan_names = {1: "Free Trial", 2: "Starter", 3: "Professional", 4: "Enterprise", 5: "Custom"}
+            plan_name = plan_names.get(data.plan_id or 1, "Free Trial")
+            await self.log_tenant_signup_audit(
+                tenant_id=tenant.id,
+                plan_id=data.plan_id or 1,
+                plan_name=plan_name,
+                billing_cycle="MONTHLY",  # Default for initial signup
+                ip_address=None,  # Will be passed from request context
+                user_agent=None,
+            )
+
+            return tenant, True, "Tenant provisioned successfully"
+
+        except Exception as e:
+            await self.update_tenant_status(tenant.id, TenantStatus.FAILED, str(e))
+            return tenant, False, f"Provisioning failed: {str(e)}"

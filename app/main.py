@@ -1,0 +1,263 @@
+"""
+TalentFlow API - Main Application
+"""
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from contextlib import asynccontextmanager
+import traceback
+import asyncio
+
+from app.config import settings
+from app.database import init_db
+from app.routers import (
+    auth,
+    tenants,
+    users,
+    job_descriptions,
+    resumes,
+    folders,
+    ai_talent_match,
+    resume_scoring,
+    assessments,
+    reports,
+    signup,
+    migrations,
+    company_settings,
+    rbac,
+    master_data,
+    audits,
+    subscription,
+    support_tickets,
+    usage,
+    addons,
+    dashboard,
+    billing,
+    external_usage,
+    plan_queue,
+    tenant_lifecycle,
+    tenant_admin,
+    billing_manager,
+    viewer,
+    unit_pool,
+    candidate,
+    proctoring,
+    teams,
+    sql_executor,
+    consent,
+    agreement,
+    compliance,
+)
+from app.tenant_middleware import TenantMiddleware
+
+
+async def run_auto_migrations_for_all_tenants():
+    """
+    Run migrations for all active tenants at startup.
+    This ensures all existing tenants have the latest table columns.
+    """
+    from app.database import AsyncSessionLocal
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+    from app.routers.migrations import run_migrations
+
+    print("[STARTUP] Starting auto-migration for all tenants...")
+
+    try:
+        async with AsyncSessionLocal() as db:
+            # Get all active tenants
+            result = await db.execute(
+                select(Tenant).where(Tenant.status == "ACTIVE")
+            )
+            tenants = result.scalars().all()
+
+            print(f"[STARTUP] Found {len(tenants)} active tenants to migrate")
+
+            migrated_count = 0
+            error_count = 0
+
+            for tenant in tenants:
+                try:
+                    db_name = tenant.database_name
+                    schema_name = tenant.schema_name if tenant.isolation_type == "SCHEMA" else None
+
+                    if db_name:
+                        await run_migrations(db_name, schema_name)
+                        migrated_count += 1
+                        print(f"[STARTUP] Migrated tenant: {tenant.subdomain} ({db_name}.{schema_name or 'public'})")
+                except Exception as e:
+                    error_count += 1
+                    print(f"[STARTUP] Migration failed for tenant {tenant.subdomain}: {e}")
+
+            print(f"[STARTUP] Auto-migration complete: {migrated_count} succeeded, {error_count} failed")
+
+    except Exception as e:
+        print(f"[STARTUP] Auto-migration error: {e}")
+        traceback.print_exc()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup and shutdown events"""
+    # Startup
+    await init_db()
+
+    # Run Alembic migrations on landlord database first
+    try:
+        from app.alembic_runner import run_landlord_migrations
+        import asyncio
+        print("[STARTUP] Running Alembic migrations on landlord database...")
+        await asyncio.get_event_loop().run_in_executor(None, run_landlord_migrations)
+        print("[STARTUP] Landlord Alembic migrations complete")
+    except Exception as e:
+        print(f"[STARTUP] Alembic landlord migration warning: {e}")
+
+    # Run auto-migrations for all tenants BEFORE serving requests
+    # This prevents deadlocks from concurrent migrations with user requests
+    await run_auto_migrations_for_all_tenants()
+
+    yield
+    # Shutdown logic (if needed)
+    pass
+
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    version=settings.APP_VERSION,
+    description="""
+    TalentFlow Recruitment Management System API
+
+    ## Features
+    - Authentication: JWT-based auth with RBAC
+    - Job Descriptions with AI support
+    - Resume management & parsing
+    - AI Talent Match (vector search)
+    - Resume Scoring (LLM powered)
+    - Assessments
+    """,
+    lifespan=lifespan,
+)
+
+# ---------------------------
+# CORS CONFIGURATION
+# ---------------------------
+# Note: allow_origins=["*"] with allow_credentials=True is not allowed by browsers
+# Using allow_origin_regex to allow all origins while supporting credentials
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r".*",  # Allow all origins (regex pattern)
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["*"],
+)
+
+
+# ---------------------------
+# GLOBAL EXCEPTION HANDLER
+# ---------------------------
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """Handle HTTP exceptions with proper CORS headers."""
+    origin = request.headers.get("origin", "*")
+
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers={
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+    )
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """Handle all unhandled exceptions with proper CORS headers."""
+    print(f"[ERROR] Unhandled exception: {exc}")
+    traceback.print_exc()
+
+    # Get origin from request for proper CORS with credentials
+    origin = request.headers.get("origin", "*")
+
+    return JSONResponse(
+        status_code=500,
+        content={"detail": str(exc)},
+        headers={
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+    )
+
+
+# ---------------------------
+# TENANT MIDDLEWARE
+# ---------------------------
+# Temporarily disabled for debugging - re-enable after fixing auth issues
+# app.add_middleware(TenantMiddleware)
+
+# ---------------------------
+# Health Check
+# ---------------------------
+@app.get("/health", tags=["Health"])
+async def health_check():
+    return {"status": "healthy", "version": settings.APP_VERSION}
+
+
+# ---------------------------
+# ROUTERS
+# ---------------------------
+app.include_router(auth.router, prefix="/api/v1/auth", tags=["Authentication"])
+app.include_router(signup.router, prefix="/api/v1/signup", tags=["Signup & Registration"])
+app.include_router(tenants.router, prefix="/api/v1/tenants", tags=["Tenants"])
+app.include_router(users.router, prefix="/api/v1/users", tags=["Users"])
+app.include_router(job_descriptions.router, prefix="/api/v1/jd", tags=["Job Descriptions"])
+app.include_router(resumes.router, prefix="/api/v1/resumes", tags=["Resumes"])
+app.include_router(folders.router, prefix="/api/v1/folders", tags=["Folders"])
+app.include_router(ai_talent_match.router, prefix="/api/v1/ai-match", tags=["AI Talent Match"])
+app.include_router(resume_scoring.router, prefix="/api/v1/scoring", tags=["Resume Scoring"])
+app.include_router(assessments.router, prefix="/api/v1/assessments", tags=["Assessments"])
+app.include_router(proctoring.router, prefix="/api/v1/proctoring", tags=["Proctoring"])
+app.include_router(reports.router, prefix="/api/v1/reports", tags=["Reports & Exports"])
+app.include_router(migrations.router, prefix="/api/v1/migrations", tags=["Database Migrations"])
+app.include_router(company_settings.router, prefix="/api/v1/settings", tags=["Company Settings"])
+app.include_router(rbac.router, prefix="/api/v1/rbac", tags=["RBAC - Role Based Access Control"])
+app.include_router(master_data.router, prefix="/api/v1/master-data", tags=["Master Data"])
+app.include_router(audits.router, prefix="/api/v1/audits", tags=["Audits & Trail"])
+app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Subscription & Usage"])
+app.include_router(subscription.router, prefix="/api/v1/subscriptions", tags=["Subscription & Usage"])  # Plural alias
+app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tags=["Support Tickets"])
+app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
+app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=["External Usage (API Key Auth)"])
+app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
+app.include_router(billing.router, prefix="/api/v1/billing", tags=["Billing & Invoices"])
+app.include_router(dashboard.router, prefix="/api/v1", tags=["Dashboard"])
+app.include_router(plan_queue.router, prefix="/api/v1/plan-queue", tags=["Plan Queue"])
+app.include_router(tenant_lifecycle.router, prefix="/api/v1/tenant-lifecycle", tags=["Tenant Lifecycle (PS03)"])
+app.include_router(tenant_admin.router, prefix="/api/v1/tenant-admin", tags=["Tenant Admin (RBAC02)"])
+app.include_router(billing_manager.router, prefix="/api/v1/billing-access", tags=["Billing Manager (RBAC03)"])
+app.include_router(viewer.router, prefix="/api/v1", tags=["Viewer Dashboard (RBAC05)"])
+app.include_router(unit_pool.router, prefix="/api/v1/unit-pool", tags=["Unit Pool (UN01)"])
+app.include_router(candidate.router, prefix="/api/v1/candidate", tags=["Candidate Assessment (Public)"])
+app.include_router(teams.router, prefix="/api/v1/teams", tags=["Team Management"])
+app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
+app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
+app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
+app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
+
+
+# ---------------------------
+# LOCAL DEVELOPMENT ENTRY
+# ---------------------------
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "app.main:app",
+        host="0.0.0.0",
+        port=8001,
+        reload=True
+    )

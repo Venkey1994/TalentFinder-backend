@@ -1,0 +1,529 @@
+"""
+Authentication Router
+"""
+from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi.security import OAuth2PasswordRequestForm
+from sqlalchemy.ext.asyncio import AsyncSession
+from datetime import datetime, timedelta
+from typing_extensions import Annotated
+
+from app.database import get_db
+from app.schemas.auth import (
+    LoginRequest,
+    LoginResponse,
+    TokenResponse,
+    UserResponse,
+    RefreshTokenRequest,
+    ChangePasswordRequest,
+    PermissionsResponse,
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
+    VerifyResetOTPRequest,
+    VerifyResetOTPResponse,
+    ResetPasswordRequest,
+    ResetPasswordResponse,
+)
+from app.services.auth import AuthService
+from app.services.password_reset import PasswordResetService
+from app.services.email import send_password_reset_otp, verify_password_reset_otp
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+from app.dependencies import get_current_user, CurrentUser
+from app.models.user import User
+import re
+
+router = APIRouter()
+
+
+@router.post("/login", response_model=LoginResponse)
+async def login(
+    request: LoginRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Login with email and password.
+    Returns user info, tenant info, and JWT tokens.
+    """
+    auth_service = AuthService(db)
+    result = await auth_service.login(request.email, request.password)
+
+    if not result:
+        # Log failed login attempt
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=None,  # Unknown at this point
+                user_id=None,
+                action=AuditAction.LOGIN_FAILED,
+                entity_type="user",
+                details={"email": request.email, "reason": "Invalid credentials"},
+                ip_address=req.client.host if req.client else None,
+                user_agent=req.headers.get("user-agent"),
+            )
+        except Exception:
+            pass  # Don't fail login on audit error
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
+
+    # Log successful login
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=result.user.tenant_id,
+            user_id=result.user.id,
+            action=AuditAction.LOGIN,
+            entity_type="user",
+            entity_id=result.user.id,
+            details={"email": request.email},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass  # Don't fail login on audit error
+
+    return result
+
+
+@router.post("/login/form", response_model=LoginResponse)
+async def login_form(
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    OAuth2 compatible login endpoint.
+    """
+    auth_service = AuthService(db)
+    result = await auth_service.login(form_data.username, form_data.password)
+
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
+        )
+
+    return result
+
+
+@router.post("/refresh", response_model=TokenResponse)
+async def refresh_token(
+    request: RefreshTokenRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Refresh access token using refresh token.
+    """
+    auth_service = AuthService(db)
+    tokens = await auth_service.refresh_tokens(request.refresh_token)
+
+    if not tokens:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired refresh token",
+        )
+
+    return tokens
+
+
+@router.post("/logout")
+async def logout(
+    req: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Logout current user and invalidate tokens.
+    """
+    # Log logout
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.LOGOUT,
+            entity_type="user",
+            entity_id=current_user.id,
+            details={"email": current_user.email},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass  # Don't fail logout on audit error
+
+    # For tenant users, we just clear the token on client side
+    # For main DB users, we can invalidate the session
+    if not current_user.is_tenant_admin and not current_user.database_name:
+        auth_service = AuthService(db)
+        await auth_service.logout(current_user.id)
+    return {"message": "Successfully logged out"}
+
+
+@router.get("/me", response_model=UserResponse)
+async def get_current_user_info(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Get current authenticated user info.
+    """
+    from datetime import datetime
+    from sqlalchemy import text
+
+    # Get plan_id from tenant record
+    plan_id = None
+    is_trial = None
+    try:
+        result = await db.execute(
+            text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+            {"tenant_id": current_user.tenant_id}
+        )
+        row = result.fetchone()
+        if row:
+            plan_id = row[0]
+            is_trial = plan_id == 1 if plan_id else True
+    except Exception as e:
+        print(f"[AUTH] Error fetching plan_id: {e}")
+
+    return UserResponse(
+        id=current_user.id,
+        tenant_id=current_user.tenant_id,
+        email=current_user.email,
+        name=current_user.name,
+        role=current_user.role,
+        phone=None,  # CurrentUser doesn't have phone
+        avatar_url=None,  # CurrentUser doesn't have avatar_url
+        is_active=True,  # If we got here, user is active
+        permissions=PermissionsResponse(
+            can_create_jd=current_user.can_create_jd,
+            can_manage_jd=current_user.can_manage_jd,
+            can_upload_resumes=current_user.can_upload_resumes,
+            can_view_resumes=current_user.can_view_resumes,
+            can_access_internal_db=current_user.can_access_internal_db,
+            can_create_assessments=current_user.can_create_assessments,
+            can_view_analytics=current_user.can_view_analytics,
+            can_manage_settings=current_user.can_manage_settings,
+            can_manage_users=current_user.can_manage_users,
+        ),
+        last_login=None,  # CurrentUser doesn't track this
+        created_at=datetime.utcnow(),  # Placeholder
+        plan_id=plan_id,
+        is_trial=is_trial,
+    )
+
+
+@router.post("/change-password")
+async def change_password(
+    request: ChangePasswordRequest,
+    req: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Change current user's password.
+    """
+    # TODO: Implement password change for tenant users
+    if current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Password change not yet implemented for tenant users",
+        )
+
+    auth_service = AuthService(db)
+    success = await auth_service.change_password(
+        current_user.id,
+        request.current_password,
+        request.new_password,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect",
+        )
+
+    # Log password change
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.PASSWORD_CHANGE,
+            entity_type="user",
+            entity_id=current_user.id,
+            details={"email": current_user.email},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
+    return {"message": "Password changed successfully"}
+
+
+# ============================================
+# Password Reset Endpoints
+# ============================================
+
+@router.post("/forgot-password", response_model=ForgotPasswordResponse)
+async def forgot_password(
+    request: ForgotPasswordRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Request password reset - sends OTP to email if user exists.
+    For security, always returns success even if email doesn't exist.
+    """
+    email = request.email.lower()
+
+    # Initialize services
+    reset_service = PasswordResetService(db)
+
+    # Check rate limiting
+    is_allowed, error_message = await reset_service.check_rate_limit(email)
+    if not is_allowed:
+        # Log rate limit
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=None,
+                user_id=None,
+                action=AuditAction.PASSWORD_RESET_RATE_LIMITED,
+                entity_type="user",
+                details={"email": email, "reason": "rate_limited"},
+                ip_address=req.client.host if req.client else None,
+                user_agent=req.headers.get("user-agent"),
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=error_message,
+        )
+
+    # Find user by email (tenant admin or regular user)
+    user_type, user_data = await reset_service.find_user_by_email(email)
+
+    # For security, always return success even if email doesn't exist
+    # This prevents email enumeration attacks
+    if user_type and user_data:
+        # User found - send OTP
+        full_name = user_data.get('full_name', '')
+        ip_address = req.client.host if req.client else None
+        user_agent = req.headers.get("user-agent")
+
+        success, message = await send_password_reset_otp(
+            db=db,
+            email=email,
+            full_name=full_name,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+
+        if success:
+            # Log OTP sent
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=user_data.get('tenant_id'),
+                    user_id=user_data.get('user_id'),
+                    action=AuditAction.PASSWORD_RESET_OTP_SENT,
+                    entity_type="user",
+                    details={"email": email, "user_type": user_type},
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                )
+            except Exception:
+                pass
+
+    # Always return success message (security best practice)
+    return ForgotPasswordResponse(
+        message="If an account exists with that email, you will receive a password reset code shortly.",
+        email=email,
+        expires_in_minutes=10
+    )
+
+
+@router.post("/verify-reset-otp", response_model=VerifyResetOTPResponse)
+async def verify_reset_otp(
+    request: VerifyResetOTPRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Verify OTP code for password reset.
+    Returns a short-lived reset token if OTP is valid.
+    """
+    email = request.email.lower()
+    otp_code = request.otp_code.strip()
+
+    # Initialize services
+    reset_service = PasswordResetService(db)
+
+    # Find user to get tenant_id for audit logging
+    user_type, user_data = await reset_service.find_user_by_email(email)
+    tenant_id = user_data.get('tenant_id') if user_data else None
+    user_id = user_data.get('user_id') if user_data else None
+
+    # Verify OTP
+    success, message = await verify_password_reset_otp(db, email, otp_code)
+
+    if not success:
+        # Log failed verification
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action=AuditAction.PASSWORD_RESET_FAILED,
+                entity_type="user",
+                details={"email": email, "reason": "invalid_otp"},
+                ip_address=req.client.host if req.client else None,
+                user_agent=req.headers.get("user-agent"),
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=message,
+        )
+
+    # Generate short-lived reset token (15 minutes)
+    reset_token = reset_service.create_reset_token(email)
+
+    # Log successful OTP verification
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            action=AuditAction.PASSWORD_RESET_OTP_VERIFIED,
+            entity_type="user",
+            details={"email": email},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
+    return VerifyResetOTPResponse(
+        success=True,
+        message="OTP verified successfully",
+        reset_token=reset_token
+    )
+
+
+@router.post("/reset-password", response_model=ResetPasswordResponse)
+async def reset_password(
+    request: ResetPasswordRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Reset password using the reset token and new password.
+    """
+    # Initialize services
+    reset_service = PasswordResetService(db)
+    auth_service = AuthService(db)
+
+    # Decode and validate reset token
+    email = reset_service.decode_reset_token(request.reset_token)
+    if not email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired reset token",
+        )
+
+    # Validate password strength
+    password = request.new_password
+    if len(password) < 8:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 8 characters long",
+        )
+
+    # Check password complexity
+    if not re.search(r'[A-Z]', password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one uppercase letter",
+        )
+    if not re.search(r'[a-z]', password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one lowercase letter",
+        )
+    if not re.search(r'[0-9]', password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one number",
+        )
+    if not re.search(r'[!@#$%^&*()_+\-=\[\]{}|;:,.<>?]', password):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must contain at least one special character",
+        )
+
+    # Find user
+    user_type, user_data = await reset_service.find_user_by_email(email)
+    if not user_type or not user_data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+    # Hash the new password
+    new_password_hash = auth_service.hash_password(password)
+
+    # Reset the password
+    success = await reset_service.reset_user_password(
+        email=email,
+        new_password_hash=new_password_hash,
+        user_type=user_type,
+        user_data=user_data
+    )
+
+    if not success:
+        # Log failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=user_data.get('tenant_id'),
+                user_id=user_data.get('user_id'),
+                action=AuditAction.PASSWORD_RESET_FAILED,
+                entity_type="user",
+                details={"email": email, "reason": "password_update_failed"},
+                ip_address=req.client.host if req.client else None,
+                user_agent=req.headers.get("user-agent"),
+            )
+        except Exception:
+            pass
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to reset password",
+        )
+
+    # Log successful password reset
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=user_data.get('tenant_id'),
+            user_id=user_data.get('user_id'),
+            action=AuditAction.PASSWORD_RESET_COMPLETED,
+            entity_type="user",
+            details={"email": email, "user_type": user_type},
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
+        )
+    except Exception:
+        pass
+
+    return ResetPasswordResponse(
+        success=True,
+        message="Password has been reset successfully. You can now login with your new password."
+    )

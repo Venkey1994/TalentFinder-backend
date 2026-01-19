@@ -1,0 +1,3763 @@
+"""
+Candidate Assessment Router
+
+Public endpoints for candidates taking assessments.
+Authentication is token-based (invitation_token), not JWT.
+"""
+from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks
+from pydantic import BaseModel, EmailStr
+from typing import Optional, List, Dict, Any
+from uuid import UUID
+import uuid as uuid_module
+from datetime import datetime, timedelta
+from sqlalchemy import select, update, or_
+from sqlalchemy.orm import joinedload
+import asyncio
+
+from app.models.assessment import (
+    Assessment,
+    AssessmentInvitation,
+    AssessmentAttempt,
+    AssessmentQuizAns,
+    AssessmentResult,
+    InvitationStatus,
+    ProctoringEvent,
+    ProctoringSettings,
+)
+from app.models.job_description import JobDescription
+from app.tenant_db import TenantDatabaseManager
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+
+# Import agents
+from app.agents.question_generator import (
+    QuestionGeneratorAgent,
+    build_jd_input,
+    build_assessment_config,
+)
+from app.agents.scoring_agent import (
+    ScoringAgent,
+    build_scoring_input,
+    build_assessment_config_for_scoring,
+)
+
+router = APIRouter(tags=["Candidate Assessment"])
+
+
+# ==================== PYDANTIC SCHEMAS ====================
+
+class AssessmentInfoResponse(BaseModel):
+    """Assessment information returned to candidate - matches frontend AssessmentInfo interface"""
+    assessment_id: str
+    assessment_title: str  # Changed from 'title' to match frontend
+    assessment_description: Optional[str] = None  # Changed from 'description'
+    jd_title: Optional[str] = None  # Job description title
+    duration_minutes: int
+
+    # Rounds info - renamed to match frontend
+    has_hr_round: bool  # Changed from hr_enabled
+    has_technical_round: bool  # Changed from technical_enabled
+    has_coding_round: bool  # Changed from coding_enabled
+    hr_percentage: int
+    technical_percentage: int
+    coding_percentage: int
+
+    # Candidate info
+    candidate_name: str
+    candidate_email: str
+    company_name: Optional[str] = None
+
+    # Status - critical fields that were missing!
+    invitation_status: str
+    consent_accepted: bool  # ADDED - was missing!
+    expires_at: Optional[datetime] = None
+
+    # Attempt status - ADDED these missing fields!
+    attempt_id: Optional[str] = None
+    attempt_status: Optional[str] = None
+    can_start: bool  # ADDED - was missing!
+    can_resume: bool  # ADDED - was missing!
+    message: str  # ADDED - was missing!
+
+
+class ConsentRequest(BaseModel):
+    """Request to accept terms and consent"""
+    terms_accepted: bool
+    proctoring_consent: bool
+    ip_address: Optional[str] = None
+
+
+class SystemCheckRequest(BaseModel):
+    """System check results from candidate browser"""
+    camera_available: bool
+    microphone_available: bool
+    screen_share_available: bool
+    browser_compatible: bool
+    internet_speed_mbps: Optional[float] = None
+    browser_info: Optional[Dict[str, Any]] = None
+
+
+class StartAssessmentResponse(BaseModel):
+    """Response after starting assessment - matches frontend interface"""
+    attempt_id: str
+    started_at: datetime
+    total_questions: int
+    rounds: List[Dict[str, Any]]
+    first_question: Optional["QuestionResponse"] = None  # Forward reference
+    message: str = "Assessment started successfully"
+
+
+class RoundProgress(BaseModel):
+    """Progress within current round"""
+    current: int
+    total: int
+    round_type: str
+
+
+class PreviousAnswer(BaseModel):
+    """Previous answer if question was already answered"""
+    text_response: Optional[str] = None
+    selected_options: Optional[List[str]] = None
+    code_submission: Optional[str] = None
+
+
+class QuestionResponse(BaseModel):
+    """Current question to display - matches frontend CurrentQuestion interface"""
+    question_id: str
+    question_number: int  # Overall question number
+    total_questions: int  # Total questions in assessment
+    round_type: str
+    round_name: str  # Human readable round name
+    question_type: str
+    question_text: str
+    points: int
+    time_limit_seconds: Optional[int] = None
+    difficulty: str
+
+    # MCQ options
+    options: Optional[List[Dict[str, str]]] = None
+
+    # Coding specific
+    problem_title: Optional[str] = None
+    input_format: Optional[str] = None
+    output_format: Optional[str] = None
+    constraints: Optional[List[str]] = None
+    sample_input: Optional[str] = None
+    sample_output: Optional[str] = None
+    starter_code: Optional[Dict[str, str]] = None
+
+    # Tags
+    tags: List[str] = []
+
+    # Progress - nested object as frontend expects
+    round_progress: RoundProgress
+
+    # Previous answer if resuming
+    previous_answer: Optional[PreviousAnswer] = None
+
+
+# Resolve forward reference for StartAssessmentResponse
+StartAssessmentResponse.model_rebuild()
+
+
+class AnswerSubmitRequest(BaseModel):
+    """Submit answer for current question"""
+    question_id: str
+    answer_type: Optional[str] = None  # text, video, mcq, code - auto-detected if not provided
+    text_response: Optional[str] = None
+    video_url: Optional[str] = None
+    video_response_url: Optional[str] = None  # Frontend alternate field name
+    selected_options: Optional[List[str]] = None  # For MCQs
+    code_submission: Optional[str] = None
+    code_language: Optional[str] = None
+    language: Optional[str] = None  # Frontend alternate field name
+    time_taken_seconds: Optional[int] = 0  # Default to 0 if not provided
+
+    def get_video_url(self) -> Optional[str]:
+        """Get video URL from either field"""
+        return self.video_url or self.video_response_url
+
+    def get_code_language(self) -> Optional[str]:
+        """Get code language from either field"""
+        return self.code_language or self.language
+
+    def get_answer_type(self) -> str:
+        """Auto-detect answer type if not provided"""
+        if self.answer_type:
+            return self.answer_type
+        if self.code_submission:
+            return "code"
+        if self.selected_options:
+            return "mcq"
+        if self.get_video_url():
+            return "video"
+        return "text"
+
+
+class ProgressInfo(BaseModel):
+    """Progress information for answered questions"""
+    answered: int
+    total: int
+    percent: float
+
+
+class AnswerSubmitResponse(BaseModel):
+    """Response after submitting answer"""
+    success: bool
+    question_id: str
+    saved: bool
+    time_taken_seconds: int
+    next_question: Optional[QuestionResponse]
+    is_last_question: bool
+    progress: ProgressInfo
+    message: str
+    # Additional fields for backwards compatibility
+    has_next_question: Optional[bool] = None
+    round_completed: Optional[bool] = None
+    assessment_completed: Optional[bool] = None
+
+
+class HeartbeatRequest(BaseModel):
+    """Heartbeat to keep session alive"""
+    timestamp: Optional[datetime] = None  # Will default to now if not provided
+    tab_visible: Optional[bool] = True  # Default to visible
+    camera_active: Optional[bool] = None
+    screen_share_active: Optional[bool] = None
+
+
+class ProctorEventRequest(BaseModel):
+    """Proctoring event from candidate browser"""
+    event_type: str  # tab_switch, copy_attempt, paste_attempt, screenshot, camera_snapshot
+    timestamp: Optional[datetime] = None  # Will default to now if not provided
+    details: Optional[Dict[str, Any]] = None
+    event_data: Optional[Dict[str, Any]] = None  # Frontend alternate field name
+    snapshot_url: Optional[str] = None
+
+    def get_details(self) -> Optional[Dict[str, Any]]:
+        """Get details from either field"""
+        return self.details or self.event_data
+
+
+class QuestionEvaluationResponse(BaseModel):
+    """Evaluation details for a single question"""
+    question_id: str
+    question_text: str
+    round_type: str
+    question_type: str
+    score: float
+    points_earned: float
+    points_possible: float
+    is_correct: bool
+    feedback: str
+    strengths: List[str]
+    areas_for_improvement: List[str]
+    # Candidate's answer
+    candidate_answer_text: Optional[str] = None
+    candidate_selected_options: Optional[List[str]] = None
+    candidate_code_submission: Optional[str] = None
+    # Correct answer (for MCQ)
+    correct_answer: Optional[List[str]] = None
+    # Options (for MCQ - to show option text)
+    options: Optional[List[Dict[str, str]]] = None
+    # Expected answer points (for text questions)
+    expected_answer_points: Optional[List[str]] = None
+
+
+class RoundScoreResponse(BaseModel):
+    """Score breakdown for a round"""
+    round_type: str
+    raw_score: float
+    weighted_score: float
+    questions_total: int
+    questions_correct: int
+    weightage_percent: float
+
+
+class CandidateInsightsResponse(BaseModel):
+    """Insights about candidate performance"""
+    strengths: List[str]
+    improvement_areas: List[str]
+    skill_assessment: Dict[str, str]
+    summary: str
+
+
+class TimeAnalysisResponse(BaseModel):
+    """Time analysis for the assessment"""
+    total_time_taken_seconds: int
+    average_time_per_question: float
+    time_management_rating: str
+
+
+class AssessmentResultResponse(BaseModel):
+    """Final results to show candidate"""
+    attempt_id: str
+    candidate_name: str
+    assessment_title: str
+    jd_title: str
+    completed_at: datetime
+    time_spent_seconds: int
+    overall_score: float
+    pass_status: str
+    passing_threshold: float
+    hiring_recommendation: str
+    recommendation_reason: str
+    round_scores: List[RoundScoreResponse]
+    question_evaluations: List[QuestionEvaluationResponse]
+    candidate_insights: CandidateInsightsResponse
+    time_analysis: TimeAnalysisResponse
+
+
+# ==================== HELPER FUNCTIONS ====================
+
+async def get_invitation_by_token(token: str) -> tuple:
+    """
+    Validate invitation token and return invitation with tenant context.
+    Returns (invitation, tenant_db_session, error_message)
+    """
+    # Token is the invitation_token UUID
+    # We need to find it in the control plane first, then get tenant context
+
+    # For now, we'll query all tenant schemas - in production,
+    # you'd have a lookup table in control plane
+    # This is a simplified approach
+
+    return None, None, "Token validation requires tenant context"
+
+
+async def validate_token_and_get_context(token: str, request: Request):
+    """
+    Validate the invitation token and return the database context.
+    This is a dependency for all candidate endpoints.
+    """
+    # In a real implementation, you'd look up the token in a central registry
+    # For now, we expect the token to be passed with tenant info in headers
+    # or we use a token registry
+
+    pass
+
+
+# ==================== BACKGROUND SCORING ====================
+
+async def run_background_scoring_legacy(scoring_info: dict):
+    """
+    Run scoring agent in background after assessment completion (legacy version).
+    This allows the candidate to see 'Assessment Completed' immediately
+    while scoring happens asynchronously.
+
+    NOTE: This is the legacy version that takes a dict. The newer version
+    with individual parameters is defined later in this file.
+    """
+    import traceback
+
+    print(f"[SCORING] Background scoring started for attempt {scoring_info['attempt_id']}")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            scoring_info['tenant_db_name'],
+            scoring_info['tenant_schema'],
+            scoring_info['tenant_host'],
+            int(scoring_info['tenant_port']) if scoring_info['tenant_port'] else None,
+            scoring_info['isolation_type'],
+        ) as db:
+            # Get attempt
+            from uuid import UUID
+            attempt_id = UUID(scoring_info['attempt_id'])
+
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .options(joinedload(AssessmentAttempt.invitation).joinedload(AssessmentInvitation.assessment))
+                .where(AssessmentAttempt.id == attempt_id)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                print(f"[SCORING] Attempt not found: {attempt_id}")
+                return
+
+            invitation = attempt.invitation
+            assessment = invitation.assessment
+
+            # Get all questions with answers
+            questions_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(AssessmentQuizAns.attempt_id == attempt.id)
+                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+            )
+            quiz_answers = questions_result.scalars().all()
+
+            if not quiz_answers:
+                print(f"[SCORING] No questions found for attempt {attempt_id}")
+                return
+
+            print(f"[SCORING] Found {len(quiz_answers)} questions to score")
+
+            # Log each question and answer for debugging
+            for i, q in enumerate(quiz_answers):
+                print(f"[SCORING] Q{i+1}: {q.question_text[:80]}...")
+                print(f"[SCORING]   Answer: {(q.candidate_answer_text or 'N/A')[:100]}...")
+                print(f"[SCORING]   Round: {q.round_type}, Type: {q.question_type}")
+
+            # Build inputs for scoring agent
+            scoring_input = build_scoring_input(attempt, quiz_answers)
+            assessment_config = build_assessment_config_for_scoring(assessment)
+
+            # Log the built inputs
+            import json
+            print(f"[SCORING] Assessment config: {json.dumps(assessment_config, indent=2)}")
+            print(f"[SCORING] Scoring input questions count: {len(scoring_input.get('questions', []))}")
+
+            # Run scoring agent
+            print(f"[SCORING] Calling scoring agent...")
+            scoring_agent = ScoringAgent()
+            scoring_result = await scoring_agent.evaluate_assessment(
+                assessment_config, scoring_input
+            )
+
+            overall_score = scoring_result.get("overall_score", 0)
+            print(f"[SCORING] Scoring complete! Overall score: {overall_score}%")
+
+            # Store results
+            result_record = AssessmentResult(
+                attempt_id=attempt.id,
+                overall_score=overall_score,
+                pass_status=scoring_result.get("pass_status", "failed"),
+                passing_threshold=scoring_result.get("passing_threshold", 60),
+                round_scores=scoring_result.get("round_scores", []),
+                candidate_insights=scoring_result.get("candidate_insights"),
+                hiring_recommendation=scoring_result.get("hiring_recommendation"),
+                recommendation_reason=scoring_result.get("recommendation_reason"),
+                summary=scoring_result.get("candidate_insights", {}).get("summary"),
+                total_time_taken_seconds=attempt.time_spent_seconds,
+            )
+            db.add(result_record)
+
+            # Update attempt with score
+            attempt.overall_score = overall_score
+            attempt.passed = scoring_result.get("pass_status") == "passed"
+
+            # Update individual question scores
+            for q_eval in scoring_result.get("question_evaluations", []):
+                q_id = q_eval.get("question_id")
+                if q_id:
+                    # Handle feedback - could be string or object
+                    feedback_data = q_eval.get("feedback", "")
+                    if isinstance(feedback_data, dict):
+                        feedback_text = feedback_data.get("summary", "")
+                        strengths = feedback_data.get("strengths", [])
+                        improvements = feedback_data.get("improvements", [])
+                    else:
+                        feedback_text = str(feedback_data) if feedback_data else ""
+                        strengths = q_eval.get("strengths", [])
+                        improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
+
+                    await db.execute(
+                        update(AssessmentQuizAns)
+                        .where(AssessmentQuizAns.id == q_id)
+                        .values(
+                            score=q_eval.get("score", 0),
+                            points_earned=q_eval.get("points_earned", 0),
+                            is_correct=q_eval.get("is_correct", False),
+                            feedback=feedback_text,
+                            strengths=strengths,
+                            improvements=improvements,
+                            scored_at=datetime.utcnow(),
+                            status="scored",
+                        )
+                    )
+
+            await db.commit()
+            print(f"[SCORING] Results stored successfully for attempt {attempt_id}")
+
+            # UN04: Consume 1 AS unit after successful scoring via Admin API
+            tenant_id = scoring_info.get('tenant_id')
+            if tenant_id:
+                try:
+                    from app.services.usage_tracking import track_usage_external
+
+                    candidate_email = scoring_info.get('candidate_email', 'unknown')
+                    assessment_id = scoring_info.get('assessment_id', str(attempt_id))
+
+                    print(f"[UN04] Consuming 1 AS unit for tenant {tenant_id}")
+
+                    usage_result = await track_usage_external(
+                        api_key=tenant_id,
+                        quota_type="AS",
+                        amount=1,
+                        operation_type="assessment_completion",
+                        resource_id=str(attempt_id),
+                        metadata={
+                            "assessment_id": assessment_id,
+                            "candidate_email": candidate_email,
+                            "completion_percentage": 100,
+                            "overall_score": overall_score,
+                            "passed": scoring_result.get("pass_status") == "passed",
+                        },
+                        tenant_id=tenant_id,
+                    )
+
+                    if usage_result.get("status") == "success":
+                        print(f"[UN04] Successfully consumed 1 AS unit for tenant {tenant_id}")
+                    else:
+                        print(f"[UN04] Warning: Failed to consume unit: {usage_result.get('error', 'Unknown error')}")
+
+                except Exception as unit_err:
+                    print(f"[UN04] Error consuming units: {unit_err}")
+            else:
+                print(f"[UN04] Warning: No tenant_id in scoring_info, skipping unit consumption")
+
+    except Exception as e:
+        print(f"[SCORING] Background scoring failed: {e}")
+        traceback.print_exc()
+
+        # Try fallback scoring
+        try:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                scoring_info['tenant_db_name'],
+                scoring_info['tenant_schema'],
+                scoring_info['tenant_host'],
+                int(scoring_info['tenant_port']) if scoring_info['tenant_port'] else None,
+                scoring_info['isolation_type'],
+            ) as db:
+                from uuid import UUID
+                attempt_id = UUID(scoring_info['attempt_id'])
+
+                # Get attempt and assessment
+                attempt_result = await db.execute(
+                    select(AssessmentAttempt)
+                    .options(joinedload(AssessmentAttempt.invitation).joinedload(AssessmentInvitation.assessment))
+                    .where(AssessmentAttempt.id == attempt_id)
+                )
+                attempt = attempt_result.scalar_one_or_none()
+                if not attempt:
+                    return
+
+                assessment = attempt.invitation.assessment
+
+                # Get questions
+                questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                )
+                quiz_answers = questions_result.scalars().all()
+
+                print(f"[SCORING] Creating fallback results for {len(quiz_answers)} questions")
+
+                # Calculate basic scores and track per-round stats
+                total_points = 0
+                earned_points = 0
+                round_stats = {}
+
+                for q in quiz_answers:
+                    q_points = q.points or 10
+                    total_points += q_points
+                    q_earned = 0
+                    q_is_correct = False
+
+                    rt = q.round_type or "unknown"
+                    if rt not in round_stats:
+                        round_stats[rt] = {"total": 0, "correct": 0, "total_points": 0, "earned_points": 0}
+                    round_stats[rt]["total"] += 1
+                    round_stats[rt]["total_points"] += q_points
+
+                    # Check if MCQ and answered correctly
+                    if q.question_type in ['single_choice', 'multiple_choice']:
+                        if q.candidate_selected_options and q.correct_answer:
+                            correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
+                            if set(q.candidate_selected_options) == set(correct_ans):
+                                q_is_correct = True
+                                q_earned = q_points
+                                round_stats[rt]["correct"] += 1
+                    elif q.candidate_answer_text:
+                        q_earned = q_points * 0.5
+                    elif q.question_type == 'coding' and q.candidate_code_submission:
+                        q_earned = q_points * 0.5
+
+                    earned_points += q_earned
+                    round_stats[rt]["earned_points"] += q_earned
+
+                    # Update question scores
+                    await db.execute(
+                        update(AssessmentQuizAns)
+                        .where(AssessmentQuizAns.id == q.id)
+                        .values(
+                            score=q_earned,
+                            points_earned=q_earned,
+                            is_correct=q_is_correct,
+                            feedback="Evaluated using basic scoring." if q_earned > 0 else "No answer provided or incorrect.",
+                            scored_at=datetime.utcnow(),
+                            status="scored",
+                        )
+                    )
+
+                fallback_score = round((earned_points / total_points * 100) if total_points > 0 else 0, 1)
+                pass_status = "passed" if fallback_score >= 60 else "failed"
+
+                # Build round_scores
+                round_scores_list = []
+                weightage_map = {
+                    "hr": assessment.hr_percentage if assessment else 30,
+                    "technical": assessment.technical_percentage if assessment else 40,
+                    "coding": assessment.coding_percentage if assessment else 30,
+                }
+
+                for rt, stats in round_stats.items():
+                    raw_score = (stats["earned_points"] / stats["total_points"] * 100) if stats["total_points"] > 0 else 0
+                    weightage = weightage_map.get(rt, 30)
+                    round_scores_list.append({
+                        "round_type": rt,
+                        "raw_score": round(raw_score, 1),
+                        "weighted_score": round(raw_score * weightage / 100, 1),
+                        "questions_total": stats["total"],
+                        "questions_correct": stats["correct"],
+                        "weightage_percent": weightage,
+                    })
+
+                # Create result record
+                fallback_result = AssessmentResult(
+                    attempt_id=attempt.id,
+                    overall_score=fallback_score,
+                    pass_status=pass_status,
+                    passing_threshold=60,
+                    round_scores=round_scores_list,
+                    candidate_insights={
+                        "summary": "Results calculated using basic scoring due to AI evaluation unavailability.",
+                        "strengths": [],
+                        "improvement_areas": [],
+                    },
+                    hiring_recommendation="pending_review",
+                    recommendation_reason="AI scoring was unavailable. Manual review recommended.",
+                    summary=f"Basic score: {fallback_score}%.",
+                    total_time_taken_seconds=attempt.time_spent_seconds,
+                )
+                db.add(fallback_result)
+
+                attempt.overall_score = fallback_score
+                attempt.passed = pass_status == "passed"
+
+                await db.commit()
+                print(f"[SCORING] Fallback results stored: {fallback_score}% with {len(round_scores_list)} rounds")
+
+                # UN04: Consume 1 AS unit after successful fallback scoring via Admin API
+                tenant_id = scoring_info.get('tenant_id')
+                if tenant_id:
+                    try:
+                        from app.services.usage_tracking import track_usage_external
+
+                        candidate_email = scoring_info.get('candidate_email', 'unknown')
+                        assessment_id_str = scoring_info.get('assessment_id', str(attempt.id))
+
+                        print(f"[UN04] Consuming 1 AS unit (fallback) for tenant {tenant_id}")
+
+                        usage_result = await track_usage_external(
+                            api_key=tenant_id,
+                            quota_type="AS",
+                            amount=1,
+                            operation_type="assessment_completion",
+                            resource_id=str(attempt.id),
+                            metadata={
+                                "assessment_id": assessment_id_str,
+                                "candidate_email": candidate_email,
+                                "completion_percentage": 100,
+                                "overall_score": fallback_score,
+                                "passed": pass_status == "passed",
+                                "scoring_type": "fallback",
+                            },
+                            tenant_id=tenant_id,
+                        )
+
+                        if usage_result.get("status") == "success":
+                            print(f"[UN04] Successfully consumed 1 AS unit (fallback) for tenant {tenant_id}")
+                        else:
+                            print(f"[UN04] Warning: Failed to consume unit (fallback): {usage_result.get('error', 'Unknown error')}")
+
+                    except Exception as unit_err:
+                        print(f"[UN04] Error consuming units (fallback): {unit_err}")
+                else:
+                    print(f"[UN04] Warning: No tenant_id in scoring_info (fallback), skipping unit consumption")
+
+        except Exception as fallback_error:
+            print(f"[SCORING] Even fallback scoring failed: {fallback_error}")
+            traceback.print_exc()
+
+            # LAST RESORT: Create an error result so frontend doesn't hang forever
+            try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    scoring_info['tenant_db_name'],
+                    scoring_info['tenant_schema'],
+                    scoring_info['tenant_host'],
+                    int(scoring_info['tenant_port']) if scoring_info['tenant_port'] else None,
+                    scoring_info['isolation_type'],
+                ) as db:
+                    from uuid import UUID
+                    attempt_id = UUID(scoring_info['attempt_id'])
+
+                    # Check if result already exists
+                    existing_result = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    if existing_result.scalar_one_or_none():
+                        print(f"[SCORING] Result already exists for attempt {attempt_id}, skipping error result creation")
+                    else:
+                        # Create error result record
+                        error_result = AssessmentResult(
+                            attempt_id=attempt_id,
+                            overall_score=0,
+                            pass_status="failed",
+                            passing_threshold=60,
+                            round_scores=[],
+                            candidate_insights={
+                                "summary": "Scoring failed due to a technical error. Please contact support for manual review.",
+                                "strengths": [],
+                                "improvement_areas": [],
+                            },
+                            hiring_recommendation="pending_review",
+                            recommendation_reason=f"Scoring error: {str(fallback_error)[:200]}. Manual review required.",
+                            summary="Scoring error occurred. Manual review required.",
+                            total_time_taken_seconds=0,
+                        )
+                        db.add(error_result)
+                        await db.commit()
+                        print(f"[SCORING] Created error result for attempt {attempt_id} to prevent frontend hang")
+
+            except Exception as last_resort_error:
+                print(f"[SCORING] CRITICAL: Cannot create error result: {last_resort_error}")
+
+
+# ==================== API ENDPOINTS ====================
+
+async def find_invitation_tenant(token: str):
+    """
+    Find which tenant owns this invitation token by searching all tenant schemas.
+    Returns (tenant_db_name, tenant_schema, tenant_host, tenant_port) or None.
+    """
+    from app.database import get_db, AsyncSessionLocal
+    from app.models.tenant import Tenant
+    from sqlalchemy import select, text
+
+    async with AsyncSessionLocal() as db:
+        # Get all active tenants with their database info
+        result = await db.execute(
+            select(Tenant).where(Tenant.status == "ACTIVE")
+        )
+        tenants = result.scalars().all()
+
+        for tenant in tenants:
+            try:
+                # Try to find the token in this tenant's schema
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    tenant.database_name,
+                    tenant.schema_name,
+                    tenant.database_host,
+                    tenant.database_port,
+                    "SCHEMA" if tenant.schema_name else "DATABASE",
+                ) as tenant_db:
+                    check_result = await tenant_db.execute(
+                        text("SELECT id FROM assessment_invitations WHERE invitation_token = :token"),
+                        {"token": token}
+                    )
+                    if check_result.fetchone():
+                        return (
+                            tenant.database_name,
+                            tenant.schema_name,
+                            tenant.database_host,
+                            tenant.database_port,
+                        )
+            except Exception as e:
+                # Skip tenants with connection issues
+                print(f"[CANDIDATE] Error checking tenant {tenant.id}: {e}")
+                continue
+
+    return None
+
+
+@router.get("/assessment/{token}", response_model=AssessmentInfoResponse)
+async def get_assessment_info(token: str, request: Request):
+    """
+    Get assessment information for a candidate.
+    Token is the invitation_token from the email link.
+    """
+    # First try to get tenant info from query params (if provided)
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    # If no db params provided, search for the token across all tenants
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(
+                status_code=404,
+                detail="Invalid or expired invitation token"
+            )
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation by token
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .options(
+                    joinedload(AssessmentInvitation.assessment)
+                    .joinedload(Assessment.job_description)
+                )
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid or expired invitation")
+
+            assessment = invitation.assessment
+            jd = assessment.job_description if assessment else None
+
+            # Check expiration
+            is_expired = False
+            if invitation.expires_at and invitation.expires_at < datetime.utcnow():
+                is_expired = True
+
+            # Check for existing attempt (get latest if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            # Determine attempt status
+            attempt_id = str(attempt.id) if attempt else None
+            attempt_status = None
+            if attempt:
+                if attempt.completed_at:
+                    attempt_status = "completed"
+                    print(f"[DEBUG] Attempt {attempt_id} has completed_at={attempt.completed_at}")
+                elif attempt.started_at:
+                    attempt_status = "in_progress"
+                    print(f"[DEBUG] Attempt {attempt_id} is in_progress, started_at={attempt.started_at}")
+                else:
+                    attempt_status = "not_started"
+                    print(f"[DEBUG] Attempt {attempt_id} not started yet")
+
+            # Check if attempt has questions (for proper resume detection)
+            has_questions = False
+            if attempt:
+                question_check = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .limit(1)
+                )
+                has_questions = question_check.scalar_one_or_none() is not None
+
+            # Determine can_start and can_resume
+            already_completed = invitation.status == InvitationStatus.COMPLETED
+            # Can only resume if attempt exists, started, has questions, and not completed
+            can_resume = (
+                attempt is not None and
+                attempt.started_at is not None and
+                has_questions and  # CRITICAL: Must have questions to resume
+                not attempt.completed_at
+            )
+            can_start = (
+                not is_expired and
+                not already_completed and
+                invitation.consent_accepted and
+                not can_resume
+            )
+
+            # Build message
+            if is_expired:
+                message = "This invitation has expired."
+            elif already_completed:
+                message = "You have already completed this assessment."
+            elif can_resume:
+                message = "You have an in-progress assessment. Click to resume."
+            elif not invitation.consent_accepted:
+                message = "Please accept the terms and conditions to proceed."
+            elif can_start:
+                message = "You are ready to start the assessment."
+            else:
+                message = "Assessment is available."
+
+            return AssessmentInfoResponse(
+                assessment_id=str(assessment.id),
+                assessment_title=assessment.title,  # Renamed from 'title'
+                assessment_description=assessment.description,  # Renamed
+                jd_title=jd.title if jd else None,
+                duration_minutes=assessment.duration_minutes,
+                has_hr_round=assessment.hr_enabled,  # Renamed from hr_enabled
+                has_technical_round=assessment.technical_enabled,  # Renamed
+                has_coding_round=assessment.coding_enabled,  # Renamed
+                hr_percentage=assessment.hr_percentage,
+                technical_percentage=assessment.technical_percentage,
+                coding_percentage=assessment.coding_percentage,
+                candidate_name=invitation.candidate_name,
+                candidate_email=invitation.candidate_email,
+                company_name=None,  # Can be fetched from company_settings
+                invitation_status=invitation.status.value if invitation.status else "pending",
+                consent_accepted=invitation.consent_accepted or False,  # CRITICAL - was missing!
+                expires_at=invitation.expires_at,
+                attempt_id=attempt_id,
+                attempt_status=attempt_status,
+                can_start=can_start,  # CRITICAL - was missing!
+                can_resume=can_resume,  # CRITICAL - was missing!
+                message=message,  # CRITICAL - was missing!
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error getting assessment info: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/consent")
+async def accept_consent(token: str, consent: ConsentRequest, request: Request):
+    """
+    Accept terms & conditions and proctoring consent.
+    Must be done before starting the assessment.
+
+    Candidate Consent Logging: Creates immutable consent log with all required attributes.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    if not consent.terms_accepted or not consent.proctoring_consent:
+        raise HTTPException(
+            status_code=400,
+            detail="Both terms and proctoring consent must be accepted"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Check if already completed
+            if invitation.status == InvitationStatus.COMPLETED:
+                raise HTTPException(status_code=400, detail="Assessment already completed")
+
+            # Get client info for consent logging
+            ip_address = consent.ip_address or (request.client.host if request.client else "unknown")
+            user_agent = request.headers.get("User-Agent", "unknown")
+
+            # Update consent on invitation (legacy field)
+            invitation.consent_accepted = True
+            invitation.consent_accepted_at = datetime.utcnow()
+            invitation.consent_ip = ip_address
+
+            # Update status to opened if pending
+            if invitation.status == InvitationStatus.PENDING:
+                invitation.status = InvitationStatus.OPENED
+                invitation.opened_at = datetime.utcnow()
+
+            # Candidate Consent Logging: Create immutable consent log
+            from app.services.consent import ConsentService
+            consent_service = ConsentService(db)
+
+            consent_log_result = await consent_service.log_consent(
+                tenant_id=invitation.tenant_id,
+                candidate_email=invitation.candidate_email,
+                feature_name="ASSESSMENT",
+                consent_status=True,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                candidate_name=invitation.candidate_name,
+                feature_context_id=invitation.assessment_id,
+                feature_context_type="assessment_invitation",
+                invitation_id=invitation.id,
+                proctoring_consent=consent.proctoring_consent,
+                data_processing_consent=True,  # Implied by terms acceptance
+            )
+
+            await db.commit()
+
+            return {
+                "success": True,
+                "message": "Consent accepted",
+                "consent_log_id": consent_log_result["id"],
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error accepting consent: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/system-check")
+async def submit_system_check(token: str, check: SystemCheckRequest, request: Request):
+    """
+    Submit system check results.
+    Verifies camera, mic, screen share, and browser compatibility.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Check if consent was given
+            if not invitation.consent_accepted:
+                raise HTTPException(status_code=400, detail="Consent not accepted yet")
+
+            # Find or create attempt (get latest if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                # Create new attempt
+                attempt = AssessmentAttempt(
+                    invitation_id=invitation.id,
+                    assessment_id=invitation.assessment_id,
+                )
+                db.add(attempt)
+                await db.flush()
+
+            # Update system check results
+            all_checks_passed = (
+                check.camera_available and
+                check.microphone_available and
+                check.screen_share_available and
+                check.browser_compatible
+            )
+
+            attempt.system_check_passed = all_checks_passed
+            attempt.system_check_results = {
+                "camera": check.camera_available,
+                "microphone": check.microphone_available,
+                "screen_share": check.screen_share_available,
+                "browser_compatible": check.browser_compatible,
+                "internet_speed_mbps": check.internet_speed_mbps,
+                "checked_at": datetime.utcnow().isoformat(),
+            }
+            attempt.browser_info = check.browser_info
+            attempt.camera_enabled = check.camera_available
+            attempt.screen_share_enabled = check.screen_share_available
+
+            await db.commit()
+
+            return {
+                "success": True,
+                "all_checks_passed": all_checks_passed,
+                "attempt_id": str(attempt.id),
+                "can_start": all_checks_passed and invitation.consent_accepted,
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error submitting system check: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== PARALLEL QUESTION GENERATION ====================
+
+class PrepareAssessmentResponse(BaseModel):
+    """Response after triggering question generation"""
+    attempt_id: str
+    status: str  # pending_system_check, generating, ready
+    message: str
+
+
+class GenerationStatusResponse(BaseModel):
+    """Response for checking generation status"""
+    status: str  # generating, ready, failed
+    questions_ready: bool
+    total_questions: int
+    message: str
+
+
+async def _generate_questions_background(
+    attempt_id: str,
+    assessment_id: str,
+    invitation_id: str,
+    tenant_db_name: str,
+    tenant_schema: str,
+    tenant_host: str,
+    tenant_port: str,
+    isolation_type: str,
+):
+    """
+    Background task to generate questions with retry logic.
+    This runs asynchronously while user completes system check.
+    Includes 3 retry attempts with exponential backoff for resilience.
+    """
+    import traceback
+
+    # Retry configuration
+    MAX_RETRIES = 3
+    RETRY_DELAYS = [5, 10, 20]  # seconds - exponential backoff
+
+    print(f"[BACKGROUND] Starting question generation for attempt {attempt_id}")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Get assessment and JD
+            result = await db.execute(
+                select(Assessment)
+                .options(joinedload(Assessment.job_description))
+                .where(Assessment.id == uuid_module.UUID(assessment_id))
+            )
+            assessment = result.unique().scalar_one_or_none()
+
+            if not assessment:
+                print(f"[BACKGROUND] Assessment {assessment_id} not found!")
+                return
+
+            jd = assessment.job_description
+
+            # Build inputs for the agent
+            jd_input = build_jd_input(jd)
+            assessment_config_input = build_assessment_config(assessment, jd)
+
+            print(f"[BACKGROUND] Generating questions for: {jd.title if jd else 'Unknown'}")
+
+            # Generate questions with retry logic
+            generated_data = None
+            last_error = None
+
+            for retry_num in range(MAX_RETRIES):
+                try:
+                    print(f"[BACKGROUND] Generation attempt {retry_num + 1}/{MAX_RETRIES}")
+
+                    # Generate questions using autonomous agent
+                    agent = QuestionGeneratorAgent()
+                    generated_data = await agent.generate_questions(jd_input, assessment_config_input)
+
+                    # Validate we got questions
+                    rounds_count = len(generated_data.get('rounds', []))
+                    questions_count = sum(len(r.get("questions", [])) for r in generated_data.get("rounds", []))
+
+                    if questions_count == 0:
+                        raise ValueError(f"No questions generated (got {rounds_count} rounds with 0 questions)")
+
+                    print(f"[BACKGROUND] Agent generated data: {rounds_count} rounds, {questions_count} questions")
+                    break  # Success - exit retry loop
+
+                except Exception as gen_error:
+                    last_error = gen_error
+                    print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {gen_error}")
+
+                    if retry_num < MAX_RETRIES - 1:
+                        delay = RETRY_DELAYS[retry_num]
+                        print(f"[BACKGROUND] Retrying in {delay} seconds...")
+                        await asyncio.sleep(delay)
+                    else:
+                        print(f"[BACKGROUND] All {MAX_RETRIES} attempts failed")
+                        raise last_error
+
+            # If we get here without generated_data, something went wrong
+            if not generated_data:
+                raise ValueError("Question generation failed - no data returned")
+
+            # Store generated questions in database
+            total_questions = 0
+            for round_data in generated_data.get("rounds", []):
+                round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
+                round_order = round_data.get("round_order", 1)
+
+                # Track question order within each round
+                question_order_counter = 0
+                for question in round_data.get("questions", []):
+                    question_order_counter += 1
+
+                    # Extract sample_input/sample_output from test_cases if not provided directly
+                    sample_input = question.get("sample_input")
+                    sample_output = question.get("sample_output")
+                    test_cases = question.get("test_cases")
+
+                    # For coding questions: extract from first visible test case if needed
+                    if question.get("question_type") == "coding" and test_cases and isinstance(test_cases, list) and len(test_cases) > 0:
+                        try:
+                            # Find first non-hidden test case for sample
+                            visible_test = next(
+                                (tc for tc in test_cases if isinstance(tc, dict) and not tc.get("is_hidden", False)),
+                                test_cases[0] if isinstance(test_cases[0], dict) else None
+                            )
+                            if visible_test and isinstance(visible_test, dict):
+                                if not sample_input:
+                                    sample_input = visible_test.get("input", "")
+                                if not sample_output:
+                                    sample_output = visible_test.get("expected_output", "")
+                        except Exception as tc_error:
+                            print(f"[BACKGROUND] Warning: Failed to extract test case data: {tc_error}")
+
+                    quiz_ans = AssessmentQuizAns(
+                        id=uuid_module.UUID(question.get("question_id")) if question.get("question_id") else uuid_module.uuid4(),
+                        assessment_id=uuid_module.UUID(assessment_id),
+                        attempt_id=uuid_module.UUID(attempt_id),
+                        round_type=round_type,
+                        round_order=round_order,
+                        question_order=question.get("question_order", question_order_counter),
+                        question_type=question.get("question_type", "text"),
+                        difficulty=question.get("difficulty", "medium"),
+                        points=question.get("points", 10),
+                        time_limit_seconds=question.get("time_limit_seconds"),
+                        question_text=question.get("question_text") or question.get("problem_statement", ""),
+                        options=question.get("options"),
+                        correct_answer=question.get("correct_answer"),
+                        expected_answer_points=question.get("expected_answer_points"),
+                        evaluation_criteria=question.get("evaluation_criteria"),
+                        follow_up_questions=question.get("follow_up_questions"),
+                        problem_title=question.get("problem_title"),
+                        input_format=question.get("input_format"),
+                        output_format=question.get("output_format"),
+                        constraints=question.get("constraints"),
+                        sample_input=sample_input,
+                        sample_output=sample_output,
+                        test_cases=test_cases,
+                        expected_time_complexity=question.get("expected_time_complexity"),
+                        expected_space_complexity=question.get("expected_space_complexity"),
+                        starter_code=question.get("starter_code"),
+                        tags=question.get("tags", []),
+                        status="pending",
+                    )
+                    db.add(quiz_ans)
+                    total_questions += 1
+
+            # Flush questions to database first
+            await db.flush()
+
+            # Validate questions were actually stored in database
+            from sqlalchemy import func
+            verify_result = await db.execute(
+                select(func.count(AssessmentQuizAns.id))
+                .where(AssessmentQuizAns.attempt_id == uuid_module.UUID(attempt_id))
+            )
+            stored_count = verify_result.scalar() or 0
+
+            if stored_count == 0:
+                raise ValueError(f"No questions stored in database (expected {total_questions})")
+
+            if stored_count != total_questions:
+                print(f"[BACKGROUND] Warning: Expected {total_questions} questions but stored {stored_count}")
+
+            print(f"[BACKGROUND] Verified {stored_count} questions stored in database")
+
+            # Update attempt status to "ready"
+            # AS-09/AS-83: Store AI model version and generation params for audit
+            await db.execute(
+                update(AssessmentAttempt)
+                .where(AssessmentAttempt.id == uuid_module.UUID(attempt_id))
+                .values(
+                    total_questions=stored_count,  # Use verified count
+                    status="ready",
+                    questions_generated_at=datetime.utcnow(),
+                    ai_model_version=generated_data.get("ai_model_version"),
+                    ai_generation_params={
+                        "jd_title": jd_input.get("title"),
+                        "duration_minutes": assessment_config_input.get("total_duration_minutes"),
+                        "rounds_config": [
+                            {"type": r.get("type"), "weightage": r.get("weightage_percent")}
+                            for r in assessment_config_input.get("rounds", [])
+                        ],
+                    }
+                )
+            )
+            await db.commit()
+
+            print(f"[BACKGROUND] Successfully generated {stored_count} questions for attempt {attempt_id} (model: {generated_data.get('ai_model_version')})")
+
+    except Exception as e:
+        import traceback
+        print(f"[BACKGROUND] Question generation failed: {e}")
+        traceback.print_exc()
+
+        # Mark attempt as failed
+        try:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                tenant_db_name,
+                tenant_schema,
+                tenant_host,
+                int(tenant_port) if tenant_port else None,
+                isolation_type,
+            ) as db:
+                await db.execute(
+                    update(AssessmentAttempt)
+                    .where(AssessmentAttempt.id == uuid_module.UUID(attempt_id))
+                    .values(status="generation_failed")
+                )
+                await db.commit()
+        except:
+            pass
+
+
+@router.post("/assessment/{token}/prepare")
+async def prepare_assessment(token: str, request: Request, background_tasks: BackgroundTasks):
+    """
+    Prepare assessment by creating attempt and triggering question generation in background.
+    Called when user clicks "Begin Assessment" - before system check.
+    This allows question generation to run in parallel with system check.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            if not invitation.consent_accepted:
+                raise HTTPException(status_code=400, detail="Consent not accepted")
+
+            if invitation.status == InvitationStatus.COMPLETED:
+                raise HTTPException(status_code=400, detail="Assessment already completed")
+
+            # Check if attempt already exists (get latest if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if attempt:
+                # Already has attempt - check status
+                if attempt.status == "ready":
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status="ready",
+                        message="Questions already generated"
+                    )
+                elif attempt.status in ["pending_system_check", "generating"]:
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status="generating",
+                        message="Questions are being generated"
+                    )
+                elif attempt.status == "in_progress":
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status="ready",
+                        message="Assessment already in progress"
+                    )
+
+            # Create new attempt
+            attempt = AssessmentAttempt(
+                invitation_id=invitation.id,
+                assessment_id=invitation.assessment_id,
+                status="pending_system_check",
+                current_round="hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"),
+                current_round_order=1,
+                current_question_index=0,
+            )
+            db.add(attempt)
+            await db.flush()  # Get the ID without committing
+            attempt_id = attempt.id  # Save ID before commit
+            assessment_id = invitation.assessment_id
+            invitation_id = invitation.id
+            await db.commit()
+
+            print(f"[CANDIDATE] Created attempt {attempt_id} with status 'pending_system_check'")
+
+            # Trigger background question generation
+            background_tasks.add_task(
+                _generate_questions_background,
+                str(attempt_id),
+                str(assessment_id),
+                str(invitation_id),
+                tenant_db_name,
+                tenant_schema,
+                tenant_host,
+                str(tenant_port) if tenant_port else "",
+                isolation_type,
+            )
+
+            return PrepareAssessmentResponse(
+                attempt_id=str(attempt_id),
+                status="generating",
+                message="Question generation started in background"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error preparing assessment: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/assessment/{token}/generation-status")
+async def get_generation_status(token: str, request: Request):
+    """
+    Check the status of question generation.
+    Called by frontend to poll for generation completion.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find attempt (get latest if multiple exist)
+            result = await db.execute(
+                select(AssessmentAttempt)
+                .join(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = result.scalar_one_or_none()
+
+            if not attempt:
+                return GenerationStatusResponse(
+                    status="not_started",
+                    questions_ready=False,
+                    total_questions=0,
+                    message="Assessment not prepared yet"
+                )
+
+            if attempt.status == "ready" or attempt.status == "in_progress":
+                return GenerationStatusResponse(
+                    status="ready",
+                    questions_ready=True,
+                    total_questions=attempt.total_questions or 0,
+                    message="Questions are ready"
+                )
+            elif attempt.status == "generation_failed":
+                return GenerationStatusResponse(
+                    status="failed",
+                    questions_ready=False,
+                    total_questions=0,
+                    message="Question generation failed. Please try again."
+                )
+            else:
+                return GenerationStatusResponse(
+                    status="generating",
+                    questions_ready=False,
+                    total_questions=0,
+                    message="Questions are being generated..."
+                )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error checking generation status: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/start", response_model=StartAssessmentResponse)
+async def start_assessment(token: str, request: Request):
+    """
+    Start the assessment.
+    Now checks if questions are already generated (from prepare step).
+    """
+    print(f"[DEBUG] start_assessment called for token: {token[:10]}...")
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation with assessment and JD
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .options(
+                    joinedload(AssessmentInvitation.assessment)
+                    .joinedload(Assessment.job_description)
+                )
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Validations
+            if not invitation.consent_accepted:
+                raise HTTPException(status_code=400, detail="Consent not accepted")
+
+            if invitation.status == InvitationStatus.COMPLETED:
+                raise HTTPException(status_code=400, detail="Assessment already completed")
+
+            if invitation.expires_at and invitation.expires_at < datetime.utcnow():
+                raise HTTPException(status_code=400, detail="Invitation has expired")
+
+            # Find or get existing attempt (get latest if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Assessment not prepared. Please click Begin Assessment first."
+                )
+
+            # Check if questions are ready (from parallel generation)
+            print(f"[DEBUG] Attempt status: {attempt.status}, questions_generated_at: {attempt.questions_generated_at}, completed_at: {attempt.completed_at}")
+            if attempt.status == "ready" and attempt.questions_generated_at:
+                # Questions already generated in background - just start!
+                print(f"[CANDIDATE] Questions already generated, starting assessment immediately")
+
+                # Update attempt to in_progress
+                attempt.started_at = datetime.utcnow()
+                attempt.status = "in_progress"
+                attempt.last_heartbeat = datetime.utcnow()
+                attempt.ip_address = request.client.host if request.client else None
+
+                # Determine first round
+                first_round = attempt.current_round or ("hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"))
+                attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
+
+                # Update invitation status
+                invitation.status = InvitationStatus.STARTED
+                invitation.started_at = datetime.utcnow()
+
+                # AS-27: Log audit trail for assessment start (before commit)
+                await log_audit(
+                    db=db,
+                    tenant_id=invitation.tenant_id,
+                    user_id=None,  # Candidate has no user_id
+                    action=AuditAction.ASSESSMENT_START,
+                    entity_type="assessment_attempt",
+                    entity_id=attempt.id,
+                    details={
+                        "assessment_id": str(invitation.assessment_id),
+                        "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+                        "candidate_email": invitation.candidate_email,
+                        "candidate_name": invitation.candidate_name,
+                        "total_questions": attempt.total_questions or 0,
+                    },
+                    ip_address=request.client.host if request.client else None,
+                    user_agent=request.headers.get("user-agent"),
+                    auto_commit=False,  # Don't commit here, will commit below
+                )
+
+                await db.commit()
+
+                # Get first question
+                first_q_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                    .limit(1)
+                )
+                first_q = first_q_result.scalar_one_or_none()
+
+                # Build rounds info
+                rounds = []
+                if invitation.assessment.hr_enabled:
+                    rounds.append({"round_type": "hr", "round_name": "HR Round", "question_count": 0, "weightage": invitation.assessment.hr_percentage, "order": 1})
+                if invitation.assessment.technical_enabled:
+                    rounds.append({"round_type": "technical", "round_name": "Technical Round", "question_count": 0, "weightage": invitation.assessment.technical_percentage, "order": 2})
+                if invitation.assessment.coding_enabled:
+                    rounds.append({"round_type": "coding", "round_name": "Coding Round", "question_count": 0, "weightage": invitation.assessment.coding_percentage, "order": 3})
+
+                first_question_response = None
+                if first_q:
+                    count_result = await db.execute(
+                        select(AssessmentQuizAns)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type == first_q.round_type,
+                        )
+                    )
+                    questions_in_round = len(count_result.scalars().all())
+
+                    round_names = {"hr": "HR Round", "technical": "Technical Round", "coding": "Coding Round"}
+                    round_name = round_names.get(first_q.round_type, first_q.round_type.title() + " Round")
+
+                    first_question_response = QuestionResponse(
+                        question_id=str(first_q.id),
+                        question_number=1,
+                        total_questions=attempt.total_questions or 0,
+                        round_type=first_q.round_type,
+                        round_name=round_name,
+                        question_type=first_q.question_type,
+                        question_text=first_q.question_text,
+                        points=first_q.points,
+                        time_limit_seconds=first_q.time_limit_seconds,
+                        difficulty=first_q.difficulty,
+                        options=first_q.options,
+                        problem_title=first_q.problem_title,
+                        input_format=first_q.input_format,
+                        output_format=first_q.output_format,
+                        constraints=first_q.constraints,
+                        sample_input=first_q.sample_input,
+                        sample_output=first_q.sample_output,
+                        starter_code=first_q.starter_code,
+                        tags=first_q.tags or [],
+                        round_progress=RoundProgress(
+                            current=1,
+                            total=questions_in_round,
+                            round_type=first_q.round_type,
+                        ),
+                        previous_answer=None,
+                    )
+
+                return StartAssessmentResponse(
+                    attempt_id=str(attempt.id),
+                    started_at=attempt.started_at,
+                    total_questions=attempt.total_questions or 0,
+                    rounds=rounds,
+                    first_question=first_question_response,
+                    message="Assessment started successfully (questions pre-generated)",
+                )
+
+            # Check if still generating
+            if attempt.status == "pending_system_check":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Questions are still being generated. Please wait a moment."
+                )
+
+            if attempt.status == "generation_failed":
+                raise HTTPException(
+                    status_code=500,
+                    detail="Question generation failed. Please try again."
+                )
+
+            # If already started (in_progress), check if we can resume
+            if attempt.started_at:
+                # Check if questions exist
+                existing_questions = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .limit(1)
+                )
+                has_questions = existing_questions.scalar_one_or_none() is not None
+
+                if has_questions:
+                    # Can resume - get current question
+                    current_q_result = await db.execute(
+                        select(AssessmentQuizAns)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type == attempt.current_round,
+                            AssessmentQuizAns.question_order == (attempt.current_question_index or 0) + 1,
+                        )
+                    )
+                    current_q = current_q_result.scalar_one_or_none()
+
+                    # If no question at current index, get first question
+                    if not current_q:
+                        first_q_result = await db.execute(
+                            select(AssessmentQuizAns)
+                            .where(AssessmentQuizAns.attempt_id == attempt.id)
+                            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                            .limit(1)
+                        )
+                        current_q = first_q_result.scalar_one_or_none()
+
+                    # Build rounds info for response
+                    rounds = []
+                    if invitation.assessment.hr_enabled:
+                        rounds.append({"round_type": "hr", "round_name": "HR Round", "question_count": 0, "weightage": invitation.assessment.hr_percentage, "order": 1})
+                    if invitation.assessment.technical_enabled:
+                        rounds.append({"round_type": "technical", "round_name": "Technical Round", "question_count": 0, "weightage": invitation.assessment.technical_percentage, "order": 2})
+                    if invitation.assessment.coding_enabled:
+                        rounds.append({"round_type": "coding", "round_name": "Coding Round", "question_count": 0, "weightage": invitation.assessment.coding_percentage, "order": 3})
+
+                    # Build first question response
+                    first_question_response = None
+                    if current_q:
+                        count_result = await db.execute(
+                            select(AssessmentQuizAns)
+                            .where(
+                                AssessmentQuizAns.attempt_id == attempt.id,
+                                AssessmentQuizAns.round_type == current_q.round_type,
+                            )
+                        )
+                        questions_in_round = len(count_result.scalars().all())
+
+                        round_names = {"hr": "HR Round", "technical": "Technical Round", "coding": "Coding Round"}
+                        round_name = round_names.get(current_q.round_type, current_q.round_type.title() + " Round")
+
+                        first_question_response = QuestionResponse(
+                            question_id=str(current_q.id),
+                            question_number=(attempt.current_question_index or 0) + 1,
+                            total_questions=attempt.total_questions or 0,
+                            round_type=current_q.round_type,
+                            round_name=round_name,
+                            question_type=current_q.question_type,
+                            question_text=current_q.question_text,
+                            points=current_q.points,
+                            time_limit_seconds=current_q.time_limit_seconds,
+                            difficulty=current_q.difficulty,
+                            options=current_q.options,
+                            problem_title=current_q.problem_title,
+                            input_format=current_q.input_format,
+                            output_format=current_q.output_format,
+                            constraints=current_q.constraints,
+                            sample_input=current_q.sample_input,
+                            sample_output=current_q.sample_output,
+                            starter_code=current_q.starter_code,
+                            tags=current_q.tags or [],
+                            round_progress=RoundProgress(
+                                current=current_q.question_order,
+                                total=questions_in_round,
+                                round_type=current_q.round_type,
+                            ),
+                            previous_answer=None,
+                        )
+
+                    return StartAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        started_at=attempt.started_at,
+                        total_questions=attempt.total_questions or 0,
+                        rounds=rounds,
+                        first_question=first_question_response,
+                        message="Resuming assessment",
+                    )
+                else:
+                    # Attempt exists but no questions - reset and regenerate
+                    print(f"[CANDIDATE] Resetting attempt {attempt.id} - no questions found")
+                    attempt.started_at = None
+                    attempt.current_round = None
+                    attempt.current_question_index = 0
+                    attempt.total_questions = 0
+                    await db.commit()
+
+            # Start new assessment
+            assessment = invitation.assessment
+            jd = assessment.job_description
+
+            # Build rounds info
+            rounds = []
+            if assessment.hr_enabled:
+                rounds.append({"type": "hr", "order": 1, "weightage": assessment.hr_percentage})
+            if assessment.technical_enabled:
+                rounds.append({"type": "technical", "order": 2, "weightage": assessment.technical_percentage})
+            if assessment.coding_enabled:
+                rounds.append({"type": "coding", "order": 3, "weightage": assessment.coding_percentage})
+
+            # Determine first round
+            first_round = rounds[0]["type"] if rounds else "hr"
+
+            # Update attempt
+            attempt.started_at = datetime.utcnow()
+            attempt.current_round = first_round
+            attempt.current_round_order = 1
+            attempt.current_question_index = 0
+            attempt.last_heartbeat = datetime.utcnow()
+            attempt.ip_address = request.client.host if request.client else None
+            attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
+
+            # Update invitation status
+            invitation.status = InvitationStatus.STARTED
+            invitation.started_at = datetime.utcnow()
+
+            await db.commit()
+
+            # Trigger Question Generation Agent
+            total_questions = 0
+            try:
+                print(f"[CANDIDATE] Triggering Question Generation Agent for attempt {attempt.id}")
+
+                # Build inputs for the agent (pass JD for intelligent coding detection)
+                jd_input = build_jd_input(jd)
+                assessment_config_input = build_assessment_config(assessment, jd)  # Pass JD for auto-detection
+
+                print(f"[CANDIDATE] Assessment config with auto-detection: {assessment_config_input.get('coding_auto_detection', {})}")
+
+                # Generate questions using autonomous agent
+                agent = QuestionGeneratorAgent()
+                generated_data = await agent.generate_questions(jd_input, assessment_config_input)
+
+                print(f"[CANDIDATE] Agent generated questions: {generated_data.get('assessment_summary', {})}")
+
+                # Store generated questions in database
+                for round_data in generated_data.get("rounds", []):
+                    round_type = round_data.get("round_type", round_data.get("round_name", "").lower().replace(" round", ""))
+                    round_order = round_data.get("round_order", 1)
+
+                    # Track question order within each round
+                    question_order_counter = 0
+                    for question in round_data.get("questions", []):
+                        question_order_counter += 1
+
+                        # Extract sample_input/sample_output from test_cases if not provided directly
+                        sample_input = question.get("sample_input")
+                        sample_output = question.get("sample_output")
+                        test_cases = question.get("test_cases")
+
+                        # For coding questions: extract from first visible test case if needed
+                        if question.get("question_type") == "coding" and test_cases and isinstance(test_cases, list) and len(test_cases) > 0:
+                            try:
+                                # Find first non-hidden test case for sample
+                                visible_test = next(
+                                    (tc for tc in test_cases if isinstance(tc, dict) and not tc.get("is_hidden", False)),
+                                    test_cases[0] if isinstance(test_cases[0], dict) else None
+                                )
+                                if visible_test and isinstance(visible_test, dict):
+                                    if not sample_input:
+                                        sample_input = visible_test.get("input", "")
+                                    if not sample_output:
+                                        sample_output = visible_test.get("expected_output", "")
+                            except Exception as tc_error:
+                                print(f"[CANDIDATE] Warning: Failed to extract test case data: {tc_error}")
+
+                        quiz_ans = AssessmentQuizAns(
+                            id=uuid_module.UUID(question.get("question_id")) if question.get("question_id") else uuid_module.uuid4(),
+                            assessment_id=assessment.id,
+                            attempt_id=attempt.id,
+                            round_type=round_type,
+                            round_order=round_order,
+                            question_order=question.get("question_order", question_order_counter),
+                            question_type=question.get("question_type", "text"),
+                            difficulty=question.get("difficulty", "medium"),
+                            points=question.get("points", 10),
+                            time_limit_seconds=question.get("time_limit_seconds"),
+                            question_text=question.get("question_text") or question.get("problem_statement", ""),
+                            options=question.get("options"),
+                            correct_answer=question.get("correct_answer"),
+                            expected_answer_points=question.get("expected_answer_points"),
+                            evaluation_criteria=question.get("evaluation_criteria"),
+                            follow_up_questions=question.get("follow_up_questions"),
+                            # Coding specific
+                            problem_title=question.get("problem_title"),
+                            input_format=question.get("input_format"),
+                            output_format=question.get("output_format"),
+                            constraints=question.get("constraints"),
+                            sample_input=sample_input,
+                            sample_output=sample_output,
+                            test_cases=test_cases,
+                            expected_time_complexity=question.get("expected_time_complexity"),
+                            expected_space_complexity=question.get("expected_space_complexity"),
+                            starter_code=question.get("starter_code"),
+                            tags=question.get("tags", []),
+                            status="pending",
+                        )
+                        db.add(quiz_ans)
+                        total_questions += 1
+
+                # Update attempt with total questions using direct SQL to avoid stale data issues
+                attempt_id = attempt.id  # Save ID before any operations
+                print(f"[CANDIDATE] Updating attempt {attempt_id} with {total_questions} questions")
+
+                await db.execute(
+                    update(AssessmentAttempt)
+                    .where(AssessmentAttempt.id == attempt_id)
+                    .values(total_questions=total_questions)
+                )
+                await db.commit()
+
+                print(f"[CANDIDATE] Successfully stored {total_questions} questions for attempt {attempt_id}")
+
+            except Exception as agent_error:
+                import traceback
+                print(f"[CANDIDATE] Question generation failed: {agent_error}")
+                print(f"[CANDIDATE] Full error traceback:")
+                traceback.print_exc()
+                # Fail the request so frontend knows questions weren't generated
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Failed to generate assessment questions: {str(agent_error)}"
+                )
+
+            # Get the first question to return
+            first_question_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    AssessmentQuizAns.round_type == first_round,
+                    AssessmentQuizAns.question_order == 1,
+                )
+            )
+            first_q = first_question_result.scalar_one_or_none()
+
+            first_question_response = None
+            if first_q:
+                # Get total questions in first round
+                count_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        AssessmentQuizAns.round_type == first_round,
+                    )
+                )
+                questions_in_round = len(count_result.scalars().all())
+
+                round_names = {
+                    "hr": "HR Round",
+                    "technical": "Technical Round",
+                    "coding": "Coding Round"
+                }
+                round_name = round_names.get(first_q.round_type, first_q.round_type.title() + " Round")
+
+                first_question_response = QuestionResponse(
+                    question_id=str(first_q.id),
+                    question_number=1,
+                    total_questions=total_questions,
+                    round_type=first_q.round_type,
+                    round_name=round_name,
+                    question_type=first_q.question_type,
+                    question_text=first_q.question_text,
+                    points=first_q.points,
+                    time_limit_seconds=first_q.time_limit_seconds,
+                    difficulty=first_q.difficulty,
+                    options=first_q.options,
+                    problem_title=first_q.problem_title,
+                    input_format=first_q.input_format,
+                    output_format=first_q.output_format,
+                    constraints=first_q.constraints,
+                    sample_input=first_q.sample_input,
+                    sample_output=first_q.sample_output,
+                    starter_code=first_q.starter_code,
+                    tags=first_q.tags or [],
+                    round_progress=RoundProgress(
+                        current=1,
+                        total=questions_in_round,
+                        round_type=first_q.round_type,
+                    ),
+                    previous_answer=None,
+                )
+
+            return StartAssessmentResponse(
+                attempt_id=str(attempt.id),
+                started_at=attempt.started_at,
+                total_questions=total_questions,
+                rounds=rounds,
+                first_question=first_question_response,
+                message="Assessment started successfully" if first_question_response else "No questions generated",
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error starting assessment: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/assessment/{token}/question")
+async def get_current_question(token: str, request: Request):
+    """
+    Get the current question for the candidate.
+    Supports navigation to specific question via question_number query param.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    # Support navigation to specific question number
+    requested_question_number = request.query_params.get("question_number")
+    if requested_question_number:
+        try:
+            requested_question_number = int(requested_question_number)
+        except ValueError:
+            requested_question_number = None
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation and attempt
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Get attempt (get the latest one if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt or not attempt.started_at:
+                raise HTTPException(status_code=400, detail="Assessment not started")
+
+            # Check if time expired (but allow navigation for review if not completed)
+            elapsed = (datetime.utcnow() - attempt.started_at).total_seconds()
+            total_seconds = invitation.assessment.duration_minutes * 60
+            if elapsed >= total_seconds and not attempt.completed_at:
+                raise HTTPException(status_code=400, detail="Assessment time expired")
+
+            total_questions = attempt.total_questions or 0
+
+            # If specific question number requested, fetch that question for navigation/review
+            if requested_question_number and 1 <= requested_question_number <= total_questions:
+                # Get all questions ordered and find the one at position requested_question_number
+                all_questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                all_questions = all_questions_result.scalars().all()
+
+                if requested_question_number <= len(all_questions):
+                    question = all_questions[requested_question_number - 1]
+                    overall_question_number = requested_question_number
+                else:
+                    raise HTTPException(status_code=404, detail="Question not found")
+            else:
+                # Get current question (default behavior)
+                question_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        AssessmentQuizAns.round_type == attempt.current_round,
+                        AssessmentQuizAns.question_order == attempt.current_question_index + 1,
+                    )
+                    .limit(1)
+                )
+                question = question_result.scalar_one_or_none()
+
+                if not question:
+                    # No more questions in current round or questions not generated yet
+                    # Check if ANY questions exist for this attempt
+                    any_question_result = await db.execute(
+                        select(AssessmentQuizAns)
+                        .where(AssessmentQuizAns.attempt_id == attempt.id)
+                        .limit(1)
+                    )
+                    any_question = any_question_result.scalar_one_or_none()
+
+                    if not any_question:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Questions not yet generated. Please restart the assessment."
+                        )
+                    else:
+                        # Questions exist but current round/index is invalid - reset to first question
+                        first_question_result = await db.execute(
+                            select(AssessmentQuizAns)
+                            .where(AssessmentQuizAns.attempt_id == attempt.id)
+                            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                            .limit(1)
+                        )
+                        question = first_question_result.scalar_one_or_none()
+                        if not question:
+                            raise HTTPException(status_code=400, detail="No questions available")
+
+                # Get overall question number
+                overall_question_number = attempt.current_question_index + 1
+
+            # Get total questions in current question's round
+            count_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    AssessmentQuizAns.round_type == question.round_type,
+                )
+            )
+            questions_in_round = len(count_result.scalars().all())
+
+            # Round name mapping
+            round_names = {
+                "hr": "HR Round",
+                "technical": "Technical Round",
+                "coding": "Coding Round"
+            }
+            round_name = round_names.get(question.round_type, question.round_type.title() + " Round")
+
+            # Build previous answer if exists
+            previous_answer = None
+            if question.candidate_answer_text or question.candidate_selected_options or question.candidate_code_submission:
+                previous_answer = PreviousAnswer(
+                    text_response=question.candidate_answer_text,
+                    selected_options=question.candidate_selected_options,
+                    code_submission=question.candidate_code_submission,
+                )
+
+            return QuestionResponse(
+                question_id=str(question.id),
+                question_number=overall_question_number,
+                total_questions=total_questions,
+                round_type=question.round_type,
+                round_name=round_name,
+                question_type=question.question_type,
+                question_text=question.question_text,
+                points=question.points,
+                time_limit_seconds=question.time_limit_seconds,
+                difficulty=question.difficulty,
+                options=question.options,
+                problem_title=question.problem_title,
+                input_format=question.input_format,
+                output_format=question.output_format,
+                constraints=question.constraints,
+                sample_input=question.sample_input,
+                sample_output=question.sample_output,
+                starter_code=question.starter_code,
+                tags=question.tags or [],
+                round_progress=RoundProgress(
+                    current=question.question_order,
+                    total=questions_in_round,
+                    round_type=question.round_type,
+                ),
+                previous_answer=previous_answer,
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error getting question: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/answer")
+async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Request):
+    """
+    Submit answer for current question and get next question.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation and attempt
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Get attempt (get the latest one if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt or not attempt.started_at:
+                raise HTTPException(status_code=400, detail="Assessment not started")
+
+            # Find the question
+            question_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(AssessmentQuizAns.id == answer.question_id)
+            )
+            question = question_result.scalar_one_or_none()
+
+            if not question:
+                raise HTTPException(status_code=404, detail="Question not found")
+
+            if question.attempt_id != attempt.id:
+                raise HTTPException(status_code=403, detail="Question does not belong to this attempt")
+
+            # Update question with answer (use helper methods for alternate field names)
+            question.candidate_answer_text = answer.text_response
+            question.candidate_answer_video_url = answer.get_video_url()
+            question.candidate_selected_options = answer.selected_options
+            question.candidate_code_submission = answer.code_submission
+            question.candidate_code_language = answer.get_code_language()
+            question.time_taken_seconds = answer.time_taken_seconds or 0
+            question.answered_at = datetime.utcnow()
+            question.status = "answered"
+
+            # Move to next question
+            attempt.current_question_index += 1
+            attempt.auto_saved_at = datetime.utcnow()
+
+            # Check if there's a next question in current round
+            next_question_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    AssessmentQuizAns.round_type == attempt.current_round,
+                    AssessmentQuizAns.question_order == attempt.current_question_index + 1,
+                )
+                .limit(1)
+            )
+            next_question = next_question_result.scalar_one_or_none()
+
+            round_completed = next_question is None
+            assessment_completed = False
+
+            if round_completed:
+                # Mark round end time
+                round_end_times = attempt.round_end_times or {}
+                round_end_times[attempt.current_round] = datetime.utcnow().isoformat()
+                attempt.round_end_times = round_end_times
+
+                # Check if there's a next round
+                rounds_order = []
+                if invitation.assessment.hr_enabled:
+                    rounds_order.append("hr")
+                if invitation.assessment.technical_enabled:
+                    rounds_order.append("technical")
+                if invitation.assessment.coding_enabled:
+                    rounds_order.append("coding")
+
+                current_round_idx = rounds_order.index(attempt.current_round) if attempt.current_round in rounds_order else 0
+
+                if current_round_idx < len(rounds_order) - 1:
+                    # Move to next round
+                    next_round = rounds_order[current_round_idx + 1]
+                    attempt.current_round = next_round
+                    attempt.current_round_order += 1
+                    attempt.current_question_index = 0
+
+                    # Mark round start time
+                    round_start_times = attempt.round_start_times or {}
+                    round_start_times[next_round] = datetime.utcnow().isoformat()
+                    attempt.round_start_times = round_start_times
+
+                    # Get first question of next round
+                    next_question_result = await db.execute(
+                        select(AssessmentQuizAns)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type == next_round,
+                            AssessmentQuizAns.question_order == 1,
+                        )
+                        .limit(1)
+                    )
+                    next_question = next_question_result.scalar_one_or_none()
+                else:
+                    # All rounds completed
+                    assessment_completed = True
+
+                    # Mark attempt and invitation as completed
+                    attempt.completed_at = datetime.utcnow()
+                    if attempt.started_at:
+                        attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
+                    invitation.status = InvitationStatus.COMPLETED
+                    invitation.completed_at = datetime.utcnow()
+
+            await db.commit()
+
+            # If assessment completed, trigger background scoring
+            if assessment_completed:
+                print(f"[CANDIDATE] Assessment completed! Will trigger background scoring for attempt {attempt.id}")
+                # Store info needed for background scoring and unit consumption
+                scoring_info = {
+                    "attempt_id": str(attempt.id),
+                    "token": token,
+                    "tenant_db_name": tenant_db_name,
+                    "tenant_schema": tenant_schema,
+                    "tenant_host": tenant_host,
+                    "tenant_port": tenant_port,
+                    "isolation_type": isolation_type,
+                    # Unit consumption fields (UN04)
+                    "tenant_id": str(invitation.tenant_id) if invitation.tenant_id else None,
+                    "assessment_id": str(invitation.assessment.id),
+                    "created_by": str(invitation.assessment.created_by),
+                    "candidate_email": invitation.candidate_email,
+                }
+                # Schedule background scoring task
+                asyncio.create_task(run_background_scoring_legacy(scoring_info))
+
+            # Build response
+            next_q_response = None
+            if next_question:
+                # Get total questions in round for the response
+                count_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        AssessmentQuizAns.round_type == next_question.round_type,
+                    )
+                )
+                questions_in_round = len(count_result.scalars().all())
+
+                # Round name mapping
+                round_names = {
+                    "hr": "HR Round",
+                    "technical": "Technical Round",
+                    "coding": "Coding Round"
+                }
+                round_name = round_names.get(next_question.round_type, next_question.round_type.title() + " Round")
+
+                next_q_response = QuestionResponse(
+                    question_id=str(next_question.id),
+                    question_number=attempt.current_question_index + 1,
+                    total_questions=attempt.total_questions or 0,
+                    round_type=next_question.round_type,
+                    round_name=round_name,
+                    question_type=next_question.question_type,
+                    question_text=next_question.question_text,
+                    points=next_question.points,
+                    time_limit_seconds=next_question.time_limit_seconds,
+                    difficulty=next_question.difficulty,
+                    options=next_question.options,
+                    problem_title=next_question.problem_title,
+                    input_format=next_question.input_format,
+                    output_format=next_question.output_format,
+                    constraints=next_question.constraints,
+                    sample_input=next_question.sample_input,
+                    sample_output=next_question.sample_output,
+                    starter_code=next_question.starter_code,
+                    tags=next_question.tags or [],
+                    round_progress=RoundProgress(
+                        current=next_question.question_order,
+                        total=questions_in_round,
+                        round_type=next_question.round_type,
+                    ),
+                    previous_answer=None,
+                )
+
+            # Calculate progress
+            answered_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    AssessmentQuizAns.status == "answered"
+                )
+            )
+            answered_count = len(answered_result.scalars().all())
+            total_questions = attempt.total_questions or 0
+            progress_percent = (answered_count / total_questions * 100) if total_questions > 0 else 0
+
+            is_last = assessment_completed or next_question is None
+
+            return AnswerSubmitResponse(
+                success=True,
+                question_id=str(question.id),
+                saved=True,
+                time_taken_seconds=answer.time_taken_seconds or 0,
+                next_question=next_q_response,
+                is_last_question=is_last,
+                progress=ProgressInfo(
+                    answered=answered_count,
+                    total=total_questions,
+                    percent=round(progress_percent, 1)
+                ),
+                message="Answer saved successfully",
+                has_next_question=next_question is not None,
+                round_completed=round_completed,
+                assessment_completed=assessment_completed,
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error submitting answer: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+async def run_background_scoring(
+    attempt_id: UUID,
+    invitation_id: UUID,
+    assessment_id: UUID,
+    tenant_db_name: str,
+    tenant_schema: Optional[str],
+    tenant_host: Optional[str],
+    tenant_port: Optional[int],
+    isolation_type: str,
+    task_retry: int = 0,
+    max_task_retries: int = 1,  # Only 1 task retry (2 total attempts) to minimize API costs
+):
+    """
+    Background task to run scoring agent and save results.
+    This runs independently of the HTTP request with its own database session.
+
+    For production - Cost-optimized retry strategy:
+    - Agent level: 3 attempts (2 retries) per task attempt
+    - Task level: 2 attempts (1 retry)
+    - Total worst case: 3 × 2 = 6 API calls max
+    - No fallback scoring - we need accurate AI scores only
+    """
+    import traceback
+
+    print(f"[BACKGROUND_SCORING] Starting background scoring for attempt {attempt_id} (task attempt {task_retry + 1}/{max_task_retries + 1})")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            tenant_port,
+            isolation_type,
+        ) as db:
+            # Get attempt with invitation eagerly loaded
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .options(joinedload(AssessmentAttempt.invitation))
+                .where(AssessmentAttempt.id == attempt_id)
+            )
+            attempt = attempt_result.unique().scalar_one_or_none()
+
+            if not attempt:
+                print(f"[BACKGROUND_SCORING] Attempt {attempt_id} not found")
+                return
+
+            # Get all questions with answers for this attempt
+            questions_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(AssessmentQuizAns.attempt_id == attempt_id)
+                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+            )
+            quiz_answers = questions_result.scalars().all()
+
+            if not quiz_answers:
+                print(f"[BACKGROUND_SCORING] No quiz answers found for attempt {attempt_id}")
+                return
+
+            # Get assessment for config (eagerly load JD for scoring)
+            assessment_result = await db.execute(
+                select(Assessment)
+                .options(joinedload(Assessment.job_description))
+                .where(Assessment.id == assessment_id)
+            )
+            assessment = assessment_result.unique().scalar_one_or_none()
+
+            if not assessment:
+                print(f"[BACKGROUND_SCORING] Assessment {assessment_id} not found")
+                return
+
+            # Build inputs for scoring agent
+            scoring_input = build_scoring_input(attempt, quiz_answers)
+            assessment_config = build_assessment_config_for_scoring(assessment)
+
+            print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
+
+            # Run scoring agent
+            scoring_agent = ScoringAgent()
+            scoring_result = await scoring_agent.evaluate_assessment(
+                assessment_config, scoring_input
+            )
+
+            print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
+
+            # Store results in database
+            result_record = AssessmentResult(
+                attempt_id=attempt.id,
+                overall_score=scoring_result.get("overall_score", 0),
+                pass_status=scoring_result.get("pass_status", "failed"),
+                passing_threshold=scoring_result.get("passing_threshold", 60),
+                round_scores=scoring_result.get("round_scores", []),
+                candidate_insights=scoring_result.get("candidate_insights"),
+                skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
+                hiring_recommendation=scoring_result.get("hiring_recommendation"),
+                recommendation_reason=scoring_result.get("recommendation_reason"),
+                summary=scoring_result.get("candidate_insights", {}).get("summary"),
+                total_time_taken_seconds=scoring_result.get("time_analysis", {}).get("total_time_taken_seconds"),
+                average_time_per_question=scoring_result.get("time_analysis", {}).get("average_time_per_question"),
+                time_management_rating=scoring_result.get("time_analysis", {}).get("time_management_rating"),
+            )
+
+            # Extract round scores
+            for round_score in scoring_result.get("round_scores", []):
+                if round_score.get("round_type") == "hr":
+                    result_record.hr_score = round_score.get("raw_score")
+                    result_record.hr_weightage = round_score.get("weightage_percent")
+                    result_record.hr_questions_total = round_score.get("questions_total")
+                    result_record.hr_questions_correct = round_score.get("questions_correct")
+                elif round_score.get("round_type") == "technical":
+                    result_record.technical_score = round_score.get("raw_score")
+                    result_record.technical_weightage = round_score.get("weightage_percent")
+                    result_record.technical_questions_total = round_score.get("questions_total")
+                    result_record.technical_questions_correct = round_score.get("questions_correct")
+                elif round_score.get("round_type") == "coding":
+                    result_record.coding_score = round_score.get("raw_score")
+                    result_record.coding_weightage = round_score.get("weightage_percent")
+                    result_record.coding_questions_total = round_score.get("questions_total")
+
+            db.add(result_record)
+
+            # Update individual question scores
+            for q_eval in scoring_result.get("question_evaluations", []):
+                # Handle feedback - could be string or object
+                feedback_data = q_eval.get("feedback", "")
+                if isinstance(feedback_data, dict):
+                    feedback_text = feedback_data.get("summary", "")
+                    strengths = feedback_data.get("strengths", [])
+                    improvements = feedback_data.get("improvements", [])
+                else:
+                    feedback_text = str(feedback_data) if feedback_data else ""
+                    strengths = q_eval.get("strengths", [])
+                    improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
+
+                # Get question_id and handle both UUID string and prefixed formats
+                question_id_str = q_eval.get("question_id", "")
+                # Remove any prefix like "q" from "q1", "q2" etc if present
+                if question_id_str.startswith("q") and not "-" in question_id_str:
+                    # This is a prefixed ID like "q1", need to match by index
+                    print(f"[BACKGROUND_SCORING] Warning: question_id '{question_id_str}' is not a UUID")
+                    continue
+
+                try:
+                    from uuid import UUID as UUIDType
+                    question_uuid = UUIDType(question_id_str) if isinstance(question_id_str, str) else question_id_str
+                except (ValueError, TypeError):
+                    print(f"[BACKGROUND_SCORING] Warning: Invalid question_id format: {question_id_str}")
+                    continue
+
+                # Calculate points_earned from score and question points
+                score_percent = q_eval.get("score", 0) or 0
+                # Find the question to get its points value
+                matching_q = next((q for q in quiz_answers if str(q.id) == str(question_uuid)), None)
+
+                # Check for garbage/non-answers that should get 0 score
+                if matching_q:
+                    answer_text = (matching_q.candidate_answer_text or "").strip().lower()
+                    garbage_answers = [
+                        "no idea", "don't know", "dont know", "i don't know", "i dont know",
+                        "idk", "no clue", "not sure", "n/a", "na", "none", "nothing",
+                        "skip", "skipped", "pass", "no answer", "no response", "?", "..."
+                    ]
+                    # Force 0 score for garbage answers (text questions only)
+                    q_type = (matching_q.question_type or "").lower()
+                    if q_type in ("behavioral", "situational", "text") and (
+                        len(answer_text) < 10 or  # Very short answers
+                        answer_text in garbage_answers or
+                        any(answer_text.startswith(g) for g in garbage_answers)
+                    ):
+                        score_percent = 0
+                        print(f"[BACKGROUND_SCORING] Detected garbage answer, forcing score to 0: '{answer_text[:50]}'")
+
+                if matching_q:
+                    q_points = matching_q.points or 10
+                    points_earned = (score_percent / 100) * q_points
+                else:
+                    points_earned = q_eval.get("points_earned", 0)
+
+                await db.execute(
+                    update(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.id == question_uuid)
+                    .values(
+                        score=score_percent,
+                        points_earned=points_earned,
+                        is_correct=q_eval.get("is_correct", score_percent >= 50),
+                        feedback=feedback_text,
+                        strengths=strengths,
+                        improvements=improvements,
+                        scored_at=datetime.utcnow(),
+                        status="scored",
+                    )
+                )
+                print(f"[BACKGROUND_SCORING] Updated question {question_uuid}: score={score_percent}%")
+
+            # Update attempt with final scores
+            attempt.overall_score = scoring_result.get("overall_score", 0)
+            attempt.passed = scoring_result.get("pass_status") == "passed"
+            attempt.ai_evaluation = scoring_result
+
+            await db.commit()
+            print(f"[BACKGROUND_SCORING] [OK] Scoring results stored for attempt {attempt_id}")
+
+    except Exception as scoring_error:
+        print(f"[BACKGROUND_SCORING] [ERROR] Scoring failed: {scoring_error}")
+        traceback.print_exc()
+
+        # Retry the entire task if we haven't exceeded max retries
+        if task_retry < max_task_retries:
+            wait_time = (task_retry + 1) * 10  # Progressive backoff: 10s, 20s, 30s
+            print(f"[BACKGROUND_SCORING] Will retry in {wait_time} seconds (attempt {task_retry + 2}/{max_task_retries + 1})")
+            await asyncio.sleep(wait_time)
+
+            # Retry the entire scoring task
+            await run_background_scoring(
+                attempt_id=attempt_id,
+                invitation_id=invitation_id,
+                assessment_id=assessment_id,
+                tenant_db_name=tenant_db_name,
+                tenant_schema=tenant_schema,
+                tenant_host=tenant_host,
+                tenant_port=tenant_port,
+                isolation_type=isolation_type,
+                task_retry=task_retry + 1,
+                max_task_retries=max_task_retries,
+            )
+        else:
+            # All retries exhausted - create fallback error result so candidate isn't stuck forever
+            print(f"[BACKGROUND_SCORING] [CRITICAL] All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
+            print(f"[BACKGROUND_SCORING] Error: {scoring_error}")
+            print(f"[BACKGROUND_SCORING] Creating fallback error result...")
+
+            # Create a fallback result so the candidate can see something instead of waiting forever
+            try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    tenant_db_name,
+                    tenant_schema,
+                    tenant_host,
+                    tenant_port,
+                    isolation_type,
+                ) as db:
+                    # Check if result already exists
+                    existing_result = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    if existing_result.scalar_one_or_none():
+                        print(f"[BACKGROUND_SCORING] Result already exists for attempt {attempt_id}, skipping fallback")
+                        return
+
+                    # Create error result so candidate isn't stuck
+                    error_result = AssessmentResult(
+                        attempt_id=attempt_id,
+                        overall_score=0,
+                        pass_status="error",
+                        passing_threshold=70,
+                        round_scores=[],
+                        candidate_insights={
+                            "summary": "We encountered an issue while evaluating your responses. Our team has been notified and will review your submission manually.",
+                            "strengths": [],
+                            "improvement_areas": [],
+                            "error": str(scoring_error)[:500],
+                        },
+                        hiring_recommendation="pending_review",
+                        recommendation_reason="Automated scoring encountered an error. Manual review required.",
+                        summary="Scoring error - manual review required",
+                    )
+                    db.add(error_result)
+
+                    # Update attempt to show error state
+                    await db.execute(
+                        update(AssessmentAttempt)
+                        .where(AssessmentAttempt.id == attempt_id)
+                        .values(
+                            overall_score=0,
+                            passed=False,
+                            ai_evaluation={"error": str(scoring_error)[:500], "status": "scoring_failed"},
+                        )
+                    )
+
+                    await db.commit()
+                    print(f"[BACKGROUND_SCORING] Created fallback error result for attempt {attempt_id}")
+
+            except Exception as fallback_error:
+                print(f"[BACKGROUND_SCORING] Failed to create fallback result: {fallback_error}")
+
+
+@router.post("/assessment/{token}/complete")
+async def complete_assessment(token: str, request: Request):
+    """
+    Complete the assessment and trigger background scoring.
+    Returns immediately; scoring happens asynchronously.
+    """
+    print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT CALLED for token: {token} ==========")
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Get attempt (get the latest one if multiple exist, eagerly load invitation for scoring)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .options(joinedload(AssessmentAttempt.invitation))
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.unique().scalar_one_or_none()
+
+            if not attempt:
+                raise HTTPException(status_code=400, detail="No attempt found")
+
+            # Mark as completed
+            attempt.completed_at = datetime.utcnow()
+            if attempt.started_at:
+                attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
+
+            invitation.status = InvitationStatus.COMPLETED
+            invitation.completed_at = datetime.utcnow()
+
+            # Calculate completion percentage for unit deduction
+            total_questions = attempt.total_questions or 0
+
+            # Count answered questions (questions that have any answer)
+            answered_result = await db.execute(
+                select(AssessmentQuizAns).where(
+                    AssessmentQuizAns.attempt_id == attempt.id,
+                    or_(
+                        AssessmentQuizAns.candidate_answer_text.isnot(None),
+                        AssessmentQuizAns.candidate_selected_options.isnot(None),
+                        AssessmentQuizAns.candidate_code_submission.isnot(None),
+                    )
+                )
+            )
+            answered_questions = len(answered_result.scalars().all())
+
+            # Calculate completion percentage
+            completion_percentage = (answered_questions / total_questions * 100) if total_questions > 0 else 0
+
+            print(f"[UNIT] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
+
+            await db.commit()
+
+            # UN04: Consume units from tenant's pool (landlord DB)
+            # Only deduct 0.5 units if 100% completed, otherwise 0 units
+            from app.middleware.unit_validation import determine_unit_deduction, consume_assessment_units, log_assessment_attempt
+            from app.database import AsyncSessionLocal
+            from app.services.usage_tracking import track_usage_external
+
+            units_to_deduct = determine_unit_deduction(completion_percentage)
+            print(f"[UNIT] Units to deduct: {units_to_deduct} AS")
+
+            if units_to_deduct > 0:
+                # Use landlord DB for unit consumption (unit pools are in landlord DB)
+                async with AsyncSessionLocal() as landlord_db:
+                    try:
+                        unit_consumed, remaining_units = await consume_assessment_units(
+                            db=landlord_db,
+                            tenant_id=invitation.tenant_id,
+                            user_id=invitation.created_by or invitation.tenant_id,  # Use created_by or tenant_id
+                            assessment_id=invitation.assessment_id,
+                            attempt_id=attempt.id,
+                            candidate_id=None,
+                            candidate_email=invitation.candidate_email,
+                            completion_percentage=completion_percentage,
+                            units_to_deduct=units_to_deduct,
+                        )
+
+                        if unit_consumed:
+                            invitation.unit_consumed = True
+                            await db.commit()
+                            print(f"[UNIT] Successfully consumed {units_to_deduct} AS units. Remaining: {remaining_units}")
+
+                            # UN04: Notify Admin API about unit consumption (sync with source of truth)
+                            try:
+                                external_result = await track_usage_external(
+                                    api_key=str(invitation.tenant_id),
+                                    quota_type="AS",
+                                    amount=1,  # Admin API tracks whole units, 0.5 units = 1 assessment completion
+                                    operation_type="assessment_completion",
+                                    resource_id=str(attempt.id),
+                                    tenant_id=str(invitation.tenant_id),
+                                    metadata={
+                                        "assessment_id": str(invitation.assessment_id),
+                                        "candidate_email": invitation.candidate_email,
+                                        "completion_percentage": completion_percentage,
+                                        "units_deducted": units_to_deduct,
+                                    }
+                                )
+                                if external_result.get("status") == "success":
+                                    print(f"[UNIT] Admin API notified of unit consumption")
+                                else:
+                                    print(f"[UNIT] Warning: Admin API notification failed: {external_result.get('error')}")
+                            except Exception as api_err:
+                                print(f"[UNIT] Warning: Could not notify Admin API: {api_err}")
+                        else:
+                            print(f"[UNIT] Warning: Failed to consume units (tenant may have insufficient units)")
+
+                        # Log the assessment attempt
+                        await log_assessment_attempt(
+                            db=landlord_db,
+                            tenant_id=invitation.tenant_id,
+                            user_id=invitation.created_by or invitation.tenant_id,
+                            assessment_id=invitation.assessment_id,
+                            attempt_id=attempt.id,
+                            candidate_id=None,
+                            candidate_email=invitation.candidate_email,
+                            assessment_status="COMPLETED",
+                            completion_percentage=completion_percentage,
+                            units_consumed=units_to_deduct if unit_consumed else 0,
+                        )
+
+                    except Exception as unit_error:
+                        print(f"[UNIT] Error during unit consumption: {unit_error}")
+                        # Don't fail the completion, just log the error
+            else:
+                print(f"[UNIT] No units deducted (completion: {completion_percentage}%)")
+                invitation.unit_consumed = False
+                await db.commit()
+
+            # Start background scoring task
+            # The HTTP request returns immediately; scoring runs asynchronously
+            print(f"[CANDIDATE] Starting background scoring for attempt {attempt.id}")
+
+            asyncio.create_task(
+                run_background_scoring(
+                    attempt_id=attempt.id,
+                    invitation_id=invitation.id,
+                    assessment_id=invitation.assessment_id,
+                    tenant_db_name=tenant_db_name,
+                    tenant_schema=tenant_schema,
+                    tenant_host=tenant_host,
+                    tenant_port=int(tenant_port) if tenant_port else None,
+                    isolation_type=isolation_type,
+                )
+            )
+
+            # AS-27: Log audit trail for assessment completion
+            await log_audit(
+                db=db,
+                tenant_id=invitation.tenant_id,
+                user_id=None,  # Candidate has no user_id
+                action=AuditAction.ASSESSMENT_COMPLETE,
+                entity_type="assessment_attempt",
+                entity_id=attempt.id,
+                details={
+                    "assessment_id": str(invitation.assessment_id),
+                    "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+                    "candidate_email": invitation.candidate_email,
+                    "candidate_name": invitation.candidate_name,
+                    "time_spent_seconds": attempt.time_spent_seconds,
+                    "questions_answered": attempt.current_question_index or 0,
+                },
+                ip_address=request.client.host if request.client else None,
+                user_agent=request.headers.get("user-agent"),
+                auto_commit=False,  # Flush only, will be committed when context exits
+            )
+
+            return {
+                "success": True,
+                "message": "Assessment completed successfully. Scoring in progress.",
+                "attempt_id": str(attempt.id),
+                "completed_at": attempt.completed_at.isoformat(),
+                "time_spent_minutes": attempt.time_spent_seconds // 60 if attempt.time_spent_seconds else 0,
+                "scoring_complete": False,  # Scoring is async, will be ready later
+                "overall_score": None,
+                "pass_status": None,
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error completing assessment: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/assessment/{token}/result")
+async def get_result(token: str, request: Request):
+    """
+    Get assessment results after completion.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            if invitation.status != InvitationStatus.COMPLETED:
+                raise HTTPException(status_code=400, detail="Assessment not yet completed")
+
+            # Get attempt (get the latest one if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                raise HTTPException(status_code=400, detail="No attempt found")
+
+            # Get result
+            result_query = await db.execute(
+                select(AssessmentResult)
+                .where(AssessmentResult.attempt_id == attempt.id)
+            )
+            assessment_result = result_query.scalar_one_or_none()
+
+            if not assessment_result:
+                # Results not yet generated - return explicit null values so frontend can detect
+                return {
+                    "status": "processing",
+                    "message": "Results are being calculated. Please check back shortly.",
+                    "overall_score": None,  # Explicit null for frontend detection
+                    "candidate_name": None,
+                }
+
+            # Get assessment info
+            assessment_query = await db.execute(
+                select(Assessment)
+                .where(Assessment.id == invitation.assessment_id)
+            )
+            assessment = assessment_query.scalar_one_or_none()
+
+            # Get job description
+            jd = None
+            if assessment and assessment.jd_id:
+                jd_result = await db.execute(
+                    select(JobDescription)
+                    .where(JobDescription.id == assessment.jd_id)
+                )
+                jd = jd_result.scalar_one_or_none()
+
+            # Get all questions with evaluations
+            questions_result = await db.execute(
+                select(AssessmentQuizAns)
+                .where(AssessmentQuizAns.attempt_id == attempt.id)
+                .order_by(AssessmentQuizAns.round_type, AssessmentQuizAns.question_order)
+            )
+            questions = questions_result.scalars().all()
+
+            # Build question evaluations
+            question_evaluations = []
+            for q in questions:
+                # Format correct_answer as list
+                correct_ans = None
+                if q.correct_answer:
+                    correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
+
+                question_evaluations.append(QuestionEvaluationResponse(
+                    question_id=str(q.id),
+                    question_text=q.question_text or "",
+                    round_type=q.round_type,
+                    question_type=q.question_type or "text",
+                    score=float(q.score or 0),
+                    points_earned=float(q.points_earned or 0),
+                    points_possible=float(q.points or 10),
+                    is_correct=q.is_correct or False,
+                    feedback=q.feedback or "",
+                    strengths=q.strengths or [],
+                    areas_for_improvement=q.improvements or [],
+                    # Candidate's answer
+                    candidate_answer_text=q.candidate_answer_text,
+                    candidate_selected_options=q.candidate_selected_options,
+                    candidate_code_submission=q.candidate_code_submission,
+                    # Correct answer and options for MCQ
+                    correct_answer=correct_ans,
+                    options=q.options,
+                    # Expected points for text questions
+                    expected_answer_points=q.expected_answer_points,
+                ))
+
+            # Build round scores
+            round_scores = []
+            for round_type in ["hr", "technical", "coding"]:
+                round_questions = [q for q in questions if q.round_type == round_type]
+                if round_questions:
+                    total_points = sum(q.points or 10 for q in round_questions)
+                    earned_points = sum(q.score or 0 for q in round_questions)
+                    raw_score = (earned_points / total_points * 100) if total_points > 0 else 0
+                    # Count correct answers based on question type
+                    # MCQ: must be 100% correct (exact match)
+                    # Behavioral/Text: must score >= 70% to be considered "correct"
+                    # Coding: must score >= 60% (pass most test cases)
+                    def is_correct(q):
+                        score = q.score or 0
+                        points = q.points or 10
+                        q_type = (q.question_type or "").lower()
+                        if q_type in ("single_choice", "multiple_choice"):
+                            # MCQ must be exactly correct
+                            return score >= points * 0.99  # Allow tiny float errors
+                        elif q_type in ("behavioral", "situational", "text"):
+                            # Text questions need >= 70% to be "correct"
+                            return score >= points * 0.7
+                        elif q_type == "coding":
+                            # Coding needs >= 60%
+                            return score >= points * 0.6
+                        else:
+                            # Default: 70% threshold
+                            return score >= points * 0.7
+                    correct_count = sum(1 for q in round_questions if is_correct(q))
+
+                    # Get weightage from assessment
+                    if round_type == "hr":
+                        weightage = assessment.hr_percentage if assessment else 30
+                    elif round_type == "technical":
+                        weightage = assessment.technical_percentage if assessment else 40
+                    else:
+                        weightage = assessment.coding_percentage if assessment else 30
+
+                    round_scores.append(RoundScoreResponse(
+                        round_type=round_type,
+                        raw_score=round(raw_score, 1),
+                        weighted_score=round(raw_score * weightage / 100, 1),
+                        questions_total=len(round_questions),
+                        questions_correct=correct_count,
+                        weightage_percent=float(weightage),
+                    ))
+
+            # Build candidate insights
+            insights_data = assessment_result.candidate_insights or {}
+            candidate_insights = CandidateInsightsResponse(
+                strengths=insights_data.get("strengths", []),
+                improvement_areas=insights_data.get("improvement_areas", insights_data.get("areas_for_improvement", [])),
+                skill_assessment=insights_data.get("skill_assessment", {}),
+                summary=insights_data.get("summary", assessment_result.summary or ""),
+            )
+
+            # Build time analysis
+            total_time = assessment_result.total_time_taken_seconds or 0
+            avg_time = total_time / len(questions) if questions else 0
+            if avg_time < 60:
+                time_rating = "Fast"
+            elif avg_time < 120:
+                time_rating = "Good"
+            elif avg_time < 180:
+                time_rating = "Average"
+            else:
+                time_rating = "Slow"
+
+            time_analysis = TimeAnalysisResponse(
+                total_time_taken_seconds=total_time,
+                average_time_per_question=round(avg_time, 1),
+                time_management_rating=time_rating,
+            )
+
+            return AssessmentResultResponse(
+                attempt_id=str(attempt.id),
+                candidate_name=invitation.candidate_name or "Candidate",
+                assessment_title=assessment.title if assessment else "Assessment",
+                jd_title=jd.title if jd else "Position",
+                completed_at=attempt.completed_at,
+                time_spent_seconds=total_time,
+                overall_score=float(assessment_result.overall_score or 0),
+                pass_status=assessment_result.pass_status or "unknown",
+                passing_threshold=float(assessment_result.passing_threshold or 60),
+                hiring_recommendation=assessment_result.hiring_recommendation or "pending",
+                recommendation_reason=assessment_result.recommendation_reason or "",
+                round_scores=round_scores,
+                question_evaluations=question_evaluations,
+                candidate_insights=candidate_insights,
+                time_analysis=time_analysis,
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error getting result: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/heartbeat")
+async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Request):
+    """
+    Send heartbeat to keep session alive and track proctoring status.
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .options(joinedload(AssessmentInvitation.assessment))
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.unique().scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Get attempt (get latest if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                return {"success": False, "reason": "No active attempt"}
+
+            # Update heartbeat
+            attempt.last_heartbeat = datetime.utcnow()
+
+            # Track tab switch if tab not visible
+            if heartbeat.tab_visible is False:  # Explicitly false, not just falsy
+                attempt.tab_switch_count = (attempt.tab_switch_count or 0) + 1
+                violations = attempt.proctoring_violations or []
+                event_timestamp = heartbeat.timestamp or datetime.utcnow()
+                violations.append({
+                    "type": "tab_not_visible",
+                    "timestamp": event_timestamp.isoformat(),
+                })
+                attempt.proctoring_violations = violations
+
+            # Update camera/screen status
+            if heartbeat.camera_active is not None:
+                attempt.camera_enabled = heartbeat.camera_active
+            if heartbeat.screen_share_active is not None:
+                attempt.screen_share_enabled = heartbeat.screen_share_active
+
+            await db.commit()
+
+            # Calculate remaining time
+            if attempt.started_at:
+                elapsed = (datetime.utcnow() - attempt.started_at).total_seconds()
+                total_seconds = invitation.assessment.duration_minutes * 60
+                remaining = max(0, total_seconds - elapsed)
+            else:
+                remaining = 0
+
+            return {
+                "success": True,
+                "time_remaining_seconds": int(remaining),
+                "tab_switch_count": attempt.tab_switch_count,
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error processing heartbeat: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/proctor-event")
+async def log_proctor_event(token: str, event: ProctorEventRequest, request: Request):
+    """
+    Log proctoring event (screenshot, camera snapshot, etc.)
+    """
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Get attempt (get latest if multiple exist)
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt:
+                return {"success": False, "reason": "No active attempt"}
+
+            # Get timestamp (use current time if not provided)
+            # Strip timezone info to avoid "can't subtract offset-naive and offset-aware datetimes" error
+            event_timestamp = event.timestamp or datetime.utcnow()
+            if event_timestamp.tzinfo is not None:
+                event_timestamp = event_timestamp.replace(tzinfo=None)
+            event_details = event.get_details()
+
+            # Determine severity based on event type
+            severity = "low"
+            if event.event_type in ["copy_attempt", "paste_attempt"]:
+                severity = "medium"
+            elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
+                severity = "high"
+            elif event.event_type in ["tab_switch", "window_blur"]:
+                severity = "low"
+
+            # Save to ProctoringEvent table for detailed tracking
+            proctor_event = ProctoringEvent(
+                attempt_id=attempt.id,
+                tenant_id=invitation.tenant_id,
+                event_type=event.event_type,
+                severity=severity,
+                timestamp=event_timestamp,
+                details=event_details,
+                screenshot_url=event.snapshot_url if hasattr(event, 'snapshot_url') else None,
+                client_info={"user_agent": str(request.headers.get("user-agent", ""))}
+            )
+            db.add(proctor_event)
+
+            # Also update attempt counters and JSONB for backward compatibility
+            if event.event_type in ["copy_attempt", "paste_attempt"]:
+                attempt.copy_paste_count = (attempt.copy_paste_count or 0) + 1
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            elif event.event_type in ["camera_snapshot", "screen_snapshot"]:
+                snapshots = attempt.proctoring_snapshots or []
+                snapshots.append({
+                    "type": event.event_type,
+                    "url": event.snapshot_url,
+                    "timestamp": event_timestamp.isoformat(),
+                })
+                attempt.proctoring_snapshots = snapshots
+
+            elif event.event_type in ["tab_switch", "window_blur", "fullscreen_exit"]:
+                attempt.tab_switch_count = (attempt.tab_switch_count or 0) + 1
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            await db.commit()
+
+            # Count total violations for warning
+            total_violations = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
+            warning_issued = total_violations >= 3  # Issue warning after 3 violations
+
+            return {
+                "success": True,
+                "event_logged": event.event_type,
+                "violation_count": total_violations,
+                "warning_issued": warning_issued,
+                "message": "Warning: Multiple violations detected" if warning_issued else "Event logged"
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[CANDIDATE] Error logging proctor event: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ==================== CODE EXECUTION ====================
+
+class CodeExecutionRequest(BaseModel):
+    """Request to execute code"""
+    language: str
+    code: str
+    stdin: Optional[str] = ""
+
+
+class CodeExecutionResponse(BaseModel):
+    """Response from code execution"""
+    success: bool
+    output: Optional[str] = None
+    error: Optional[str] = None
+    compile_error: Optional[str] = None
+    exit_code: int = 0
+
+
+# Language mapping for Piston API
+LANGUAGE_VERSIONS = {
+    "python": {"language": "python", "version": "3.10.0"},
+    "python3": {"language": "python", "version": "3.10.0"},
+    "javascript": {"language": "javascript", "version": "18.15.0"},
+    "js": {"language": "javascript", "version": "18.15.0"},
+    "java": {"language": "java", "version": "15.0.2"},
+    "cpp": {"language": "c++", "version": "10.2.0"},
+    "c++": {"language": "c++", "version": "10.2.0"},
+    "c": {"language": "c", "version": "10.2.0"},
+    "go": {"language": "go", "version": "1.16.2"},
+    "rust": {"language": "rust", "version": "1.68.2"},
+    "typescript": {"language": "typescript", "version": "5.0.3"},
+    "ts": {"language": "typescript", "version": "5.0.3"},
+    "ruby": {"language": "ruby", "version": "3.0.1"},
+    "php": {"language": "php", "version": "8.2.3"},
+    "csharp": {"language": "csharp", "version": "6.12.0"},
+    "cs": {"language": "csharp", "version": "6.12.0"},
+    # Added missing languages
+    "kotlin": {"language": "kotlin", "version": "1.8.20"},
+    "swift": {"language": "swift", "version": "5.3.3"},
+    "sql": {"language": "sqlite3", "version": "3.36.0"},  # SQL uses SQLite for execution
+}
+
+
+@router.post("/code/run")
+async def execute_code(code_request: CodeExecutionRequest):
+    """
+    Execute code using Piston API (free code execution engine).
+    Returns actual output or errors from the code execution.
+    """
+    import httpx
+
+    # Map language to Piston API format
+    lang_lower = code_request.language.lower().strip()
+    lang_info = LANGUAGE_VERSIONS.get(lang_lower)
+
+    if not lang_info:
+        return CodeExecutionResponse(
+            success=False,
+            error=f"Unsupported language: {code_request.language}. Supported: {', '.join(LANGUAGE_VERSIONS.keys())}"
+        )
+
+    # Piston API endpoint (public, free, no auth required)
+    piston_url = "https://emkc.org/api/v2/piston/execute"
+
+    payload = {
+        "language": lang_info["language"],
+        "version": lang_info["version"],
+        "files": [
+            {
+                "name": f"main.{_get_file_extension(lang_lower)}",
+                "content": code_request.code
+            }
+        ],
+        "stdin": code_request.stdin or "",
+        "run_timeout": 10000,  # 10 seconds max
+        "compile_timeout": 10000
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(piston_url, json=payload)
+
+            if response.status_code != 200:
+                return CodeExecutionResponse(
+                    success=False,
+                    error=f"Code execution service error: {response.status_code}"
+                )
+
+            result = response.json()
+
+            # Check for compile errors
+            compile_result = result.get("compile", {})
+            if compile_result.get("stderr"):
+                return CodeExecutionResponse(
+                    success=False,
+                    compile_error=compile_result.get("stderr"),
+                    exit_code=compile_result.get("code", 1)
+                )
+
+            # Get run result
+            run_result = result.get("run", {})
+            stdout = run_result.get("stdout", "")
+            stderr = run_result.get("stderr", "")
+            exit_code = run_result.get("code", 0)
+
+            # If there's stderr, it's an error
+            if stderr:
+                return CodeExecutionResponse(
+                    success=False,
+                    output=stdout if stdout else None,
+                    error=stderr,
+                    exit_code=exit_code
+                )
+
+            # Success case
+            return CodeExecutionResponse(
+                success=True,
+                output=stdout,
+                exit_code=exit_code
+            )
+
+    except httpx.TimeoutException:
+        return CodeExecutionResponse(
+            success=False,
+            error="Code execution timed out. Please check for infinite loops."
+        )
+    except Exception as e:
+        print(f"[CODE_EXEC] Error: {e}")
+        return CodeExecutionResponse(
+            success=False,
+            error=f"Failed to execute code: {str(e)}"
+        )
+
+
+def _get_file_extension(language: str) -> str:
+    """Get file extension for language"""
+    extensions = {
+        "python": "py",
+        "python3": "py",
+        "javascript": "js",
+        "js": "js",
+        "java": "java",
+        "cpp": "cpp",
+        "c++": "cpp",
+        "c": "c",
+        "go": "go",
+        "rust": "rs",
+        "typescript": "ts",
+        "ts": "ts",
+        "ruby": "rb",
+        "php": "php",
+        "csharp": "cs",
+        "cs": "cs",
+        # Added missing languages
+        "kotlin": "kt",
+        "swift": "swift",
+        "sql": "sql",
+    }
+    return extensions.get(language, "txt")
+
+
+# ==================== CLEANUP JOB ====================
+
+@router.post("/admin/cleanup-stale-attempts")
+async def cleanup_stale_attempts():
+    """
+    Cleanup stale attempts that were never started.
+    This should be called by a scheduled job (e.g., every 10 minutes).
+
+    Deletes attempts where:
+    - status is 'pending_system_check' or 'ready' or 'generation_failed'
+    - created more than 15 minutes ago
+    - never started (started_at is NULL)
+    """
+    from app.database import AsyncSessionLocal
+    from app.models.tenant import Tenant
+
+    cleanup_count = 0
+    stale_threshold = datetime.utcnow() - timedelta(minutes=15)
+
+    print(f"[CLEANUP] Starting cleanup of stale attempts older than {stale_threshold}")
+
+    try:
+        async with AsyncSessionLocal() as db:
+            # Get all active tenants
+            result = await db.execute(
+                select(Tenant).where(Tenant.status == "ACTIVE")
+            )
+            tenants = result.scalars().all()
+
+            for tenant in tenants:
+                try:
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        tenant.database_name,
+                        tenant.schema_name,
+                        tenant.database_host,
+                        tenant.database_port,
+                        "SCHEMA" if tenant.schema_name else "DATABASE",
+                    ) as tenant_db:
+                        # Find stale attempts
+                        stale_result = await tenant_db.execute(
+                            select(AssessmentAttempt)
+                            .where(
+                                AssessmentAttempt.status.in_(["pending_system_check", "ready", "generation_failed"]),
+                                AssessmentAttempt.started_at.is_(None),
+                                AssessmentAttempt.created_at < stale_threshold
+                            )
+                        )
+                        stale_attempts = stale_result.scalars().all()
+
+                        for attempt in stale_attempts:
+                            # Delete associated questions first (cascade should handle this but being explicit)
+                            await tenant_db.execute(
+                                select(AssessmentQuizAns)
+                                .where(AssessmentQuizAns.attempt_id == attempt.id)
+                            )
+
+                            # Mark as abandoned instead of deleting (for audit trail)
+                            attempt.status = "abandoned"
+                            cleanup_count += 1
+
+                            print(f"[CLEANUP] Marked attempt {attempt.id} as abandoned in tenant {tenant.name}")
+
+                        await tenant_db.commit()
+
+                except Exception as tenant_error:
+                    print(f"[CLEANUP] Error processing tenant {tenant.name}: {tenant_error}")
+                    continue
+
+        print(f"[CLEANUP] Completed. Cleaned up {cleanup_count} stale attempts.")
+        return {"success": True, "cleaned_up": cleanup_count, "message": f"Cleaned up {cleanup_count} stale attempts"}
+
+    except Exception as e:
+        print(f"[CLEANUP] Error during cleanup: {e}")
+        return {"success": False, "error": str(e)}
+
+
+@router.post("/admin/retry-scoring/{attempt_id}")
+async def retry_scoring(attempt_id: str, request: Request):
+    """
+    Admin endpoint to manually re-trigger scoring for a failed attempt.
+    Use this when scoring has failed and needs to be retried.
+
+    This is for production use when automatic retries have been exhausted.
+    """
+    print(f"[ADMIN] Manual scoring retry requested for attempt {attempt_id}")
+
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        raise HTTPException(status_code=400, detail="Missing tenant database parameters")
+
+    try:
+        attempt_uuid = UUID(attempt_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid attempt_id format")
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Get attempt with invitation
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .options(joinedload(AssessmentAttempt.invitation))
+                .where(AssessmentAttempt.id == attempt_uuid)
+            )
+            attempt = attempt_result.unique().scalar_one_or_none()
+
+            if not attempt:
+                raise HTTPException(status_code=404, detail="Attempt not found")
+
+            if not attempt.invitation:
+                raise HTTPException(status_code=400, detail="Attempt has no associated invitation")
+
+            # Check if results already exist
+            result_check = await db.execute(
+                select(AssessmentResult)
+                .where(AssessmentResult.attempt_id == attempt_uuid)
+            )
+            existing_result = result_check.scalar_one_or_none()
+
+            if existing_result:
+                return {
+                    "success": False,
+                    "message": "Results already exist for this attempt",
+                    "overall_score": existing_result.overall_score,
+                    "pass_status": existing_result.pass_status,
+                }
+
+            # Start background scoring task
+            print(f"[ADMIN] Starting manual scoring retry for attempt {attempt_id}")
+
+            asyncio.create_task(
+                run_background_scoring(
+                    attempt_id=attempt.id,
+                    invitation_id=attempt.invitation.id,
+                    assessment_id=attempt.invitation.assessment_id,
+                    tenant_db_name=tenant_db_name,
+                    tenant_schema=tenant_schema,
+                    tenant_host=tenant_host,
+                    tenant_port=int(tenant_port) if tenant_port else None,
+                    isolation_type=isolation_type,
+                    task_retry=0,  # Reset retry counter
+                    max_task_retries=1,  # Cost-optimized: 2 task attempts max
+                )
+            )
+
+            return {
+                "success": True,
+                "message": "Scoring retry initiated. Check back shortly for results.",
+                "attempt_id": str(attempt_id),
+            }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[ADMIN] Error retrying scoring: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
