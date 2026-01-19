@@ -367,7 +367,7 @@ async def list_job_descriptions(
     sort_by: Optional[str] = Query("latest", description="Sort order: 'latest', 'oldest', 'a-z', 'z-a', 'created_latest', 'created_oldest'"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_permission("can_view_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -549,7 +549,7 @@ async def generate_job_description_stream(
 @router.get("/{jd_id}", response_model=JDResponse)
 async def get_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_permission("can_view_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -694,7 +694,7 @@ async def format_generated_jd(
 @router.post("/{jd_id}/extract-params", response_model=JDExtractedParams)
 async def extract_jd_parameters(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_view_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -716,7 +716,7 @@ async def extract_jd_parameters(
 async def reformat_jd_with_parameters(
     jd_id: UUID,
     request: JDUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_update_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -797,7 +797,7 @@ async def reformat_jd_with_parameters(
 async def update_job_description(
     jd_id: UUID,
     request: JDUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_update_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -833,7 +833,7 @@ async def update_job_description(
 @router.post("/{jd_id}/publish", response_model=JDResponse)
 async def publish_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_update_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -912,7 +912,7 @@ async def publish_job_description(
 @router.post("/{jd_id}/archive", response_model=JDResponse)
 async def archive_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_update_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -933,7 +933,7 @@ async def archive_job_description(
 @router.post("/{jd_id}/disable", response_model=JDResponse)
 async def disable_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_update_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -964,7 +964,7 @@ async def disable_job_description(
 @router.post("/{jd_id}/republish", response_model=JDResponse)
 async def republish_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_update_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1030,7 +1030,7 @@ async def check_jd_usage(
 @router.delete("/{jd_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_permission("can_delete_jd")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
