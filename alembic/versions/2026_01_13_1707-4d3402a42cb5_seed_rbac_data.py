@@ -21,7 +21,7 @@ from sqlalchemy import text
 
 # revision identifiers, used by Alembic.
 revision: str = '4d3402a42cb5'
-down_revision: Union[str, None] = 'b26d72d1b065'  # Runs after add_module_action_to_permissions
+down_revision: Union[str, None] = 'add_missing_roles_columns'  # Runs after adding is_default and parent_role_id columns
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -104,66 +104,51 @@ def upgrade() -> None:
     # 2. Seed Roles
     print("[MIGRATION] Seeding roles...")
 
+    # Note: Using INSERT ... WHERE NOT EXISTS to avoid conflicts with both code and name unique constraints.
+    # The database may have existing roles with similar names but different codes (e.g., 'ADMIN' vs 'admin').
+
     # Viewer role (lowest priority)
     conn.execute(text("""
         INSERT INTO roles (code, name, description, is_system, is_default, priority)
-        VALUES ('viewer', 'Viewer', 'Read-only access to view data', FALSE, FALSE, 10)
-        ON CONFLICT (code) DO UPDATE SET
-            name = EXCLUDED.name,
-            description = EXCLUDED.description,
-            is_system = EXCLUDED.is_system,
-            is_default = EXCLUDED.is_default,
-            priority = EXCLUDED.priority
+        SELECT 'viewer', 'Viewer', 'Read-only access to view data', FALSE, FALSE, 10
+        WHERE NOT EXISTS (SELECT 1 FROM roles WHERE code = 'viewer' OR name = 'Viewer')
     """))
 
     # Recruiter role (inherits from Viewer)
     conn.execute(text("""
         INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-        SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
-        FROM roles WHERE code = 'viewer'
-        ON CONFLICT (code) DO UPDATE SET
-            name = EXCLUDED.name,
-            description = EXCLUDED.description,
-            is_system = EXCLUDED.is_system,
-            is_default = EXCLUDED.is_default,
-            priority = EXCLUDED.priority,
-            parent_role_id = EXCLUDED.parent_role_id
+        SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, v.id
+        FROM roles v
+        WHERE v.code = 'viewer'
+          AND NOT EXISTS (SELECT 1 FROM roles WHERE code = 'recruiter' OR name = 'Recruiter')
     """))
 
     # Billing Manager role (specialized role)
     conn.execute(text("""
         INSERT INTO roles (code, name, description, is_system, is_default, priority)
-        VALUES ('billing_manager', 'Billing Manager', 'Read-only access to billing, invoices, and usage', TRUE, FALSE, 40)
-        ON CONFLICT (code) DO UPDATE SET
-            name = EXCLUDED.name,
-            description = EXCLUDED.description,
-            is_system = EXCLUDED.is_system,
-            is_default = EXCLUDED.is_default,
-            priority = EXCLUDED.priority
+        SELECT 'billing_manager', 'Billing Manager', 'Read-only access to billing, invoices, and usage', TRUE, FALSE, 40
+        WHERE NOT EXISTS (SELECT 1 FROM roles WHERE code = 'billing_manager' OR name = 'Billing Manager')
     """))
 
     # Admin role (highest priority, inherits from Recruiter)
     conn.execute(text("""
         INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-        SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
-        FROM roles WHERE code = 'recruiter'
-        ON CONFLICT (code) DO UPDATE SET
-            name = EXCLUDED.name,
-            description = EXCLUDED.description,
-            is_system = EXCLUDED.is_system,
-            is_default = EXCLUDED.is_default,
-            priority = EXCLUDED.priority,
-            parent_role_id = EXCLUDED.parent_role_id
+        SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, r.id
+        FROM roles r
+        WHERE r.code = 'recruiter'
+          AND NOT EXISTS (SELECT 1 FROM roles WHERE code = 'admin' OR name = 'Admin')
     """))
-    print("[MIGRATION] ✓ Seeded 4 roles (admin, recruiter, billing_manager, viewer)")
+    print("[MIGRATION] ✓ Seeded roles (skipped any that already exist)")
 
     # 3. Assign Permissions to Roles
     print("[MIGRATION] Assigning permissions to roles...")
 
-    # Admin gets all permissions
+    # Note: Using LOWER() to handle both lowercase ('admin') and uppercase ('ADMIN') role codes
+    # Admin/SUPERADMIN gets all permissions
     conn.execute(text("""
         INSERT INTO role_permissions (role_id, permission_id)
-        SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
+        SELECT r.id, p.id FROM roles r, permissions p
+        WHERE LOWER(r.code) IN ('admin', 'superadmin')
         ON CONFLICT (role_id, permission_id) DO NOTHING
     """))
 
@@ -171,15 +156,15 @@ def upgrade() -> None:
     conn.execute(text("""
         INSERT INTO role_permissions (role_id, permission_id)
         SELECT r.id, p.id FROM roles r, permissions p
-        WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+        WHERE LOWER(r.code) = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
         ON CONFLICT (role_id, permission_id) DO NOTHING
     """))
 
-    # Viewer gets read-only permissions for JD, Resumes, Analytics
+    # Viewer/ReadOnly gets read-only permissions for JD, Resumes, Analytics
     conn.execute(text("""
         INSERT INTO role_permissions (role_id, permission_id)
         SELECT r.id, p.id FROM roles r, permissions p
-        WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
+        WHERE LOWER(r.code) IN ('viewer', 'readonly') AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
         ON CONFLICT (role_id, permission_id) DO NOTHING
     """))
 
@@ -187,10 +172,10 @@ def upgrade() -> None:
     conn.execute(text("""
         INSERT INTO role_permissions (role_id, permission_id)
         SELECT r.id, p.id FROM roles r, permissions p
-        WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
+        WHERE LOWER(r.code) = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
         ON CONFLICT (role_id, permission_id) DO NOTHING
     """))
-    print("[MIGRATION] ✓ Assigned permissions to all roles")
+    print("[MIGRATION] ✓ Assigned permissions to roles")
 
     print("[MIGRATION] ✅ RBAC data seeding complete!")
 
