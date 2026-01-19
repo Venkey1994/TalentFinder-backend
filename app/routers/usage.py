@@ -497,11 +497,12 @@ async def get_quota_status(
                                 print(f"[USAGE] Addon columns check: {alter_err}")
                                 await tenant_db.rollback()
 
-                            # Query plan dates from company_settings for billing period display
+                            # Query plan dates and trial dates from company_settings for billing period display
                             cs_row = None
                             try:
                                 cs_result = await tenant_db.execute(
-                                    text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name
+                                    text("""SELECT plan_start_date, plan_expiry_date, subscription_status, current_plan_name,
+                                                   trial_start_date, trial_end_date
                                             FROM company_settings LIMIT 1""")
                                 )
                                 cs_row = cs_result.fetchone()
@@ -513,6 +514,8 @@ async def get_quota_status(
                                 local_plan_end = cs_row[1]
                                 local_status = cs_row[2]
                                 local_plan_name = cs_row[3]
+                                local_trial_start = cs_row[4]
+                                local_trial_end = cs_row[5]
 
                                 # Use admin API data as the single source of truth for quotas
                                 # Only override billing period dates from local company_settings
@@ -524,6 +527,14 @@ async def get_quota_status(
                                         "start": api_data["plan_start_date"],
                                         "end": api_data["plan_expiry_date"],
                                     }
+
+                                # Include trial dates from company_settings
+                                if local_trial_start:
+                                    api_data["trial_start_date"] = local_trial_start.isoformat() + "Z" if hasattr(local_trial_start, 'isoformat') else str(local_trial_start)
+                                    print(f"[USAGE] Setting trial_start_date from company_settings: {api_data['trial_start_date']}")
+                                if local_trial_end:
+                                    api_data["trial_end_date"] = local_trial_end.isoformat() + "Z" if hasattr(local_trial_end, 'isoformat') else str(local_trial_end)
+                                    print(f"[USAGE] Setting trial_end_date from company_settings: {api_data['trial_end_date']}")
 
                                 # All quota data comes from admin API - no local overrides
                                 print(f"[USAGE] Using admin API quotas as source of truth")
