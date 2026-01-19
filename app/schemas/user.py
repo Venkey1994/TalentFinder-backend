@@ -40,6 +40,45 @@ class UserCreate(BaseModel):
     can_export: bool = False
     can_api_access: bool = False
 
+    # Granular permissions (RBAC)
+    can_manage_roles: bool = False
+    can_view_jd: bool = False
+    can_update_jd: bool = False
+    can_delete_jd: bool = False
+    can_create_resumes: bool = False
+    can_update_resumes: bool = False
+    can_delete_resumes: bool = False
+    can_view_resumes_granular: bool = False
+    can_view_assessments: bool = False
+    can_update_assessments: bool = False
+    can_delete_assessments: bool = False
+    can_view_analytics_granular: bool = False
+    can_export_analytics: bool = False
+    can_view_settings: bool = False
+    can_update_settings: bool = False
+    can_delete_settings: bool = False
+    can_view_users: bool = False
+    can_create_users: bool = False
+    can_update_users: bool = False
+    can_delete_users: bool = False
+    can_view_roles: bool = False
+    can_create_roles: bool = False
+    can_update_roles: bool = False
+    can_delete_roles: bool = False
+    can_view_billing_granular: bool = False
+    can_update_billing: bool = False
+    can_manage_billing: bool = False
+    can_view_invoices_granular: bool = False
+    can_create_invoices: bool = False
+    can_update_invoices: bool = False
+    can_delete_invoices: bool = False
+    can_view_usage_granular: bool = False
+    can_manage_usage: bool = False
+    can_view_internal_db: bool = False
+    can_create_internal_db: bool = False
+    can_update_internal_db: bool = False
+    can_delete_internal_db: bool = False
+
     @field_validator('role', mode='before')
     @classmethod
     def normalize_role(cls, v):
@@ -81,6 +120,45 @@ class UserUpdate(BaseModel):
     can_bulk_operations: Optional[bool] = None
     can_export: Optional[bool] = None
     can_api_access: Optional[bool] = None
+
+    # Granular permissions (RBAC)
+    can_manage_roles: Optional[bool] = None
+    can_view_jd: Optional[bool] = None
+    can_update_jd: Optional[bool] = None
+    can_delete_jd: Optional[bool] = None
+    can_create_resumes: Optional[bool] = None
+    can_update_resumes: Optional[bool] = None
+    can_delete_resumes: Optional[bool] = None
+    can_view_resumes_granular: Optional[bool] = None
+    can_view_assessments: Optional[bool] = None
+    can_update_assessments: Optional[bool] = None
+    can_delete_assessments: Optional[bool] = None
+    can_view_analytics_granular: Optional[bool] = None
+    can_export_analytics: Optional[bool] = None
+    can_view_settings: Optional[bool] = None
+    can_update_settings: Optional[bool] = None
+    can_delete_settings: Optional[bool] = None
+    can_view_users: Optional[bool] = None
+    can_create_users: Optional[bool] = None
+    can_update_users: Optional[bool] = None
+    can_delete_users: Optional[bool] = None
+    can_view_roles: Optional[bool] = None
+    can_create_roles: Optional[bool] = None
+    can_update_roles: Optional[bool] = None
+    can_delete_roles: Optional[bool] = None
+    can_view_billing_granular: Optional[bool] = None
+    can_update_billing: Optional[bool] = None
+    can_manage_billing: Optional[bool] = None
+    can_view_invoices_granular: Optional[bool] = None
+    can_create_invoices: Optional[bool] = None
+    can_update_invoices: Optional[bool] = None
+    can_delete_invoices: Optional[bool] = None
+    can_view_usage_granular: Optional[bool] = None
+    can_manage_usage: Optional[bool] = None
+    can_view_internal_db: Optional[bool] = None
+    can_create_internal_db: Optional[bool] = None
+    can_update_internal_db: Optional[bool] = None
+    can_delete_internal_db: Optional[bool] = None
 
     @field_validator('role', mode='before')
     @classmethod

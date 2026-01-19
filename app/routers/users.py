@@ -377,15 +377,86 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
         "avatar_url": user.get("avatar_url"),
         "is_active": user.get("is_active", True),
         "permissions": {
+            # Legacy permissions (backward compatibility)
             "can_create_jd": perms.get('can_create_jd', False),
             "can_manage_jd": perms.get('can_manage_jd', False),
             "can_upload_resumes": perms.get('can_upload_resumes', False),
-            "can_view_resumes": perms.get('can_view_resumes', True),
+            "can_view_resumes": perms.get('can_view_resumes', False),
             "can_access_internal_db": perms.get('can_access_internal_db', False),
             "can_create_assessments": perms.get('can_create_assessments', False),
             "can_view_analytics": perms.get('can_view_analytics', False),
             "can_manage_settings": perms.get('can_manage_settings', False),
             "can_manage_users": perms.get('can_manage_users', False),
+            "can_manage_roles": perms.get('can_manage_roles', False),
+            "can_view_billing": perms.get('can_view_billing', False),
+            "can_view_invoices": perms.get('can_view_invoices', False),
+            "can_view_usage": perms.get('can_view_usage', False),
+
+            # Granular permissions - Job Descriptions
+            "can_view_jd": perms.get('can_view_jd', False),
+            "can_update_jd": perms.get('can_update_jd', False),
+            "can_delete_jd": perms.get('can_delete_jd', False),
+
+            # Granular permissions - Resumes
+            "can_view_resumes_granular": perms.get('can_view_resumes_granular', False),
+            "can_create_resumes": perms.get('can_create_resumes', False),
+            "can_update_resumes": perms.get('can_update_resumes', False),
+            "can_delete_resumes": perms.get('can_delete_resumes', False),
+
+            # Granular permissions - Internal Database
+            "can_view_internal_db": perms.get('can_view_internal_db', False),
+            "can_create_internal_db": perms.get('can_create_internal_db', False),
+            "can_update_internal_db": perms.get('can_update_internal_db', False),
+            "can_delete_internal_db": perms.get('can_delete_internal_db', False),
+
+            # Granular permissions - Assessments
+            "can_view_assessments": perms.get('can_view_assessments', False),
+            "can_update_assessments": perms.get('can_update_assessments', False),
+            "can_delete_assessments": perms.get('can_delete_assessments', False),
+
+            # Granular permissions - Analytics
+            "can_view_analytics_granular": perms.get('can_view_analytics_granular', False),
+            "can_export_analytics": perms.get('can_export_analytics', False),
+
+            # Granular permissions - Settings
+            "can_view_settings": perms.get('can_view_settings', False),
+            "can_update_settings": perms.get('can_update_settings', False),
+            "can_delete_settings": perms.get('can_delete_settings', False),
+
+            # Granular permissions - Users
+            "can_view_users": perms.get('can_view_users', False),
+            "can_create_users": perms.get('can_create_users', False),
+            "can_update_users": perms.get('can_update_users', False),
+            "can_delete_users": perms.get('can_delete_users', False),
+
+            # Granular permissions - Roles
+            "can_view_roles": perms.get('can_view_roles', False),
+            "can_create_roles": perms.get('can_create_roles', False),
+            "can_update_roles": perms.get('can_update_roles', False),
+            "can_delete_roles": perms.get('can_delete_roles', False),
+
+            # Granular permissions - Billing
+            "can_view_billing_granular": perms.get('can_view_billing_granular', False),
+            "can_manage_billing": perms.get('can_manage_billing', False),
+            "can_update_billing": perms.get('can_update_billing', False),
+
+            # Granular permissions - Invoices
+            "can_view_invoices_granular": perms.get('can_view_invoices_granular', False),
+            "can_create_invoices": perms.get('can_create_invoices', False),
+            "can_update_invoices": perms.get('can_update_invoices', False),
+            "can_delete_invoices": perms.get('can_delete_invoices', False),
+
+            # Granular permissions - Usage
+            "can_view_usage_granular": perms.get('can_view_usage_granular', False),
+            "can_manage_usage": perms.get('can_manage_usage', False),
+
+            # Feature Flags
+            "can_run_scoring": perms.get('can_run_scoring', False),
+            "can_run_ai_interviews": perms.get('can_run_ai_interviews', False),
+            "can_run_ai_match": perms.get('can_run_ai_match', False),
+            "can_bulk_operations": perms.get('can_bulk_operations', False),
+            "can_export": perms.get('can_export', False),
+            "can_api_access": perms.get('can_api_access', False),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -500,6 +571,11 @@ async def get_role_permissions(
         "users:update": "can_manage_users",
         "users:delete": "can_manage_users",
         "users:manage": "can_manage_users",
+        "roles:create": "can_manage_roles",
+        "roles:read": "can_manage_roles",
+        "roles:update": "can_manage_roles",
+        "roles:delete": "can_manage_roles",
+        "roles:manage": "can_manage_roles",
         # RBAC03: Billing Manager permissions
         "billing:read": "can_view_billing",
         "billing:update": "can_manage_billing",
@@ -518,6 +594,7 @@ async def get_role_permissions(
         'can_view_analytics': False,
         'can_manage_settings': False,
         'can_manage_users': False,
+        'can_manage_roles': False,
         # RBAC03: Billing Manager permissions
         'can_view_billing': False,
         'can_manage_billing': False,
@@ -846,19 +923,123 @@ async def create_user(
         from sqlalchemy import text
         import json
 
-        # Reset all permissions to False first
-        request.can_create_jd = False
-        request.can_manage_jd = False
-        request.can_upload_resumes = False
-        request.can_view_resumes = False
-        request.can_access_internal_db = False
-        request.can_create_assessments = False
-        request.can_view_analytics = False
-        request.can_manage_settings = False
-        request.can_manage_users = False
-        request.can_view_billing = False
-        request.can_view_invoices = False
-        request.can_view_usage = False
+        # FIX: Don't reset ALL permissions to False - instead, initialize with role defaults
+        # This ensures role-based permissions (like billing_manager's billing access) are preserved
+        role_str = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
+        role_str = role_str.lower()
+
+        # Initialize permissions based on role defaults (including granular permissions)
+        if role_str == "billing_manager":
+            # Billing Manager defaults - preserve billing permissions
+            # Legacy
+            request.can_create_jd = False
+            request.can_manage_jd = False
+            request.can_upload_resumes = False
+            request.can_view_resumes = False
+            request.can_access_internal_db = False
+            request.can_create_assessments = False
+            request.can_view_analytics = True
+            request.can_manage_settings = False
+            request.can_manage_users = False
+            request.can_manage_roles = False
+            request.can_view_billing = True
+            request.can_view_invoices = True
+            request.can_view_usage = True
+            # Granular
+            request.can_view_jd = False
+            request.can_update_jd = False
+            request.can_delete_jd = False
+            request.can_update_resumes = False
+            request.can_delete_resumes = False
+            request.can_view_assessments = False
+            request.can_update_assessments = False
+            request.can_delete_assessments = False
+            request.can_view_settings = False
+            request.can_update_settings = False
+            request.can_view_users = False
+            request.can_create_users = False
+            request.can_update_users = False
+            request.can_delete_users = False
+            request.can_view_roles = False
+            request.can_create_roles = False
+            request.can_update_roles = False
+            request.can_delete_roles = False
+            request.can_manage_billing = False
+
+        elif role_str == "tenant_admin" or role_str == "admin":
+            # Admin gets all permissions
+            # Legacy
+            request.can_create_jd = True
+            request.can_manage_jd = True
+            request.can_upload_resumes = True
+            request.can_view_resumes = True
+            request.can_access_internal_db = True
+            request.can_create_assessments = True
+            request.can_view_analytics = True
+            request.can_manage_settings = True
+            request.can_manage_users = True
+            request.can_manage_roles = True
+            request.can_view_billing = True
+            request.can_view_invoices = True
+            request.can_view_usage = True
+            # Granular
+            request.can_view_jd = True
+            request.can_update_jd = True
+            request.can_delete_jd = True
+            request.can_update_resumes = True
+            request.can_delete_resumes = True
+            request.can_view_assessments = True
+            request.can_update_assessments = True
+            request.can_delete_assessments = True
+            request.can_view_settings = True
+            request.can_update_settings = True
+            request.can_view_users = True
+            request.can_create_users = True
+            request.can_update_users = True
+            request.can_delete_users = True
+            request.can_view_roles = True
+            request.can_create_roles = True
+            request.can_update_roles = True
+            request.can_delete_roles = True
+            request.can_manage_billing = True
+
+        else:
+            # For other roles (recruiter, viewer, standard_user), reset to False
+            # These roles don't have implicit permissions that need preserving
+            # Legacy
+            request.can_create_jd = False
+            request.can_manage_jd = False
+            request.can_upload_resumes = False
+            request.can_view_resumes = False
+            request.can_access_internal_db = False
+            request.can_create_assessments = False
+            request.can_view_analytics = False
+            request.can_manage_settings = False
+            request.can_manage_users = False
+            request.can_manage_roles = False
+            request.can_view_billing = False
+            request.can_view_invoices = False
+            request.can_view_usage = False
+            # Granular
+            request.can_view_jd = False
+            request.can_update_jd = False
+            request.can_delete_jd = False
+            request.can_update_resumes = False
+            request.can_delete_resumes = False
+            request.can_view_assessments = False
+            request.can_update_assessments = False
+            request.can_delete_assessments = False
+            request.can_view_settings = False
+            request.can_update_settings = False
+            request.can_view_users = False
+            request.can_create_users = False
+            request.can_update_users = False
+            request.can_delete_users = False
+            request.can_view_roles = False
+            request.can_create_roles = False
+            request.can_update_roles = False
+            request.can_delete_roles = False
+            request.can_manage_billing = False
 
         # Fetch permission codes for the selected permission IDs
         result = await db.execute(
@@ -867,32 +1048,159 @@ async def create_user(
         )
         permissions = result.fetchall()
 
-        # Map RBAC permissions to legacy booleans
+        # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
-            if perm_code.startswith('jd:'):
+            # ========== Job Descriptions ==========
+            if perm_code == 'jd:create':
                 request.can_create_jd = True
-                request.can_manage_jd = True
-            elif perm_code.startswith('resumes:') and perm_code not in ['resumes:read']:
+            elif perm_code == 'jd:read':
+                request.can_view_jd = True
+            elif perm_code == 'jd:update':
+                request.can_update_jd = True
+            elif perm_code == 'jd:delete':
+                request.can_delete_jd = True
+
+            # ========== Resumes ==========
+            elif perm_code == 'resumes:create' or perm_code == 'resumes:upload':
+                request.can_create_resumes = True
                 request.can_upload_resumes = True
             elif perm_code == 'resumes:read':
+                request.can_view_resumes_granular = True
                 request.can_view_resumes = True
-            elif perm_code.startswith('internal_db:'):
-                request.can_access_internal_db = True
-            elif perm_code.startswith('assessments:'):
+            elif perm_code == 'resumes:update':
+                request.can_update_resumes = True
+            elif perm_code == 'resumes:delete':
+                request.can_delete_resumes = True
+
+            # ========== Internal Database ==========
+            elif perm_code == 'internal_db:read':
+                request.can_view_internal_db = True
+            elif perm_code == 'internal_db:create':
+                request.can_create_internal_db = True
+            elif perm_code == 'internal_db:update':
+                request.can_update_internal_db = True
+            elif perm_code == 'internal_db:delete':
+                request.can_delete_internal_db = True
+
+            # ========== Assessments ==========
+            elif perm_code == 'assessments:create':
                 request.can_create_assessments = True
+            elif perm_code == 'assessments:read':
+                request.can_view_assessments = True
+            elif perm_code == 'assessments:update':
+                request.can_update_assessments = True
+            elif perm_code == 'assessments:delete':
+                request.can_delete_assessments = True
+
+            # ========== Analytics ==========
+            elif perm_code == 'analytics:read':
+                request.can_view_analytics_granular = True
+                request.can_view_analytics = True
+            elif perm_code == 'analytics:export':
+                request.can_export_analytics = True
             elif perm_code.startswith('analytics:'):
                 request.can_view_analytics = True
-            elif perm_code.startswith('settings:'):
-                request.can_manage_settings = True
-            elif perm_code.startswith('users:'):
-                request.can_manage_users = True
-            # RBAC03: Billing permissions
-            elif perm_code.startswith('billing:'):
+
+            # ========== Settings ==========
+            elif perm_code == 'settings:read':
+                request.can_view_settings = True
+            elif perm_code == 'settings:update':
+                request.can_update_settings = True
+            elif perm_code == 'settings:delete':
+                request.can_delete_settings = True
+            elif perm_code == 'settings:manage':
+                request.can_view_settings = True
+                request.can_update_settings = True
+                request.can_delete_settings = True
+
+            # ========== Users (GRANULAR) ==========
+            elif perm_code == 'users:read':
+                request.can_view_users = True
+            elif perm_code == 'users:create':
+                request.can_create_users = True
+            elif perm_code == 'users:update':
+                request.can_update_users = True
+            elif perm_code == 'users:delete':
+                request.can_delete_users = True
+            elif perm_code == 'users:manage':
+                request.can_view_users = True
+                request.can_create_users = True
+                request.can_update_users = True
+                request.can_delete_users = True
+
+            # ========== Roles (GRANULAR) ==========
+            elif perm_code == 'roles:read':
+                request.can_view_roles = True
+            elif perm_code == 'roles:create':
+                request.can_create_roles = True
+            elif perm_code == 'roles:update':
+                request.can_update_roles = True
+            elif perm_code == 'roles:delete':
+                request.can_delete_roles = True
+            elif perm_code == 'roles:manage':
+                request.can_view_roles = True
+                request.can_create_roles = True
+                request.can_update_roles = True
+                request.can_delete_roles = True
+
+            # ========== Billing & Subscriptions ==========
+            elif perm_code == 'billing:read':
+                request.can_view_billing_granular = True
                 request.can_view_billing = True
-            elif perm_code.startswith('invoices:'):
+            elif perm_code == 'billing:update':
+                request.can_update_billing = True
+            elif perm_code == 'billing:manage':
+                request.can_view_billing_granular = True
+                request.can_update_billing = True
+                request.can_manage_billing = True
+                request.can_view_billing = True
+
+            # ========== Invoices & Payments ==========
+            elif perm_code == 'invoices:read':
+                request.can_view_invoices_granular = True
                 request.can_view_invoices = True
-            elif perm_code.startswith('usage:'):
+            elif perm_code == 'invoices:create':
+                request.can_create_invoices = True
+            elif perm_code == 'invoices:update':
+                request.can_update_invoices = True
+            elif perm_code == 'invoices:delete':
+                request.can_delete_invoices = True
+
+            # ========== Usage & Quotas ==========
+            elif perm_code == 'usage:read':
+                request.can_view_usage_granular = True
                 request.can_view_usage = True
+            elif perm_code == 'usage:manage':
+                request.can_manage_usage = True
+
+        # ========== LEGACY PERMISSION CONSOLIDATION ==========
+        # Only set legacy "manage" permissions to True if user has ALL CRUD operations
+        # This ensures granular control - partial permissions don't grant "manage" access
+
+        # Job Descriptions: Set can_manage_jd ONLY if user has ALL CRUD (create, read, update, delete)
+        if request.can_create_jd and request.can_view_jd and request.can_update_jd and request.can_delete_jd:
+            request.can_manage_jd = True
+        # Otherwise keep whatever was set by role defaults (don't override)
+
+        # Users: Set can_manage_users ONLY if user has ALL CRUD
+        if request.can_view_users and request.can_create_users and request.can_update_users and request.can_delete_users:
+            request.can_manage_users = True
+        # Otherwise keep whatever was set by role defaults
+
+        # Roles: Set can_manage_roles ONLY if user has ALL CRUD
+        if request.can_view_roles and request.can_create_roles and request.can_update_roles and request.can_delete_roles:
+            request.can_manage_roles = True
+        # Otherwise keep whatever was set by role defaults
+
+        # Settings: Set can_manage_settings ONLY if user has ALL operations (read, update, delete)
+        if request.can_view_settings and request.can_update_settings and request.can_delete_settings:
+            request.can_manage_settings = True
+        # Otherwise keep whatever was set by role defaults
+
+        # Internal Database: Set can_access_internal_db ONLY if user has ALL CRUD
+        if request.can_view_internal_db and request.can_create_internal_db and request.can_update_internal_db and request.can_delete_internal_db:
+            request.can_access_internal_db = True
+        # Otherwise keep whatever was set by role defaults
 
     user = await user_service.create_user(data=request)
 
@@ -1045,6 +1353,124 @@ async def update_user(
     if request.permission_ids:
         from sqlalchemy import text
 
+        # FIX: Don't reset ALL permissions to False - instead, initialize with role defaults
+        # This ensures role-based permissions (like billing_manager's billing access) are preserved
+        role_str = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
+        role_str = role_str.lower()
+
+        # Initialize permissions based on role defaults (including granular permissions)
+        if role_str == "billing_manager":
+            # Billing Manager defaults - preserve billing permissions
+            # Legacy
+            request.can_create_jd = False
+            request.can_manage_jd = False
+            request.can_upload_resumes = False
+            request.can_view_resumes = False
+            request.can_access_internal_db = False
+            request.can_create_assessments = False
+            request.can_view_analytics = True
+            request.can_manage_settings = False
+            request.can_manage_users = False
+            request.can_manage_roles = False
+            request.can_view_billing = True
+            request.can_view_invoices = True
+            request.can_view_usage = True
+            # Granular
+            request.can_view_jd = False
+            request.can_update_jd = False
+            request.can_delete_jd = False
+            request.can_update_resumes = False
+            request.can_delete_resumes = False
+            request.can_view_assessments = False
+            request.can_update_assessments = False
+            request.can_delete_assessments = False
+            request.can_view_settings = False
+            request.can_update_settings = False
+            request.can_view_users = False
+            request.can_create_users = False
+            request.can_update_users = False
+            request.can_delete_users = False
+            request.can_view_roles = False
+            request.can_create_roles = False
+            request.can_update_roles = False
+            request.can_delete_roles = False
+            request.can_manage_billing = False
+
+        elif role_str == "tenant_admin" or role_str == "admin":
+            # Admin gets all permissions
+            # Legacy
+            request.can_create_jd = True
+            request.can_manage_jd = True
+            request.can_upload_resumes = True
+            request.can_view_resumes = True
+            request.can_access_internal_db = True
+            request.can_create_assessments = True
+            request.can_view_analytics = True
+            request.can_manage_settings = True
+            request.can_manage_users = True
+            request.can_manage_roles = True
+            request.can_view_billing = True
+            request.can_view_invoices = True
+            request.can_view_usage = True
+            # Granular
+            request.can_view_jd = True
+            request.can_update_jd = True
+            request.can_delete_jd = True
+            request.can_update_resumes = True
+            request.can_delete_resumes = True
+            request.can_view_assessments = True
+            request.can_update_assessments = True
+            request.can_delete_assessments = True
+            request.can_view_settings = True
+            request.can_update_settings = True
+            request.can_view_users = True
+            request.can_create_users = True
+            request.can_update_users = True
+            request.can_delete_users = True
+            request.can_view_roles = True
+            request.can_create_roles = True
+            request.can_update_roles = True
+            request.can_delete_roles = True
+            request.can_manage_billing = True
+
+        else:
+            # For other roles (recruiter, viewer, standard_user), reset to False
+            # These roles don't have implicit permissions that need preserving
+            # Legacy
+            request.can_create_jd = False
+            request.can_manage_jd = False
+            request.can_upload_resumes = False
+            request.can_view_resumes = False
+            request.can_access_internal_db = False
+            request.can_create_assessments = False
+            request.can_view_analytics = False
+            request.can_manage_settings = False
+            request.can_manage_users = False
+            request.can_manage_roles = False
+            request.can_view_billing = False
+            request.can_view_invoices = False
+            request.can_view_usage = False
+            # Granular
+            request.can_view_jd = False
+            request.can_update_jd = False
+            request.can_delete_jd = False
+            request.can_update_resumes = False
+            request.can_delete_resumes = False
+            request.can_view_assessments = False
+            request.can_update_assessments = False
+            request.can_delete_assessments = False
+            request.can_view_settings = False
+            request.can_update_settings = False
+            request.can_view_users = False
+            request.can_create_users = False
+            request.can_update_users = False
+            request.can_delete_users = False
+            request.can_view_roles = False
+            request.can_create_roles = False
+            request.can_update_roles = False
+            request.can_delete_roles = False
+            request.can_manage_billing = False
+
         # Fetch permission codes for the selected permission IDs
         result = await db.execute(
             text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
@@ -1052,46 +1478,159 @@ async def update_user(
         )
         permissions = result.fetchall()
 
-        # Reset all permissions to False first
-        request.can_create_jd = False
-        request.can_manage_jd = False
-        request.can_upload_resumes = False
-        request.can_view_resumes = False
-        request.can_access_internal_db = False
-        request.can_create_assessments = False
-        request.can_view_analytics = False
-        request.can_manage_settings = False
-        request.can_manage_users = False
-        request.can_view_billing = False
-        request.can_view_invoices = False
-        request.can_view_usage = False
-
-        # Map RBAC permissions to legacy booleans
+        # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
-            if perm_code.startswith('jd:'):
+            # ========== Job Descriptions ==========
+            if perm_code == 'jd:create':
                 request.can_create_jd = True
-                request.can_manage_jd = True
-            elif perm_code.startswith('resumes:') and perm_code not in ['resumes:read']:
+            elif perm_code == 'jd:read':
+                request.can_view_jd = True
+            elif perm_code == 'jd:update':
+                request.can_update_jd = True
+            elif perm_code == 'jd:delete':
+                request.can_delete_jd = True
+
+            # ========== Resumes ==========
+            elif perm_code == 'resumes:create' or perm_code == 'resumes:upload':
+                request.can_create_resumes = True
                 request.can_upload_resumes = True
             elif perm_code == 'resumes:read':
+                request.can_view_resumes_granular = True
                 request.can_view_resumes = True
-            elif perm_code.startswith('internal_db:'):
-                request.can_access_internal_db = True
-            elif perm_code.startswith('assessments:'):
+            elif perm_code == 'resumes:update':
+                request.can_update_resumes = True
+            elif perm_code == 'resumes:delete':
+                request.can_delete_resumes = True
+
+            # ========== Internal Database ==========
+            elif perm_code == 'internal_db:read':
+                request.can_view_internal_db = True
+            elif perm_code == 'internal_db:create':
+                request.can_create_internal_db = True
+            elif perm_code == 'internal_db:update':
+                request.can_update_internal_db = True
+            elif perm_code == 'internal_db:delete':
+                request.can_delete_internal_db = True
+
+            # ========== Assessments ==========
+            elif perm_code == 'assessments:create':
                 request.can_create_assessments = True
+            elif perm_code == 'assessments:read':
+                request.can_view_assessments = True
+            elif perm_code == 'assessments:update':
+                request.can_update_assessments = True
+            elif perm_code == 'assessments:delete':
+                request.can_delete_assessments = True
+
+            # ========== Analytics ==========
+            elif perm_code == 'analytics:read':
+                request.can_view_analytics_granular = True
+                request.can_view_analytics = True
+            elif perm_code == 'analytics:export':
+                request.can_export_analytics = True
             elif perm_code.startswith('analytics:'):
                 request.can_view_analytics = True
-            elif perm_code.startswith('settings:'):
-                request.can_manage_settings = True
-            elif perm_code.startswith('users:'):
-                request.can_manage_users = True
-            # RBAC03: Billing permissions
-            elif perm_code.startswith('billing:'):
+
+            # ========== Settings ==========
+            elif perm_code == 'settings:read':
+                request.can_view_settings = True
+            elif perm_code == 'settings:update':
+                request.can_update_settings = True
+            elif perm_code == 'settings:delete':
+                request.can_delete_settings = True
+            elif perm_code == 'settings:manage':
+                request.can_view_settings = True
+                request.can_update_settings = True
+                request.can_delete_settings = True
+
+            # ========== Users (GRANULAR) ==========
+            elif perm_code == 'users:read':
+                request.can_view_users = True
+            elif perm_code == 'users:create':
+                request.can_create_users = True
+            elif perm_code == 'users:update':
+                request.can_update_users = True
+            elif perm_code == 'users:delete':
+                request.can_delete_users = True
+            elif perm_code == 'users:manage':
+                request.can_view_users = True
+                request.can_create_users = True
+                request.can_update_users = True
+                request.can_delete_users = True
+
+            # ========== Roles (GRANULAR) ==========
+            elif perm_code == 'roles:read':
+                request.can_view_roles = True
+            elif perm_code == 'roles:create':
+                request.can_create_roles = True
+            elif perm_code == 'roles:update':
+                request.can_update_roles = True
+            elif perm_code == 'roles:delete':
+                request.can_delete_roles = True
+            elif perm_code == 'roles:manage':
+                request.can_view_roles = True
+                request.can_create_roles = True
+                request.can_update_roles = True
+                request.can_delete_roles = True
+
+            # ========== Billing & Subscriptions ==========
+            elif perm_code == 'billing:read':
+                request.can_view_billing_granular = True
                 request.can_view_billing = True
-            elif perm_code.startswith('invoices:'):
+            elif perm_code == 'billing:update':
+                request.can_update_billing = True
+            elif perm_code == 'billing:manage':
+                request.can_view_billing_granular = True
+                request.can_update_billing = True
+                request.can_manage_billing = True
+                request.can_view_billing = True
+
+            # ========== Invoices & Payments ==========
+            elif perm_code == 'invoices:read':
+                request.can_view_invoices_granular = True
                 request.can_view_invoices = True
-            elif perm_code.startswith('usage:'):
+            elif perm_code == 'invoices:create':
+                request.can_create_invoices = True
+            elif perm_code == 'invoices:update':
+                request.can_update_invoices = True
+            elif perm_code == 'invoices:delete':
+                request.can_delete_invoices = True
+
+            # ========== Usage & Quotas ==========
+            elif perm_code == 'usage:read':
+                request.can_view_usage_granular = True
                 request.can_view_usage = True
+            elif perm_code == 'usage:manage':
+                request.can_manage_usage = True
+
+        # ========== LEGACY PERMISSION CONSOLIDATION ==========
+        # Only set legacy "manage" permissions to True if user has ALL CRUD operations
+        # This ensures granular control - partial permissions don't grant "manage" access
+
+        # Job Descriptions: Set can_manage_jd ONLY if user has ALL CRUD (create, read, update, delete)
+        if request.can_create_jd and request.can_view_jd and request.can_update_jd and request.can_delete_jd:
+            request.can_manage_jd = True
+        # Otherwise keep whatever was set by role defaults (don't override)
+
+        # Users: Set can_manage_users ONLY if user has ALL CRUD
+        if request.can_view_users and request.can_create_users and request.can_update_users and request.can_delete_users:
+            request.can_manage_users = True
+        # Otherwise keep whatever was set by role defaults
+
+        # Roles: Set can_manage_roles ONLY if user has ALL CRUD
+        if request.can_view_roles and request.can_create_roles and request.can_update_roles and request.can_delete_roles:
+            request.can_manage_roles = True
+        # Otherwise keep whatever was set by role defaults
+
+        # Settings: Set can_manage_settings ONLY if user has ALL operations (read, update, delete)
+        if request.can_view_settings and request.can_update_settings and request.can_delete_settings:
+            request.can_manage_settings = True
+        # Otherwise keep whatever was set by role defaults
+
+        # Internal Database: Set can_access_internal_db ONLY if user has ALL CRUD
+        if request.can_view_internal_db and request.can_create_internal_db and request.can_update_internal_db and request.can_delete_internal_db:
+            request.can_access_internal_db = True
+        # Otherwise keep whatever was set by role defaults
 
     user_service = TenantUserService(db)
     user = await user_service.update_user(
