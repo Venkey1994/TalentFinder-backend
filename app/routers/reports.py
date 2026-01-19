@@ -2,7 +2,7 @@
 Reports & Exports Router
 """
 from io import BytesIO
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
@@ -13,6 +13,8 @@ from app.database import get_db
 from app.services.reports import ReportService
 from app.dependencies import get_current_user, require_permission
 from app.models.user import User
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 router = APIRouter()
 
@@ -125,6 +127,7 @@ async def export_jd_report(
 @router.get("/export/assessment/{assessment_id}")
 async def export_assessment_report(
     assessment_id: UUID,
+    request: Request,
     format: str = Query("pdf", description="pdf or excel"),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -147,6 +150,25 @@ async def export_assessment_report(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No data available for this assessment"
             )
+
+        # AS-27: Log audit trail for individual PDF generation
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.EXPORT_PDF,
+            entity_type="assessment_report",
+            entity_id=assessment_id,
+            details={
+                "assessment_id": str(assessment_id),
+                "format": format,
+                "export_type": "individual",
+                "generated_by": current_user.email,
+            },
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            auto_commit=True,
+        )
 
         # Return PDF as streaming response
         return StreamingResponse(
@@ -173,6 +195,7 @@ async def export_assessment_report(
 @router.post("/export/assessments/bulk")
 async def export_assessments_bulk(
     assessment_ids: List[UUID],
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -205,6 +228,26 @@ async def export_assessments_bulk(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No data available for the selected assessments"
             )
+
+        # AS-27: Log audit trail for bulk PDF generation
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.EXPORT_PDF,
+            entity_type="assessment_report_bulk",
+            entity_id=assessment_ids[0] if assessment_ids else None,  # Use first ID as reference
+            details={
+                "assessment_ids": [str(aid) for aid in assessment_ids],
+                "assessment_count": len(assessment_ids),
+                "format": "pdf",
+                "export_type": "bulk",
+                "generated_by": current_user.email,
+            },
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            auto_commit=True,
+        )
 
         # Return ZIP as streaming response
         return StreamingResponse(

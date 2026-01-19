@@ -1319,6 +1319,7 @@ async def list_assessment_results(
 
     assessment_title = assessment.title or "Untitled Assessment"
     jd_title = "General Assessment"
+    jd_id = assessment.jd_id  # AS-22: JD ID for JD-wise mapping
     if assessment.job_description:
         jd_title = assessment.job_description.title or jd_title
 
@@ -1367,6 +1368,8 @@ async def list_assessment_results(
         items.append(AssessmentAttemptResponse(
             id=attempt.id,
             invitation_id=attempt.invitation_id,
+            assessment_id=assessment_id,  # AS-22: Assessment Definition ID
+            jd_id=jd_id,  # AS-22: JD ID for JD-wise mapping
             candidate_name=invitation.candidate_name if invitation else "Unknown",
             candidate_email=invitation.candidate_email if invitation else "",
             candidate_phone=invitation.candidate_phone if invitation else None,
@@ -1577,9 +1580,11 @@ async def get_result_details(
     return {
         "id": str(attempt.id),
         "assessment_id": str(assessment_id),
+        "jd_id": str(assessment.jd_id) if assessment else None,  # AS-22: JD ID for JD-wise mapping
         "candidate_name": attempt.invitation.candidate_name if attempt.invitation else "Unknown",
         "candidate_email": attempt.invitation.candidate_email if attempt.invitation else "",
         "assessment_title": assessment.title if assessment else "Assessment",
+        "jd_title": assessment.job_description.title if assessment and assessment.job_description else "General Assessment",  # AS-22
         "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
         "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
         "time_spent_seconds": attempt.time_spent_seconds,

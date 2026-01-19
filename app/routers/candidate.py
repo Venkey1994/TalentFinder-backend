@@ -44,6 +44,66 @@ from app.agents.scoring_agent import (
 router = APIRouter(tags=["Candidate Assessment"])
 
 
+# ==================== AS-20: SCOPE & PERMISSIONS ENFORCEMENT ====================
+
+async def block_authenticated_admin_recruiter(request: Request) -> None:
+    """
+    AS-20 Scope & Permissions: Block authenticated Admin/Recruiter from candidate runtime.
+
+    This function checks if the request contains a valid JWT token for an admin or recruiter.
+    If so, it blocks access to candidate-only endpoints.
+
+    Candidates access via invitation token (no JWT), so they pass through.
+    Admins/Recruiters who try to access candidate URLs with their JWT session are blocked.
+    """
+    from fastapi.security import OAuth2PasswordBearer
+    from jose import jwt, JWTError
+    from app.config import settings
+
+    # Check for Authorization header
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        # No JWT token - this is a candidate accessing via invitation token
+        return
+
+    try:
+        # Extract and validate JWT token
+        token = auth_header.split(" ")[1]
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+
+        # Check if this is a valid authenticated user
+        user_id = payload.get("sub")
+        tenant_id = payload.get("tenant_id")
+
+        if user_id and tenant_id:
+            # This is an authenticated user (admin/recruiter/etc.)
+            # Block access to candidate runtime
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "CANDIDATE_RUNTIME_ACCESS_BLOCKED",
+                    "message": "Recruiters and Administrators cannot access candidate assessment runtime.",
+                    "reason": "AS-20 Scope & Permissions: Assessment flow applies only to candidates.",
+                    "action_required": "Use the Assessment Management interface to view results and manage assessments.",
+                    "help_text": "Candidates receive unique invitation links via email to take assessments."
+                }
+            )
+    except JWTError:
+        # Invalid JWT - allow through (could be candidate with malformed header)
+        pass
+    except HTTPException:
+        # Re-raise our blocking exception
+        raise
+    except Exception as e:
+        # On unexpected errors, allow through (fail open for candidates)
+        print(f"[AS-20] Warning: Error checking auth header: {e}")
+        pass
+
+
 # ==================== PYDANTIC SCHEMAS ====================
 
 class AssessmentInfoResponse(BaseModel):
@@ -771,10 +831,12 @@ async def find_invitation_tenant(token: str):
 
 
 @router.get("/assessment/{token}", response_model=AssessmentInfoResponse)
-async def get_assessment_info(token: str, request: Request):
+async def get_assessment_info(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Get assessment information for a candidate.
     Token is the invitation_token from the email link.
+
+    AS-20: This endpoint is for candidates only. Authenticated Admin/Recruiter users are blocked.
     """
     # First try to get tenant info from query params (if provided)
     tenant_db_name = request.query_params.get("db")
@@ -920,12 +982,13 @@ async def get_assessment_info(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/consent")
-async def accept_consent(token: str, consent: ConsentRequest, request: Request):
+async def accept_consent(token: str, consent: ConsentRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Accept terms & conditions and proctoring consent.
     Must be done before starting the assessment.
 
     Candidate Consent Logging: Creates immutable consent log with all required attributes.
+    AS-20: This endpoint is for candidates only. Authenticated Admin/Recruiter users are blocked.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1017,10 +1080,11 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request):
 
 
 @router.post("/assessment/{token}/system-check")
-async def submit_system_check(token: str, check: SystemCheckRequest, request: Request):
+async def submit_system_check(token: str, check: SystemCheckRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Submit system check results.
     Verifies camera, mic, screen share, and browser compatibility.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1351,11 +1415,12 @@ async def _generate_questions_background(
 
 
 @router.post("/assessment/{token}/prepare")
-async def prepare_assessment(token: str, request: Request, background_tasks: BackgroundTasks):
+async def prepare_assessment(token: str, request: Request, background_tasks: BackgroundTasks, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Prepare assessment by creating attempt and triggering question generation in background.
     Called when user clicks "Begin Assessment" - before system check.
     This allows question generation to run in parallel with system check.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1470,10 +1535,11 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
 
 
 @router.get("/assessment/{token}/generation-status")
-async def get_generation_status(token: str, request: Request):
+async def get_generation_status(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Check the status of question generation.
     Called by frontend to poll for generation completion.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1544,10 +1610,11 @@ async def get_generation_status(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/start", response_model=StartAssessmentResponse)
-async def start_assessment(token: str, request: Request):
+async def start_assessment(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Start the assessment.
     Now checks if questions are already generated (from prepare step).
+    AS-20: This endpoint is for candidates only.
     """
     print(f"[DEBUG] start_assessment called for token: {token[:10]}...")
     tenant_db_name = request.query_params.get("db")
@@ -2047,10 +2114,11 @@ async def start_assessment(token: str, request: Request):
 
 
 @router.get("/assessment/{token}/question")
-async def get_current_question(token: str, request: Request):
+async def get_current_question(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Get the current question for the candidate.
     Supports navigation to specific question via question_number query param.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -2233,9 +2301,10 @@ async def get_current_question(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/answer")
-async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Request):
+async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Submit answer for current question and get next question.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -2770,10 +2839,11 @@ async def run_background_scoring(
 
 
 @router.post("/assessment/{token}/complete")
-async def complete_assessment(token: str, request: Request):
+async def complete_assessment(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Complete the assessment and trigger background scoring.
     Returns immediately; scoring happens asynchronously.
+    AS-20: This endpoint is for candidates only.
     """
     print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT CALLED for token: {token} ==========")
     tenant_db_name = request.query_params.get("db")
@@ -2985,9 +3055,10 @@ async def complete_assessment(token: str, request: Request):
 
 
 @router.get("/assessment/{token}/result")
-async def get_result(token: str, request: Request):
+async def get_result(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Get assessment results after completion.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -3206,9 +3277,10 @@ async def get_result(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/heartbeat")
-async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Request):
+async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Send heartbeat to keep session alive and track proctoring status.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -3298,9 +3370,10 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
 
 
 @router.post("/assessment/{token}/proctor-event")
-async def log_proctor_event(token: str, event: ProctorEventRequest, request: Request):
+async def log_proctor_event(token: str, event: ProctorEventRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Log proctoring event (screenshot, camera snapshot, etc.)
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
