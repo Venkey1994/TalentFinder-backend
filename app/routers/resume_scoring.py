@@ -374,12 +374,14 @@ async def score_resume(
         user_id=current_user.id,
     )
 
-    # Track usage to external admin API (quota decrease) - only for new scoring
-    if unit_consumed:
+    # Track usage to external admin API (quota decrease) - for new scoring only
+    # Always call external API when a NEW score is created (not for existing/idempotent scores)
+    if unit_consumed or not existing_score:
         try:
             from app.services.usage_tracking import track_usage_external
 
-            await track_usage_external(
+            print(f"[SCORING] Calling external API to deduct 1 RS unit for tenant {current_user.tenant_id}")
+            result = await track_usage_external(
                 api_key=str(current_user.tenant_id),
                 quota_type="RS",
                 amount=1,
@@ -393,6 +395,7 @@ async def score_resume(
                 },
                 tenant_id=str(current_user.tenant_id),
             )
+            print(f"[SCORING] External API response: {result}")
         except Exception as e:
             # Log error but don't fail the scoring operation
             print(f"[SCORING] Failed to record usage to external API: {e}")
