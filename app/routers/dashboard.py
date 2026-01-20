@@ -84,6 +84,9 @@ class DashboardResponse(BaseModel):
 def get_time_ago(dt: datetime) -> str:
     """Convert datetime to human-readable time ago string"""
     now = datetime.utcnow()
+    # Handle timezone-aware datetimes by removing tzinfo
+    if dt.tzinfo is not None:
+        dt = dt.replace(tzinfo=None)
     diff = now - dt
 
     if diff.days > 0:

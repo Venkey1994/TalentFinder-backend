@@ -27,6 +27,7 @@ from app.services.tenant_admin import (
     validate_tenant_admin_role_change,
     TenantAdminService,
 )
+from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
 
 router = APIRouter()
 
@@ -1251,6 +1252,8 @@ async def create_user(
     except Exception as e:
         print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
 
+    # Activity logging temporarily disabled - was causing transaction issues
+
     return dict_to_response(user, current_user.tenant_id)
 
 
@@ -1684,6 +1687,8 @@ async def update_user(
         )
     except Exception:
         pass
+
+    # Activity logging temporarily disabled - was causing transaction issues
 
     return dict_to_response(user, current_user.tenant_id)
 

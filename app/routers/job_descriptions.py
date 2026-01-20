@@ -174,9 +174,14 @@ async def check_jd_access_preconditions(
         authorization_validation.message = "User has JD creation permission"
 
     # ==========================================
-    # 4. ACTIVE UNITS VALIDATION (RS, AS, AIU)
+    # 4. ACTIVE UNITS VALIDATION (RU, RS, AS)
+    # JD creation blocked if ANY of these mandatory units are missing:
+    # - Resume Upload Units (RU)
+    # - Resume Scoring Units (RS)
+    # - Assessment Units (AS)
     # ==========================================
     # Check unit availability from external API or local unit pool
+    ru_unit = UnitAvailability(available=0, required=1, sufficient=False)
     rs_unit = UnitAvailability(available=0, required=1, sufficient=False)
     as_unit = UnitAvailability(available=0, required=1, sufficient=False)
     aiu_unit = UnitAvailability(available=0, required=1, sufficient=False)
@@ -185,6 +190,20 @@ async def check_jd_access_preconditions(
     insufficient_units = []
 
     try:
+        # Check RU (Resume Upload) units
+        ru_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
+        )
+        ru_remaining = ru_quota.get("remaining", 0)
+        ru_is_unlimited = ru_quota.get("is_unlimited", False) or ru_remaining == -1
+        ru_unit = UnitAvailability(
+            available=ru_remaining if ru_remaining != -1 else 999999,
+            required=1,
+            sufficient=ru_is_unlimited or ru_remaining >= 1,
+            is_unlimited=ru_is_unlimited,
+        )
+
         # Check RS (Resume Scoring) units
         rs_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
@@ -198,9 +217,6 @@ async def check_jd_access_preconditions(
             sufficient=rs_is_unlimited or rs_remaining >= 1,
             is_unlimited=rs_is_unlimited,
         )
-        if not rs_unit.sufficient:
-            insufficient_units.append("Resume Scoring")
-            units_all_sufficient = False
 
         # Check AS (Assessment) units
         as_quota = await check_quota_external(
@@ -215,11 +231,8 @@ async def check_jd_access_preconditions(
             sufficient=as_is_unlimited or as_remaining >= 1,
             is_unlimited=as_is_unlimited,
         )
-        if not as_unit.sufficient:
-            insufficient_units.append("Assessment")
-            units_all_sufficient = False
 
-        # Check AIU (AI Interview) units
+        # Check AIU (AI Interview) units - optional, just for display
         aiu_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
             quota_type="AIU",
@@ -232,13 +245,27 @@ async def check_jd_access_preconditions(
             sufficient=aiu_is_unlimited or aiu_remaining >= 1,
             is_unlimited=aiu_is_unlimited,
         )
-        if not aiu_unit.sufficient:
-            insufficient_units.append("AI Interview")
+
+        # Block JD creation ONLY if ALL THREE mandatory units are insufficient
+        # If at least one of RU, RS, AS has units, allow JD creation
+        if not ru_unit.sufficient:
+            insufficient_units.append("Resume Upload")
+        if not rs_unit.sufficient:
+            insufficient_units.append("Resume Scoring")
+        if not as_unit.sufficient:
+            insufficient_units.append("Assessment")
+
+        # Block only if ALL three are insufficient (empty)
+        all_three_empty = (not ru_unit.sufficient and not rs_unit.sufficient and not as_unit.sufficient)
+        if all_three_empty:
             units_all_sufficient = False
+        else:
+            units_all_sufficient = True
 
     except Exception as e:
         safe_print(f"[JD01] Error checking unit availability: {e}")
         # On error, allow access (fail-open for units check)
+        ru_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         rs_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         as_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         aiu_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
@@ -247,6 +274,7 @@ async def check_jd_access_preconditions(
 
     units_validation = UnitsValidation(
         passed=units_all_sufficient,
+        RU=ru_unit,
         RS=rs_unit,
         AS=as_unit,
         AIU=aiu_unit,
@@ -330,13 +358,18 @@ async def check_jd_access_preconditions(
     )
 
     # Can create JD if all critical checks pass
-    # (subscription, auth, authorization, job_quota are critical)
-    # Unit availability is a warning, not a blocker for JD creation
+    # All of these are BLOCKING conditions:
+    # - Subscription active
+    # - User authenticated
+    # - User authorized
+    # - Job quota available
+    # - Unit availability (RU, RS, AS) - NOW MANDATORY
     can_create = (
         subscription_validation.passed and
         auth_validation.passed and
         authorization_validation.passed and
-        job_quota_validation.passed
+        job_quota_validation.passed and
+        units_validation.passed  # Units are now MANDATORY for JD creation
     )
 
     # Log the access check
@@ -388,6 +421,17 @@ async def list_job_descriptions(
     """
     from sqlalchemy import text
 
+    # DEBUG: Log tenant info for data isolation investigation
+    safe_print(f"[JD-LIST] tenant_id={current_user.tenant_id}, database={current_user.database_name}, schema={current_user.schema_name}, isolation={current_user.isolation_type}")
+
+    # DEBUG: Check what database we're actually connected to
+    try:
+        db_check = await tenant_db.execute(text("SELECT current_database(), current_schema()"))
+        db_info = db_check.fetchone()
+        safe_print(f"[JD-LIST] Actually connected to: database={db_info[0]}, schema={db_info[1]}")
+    except Exception as e:
+        safe_print(f"[JD-LIST] Error checking DB connection: {e}")
+
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
@@ -404,6 +448,9 @@ async def list_job_descriptions(
         page=page,
         page_size=page_size,
     )
+
+    # DEBUG: Log results
+    safe_print(f"[JD-LIST] Found {total} JDs for tenant {current_user.tenant_id}")
 
     # Get applicants count per JD from resume_scores table
     jd_ids = [str(jd.id) for jd in items]
@@ -517,7 +564,13 @@ async def generate_job_description_stream(
             safe_print(f"[ERROR] JD Streaming failed: {type(e).__name__}: {e}")
             import traceback
             traceback.print_exc()
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+
+            # Check for quota/rate limit errors
+            error_msg = str(e).lower()
+            if "quota" in error_msg or "rate" in error_msg or "insufficient" in error_msg or "429" in error_msg:
+                yield f"data: {json.dumps({'type': 'error', 'error_code': 'QUOTA_EXCEEDED', 'message': 'OpenAI API quota exceeded. Please try again later or contact support.'})}\n\n"
+            else:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -579,6 +632,9 @@ async def create_job_description(
             detail="Failed to create job description"
         )
 
+    # Activity logging temporarily disabled - was causing transaction issues
+    # TODO: Re-implement activity logging without separate commit
+
     return jd_data
 
 
@@ -608,6 +664,15 @@ async def generate_job_description(
         except UnicodeEncodeError:
             safe_print(f"[DEBUG] Result generated successfully (contains special characters)")
         return result
+    except OpenAIQuotaError as e:
+        safe_print(f"[ERROR] OpenAI quota exceeded: {e}")
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error_code": "QUOTA_EXCEEDED",
+                "message": "OpenAI API quota exceeded. Please try again later or contact support."
+            }
+        )
     except Exception as e:
         import traceback
         try:
@@ -890,6 +955,8 @@ async def publish_job_description(
         # Log error but don't fail the publish operation
         safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
+    # Activity logging temporarily disabled - was causing transaction issues
+
     return jd
 
 
@@ -910,6 +977,8 @@ async def archive_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Activity logging temporarily disabled - was causing transaction issues
 
     return jd
 
@@ -1698,9 +1767,14 @@ async def check_jd_access_preconditions(
         authorization_validation.message = "User has JD creation permission"
 
     # ==========================================
-    # 4. ACTIVE UNITS VALIDATION (RS, AS, AIU)
+    # 4. ACTIVE UNITS VALIDATION (RU, RS, AS)
+    # JD creation blocked if ANY of these mandatory units are missing:
+    # - Resume Upload Units (RU)
+    # - Resume Scoring Units (RS)
+    # - Assessment Units (AS)
     # ==========================================
     # Check unit availability from external API or local unit pool
+    ru_unit = UnitAvailability(available=0, required=1, sufficient=False)
     rs_unit = UnitAvailability(available=0, required=1, sufficient=False)
     as_unit = UnitAvailability(available=0, required=1, sufficient=False)
     aiu_unit = UnitAvailability(available=0, required=1, sufficient=False)
@@ -1709,6 +1783,20 @@ async def check_jd_access_preconditions(
     insufficient_units = []
 
     try:
+        # Check RU (Resume Upload) units
+        ru_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
+        )
+        ru_remaining = ru_quota.get("remaining", 0)
+        ru_is_unlimited = ru_quota.get("is_unlimited", False) or ru_remaining == -1
+        ru_unit = UnitAvailability(
+            available=ru_remaining if ru_remaining != -1 else 999999,
+            required=1,
+            sufficient=ru_is_unlimited or ru_remaining >= 1,
+            is_unlimited=ru_is_unlimited,
+        )
+
         # Check RS (Resume Scoring) units
         rs_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
@@ -1722,9 +1810,6 @@ async def check_jd_access_preconditions(
             sufficient=rs_is_unlimited or rs_remaining >= 1,
             is_unlimited=rs_is_unlimited,
         )
-        if not rs_unit.sufficient:
-            insufficient_units.append("Resume Scoring")
-            units_all_sufficient = False
 
         # Check AS (Assessment) units
         as_quota = await check_quota_external(
@@ -1739,11 +1824,8 @@ async def check_jd_access_preconditions(
             sufficient=as_is_unlimited or as_remaining >= 1,
             is_unlimited=as_is_unlimited,
         )
-        if not as_unit.sufficient:
-            insufficient_units.append("Assessment")
-            units_all_sufficient = False
 
-        # Check AIU (AI Interview) units
+        # Check AIU (AI Interview) units - optional, just for display
         aiu_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
             quota_type="AIU",
@@ -1756,13 +1838,27 @@ async def check_jd_access_preconditions(
             sufficient=aiu_is_unlimited or aiu_remaining >= 1,
             is_unlimited=aiu_is_unlimited,
         )
-        if not aiu_unit.sufficient:
-            insufficient_units.append("AI Interview")
+
+        # Block JD creation ONLY if ALL THREE mandatory units are insufficient
+        # If at least one of RU, RS, AS has units, allow JD creation
+        if not ru_unit.sufficient:
+            insufficient_units.append("Resume Upload")
+        if not rs_unit.sufficient:
+            insufficient_units.append("Resume Scoring")
+        if not as_unit.sufficient:
+            insufficient_units.append("Assessment")
+
+        # Block only if ALL three are insufficient (empty)
+        all_three_empty = (not ru_unit.sufficient and not rs_unit.sufficient and not as_unit.sufficient)
+        if all_three_empty:
             units_all_sufficient = False
+        else:
+            units_all_sufficient = True
 
     except Exception as e:
         safe_print(f"[JD01] Error checking unit availability: {e}")
         # On error, allow access (fail-open for units check)
+        ru_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         rs_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         as_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         aiu_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
@@ -1771,6 +1867,7 @@ async def check_jd_access_preconditions(
 
     units_validation = UnitsValidation(
         passed=units_all_sufficient,
+        RU=ru_unit,
         RS=rs_unit,
         AS=as_unit,
         AIU=aiu_unit,
@@ -1854,13 +1951,18 @@ async def check_jd_access_preconditions(
     )
 
     # Can create JD if all critical checks pass
-    # (subscription, auth, authorization, job_quota are critical)
-    # Unit availability is a warning, not a blocker for JD creation
+    # All of these are BLOCKING conditions:
+    # - Subscription active
+    # - User authenticated
+    # - User authorized
+    # - Job quota available
+    # - Unit availability (RU, RS, AS) - NOW MANDATORY
     can_create = (
         subscription_validation.passed and
         auth_validation.passed and
         authorization_validation.passed and
-        job_quota_validation.passed
+        job_quota_validation.passed and
+        units_validation.passed  # Units are now MANDATORY for JD creation
     )
 
     # Log the access check

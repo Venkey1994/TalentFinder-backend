@@ -265,7 +265,7 @@ MIGRATION_TABLES = {
             user_agent TEXT,
             units_consumed INTEGER DEFAULT 0,
             unit_type VARCHAR(50),
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         )
     """,
 
@@ -711,7 +711,7 @@ MIGRATION_TABLES = {
             details JSONB DEFAULT '{}',
             ip_address VARCHAR(50),
             user_agent TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         )
     """,
 
@@ -1852,6 +1852,25 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     END $$;
                 """
                 await conn.execute(text(alter_company_settings_sql))
+
+                # Fix timestamp columns to use TIMESTAMP WITH TIME ZONE
+                # This ensures timezone-aware datetimes work correctly
+                alter_timestamp_tz_sql = """
+                    DO $$
+                    BEGIN
+                        -- Fix audit_logs.created_at
+                        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'audit_logs') THEN
+                            ALTER TABLE audit_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
+                        END IF;
+
+                        -- Fix activity_logs.created_at
+                        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'activity_logs') THEN
+                            ALTER TABLE activity_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
+                        END IF;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_timestamp_tz_sql))
 
             results.append(TableInfo(
                 name="column_updates",
