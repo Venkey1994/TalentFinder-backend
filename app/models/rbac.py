@@ -2,7 +2,7 @@
 RBAC Models - Role-Based Access Control
 Supports dynamic roles, permissions, and user-role assignments
 """
-from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Integer, JSON
+from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Integer, JSON, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -90,6 +90,11 @@ class RolePermission(Base):
     # Relationships
     role = relationship("Role", back_populates="role_permissions")
     permission = relationship("Permission", back_populates="role_permissions")
+
+    # Unique constraint to prevent duplicate role-permission assignments
+    __table_args__ = (
+        UniqueConstraint('role_id', 'permission_id', name='uq_role_permission'),
+    )
 
 
 class UserRole(Base):
