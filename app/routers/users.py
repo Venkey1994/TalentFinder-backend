@@ -27,7 +27,7 @@ from app.services.tenant_admin import (
     validate_tenant_admin_role_change,
     TenantAdminService,
 )
-from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
+from app.services.activity_logging import log_user_created, log_user_updated
 
 router = APIRouter()
 
@@ -1252,7 +1252,35 @@ async def create_user(
     except Exception as e:
         print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
 
-    # Activity logging temporarily disabled - was causing transaction issues
+    # Log to local audit trail
+    role_str_log = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_CREATE,
+            entity_type="user",
+            entity_id=user.get("id"),
+            details={
+                "email": request.email,
+                "name": request.name,
+                "role": role_str_log,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log user creation: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_user_created(
+        tenant_id=current_user.tenant_id,
+        admin_user_id=current_user.id,
+        admin_email=current_user.email,
+        new_user_id=str(user.get("id")),
+        new_user_email=request.email,
+        role=role_str_log,
+    )
 
     return dict_to_response(user, current_user.tenant_id)
 
@@ -1669,13 +1697,13 @@ async def update_user(
         except Exception as e:
             print(f"[DEBUG] Failed to update user_role assignment: {e}")
 
-    # Log audit
+    # Log to local audit trail (tenant database)
     try:
         update_data = request.model_dump(exclude_unset=True)
         if "password" in update_data:
             update_data["password"] = "***"  # Don't log password
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_UPDATE,
@@ -1684,11 +1712,20 @@ async def update_user(
             details={"updated_fields": list(update_data.keys()), "email": user.get("email")},
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[AUDIT] Failed to log user update: {e}")
 
-    # Activity logging temporarily disabled - was causing transaction issues
+    # Log activity (fire-and-forget, won't block or affect transaction)
+    log_user_updated(
+        tenant_id=current_user.tenant_id,
+        admin_user_id=current_user.id,
+        admin_email=current_user.email,
+        updated_user_id=str(user_id),
+        updated_user_email=user.get("email"),
+        changes=list(update_data.keys()),
+    )
 
     return dict_to_response(user, current_user.tenant_id)
 

@@ -33,7 +33,9 @@ from app.utils.file_validation import (
 )
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
-from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
+from app.services.activity_logging import log_resume_uploaded, log_resume_deleted
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 # Import RAG assistant only if available
 try:
@@ -683,7 +685,33 @@ async def upload_single_resume(
     print(f"[RESUME-API] email: {resume_data.get('email')}")
     print(f"[RESUME-API] phone: {resume_data.get('phone')}")
 
-    # Activity logging temporarily disabled - was causing transaction issues
+    # Log to local audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_UPLOAD,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "candidate_name": resume_data.get('candidate_name', 'Unknown'),
+                "file_name": file.filename,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log resume upload: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_resume_uploaded(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(resume_id),
+        candidate_name=resume_data.get('candidate_name', 'Unknown'),
+        file_name=file.filename,
+    )
 
     # resume_data is already a dict, can be directly serialized by FastAPI
     return resume_data
@@ -1262,12 +1290,12 @@ async def delete_resume(
     from app.models.audit import AuditAction
 
     audit_service = AuditService(db)
-    await audit_service.log_audit_event(
+    await audit_service.log_action(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         action=AuditAction.RESUME_DELETE,
-        resource_type="resume",
-        resource_id=str(resume_id),
+        entity_type="resume",
+        entity_id=resume_id,
         details={
             "resume_id": str(resume_id),
             "candidate_name": resume_name,
@@ -1278,9 +1306,15 @@ async def delete_resume(
         },
         ip_address=request.client.host if request.client else None,
     )
-    await db.commit()
 
-    # Activity logging temporarily disabled - was causing transaction issues
+    # Log activity (fire-and-forget, won't block or affect transaction)
+    log_resume_deleted(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(resume_id),
+        candidate_name=resume_name,
+    )
 
 
 @router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])

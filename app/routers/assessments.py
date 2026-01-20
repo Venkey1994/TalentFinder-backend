@@ -13,6 +13,7 @@ import io
 from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.activity_logging import log_assessment_created, log_assessment_invite_sent
 from app.schemas.assessment import (
     AssessmentCreate,
     AssessmentUpdate,
@@ -789,6 +790,34 @@ async def create_assessment(
     )
     jd_title = jd_result.scalar() or "Unknown"
 
+    # Log to local audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_CREATE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment creation: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_assessment_created(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        assessment_id=str(assessment.id),
+        title=assessment.title,
+    )
+
     return AssessmentResponse(
         id=assessment.id,
         tenant_id=assessment.tenant_id,
@@ -1092,22 +1121,35 @@ async def invite_candidate(
         )
 
     # AS-27: Log audit trail for invitation
-    await log_audit(
-        db=db,
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_INVITE,
+            entity_type="assessment_invitation",
+            entity_id=invitation.id,
+            details={
+                "assessment_id": str(assessment_id),
+                "assessment_title": assessment.title,
+                "candidate_email": invitation.candidate_email,
+                "candidate_name": invitation.candidate_name,
+                "invitation_status": invitation.status.value if invitation.status else "pending",
+            },
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment invite: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_assessment_invite_sent(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        action=AuditAction.ASSESSMENT_INVITE,
-        entity_type="assessment_invitation",
-        entity_id=invitation.id,
-        details={
-            "assessment_id": str(assessment_id),
-            "assessment_title": assessment.title,
-            "candidate_email": invitation.candidate_email,
-            "candidate_name": invitation.candidate_name,
-            "invitation_status": invitation.status.value if invitation.status else "pending",
-        },
-        ip_address=http_request.client.host if http_request.client else None,
-        user_agent=http_request.headers.get("user-agent"),
+        user_email=current_user.email,
+        assessment_id=str(assessment_id),
+        candidate_email=invitation.candidate_email,
     )
 
     # Build proper response with assessment_title

@@ -29,6 +29,7 @@ from app.services.email import send_password_reset_otp, verify_password_reset_ot
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, CurrentUser
+from app.services.activity_logging import log_login, log_logout
 from app.models.user import User
 import re
 
@@ -80,9 +81,18 @@ async def login(
             details={"email": request.email},
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
-    except Exception:
-        pass  # Don't fail login on audit error
+    except Exception as e:
+        print(f"[AUDIT] Failed to log login: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_login(
+        tenant_id=result.user.tenant_id,
+        user_id=result.user.id,
+        user_email=result.user.email,
+        ip_address=req.client.host if req.client else None,
+    )
 
     return result
 
@@ -148,9 +158,17 @@ async def logout(
             details={"email": current_user.email},
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
-    except Exception:
-        pass  # Don't fail logout on audit error
+    except Exception as e:
+        print(f"[AUDIT] Failed to log logout: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_logout(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+    )
 
     # For tenant users, we just clear the token on client side
     # For main DB users, we can invalidate the session
