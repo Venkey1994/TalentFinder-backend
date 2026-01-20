@@ -2079,9 +2079,9 @@ class JDService:
         next_version = await self._get_next_version_number(jd_id)
 
         # First, update the status and version directly using raw SQL - this is the most reliable approach
-        # Cast :jd_id to uuid explicitly to ensure proper type matching in PostgreSQL
+        # Use CAST() instead of :: to avoid SQLAlchemy parameter parsing issues with asyncpg
         result = await self.db.execute(
-            text("UPDATE job_descriptions SET status = 'published', published_at = NOW(), current_version = :version WHERE id = :jd_id::uuid RETURNING id, status"),
+            text("UPDATE job_descriptions SET status = 'published', published_at = NOW(), current_version = :version WHERE id = CAST(:jd_id AS uuid) RETURNING id, status"),
             {"jd_id": str(jd_id), "version": next_version}
         )
         row = result.fetchone()
@@ -2109,7 +2109,7 @@ class JDService:
                            status, published_at, created_at, updated_at,
                            creation_method, creation_stage, coding_required, supported_languages,
                            allow_overqualified, job_level
-                    FROM job_descriptions WHERE id = :jd_id::uuid
+                    FROM job_descriptions WHERE id = CAST(:jd_id AS uuid)
                 """),
                 {"jd_id": str(jd_id)}
             )

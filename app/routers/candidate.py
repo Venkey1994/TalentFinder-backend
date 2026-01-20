@@ -165,6 +165,7 @@ class StartAssessmentResponse(BaseModel):
     rounds: List[Dict[str, Any]]
     first_question: Optional["QuestionResponse"] = None  # Forward reference
     message: str = "Assessment started successfully"
+    session_token: Optional[str] = None  # Unique session token for single-session enforcement
 
 
 class RoundProgress(BaseModel):
@@ -1535,17 +1536,82 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     detail="Assessment not prepared. Please click Begin Assessment first."
                 )
 
+            # ==========================================
+            # SINGLE SESSION ENFORCEMENT
+            # Prevent same assessment link from being used on multiple devices
+            # ==========================================
+            import secrets
+            current_user_agent = request.headers.get("user-agent", "")[:500]
+            current_ip = request.client.host if request.client else None
+            incoming_session_token = request.headers.get("X-Session-Token")
+
+            # If attempt is already in_progress, enforce single session
+            if attempt.status == "in_progress" and attempt.session_token:
+                # Check if this is the same session (browser refresh/resume) or different device
+                is_same_session = incoming_session_token == attempt.session_token
+
+                if not is_same_session:
+                    # Different device/browser trying to access - BLOCK
+                    print(f"[SECURITY] Multi-device attempt detected for invitation {invitation.id}")
+                    print(f"[SECURITY] Original session: {attempt.session_token[:20]}..., IP: {attempt.ip_address}")
+                    print(f"[SECURITY] Incoming session: {incoming_session_token[:20] if incoming_session_token else 'None'}..., IP: {current_ip}")
+
+                    # Log as proctoring violation
+                    proctor_event = ProctoringEvent(
+                        attempt_id=attempt.id,
+                        tenant_id=invitation.tenant_id,
+                        event_type="multi_device_attempt",
+                        severity="critical",
+                        timestamp=datetime.utcnow(),
+                        details={
+                            "original_ip": attempt.ip_address,
+                            "original_user_agent": attempt.user_agent[:100] if attempt.user_agent else None,
+                            "blocked_ip": current_ip,
+                            "blocked_user_agent": current_user_agent[:100],
+                            "message": "Attempt to access assessment from different device/browser"
+                        },
+                        client_info={"user_agent": current_user_agent, "ip": current_ip}
+                    )
+                    db.add(proctor_event)
+
+                    # Add to proctoring violations
+                    violations = attempt.proctoring_violations or []
+                    violations.append({
+                        "type": "multi_device_attempt",
+                        "timestamp": datetime.utcnow().isoformat(),
+                        "blocked_ip": current_ip,
+                        "severity": "critical"
+                    })
+                    attempt.proctoring_violations = violations
+
+                    await db.commit()
+
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "SESSION_ALREADY_ACTIVE",
+                            "message": "This assessment is already in progress on another device or browser. Only one active session is allowed.",
+                            "action_required": "Please continue on your original device/browser, or wait for the session to expire."
+                        }
+                    )
+
             # Check if questions are ready (from parallel generation)
             print(f"[DEBUG] Attempt status: {attempt.status}, questions_generated_at: {attempt.questions_generated_at}, completed_at: {attempt.completed_at}")
             if attempt.status == "ready" and attempt.questions_generated_at:
                 # Questions already generated in background - just start!
                 print(f"[CANDIDATE] Questions already generated, starting assessment immediately")
 
-                # Update attempt to in_progress
+                # Generate unique session token for this session
+                new_session_token = secrets.token_hex(32)
+
+                # Update attempt to in_progress with session tracking
                 attempt.started_at = datetime.utcnow()
                 attempt.status = "in_progress"
                 attempt.last_heartbeat = datetime.utcnow()
-                attempt.ip_address = request.client.host if request.client else None
+                attempt.ip_address = current_ip
+                attempt.user_agent = current_user_agent
+                attempt.session_token = new_session_token
+                print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
                 # Determine first round
                 first_round = attempt.current_round or ("hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"))
@@ -1644,6 +1710,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     rounds=rounds,
                     first_question=first_question_response,
                     message="Assessment started successfully (questions pre-generated)",
+                    session_token=new_session_token,  # Return session token for single-session enforcement
                 )
 
             # Check if still generating
@@ -1750,6 +1817,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         rounds=rounds,
                         first_question=first_question_response,
                         message="Resuming assessment",
+                        session_token=attempt.session_token,  # Return existing session token for resume
                     )
                 else:
                     # Attempt exists but no questions - reset and regenerate
@@ -1776,14 +1844,20 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             # Determine first round
             first_round = rounds[0]["type"] if rounds else "hr"
 
-            # Update attempt
+            # Generate unique session token for this session
+            new_session_token = secrets.token_hex(32)
+
+            # Update attempt with session tracking
             attempt.started_at = datetime.utcnow()
             attempt.current_round = first_round
             attempt.current_round_order = 1
             attempt.current_question_index = 0
             attempt.last_heartbeat = datetime.utcnow()
-            attempt.ip_address = request.client.host if request.client else None
+            attempt.ip_address = current_ip
+            attempt.user_agent = current_user_agent
+            attempt.session_token = new_session_token
             attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
+            print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
             # Update invitation status
             invitation.status = InvitationStatus.STARTED
@@ -1962,6 +2036,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 rounds=rounds,
                 first_question=first_question_response,
                 message="Assessment started successfully" if first_question_response else "No questions generated",
+                session_token=new_session_token,
             )
 
     except HTTPException:
@@ -2221,6 +2296,9 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             if question.attempt_id != attempt.id:
                 raise HTTPException(status_code=403, detail="Question does not belong to this attempt")
 
+            # Check if this is a new answer or editing a previous one
+            is_editing_previous = question.status == "answered"
+
             # Update question with answer (use helper methods for alternate field names)
             question.candidate_answer_text = answer.text_response
             question.candidate_answer_video_url = answer.get_video_url()
@@ -2231,31 +2309,31 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             question.answered_at = datetime.utcnow()
             question.status = "answered"
 
-            # Move to next question
-            attempt.current_question_index += 1
             attempt.auto_saved_at = datetime.utcnow()
 
-            # Check if there's a next question in current round
+            # Get the next question based on the submitted question's position and round
+            # This works correctly for both new answers and editing previous answers
             next_question_result = await db.execute(
                 select(AssessmentQuizAns)
                 .where(
                     AssessmentQuizAns.attempt_id == attempt.id,
-                    AssessmentQuizAns.round_type == attempt.current_round,
-                    AssessmentQuizAns.question_order == attempt.current_question_index + 1,
+                    AssessmentQuizAns.round_type == question.round_type,
+                    AssessmentQuizAns.question_order == question.question_order + 1,
                 )
                 .limit(1)
             )
             next_question = next_question_result.scalar_one_or_none()
 
+            # Only update current tracking if answering a new question (not editing)
+            if not is_editing_previous:
+                attempt.current_question_index = question.question_order
+                attempt.current_round = question.round_type
+
+            # Check if we've reached the end of this round (for the submitted question's round)
             round_completed = next_question is None
             assessment_completed = False
 
             if round_completed:
-                # Mark round end time
-                round_end_times = attempt.round_end_times or {}
-                round_end_times[attempt.current_round] = datetime.utcnow().isoformat()
-                attempt.round_end_times = round_end_times
-
                 # Check if there's a next round
                 rounds_order = []
                 if invitation.assessment.hr_enabled:
@@ -2265,19 +2343,12 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 if invitation.assessment.coding_enabled:
                     rounds_order.append("coding")
 
-                current_round_idx = rounds_order.index(attempt.current_round) if attempt.current_round in rounds_order else 0
+                # Find the index of the submitted question's round (not current_round)
+                submitted_round_idx = rounds_order.index(question.round_type) if question.round_type in rounds_order else 0
 
-                if current_round_idx < len(rounds_order) - 1:
-                    # Move to next round
-                    next_round = rounds_order[current_round_idx + 1]
-                    attempt.current_round = next_round
-                    attempt.current_round_order += 1
-                    attempt.current_question_index = 0
-
-                    # Mark round start time
-                    round_start_times = attempt.round_start_times or {}
-                    round_start_times[next_round] = datetime.utcnow().isoformat()
-                    attempt.round_start_times = round_start_times
+                if submitted_round_idx < len(rounds_order) - 1:
+                    # There's a next round - get its first question for the response
+                    next_round = rounds_order[submitted_round_idx + 1]
 
                     # Get first question of next round
                     next_question_result = await db.execute(
@@ -2290,16 +2361,39 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         .limit(1)
                     )
                     next_question = next_question_result.scalar_one_or_none()
-                else:
-                    # All rounds completed
-                    assessment_completed = True
 
-                    # Mark attempt and invitation as completed
-                    attempt.completed_at = datetime.utcnow()
-                    if attempt.started_at:
-                        attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
-                    invitation.status = InvitationStatus.COMPLETED
-                    invitation.completed_at = datetime.utcnow()
+                    # Only update tracking if this is a new answer (not editing previous)
+                    if not is_editing_previous:
+                        # Mark round end time
+                        round_end_times = attempt.round_end_times or {}
+                        round_end_times[question.round_type] = datetime.utcnow().isoformat()
+                        attempt.round_end_times = round_end_times
+
+                        # Move to next round
+                        attempt.current_round = next_round
+                        attempt.current_round_order += 1
+                        attempt.current_question_index = 0
+
+                        # Mark round start time
+                        round_start_times = attempt.round_start_times or {}
+                        round_start_times[next_round] = datetime.utcnow().isoformat()
+                        attempt.round_start_times = round_start_times
+                else:
+                    # All rounds completed - only mark as complete if not editing
+                    if not is_editing_previous:
+                        assessment_completed = True
+
+                        # Mark round end time
+                        round_end_times = attempt.round_end_times or {}
+                        round_end_times[question.round_type] = datetime.utcnow().isoformat()
+                        attempt.round_end_times = round_end_times
+
+                        # Mark attempt and invitation as completed
+                        attempt.completed_at = datetime.utcnow()
+                        if attempt.started_at:
+                            attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
+                        invitation.status = InvitationStatus.COMPLETED
+                        invitation.completed_at = datetime.utcnow()
 
             await db.commit()
 
@@ -3314,8 +3408,14 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
             severity = "low"
             if event.event_type in ["copy_attempt", "paste_attempt"]:
                 severity = "medium"
-            elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
+            elif event.event_type in ["camera_disabled", "microphone_disabled", "screen_share_stopped"]:
                 severity = "high"
+            elif event.event_type in ["camera_obstructed", "multiple_voices"]:
+                severity = "high"
+            elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
+                severity = "high"
+            elif event.event_type in ["voice_detected"]:
+                severity = "medium"
             elif event.event_type in ["tab_switch", "window_blur"]:
                 severity = "low"
 
@@ -3363,6 +3463,34 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 attempt.proctoring_violations = violations
 
             elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            # New proctoring events
+            elif event.event_type in ["voice_detected", "multiple_voices"]:
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            elif event.event_type in ["microphone_disabled", "camera_obstructed"]:
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
                 violations = attempt.proctoring_violations or []
                 violations.append({
                     "type": event.event_type,

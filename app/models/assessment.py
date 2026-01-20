@@ -299,6 +299,8 @@ class AssessmentAttempt(Base):
     last_heartbeat = Column(DateTime)
     browser_info = Column(JSONB)  # {"userAgent": "...", "platform": "...", "screenResolution": "..."}
     ip_address = Column(String(50))
+    user_agent = Column(String(500))  # Browser user agent string
+    session_token = Column(String(64))  # Unique session identifier to prevent multi-device access
     resumed_count = Column(Integer, default=0)
 
     # System Check Results
