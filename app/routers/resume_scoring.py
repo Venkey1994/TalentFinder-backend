@@ -299,22 +299,7 @@ async def score_resume(
         user_id=current_user.id,
     )
 
-    # Log activity for Recent Activity section
-    await log_activity_safe(
-        db=db,
-        user_id=current_user.id,
-        action=Actions.SCORING_COMPLETE,
-        entity_type=EntityTypes.SCORING,
-        entity_id=score.id,
-        entity_name=f"Score for {resume.candidate_name if resume else 'Resume'}",
-        details={
-            "jd_id": str(request.jd_id),
-            "jd_title": jd.title if jd else None,
-            "resume_id": str(request.resume_id),
-            "candidate_name": resume.candidate_name if resume else None,
-            "overall_score": float(score.overall_score) if score.overall_score else None,
-        },
-    )
+    # Activity logging temporarily disabled - was causing transaction issues
 
     # Convert ResumeScore model to response format
     # Build breakdown array with ALL 10 standard criteria
