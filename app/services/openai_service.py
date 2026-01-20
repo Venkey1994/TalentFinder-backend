@@ -3,8 +3,15 @@ OpenAI Service for AI-powered features
 """
 import json
 from typing import Optional, List, Dict, Any
-from openai import AsyncOpenAI, OpenAI
+from openai import AsyncOpenAI, OpenAI, RateLimitError, APIError, APIConnectionError, AuthenticationError
 from app.config import settings
+
+
+class OpenAIQuotaError(Exception):
+    """Custom exception for OpenAI quota/rate limit errors"""
+    def __init__(self, message: str = "OpenAI API quota exceeded. Please try again later or contact support."):
+        self.message = message
+        super().__init__(self.message)
 
 
 def safe_print(message: str):
@@ -76,9 +83,20 @@ Please provide the output in the following JSON format:
             )
             result = json.loads(response.choices[0].message.content)
             return result
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI error: {e}")
-            # Raise the error instead of returning mock data
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
     async def generate_jd_from_prompt(self, prompt: str) -> Dict[str, Any]:
@@ -266,9 +284,20 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             )
             result = json.loads(response.choices[0].message.content)
             return result
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI error: {e}")
-            # Raise the error instead of returning mock data
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
     async def generate_jd_from_prompt_stream(self, prompt: str):
@@ -477,8 +506,20 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                     if delta.content:
                         yield delta.content
 
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI streaming error: {e}")
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service streaming error: {str(e)}")
 
     async def generate_jd_description_stream_only(self, prompt: str):
@@ -639,8 +680,20 @@ Generate a comprehensive job description following the structure outlined above.
                     if delta.content:
                         yield delta.content
 
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI streaming error: {e}")
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service streaming error: {str(e)}")
 
     def _mock_generate_jd_from_prompt(self, prompt: str) -> Dict:

@@ -42,6 +42,7 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
+from app.services.openai_service import OpenAIQuotaError
 from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
@@ -517,7 +518,13 @@ async def generate_job_description_stream(
             safe_print(f"[ERROR] JD Streaming failed: {type(e).__name__}: {e}")
             import traceback
             traceback.print_exc()
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+
+            # Check for quota/rate limit errors
+            error_msg = str(e).lower()
+            if "quota" in error_msg or "rate" in error_msg or "insufficient" in error_msg or "429" in error_msg:
+                yield f"data: {json.dumps({'type': 'error', 'error_code': 'QUOTA_EXCEEDED', 'message': 'OpenAI API quota exceeded. Please try again later or contact support.'})}\n\n"
+            else:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -608,6 +615,15 @@ async def generate_job_description(
         except UnicodeEncodeError:
             safe_print(f"[DEBUG] Result generated successfully (contains special characters)")
         return result
+    except OpenAIQuotaError as e:
+        safe_print(f"[ERROR] OpenAI quota exceeded: {e}")
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error_code": "QUOTA_EXCEEDED",
+                "message": "OpenAI API quota exceeded. Please try again later or contact support."
+            }
+        )
     except Exception as e:
         import traceback
         try:
@@ -1566,6 +1582,7 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
+from app.services.openai_service import OpenAIQuotaError
 from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
@@ -2057,7 +2074,13 @@ async def generate_job_description_stream(
             safe_print(f"[ERROR] JD Streaming failed: {type(e).__name__}: {e}")
             import traceback
             traceback.print_exc()
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+
+            # Check for quota/rate limit errors
+            error_msg = str(e).lower()
+            if "quota" in error_msg or "rate" in error_msg or "insufficient" in error_msg or "429" in error_msg:
+                yield f"data: {json.dumps({'type': 'error', 'error_code': 'QUOTA_EXCEEDED', 'message': 'OpenAI API quota exceeded. Please try again later or contact support.'})}\n\n"
+            else:
+                yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -2148,6 +2171,15 @@ async def generate_job_description(
         except UnicodeEncodeError:
             safe_print(f"[DEBUG] Result generated successfully (contains special characters)")
         return result
+    except OpenAIQuotaError as e:
+        safe_print(f"[ERROR] OpenAI quota exceeded: {e}")
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error_code": "QUOTA_EXCEEDED",
+                "message": "OpenAI API quota exceeded. Please try again later or contact support."
+            }
+        )
     except Exception as e:
         import traceback
         try:
