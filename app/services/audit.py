@@ -116,10 +116,14 @@ class AuditService:
             query = query.where(AuditLog.user_id == user_id)
 
         if start_date:
-            query = query.where(AuditLog.created_at >= start_date)
+            # Strip timezone info if present (database uses TIMESTAMP WITHOUT TIME ZONE)
+            start_date_naive = start_date.replace(tzinfo=None) if start_date.tzinfo else start_date
+            query = query.where(AuditLog.created_at >= start_date_naive)
 
         if end_date:
-            query = query.where(AuditLog.created_at <= end_date)
+            # Strip timezone info if present (database uses TIMESTAMP WITHOUT TIME ZONE)
+            end_date_naive = end_date.replace(tzinfo=None) if end_date.tzinfo else end_date
+            query = query.where(AuditLog.created_at <= end_date_naive)
 
         if ip_address:
             query = query.where(AuditLog.ip_address == ip_address)

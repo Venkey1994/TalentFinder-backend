@@ -13,6 +13,7 @@ from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
 from app.services.pdf_scorecard_service import pdf_scorecard_service
+from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
 from app.database import get_db as get_main_db
 
 router = APIRouter()
@@ -296,6 +297,23 @@ async def score_resume(
         resume_id=str(request.resume_id),
         jd_id=str(request.jd_id),
         user_id=current_user.id,
+    )
+
+    # Log activity for Recent Activity section
+    await log_activity_safe(
+        db=db,
+        user_id=current_user.id,
+        action=Actions.SCORING_COMPLETE,
+        entity_type=EntityTypes.SCORING,
+        entity_id=score.id,
+        entity_name=f"Score for {resume.candidate_name if resume else 'Resume'}",
+        details={
+            "jd_id": str(request.jd_id),
+            "jd_title": jd.title if jd else None,
+            "resume_id": str(request.resume_id),
+            "candidate_name": resume.candidate_name if resume else None,
+            "overall_score": float(score.overall_score) if score.overall_score else None,
+        },
     )
 
     # Convert ResumeScore model to response format

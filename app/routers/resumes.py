@@ -33,6 +33,7 @@ from app.utils.file_validation import (
 )
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
+from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
 
 # Import RAG assistant only if available
 try:
@@ -682,6 +683,21 @@ async def upload_single_resume(
     print(f"[RESUME-API] email: {resume_data.get('email')}")
     print(f"[RESUME-API] phone: {resume_data.get('phone')}")
 
+    # Log activity
+    await log_activity_safe(
+        db=db,
+        user_id=current_user.id,
+        action=Actions.RESUME_UPLOAD,
+        entity_type=EntityTypes.RESUME,
+        entity_id=resume_id,
+        entity_name=resume_data.get('candidate_name') or file.filename,
+        details={
+            "file_name": file.filename,
+            "file_size_kb": file_size_kb,
+            "candidate_email": resume_data.get('email'),
+        },
+    )
+
     # resume_data is already a dict, can be directly serialized by FastAPI
     return resume_data
 
@@ -1276,6 +1292,20 @@ async def delete_resume(
         ip_address=request.client.host if request.client else None,
     )
     await db.commit()
+
+    # Log activity
+    await log_activity_safe(
+        db=db,
+        user_id=current_user.id,
+        action=Actions.RESUME_DELETE,
+        entity_type=EntityTypes.RESUME,
+        entity_id=resume_id,
+        entity_name=resume_name,
+        details={
+            "candidate_name": resume_name,
+            "candidate_email": resume_email,
+        },
+    )
 
 
 @router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])
