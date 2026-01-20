@@ -212,15 +212,37 @@ class JDService:
         return list(jds), total
 
     async def _generate_job_id(self, tenant_id: UUID) -> str:
-        """Generate a human-readable job ID like JD-001, JD-002 for this tenant."""
-        # Get the count of existing JDs for this tenant
-        query = select(func.count(JobDescription.id))
+        """Generate a human-readable job ID like JD-001, JD-002 for this tenant.
+
+        Uses MAX to find the highest existing JD number and increments it.
+        This prevents duplication issues when JDs are deleted or gaps exist.
+        """
+        # Get the maximum job_id for this tenant
+        query = select(func.max(JobDescription.job_id))
         if not self.skip_tenant_filter:
             query = query.where(JobDescription.tenant_id == tenant_id)
         result = await self.db.execute(query)
-        count = result.scalar() or 0
-        # Generate next job_id (1-indexed)
-        return f"JD-{str(count + 1).zfill(3)}"
+        max_job_id = result.scalar()
+
+        if max_job_id:
+            # Parse the number from existing job_id (e.g., "JD-003" -> 3)
+            try:
+                # Extract numeric part after "JD-"
+                numeric_part = max_job_id.replace("JD-", "")
+                current_max = int(numeric_part)
+                next_number = current_max + 1
+            except (ValueError, AttributeError):
+                # Fallback if parsing fails - count existing JDs
+                count_query = select(func.count(JobDescription.id))
+                if not self.skip_tenant_filter:
+                    count_query = count_query.where(JobDescription.tenant_id == tenant_id)
+                count_result = await self.db.execute(count_query)
+                next_number = (count_result.scalar() or 0) + 1
+        else:
+            # No existing JDs, start from 1
+            next_number = 1
+
+        return f"JD-{str(next_number).zfill(3)}"
 
     async def create_jd(self, tenant_id: UUID, user_id: UUID, data: JDCreate) -> Dict[str, Any]:
         """Create a JD and return a dictionary to avoid lazy loading issues."""
@@ -1755,15 +1777,37 @@ class JDService:
         return list(jds), total
 
     async def _generate_job_id(self, tenant_id: UUID) -> str:
-        """Generate a human-readable job ID like JD-001, JD-002 for this tenant."""
-        # Get the count of existing JDs for this tenant
-        query = select(func.count(JobDescription.id))
+        """Generate a human-readable job ID like JD-001, JD-002 for this tenant.
+
+        Uses MAX to find the highest existing JD number and increments it.
+        This prevents duplication issues when JDs are deleted or gaps exist.
+        """
+        # Get the maximum job_id for this tenant
+        query = select(func.max(JobDescription.job_id))
         if not self.skip_tenant_filter:
             query = query.where(JobDescription.tenant_id == tenant_id)
         result = await self.db.execute(query)
-        count = result.scalar() or 0
-        # Generate next job_id (1-indexed)
-        return f"JD-{str(count + 1).zfill(3)}"
+        max_job_id = result.scalar()
+
+        if max_job_id:
+            # Parse the number from existing job_id (e.g., "JD-003" -> 3)
+            try:
+                # Extract numeric part after "JD-"
+                numeric_part = max_job_id.replace("JD-", "")
+                current_max = int(numeric_part)
+                next_number = current_max + 1
+            except (ValueError, AttributeError):
+                # Fallback if parsing fails - count existing JDs
+                count_query = select(func.count(JobDescription.id))
+                if not self.skip_tenant_filter:
+                    count_query = count_query.where(JobDescription.tenant_id == tenant_id)
+                count_result = await self.db.execute(count_query)
+                next_number = (count_result.scalar() or 0) + 1
+        else:
+            # No existing JDs, start from 1
+            next_number = 1
+
+        return f"JD-{str(next_number).zfill(3)}"
 
     async def create_jd(self, tenant_id: UUID, user_id: UUID, data: JDCreate) -> Dict[str, Any]:
         """Create a JD and return a dictionary to avoid lazy loading issues."""

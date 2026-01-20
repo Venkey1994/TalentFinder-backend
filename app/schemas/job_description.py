@@ -218,6 +218,7 @@ class JDResponse(BaseModel):
     status: str = "draft"
     creation_stage: str = "create"  # create, extract, review - where user left off
     published_at: Optional[datetime] = None
+    current_version: Optional[int] = 1  # Version number - if > 1, means republished
 
     locations: List[LocationSchema] = []
 
@@ -733,6 +734,7 @@ class JDResponse(BaseModel):
     status: str = "draft"
     creation_stage: str = "create"  # create, extract, review - where user left off
     published_at: Optional[datetime] = None
+    current_version: Optional[int] = 1  # Version number - if > 1, means republished
 
     locations: List[LocationSchema] = []
 
