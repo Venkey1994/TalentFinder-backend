@@ -201,6 +201,8 @@ class AssessmentProgressResponse(BaseModel):
 class AssessmentAttemptResponse(BaseModel):
     id: UUID
     invitation_id: UUID
+    assessment_id: UUID  # AS-22: Assessment Definition ID
+    jd_id: UUID  # AS-22: JD ID for JD-wise mapping
     candidate_name: str
     candidate_email: str
     candidate_phone: Optional[str] = None
