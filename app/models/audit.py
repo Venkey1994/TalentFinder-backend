@@ -248,7 +248,7 @@ class AuditLog(Base):
     units_consumed = Column(Integer, default=0)
     unit_type = Column(String(50))  # resume_scoring, assessment
 
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)
 
 
 # =============================================================================
@@ -296,7 +296,7 @@ class AuditModificationAttempt(Base):
     details = Column(JSONB, default={})
 
     # Timestamp (immutable)
-    attempted_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    attempted_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
 
 
 class AuditCorrection(Base):
@@ -343,11 +343,11 @@ class AuditCorrection(Base):
     requires_approval = Column(Boolean, default=False)
     approved_by_id = Column(UUID(as_uuid=True))
     approved_by_email = Column(String(255))
-    approved_at = Column(DateTime)
+    approved_at = Column(DateTime(timezone=True))
     approval_notes = Column(Text)
 
     # Timestamp (immutable - no updated_at)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
 
 
 class ComplianceMetadata(Base):
@@ -377,13 +377,13 @@ class ComplianceMetadata(Base):
 
     # Retention policy
     retention_period_days = Column(Integer, default=2555)  # ~7 years
-    retention_expires_at = Column(DateTime)
+    retention_expires_at = Column(DateTime(timezone=True))
     retention_hold = Column(Boolean, default=False)  # Legal hold
     retention_hold_reason = Column(Text)
 
     # Export tracking
-    last_exported_at = Column(DateTime)
+    last_exported_at = Column(DateTime(timezone=True))
     export_count = Column(Integer, default=0)
 
     # Timestamp (immutable)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow, nullable=False)
