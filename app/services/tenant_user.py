@@ -62,6 +62,11 @@ class TenantUserService:
         "users:update": "can_manage_users",
         "users:delete": "can_manage_users",
         "users:manage": "can_manage_users",
+        # RBAC03: Billing Manager permissions
+        "billing:read": "can_view_billing",
+        "billing:update": "can_manage_billing",
+        "invoices:read": "can_view_invoices",
+        "usage:read": "can_view_usage",
     }
 
     async def _get_rbac_role_permissions(self, role_code: str) -> Dict[str, bool]:
@@ -80,6 +85,11 @@ class TenantUserService:
             'can_view_analytics': False,
             'can_manage_settings': False,
             'can_manage_users': False,
+            # RBAC03: Billing Manager permissions
+            'can_view_billing': False,
+            'can_manage_billing': False,
+            'can_view_invoices': False,
+            'can_view_usage': False,
         }
 
         try:
@@ -124,6 +134,9 @@ class TenantUserService:
                 'can_view_analytics': True,
                 'can_manage_settings': True,
                 'can_manage_users': True,
+                'can_view_billing': True,
+                'can_view_invoices': True,
+                'can_view_usage': True,
             }
         elif role_lower == "recruiter":
             return {
@@ -136,6 +149,24 @@ class TenantUserService:
                 'can_view_analytics': True,
                 'can_manage_settings': False,
                 'can_manage_users': False,
+                'can_view_billing': False,
+                'can_view_invoices': False,
+                'can_view_usage': False,
+            }
+        elif role_lower == "billing_manager":
+            return {
+                'can_create_jd': False,
+                'can_manage_jd': False,
+                'can_upload_resumes': False,
+                'can_view_resumes': False,
+                'can_access_internal_db': False,
+                'can_create_assessments': False,
+                'can_view_analytics': False,
+                'can_manage_settings': False,
+                'can_manage_users': False,
+                'can_view_billing': True,
+                'can_view_invoices': True,
+                'can_view_usage': True,
             }
         else:  # viewer or unknown
             return {
@@ -148,6 +179,9 @@ class TenantUserService:
                 'can_view_analytics': True,
                 'can_manage_settings': False,
                 'can_manage_users': False,
+                'can_view_billing': False,
+                'can_view_invoices': False,
+                'can_view_usage': False,
             }
 
     async def _get_current_schema(self) -> str:
@@ -232,7 +266,23 @@ class TenantUserService:
             pwd_col = await self._get_password_column()
             sql = text(f"""
                 SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
-                       phone, role, permissions, is_active, last_login, created_at
+                       phone, role, permissions, is_active, last_login, created_at,
+                       can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
+                       can_access_internal_db, can_create_assessments, can_view_analytics,
+                       can_manage_settings, can_manage_users,
+                       can_view_billing, can_view_invoices, can_view_usage,
+                       can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
+                       can_create_resumes, can_update_resumes, can_delete_resumes,
+                       can_view_resumes_granular, can_view_assessments, can_update_assessments,
+                       can_delete_assessments, can_view_analytics_granular, can_export_analytics,
+                       can_view_settings, can_update_settings, can_delete_settings,
+                       can_view_users, can_create_users, can_update_users, can_delete_users,
+                       can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                       can_view_billing_granular, can_update_billing, can_manage_billing,
+                       can_view_invoices_granular, can_create_invoices, can_update_invoices,
+                       can_delete_invoices, can_view_usage_granular, can_manage_usage,
+                       can_view_internal_db, can_create_internal_db, can_update_internal_db,
+                       can_delete_internal_db
                 FROM users WHERE id = :id
             """)
             result = await self.db.execute(sql, {"id": user_id})
@@ -249,7 +299,23 @@ class TenantUserService:
             pwd_col = await self._get_password_column()
             sql = text(f"""
                 SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
-                       phone, role, permissions, is_active, last_login, created_at
+                       phone, role, permissions, is_active, last_login, created_at,
+                       can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
+                       can_access_internal_db, can_create_assessments, can_view_analytics,
+                       can_manage_settings, can_manage_users,
+                       can_view_billing, can_view_invoices, can_view_usage,
+                       can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
+                       can_create_resumes, can_update_resumes, can_delete_resumes,
+                       can_view_resumes_granular, can_view_assessments, can_update_assessments,
+                       can_delete_assessments, can_view_analytics_granular, can_export_analytics,
+                       can_view_settings, can_update_settings, can_delete_settings,
+                       can_view_users, can_create_users, can_update_users, can_delete_users,
+                       can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                       can_view_billing_granular, can_update_billing, can_manage_billing,
+                       can_view_invoices_granular, can_create_invoices, can_update_invoices,
+                       can_delete_invoices, can_view_usage_granular, can_manage_usage,
+                       can_view_internal_db, can_create_internal_db, can_update_internal_db,
+                       can_delete_internal_db
                 FROM users WHERE email = :email
             """)
             result = await self.db.execute(sql, {"email": email})
@@ -262,9 +328,69 @@ class TenantUserService:
 
     def _row_to_dict(self, row) -> Dict[str, Any]:
         """Convert database row to dictionary"""
-        perms = row[7] if row[7] else {}
-        if isinstance(perms, str):
-            perms = json.loads(perms)
+        # Build permissions from individual boolean columns (starting from index 11)
+        # This ensures we always return the current state from the database columns
+        # Note: Feature flags are not in tenant databases, so they default to False
+        perms = {
+            # Legacy permissions (index 11-22)
+            'can_create_jd': row[11] if len(row) > 11 else False,
+            'can_manage_jd': row[12] if len(row) > 12 else False,
+            'can_upload_resumes': row[13] if len(row) > 13 else False,
+            'can_view_resumes': row[14] if len(row) > 14 else False,
+            'can_access_internal_db': row[15] if len(row) > 15 else False,
+            'can_create_assessments': row[16] if len(row) > 16 else False,
+            'can_view_analytics': row[17] if len(row) > 17 else False,
+            'can_manage_settings': row[18] if len(row) > 18 else False,
+            'can_manage_users': row[19] if len(row) > 19 else False,
+            'can_view_billing': row[20] if len(row) > 20 else False,
+            'can_view_invoices': row[21] if len(row) > 21 else False,
+            'can_view_usage': row[22] if len(row) > 22 else False,
+            # Feature flags (not in tenant databases, always False)
+            'can_run_scoring': False,
+            'can_run_ai_interviews': False,
+            'can_run_ai_match': False,
+            'can_bulk_operations': False,
+            'can_export': False,
+            'can_api_access': False,
+            # Granular permissions (RBAC) - starting at index 23 (shifted from 29 due to no feature flags)
+            'can_manage_roles': row[23] if len(row) > 23 else False,
+            'can_view_jd': row[24] if len(row) > 24 else False,
+            'can_update_jd': row[25] if len(row) > 25 else False,
+            'can_delete_jd': row[26] if len(row) > 26 else False,
+            'can_create_resumes': row[27] if len(row) > 27 else False,
+            'can_update_resumes': row[28] if len(row) > 28 else False,
+            'can_delete_resumes': row[29] if len(row) > 29 else False,
+            'can_view_resumes_granular': row[30] if len(row) > 30 else False,
+            'can_view_assessments': row[31] if len(row) > 31 else False,
+            'can_update_assessments': row[32] if len(row) > 32 else False,
+            'can_delete_assessments': row[33] if len(row) > 33 else False,
+            'can_view_analytics_granular': row[34] if len(row) > 34 else False,
+            'can_export_analytics': row[35] if len(row) > 35 else False,
+            'can_view_settings': row[36] if len(row) > 36 else False,
+            'can_update_settings': row[37] if len(row) > 37 else False,
+            'can_delete_settings': row[38] if len(row) > 38 else False,
+            'can_view_users': row[39] if len(row) > 39 else False,
+            'can_create_users': row[40] if len(row) > 40 else False,
+            'can_update_users': row[41] if len(row) > 41 else False,
+            'can_delete_users': row[42] if len(row) > 42 else False,
+            'can_view_roles': row[43] if len(row) > 43 else False,
+            'can_create_roles': row[44] if len(row) > 44 else False,
+            'can_update_roles': row[45] if len(row) > 45 else False,
+            'can_delete_roles': row[46] if len(row) > 46 else False,
+            'can_view_billing_granular': row[47] if len(row) > 47 else False,
+            'can_update_billing': row[48] if len(row) > 48 else False,
+            'can_manage_billing': row[49] if len(row) > 49 else False,
+            'can_view_invoices_granular': row[50] if len(row) > 50 else False,
+            'can_create_invoices': row[51] if len(row) > 51 else False,
+            'can_update_invoices': row[52] if len(row) > 52 else False,
+            'can_delete_invoices': row[53] if len(row) > 53 else False,
+            'can_view_usage_granular': row[54] if len(row) > 54 else False,
+            'can_manage_usage': row[55] if len(row) > 55 else False,
+            'can_view_internal_db': row[56] if len(row) > 56 else False,
+            'can_create_internal_db': row[57] if len(row) > 57 else False,
+            'can_update_internal_db': row[58] if len(row) > 58 else False,
+            'can_delete_internal_db': row[59] if len(row) > 59 else False,
+        }
 
         # Normalize role - convert uppercase and map admin -> tenant_admin
         role_value = row[6]
@@ -273,7 +399,7 @@ class TenantUserService:
             # Map tenant DB roles back to main API roles
             if role_lower == "admin":
                 role_value = "tenant_admin"
-            elif role_lower in ["tenant_admin", "recruiter", "viewer"]:
+            elif role_lower in ["tenant_admin", "recruiter", "viewer", "billing_manager"]:
                 role_value = role_lower
             else:
                 role_value = "recruiter"  # Default
@@ -326,7 +452,23 @@ class TenantUserService:
 
             sql = text(f"""
                 SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
-                       phone, role, permissions, is_active, last_login, created_at
+                       phone, role, permissions, is_active, last_login, created_at,
+                       can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
+                       can_access_internal_db, can_create_assessments, can_view_analytics,
+                       can_manage_settings, can_manage_users,
+                       can_view_billing, can_view_invoices, can_view_usage,
+                       can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
+                       can_create_resumes, can_update_resumes, can_delete_resumes,
+                       can_view_resumes_granular, can_view_assessments, can_update_assessments,
+                       can_delete_assessments, can_view_analytics_granular, can_export_analytics,
+                       can_view_settings, can_update_settings, can_delete_settings,
+                       can_view_users, can_create_users, can_update_users, can_delete_users,
+                       can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                       can_view_billing_granular, can_update_billing, can_manage_billing,
+                       can_view_invoices_granular, can_create_invoices, can_update_invoices,
+                       can_delete_invoices, can_view_usage_granular, can_manage_usage,
+                       can_view_internal_db, can_create_internal_db, can_update_internal_db,
+                       can_delete_internal_db
                 FROM users
                 WHERE {where_clause}
                 ORDER BY created_at DESC
@@ -349,20 +491,99 @@ class TenantUserService:
         role_str = role.lower() if isinstance(role, str) else role.value.lower()
         if role_str == "tenant_admin":
             return "admin"
-        elif role_str in ["admin", "recruiter", "viewer"]:
+        elif role_str in ["admin", "recruiter", "viewer", "billing_manager"]:
             return role_str
         return "recruiter"  # Default
 
     def _build_permissions(self, data: UserCreate, rbac_permissions: Dict[str, bool] = None) -> dict:
         """
-        Build permissions JSON.
-        If rbac_permissions is provided, use those (from RBAC role).
-        Otherwise fall back to individual permission flags from request.
+        Build permissions JSON dynamically based on user selection.
+
+        PRIORITY:
+        1. If router has set permissions (from merged role defaults + extra permissions), use those
+        2. Otherwise, use rbac_permissions fetched from role defaults only
+        3. Final fallback: use whatever boolean flags are in data object
+
+        This ensures user selections (role + extra permissions) are respected dynamically.
         """
+        # If router has processed permission_ids (merged role + extra), rbac_permissions will be None
+        # In that case, use the boolean flags directly from data (router already converted them)
+        if rbac_permissions is None:
+            # Router has already merged role defaults + extra permissions and converted to booleans
+            print(f"[DEBUG] Using dynamic permissions from user selection (role + extra)")
+            return {
+                # Legacy permissions
+                'can_create_jd': data.can_create_jd,
+                'can_manage_jd': data.can_manage_jd,
+                'can_upload_resumes': data.can_upload_resumes,
+                'can_view_resumes': data.can_view_resumes,
+                'can_access_internal_db': data.can_access_internal_db,
+                'can_create_assessments': data.can_create_assessments,
+                'can_view_analytics': data.can_view_analytics,
+                'can_manage_settings': data.can_manage_settings,
+                'can_manage_users': data.can_manage_users,
+                'can_manage_roles': getattr(data, 'can_manage_roles', False),
+                'can_view_billing': getattr(data, 'can_view_billing', False),
+                'can_view_invoices': getattr(data, 'can_view_invoices', False),
+                'can_view_usage': getattr(data, 'can_view_usage', False),
+
+                # Granular permissions
+                'can_view_jd': getattr(data, 'can_view_jd', False),
+                'can_update_jd': getattr(data, 'can_update_jd', False),
+                'can_delete_jd': getattr(data, 'can_delete_jd', False),
+                'can_view_resumes_granular': getattr(data, 'can_view_resumes_granular', False),
+                'can_create_resumes': getattr(data, 'can_create_resumes', False),
+                'can_update_resumes': getattr(data, 'can_update_resumes', False),
+                'can_delete_resumes': getattr(data, 'can_delete_resumes', False),
+                'can_view_internal_db': getattr(data, 'can_view_internal_db', False),
+                'can_create_internal_db': getattr(data, 'can_create_internal_db', False),
+                'can_update_internal_db': getattr(data, 'can_update_internal_db', False),
+                'can_delete_internal_db': getattr(data, 'can_delete_internal_db', False),
+                'can_view_assessments': getattr(data, 'can_view_assessments', False),
+                'can_update_assessments': getattr(data, 'can_update_assessments', False),
+                'can_delete_assessments': getattr(data, 'can_delete_assessments', False),
+                'can_view_analytics_granular': getattr(data, 'can_view_analytics_granular', False),
+                'can_export_analytics': getattr(data, 'can_export_analytics', False),
+                'can_view_settings': getattr(data, 'can_view_settings', False),
+                'can_update_settings': getattr(data, 'can_update_settings', False),
+                'can_delete_settings': getattr(data, 'can_delete_settings', False),
+                'can_view_users': getattr(data, 'can_view_users', False),
+                'can_create_users': getattr(data, 'can_create_users', False),
+                'can_update_users': getattr(data, 'can_update_users', False),
+                'can_delete_users': getattr(data, 'can_delete_users', False),
+                'can_view_roles': getattr(data, 'can_view_roles', False),
+                'can_create_roles': getattr(data, 'can_create_roles', False),
+                'can_update_roles': getattr(data, 'can_update_roles', False),
+                'can_delete_roles': getattr(data, 'can_delete_roles', False),
+                'can_view_billing_granular': getattr(data, 'can_view_billing_granular', False),
+                'can_manage_billing': getattr(data, 'can_manage_billing', False),
+                'can_update_billing': getattr(data, 'can_update_billing', False),
+                'can_view_invoices_granular': getattr(data, 'can_view_invoices_granular', False),
+                'can_create_invoices': getattr(data, 'can_create_invoices', False),
+                'can_update_invoices': getattr(data, 'can_update_invoices', False),
+                'can_delete_invoices': getattr(data, 'can_delete_invoices', False),
+                'can_view_usage_granular': getattr(data, 'can_view_usage_granular', False),
+                'can_manage_usage': getattr(data, 'can_manage_usage', False),
+
+                # Feature flags
+                'can_run_scoring': getattr(data, 'can_run_scoring', False),
+                'can_run_ai_interviews': getattr(data, 'can_run_ai_interviews', False),
+                'can_run_ai_match': getattr(data, 'can_run_ai_match', False),
+                'can_bulk_operations': getattr(data, 'can_bulk_operations', False),
+                'can_export': getattr(data, 'can_export', False),
+                'can_api_access': getattr(data, 'can_api_access', False),
+            }
+
+        # Fallback: Use RBAC role permissions (only role defaults, no extra permissions)
+        # This happens when creating user without permission_ids (legacy flow)
         if rbac_permissions:
+            print(f"[DEBUG] Using RBAC role default permissions only")
             return rbac_permissions
 
+        # Final fallback: use whatever is in data
+        print(f"[DEBUG] Using data permission flags as final fallback")
         return {
+            # Legacy permissions
             'can_create_jd': data.can_create_jd,
             'can_manage_jd': data.can_manage_jd,
             'can_upload_resumes': data.can_upload_resumes,
@@ -372,6 +593,56 @@ class TenantUserService:
             'can_view_analytics': data.can_view_analytics,
             'can_manage_settings': data.can_manage_settings,
             'can_manage_users': data.can_manage_users,
+            'can_manage_roles': getattr(data, 'can_manage_roles', False),
+            'can_view_billing': getattr(data, 'can_view_billing', False),
+            'can_view_invoices': getattr(data, 'can_view_invoices', False),
+            'can_view_usage': getattr(data, 'can_view_usage', False),
+
+            # Granular permissions
+            'can_view_jd': getattr(data, 'can_view_jd', False),
+            'can_update_jd': getattr(data, 'can_update_jd', False),
+            'can_delete_jd': getattr(data, 'can_delete_jd', False),
+            'can_view_resumes_granular': getattr(data, 'can_view_resumes_granular', False),
+            'can_create_resumes': getattr(data, 'can_create_resumes', False),
+            'can_update_resumes': getattr(data, 'can_update_resumes', False),
+            'can_delete_resumes': getattr(data, 'can_delete_resumes', False),
+            'can_view_internal_db': getattr(data, 'can_view_internal_db', False),
+            'can_create_internal_db': getattr(data, 'can_create_internal_db', False),
+            'can_update_internal_db': getattr(data, 'can_update_internal_db', False),
+            'can_delete_internal_db': getattr(data, 'can_delete_internal_db', False),
+            'can_view_assessments': getattr(data, 'can_view_assessments', False),
+            'can_update_assessments': getattr(data, 'can_update_assessments', False),
+            'can_delete_assessments': getattr(data, 'can_delete_assessments', False),
+            'can_view_analytics_granular': getattr(data, 'can_view_analytics_granular', False),
+            'can_export_analytics': getattr(data, 'can_export_analytics', False),
+            'can_view_settings': getattr(data, 'can_view_settings', False),
+            'can_update_settings': getattr(data, 'can_update_settings', False),
+            'can_delete_settings': getattr(data, 'can_delete_settings', False),
+            'can_view_users': getattr(data, 'can_view_users', False),
+            'can_create_users': getattr(data, 'can_create_users', False),
+            'can_update_users': getattr(data, 'can_update_users', False),
+            'can_delete_users': getattr(data, 'can_delete_users', False),
+            'can_view_roles': getattr(data, 'can_view_roles', False),
+            'can_create_roles': getattr(data, 'can_create_roles', False),
+            'can_update_roles': getattr(data, 'can_update_roles', False),
+            'can_delete_roles': getattr(data, 'can_delete_roles', False),
+            'can_view_billing_granular': getattr(data, 'can_view_billing_granular', False),
+            'can_manage_billing': getattr(data, 'can_manage_billing', False),
+            'can_update_billing': getattr(data, 'can_update_billing', False),
+            'can_view_invoices_granular': getattr(data, 'can_view_invoices_granular', False),
+            'can_create_invoices': getattr(data, 'can_create_invoices', False),
+            'can_update_invoices': getattr(data, 'can_update_invoices', False),
+            'can_delete_invoices': getattr(data, 'can_delete_invoices', False),
+            'can_view_usage_granular': getattr(data, 'can_view_usage_granular', False),
+            'can_manage_usage': getattr(data, 'can_manage_usage', False),
+
+            # Feature flags
+            'can_run_scoring': getattr(data, 'can_run_scoring', False),
+            'can_run_ai_interviews': getattr(data, 'can_run_ai_interviews', False),
+            'can_run_ai_match': getattr(data, 'can_run_ai_match', False),
+            'can_bulk_operations': getattr(data, 'can_bulk_operations', False),
+            'can_export': getattr(data, 'can_export', False),
+            'can_api_access': getattr(data, 'can_api_access', False),
         }
 
     async def create_user(self, data: UserCreate) -> Dict[str, Any]:
@@ -384,9 +655,20 @@ class TenantUserService:
         role_code = data.role.value if hasattr(data.role, 'value') else str(data.role)
         print(f"[DEBUG] User role: {role_code}")
 
-        # Fetch permissions from RBAC system based on role
-        rbac_permissions = await self._get_rbac_role_permissions(role_code)
-        print(f"[DEBUG] RBAC permissions for user: {rbac_permissions}")
+        # Check if router has already set permissions (from permission_ids)
+        # The router merges role defaults + extra permissions and converts to booleans
+        # We should NOT re-fetch role permissions if router has already done this
+        router_set_permissions = hasattr(data, 'permission_ids') and data.permission_ids is not None
+
+        if router_set_permissions:
+            # Router has already merged role defaults + extra permissions
+            # Use what's in data object (already converted from permission_ids)
+            print(f"[DEBUG] Using permissions from router (already merged role + extra)")
+            rbac_permissions = None  # Don't override with role defaults
+        else:
+            # Fallback: Fetch permissions from RBAC system based on role only
+            rbac_permissions = await self._get_rbac_role_permissions(role_code)
+            print(f"[DEBUG] RBAC permissions for role '{role_code}': {rbac_permissions}")
 
         # Check which password columns exist
         has_password_col = False
@@ -433,10 +715,12 @@ class TenantUserService:
             sql_str = """
                 INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
-                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
+                                   can_view_billing, can_view_invoices, can_view_usage)
                 VALUES (:id, :email, :password_plain, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
-                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
+                        :can_view_billing, :can_view_invoices, :can_view_usage)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -461,6 +745,10 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
+                # RBAC03: Billing permissions
+                "can_view_billing": permissions.get("can_view_billing", False),
+                "can_view_invoices": permissions.get("can_view_invoices", False),
+                "can_view_usage": permissions.get("can_view_usage", False),
             }
             print(f"[DEBUG] Storing BOTH: password (plain) and password_hash (bcrypt)")
         elif has_password_hash_col:
@@ -469,10 +757,12 @@ class TenantUserService:
             sql_str = f"""
                 INSERT INTO users (id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
-                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
+                                   can_view_billing, can_view_invoices, can_view_usage)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
-                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
+                        :can_view_billing, :can_view_invoices, :can_view_usage)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -496,6 +786,10 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
+                # RBAC03: Billing permissions
+                "can_view_billing": permissions.get("can_view_billing", False),
+                "can_view_invoices": permissions.get("can_view_invoices", False),
+                "can_view_usage": permissions.get("can_view_usage", False),
             }
             print(f"[DEBUG] Storing hash in {pwd_col}")
         else:
@@ -503,10 +797,12 @@ class TenantUserService:
             sql_str = """
                 INSERT INTO users (id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
-                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users)
+                                   can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
+                                   can_view_billing, can_view_invoices, can_view_usage)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
-                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users)
+                        :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
+                        :can_view_billing, :can_view_invoices, :can_view_usage)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -530,6 +826,10 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
+                # RBAC03: Billing permissions
+                "can_view_billing": permissions.get("can_view_billing", False),
+                "can_view_invoices": permissions.get("can_view_invoices", False),
+                "can_view_usage": permissions.get("can_view_usage", False),
             }
             print(f"[DEBUG] Storing hash in password column")
 
@@ -637,7 +937,9 @@ class TenantUserService:
         permission_keys = [
             'can_create_jd', 'can_manage_jd', 'can_upload_resumes',
             'can_view_resumes', 'can_access_internal_db', 'can_create_assessments',
-            'can_view_analytics', 'can_manage_settings', 'can_manage_users'
+            'can_view_analytics', 'can_manage_settings', 'can_manage_users',
+            # RBAC03: Billing permissions
+            'can_view_billing', 'can_view_invoices', 'can_view_usage'
         ]
 
         current_perms = existing.get("permissions", {})

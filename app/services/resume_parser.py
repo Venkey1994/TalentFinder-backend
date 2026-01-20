@@ -4,9 +4,12 @@ Extracts text from PDF/DOC/DOCX and parses it using OpenAI
 Based on location.py reference implementation
 """
 import os
+import sys
 import json
 import tempfile
 import subprocess
+import platform
+import shutil
 from io import BytesIO
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
@@ -19,6 +22,222 @@ try:
 except ImportError:
     PDF_SUPPORT = False
     print("Warning: pdfplumber not installed. PDF parsing disabled.")
+
+try:
+    from pdf2image import convert_from_bytes
+    import pytesseract
+    from PIL import Image
+    OCR_PACKAGES_INSTALLED = True
+except ImportError:
+    OCR_PACKAGES_INSTALLED = False
+    print("Warning: pdf2image/pytesseract not installed. OCR for image PDFs disabled.")
+
+# Cross-platform OCR configuration
+OCR_SUPPORT = False
+POPPLER_PATH = None
+TESSERACT_CMD = None
+
+def _configure_ocr_paths():
+    """Configure Tesseract and Poppler paths for the current platform."""
+    global OCR_SUPPORT, POPPLER_PATH, TESSERACT_CMD
+
+    if not OCR_PACKAGES_INSTALLED:
+        print("[OCR-CONFIG] Python packages not installed, OCR disabled")
+        return
+
+    current_platform = platform.system().lower()
+    print(f"[OCR-CONFIG] Detecting OCR dependencies for platform: {current_platform}")
+
+    # Configure Tesseract
+    tesseract_found = False
+    if current_platform == 'windows':
+        # Windows: Check common installation paths
+        windows_tesseract_paths = [
+            r'C:\Program Files\Tesseract-OCR\tesseract.exe',
+            r'C:\Program Files (x86)\Tesseract-OCR\tesseract.exe',
+            r'C:\Tesseract-OCR\tesseract.exe',
+            os.path.expanduser(r'~\AppData\Local\Tesseract-OCR\tesseract.exe'),
+        ]
+
+        # Also check WinGet installation paths
+        winget_base = os.path.expanduser(r'~\AppData\Local\Microsoft\WinGet\Packages')
+        if os.path.exists(winget_base):
+            for folder in os.listdir(winget_base):
+                if 'tesseract' in folder.lower():
+                    # Search for tesseract.exe in this folder
+                    for root, dirs, files in os.walk(os.path.join(winget_base, folder)):
+                        if 'tesseract.exe' in files:
+                            windows_tesseract_paths.insert(0, os.path.join(root, 'tesseract.exe'))
+
+        for path in windows_tesseract_paths:
+            if os.path.exists(path):
+                TESSERACT_CMD = path
+                tesseract_found = True
+                break
+        # Also check PATH
+        if not tesseract_found and shutil.which('tesseract'):
+            TESSERACT_CMD = shutil.which('tesseract')
+            tesseract_found = True
+    else:
+        # Linux/macOS: Check if tesseract is in PATH
+        tesseract_path = shutil.which('tesseract')
+        if tesseract_path:
+            TESSERACT_CMD = tesseract_path
+            tesseract_found = True
+        else:
+            # Common Linux paths
+            linux_tesseract_paths = [
+                '/usr/bin/tesseract',
+                '/usr/local/bin/tesseract',
+                '/opt/homebrew/bin/tesseract',  # macOS Homebrew ARM
+                '/usr/local/Cellar/tesseract/*/bin/tesseract',  # macOS Homebrew Intel
+            ]
+            for path in linux_tesseract_paths:
+                if os.path.exists(path):
+                    TESSERACT_CMD = path
+                    tesseract_found = True
+                    break
+
+    if tesseract_found and TESSERACT_CMD:
+        pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
+        print(f"[OCR-CONFIG] Tesseract found at: {TESSERACT_CMD}")
+    else:
+        print("[OCR-CONFIG] WARNING: Tesseract not found!")
+        if current_platform == 'windows':
+            print("[OCR-CONFIG] Install from: https://github.com/UB-Mannheim/tesseract/wiki")
+        elif current_platform == 'darwin':
+            print("[OCR-CONFIG] Install with: brew install tesseract")
+        else:
+            print("[OCR-CONFIG] Install with: sudo apt-get install tesseract-ocr tesseract-ocr-eng")
+
+    # Configure Poppler
+    poppler_found = False
+    if current_platform == 'windows':
+        # Windows: Check common installation paths for poppler
+        windows_poppler_paths = [
+            r'C:\Program Files\poppler\Library\bin',
+            r'C:\Program Files\poppler\bin',
+            r'C:\Program Files (x86)\poppler\Library\bin',
+            r'C:\poppler\Library\bin',
+            r'C:\poppler\bin',
+            os.path.expanduser(r'~\poppler\Library\bin'),
+            os.path.expanduser(r'~\poppler\bin'),
+        ]
+
+        # Also check WinGet installation paths for Poppler
+        winget_base = os.path.expanduser(r'~\AppData\Local\Microsoft\WinGet\Packages')
+        if os.path.exists(winget_base):
+            for folder in os.listdir(winget_base):
+                if 'poppler' in folder.lower():
+                    # Search for pdftoppm.exe in this folder
+                    for root, dirs, files in os.walk(os.path.join(winget_base, folder)):
+                        if 'pdftoppm.exe' in files or 'pdfinfo.exe' in files:
+                            windows_poppler_paths.insert(0, root)
+
+        # Check if pdfinfo (poppler utility) is in PATH
+        if shutil.which('pdfinfo') or shutil.which('pdftoppm'):
+            poppler_found = True
+            POPPLER_PATH = None  # Let pdf2image find it in PATH
+        else:
+            for path in windows_poppler_paths:
+                if os.path.exists(path) and (os.path.exists(os.path.join(path, 'pdfinfo.exe')) or os.path.exists(os.path.join(path, 'pdftoppm.exe'))):
+                    POPPLER_PATH = path
+                    poppler_found = True
+                    break
+    else:
+        # Linux/macOS: Check if pdftoppm (poppler utility) is in PATH
+        if shutil.which('pdftoppm') or shutil.which('pdfinfo'):
+            poppler_found = True
+            POPPLER_PATH = None  # Let pdf2image find it in PATH
+        else:
+            # Common Linux paths
+            linux_poppler_paths = [
+                '/usr/bin',
+                '/usr/local/bin',
+                '/opt/homebrew/bin',  # macOS Homebrew ARM
+            ]
+            for path in linux_poppler_paths:
+                if os.path.exists(os.path.join(path, 'pdftoppm')):
+                    POPPLER_PATH = path
+                    poppler_found = True
+                    break
+
+    if poppler_found:
+        print(f"[OCR-CONFIG] Poppler found" + (f" at: {POPPLER_PATH}" if POPPLER_PATH else " in PATH"))
+    else:
+        print("[OCR-CONFIG] WARNING: Poppler not found!")
+        if current_platform == 'windows':
+            print("[OCR-CONFIG] Install from: https://github.com/osborn/Poppler/releases")
+            print("[OCR-CONFIG] Or use: choco install poppler")
+        elif current_platform == 'darwin':
+            print("[OCR-CONFIG] Install with: brew install poppler")
+        else:
+            print("[OCR-CONFIG] Install with: sudo apt-get install poppler-utils")
+
+    # Enable OCR only if both dependencies are found
+    if tesseract_found and poppler_found:
+        OCR_SUPPORT = True
+        print("[OCR-CONFIG] OCR fully configured and enabled")
+    else:
+        OCR_SUPPORT = False
+        missing = []
+        if not tesseract_found:
+            missing.append("Tesseract")
+        if not poppler_found:
+            missing.append("Poppler")
+        print(f"[OCR-CONFIG] OCR disabled - missing: {', '.join(missing)}")
+
+# Configure OCR on module load
+if OCR_PACKAGES_INSTALLED:
+    _configure_ocr_paths()
+
+
+def get_ocr_status() -> Dict[str, Any]:
+    """
+    Get the current OCR configuration status.
+    Useful for health checks and debugging.
+    """
+    current_platform = platform.system().lower()
+
+    status = {
+        "ocr_enabled": OCR_SUPPORT,
+        "platform": current_platform,
+        "python_packages_installed": OCR_PACKAGES_INSTALLED,
+        "tesseract_path": TESSERACT_CMD,
+        "poppler_path": POPPLER_PATH,
+        "tesseract_installed": TESSERACT_CMD is not None,
+        "poppler_installed": POPPLER_PATH is not None or (OCR_PACKAGES_INSTALLED and shutil.which('pdftoppm') is not None),
+    }
+
+    # Add installation instructions if OCR is not available
+    if not OCR_SUPPORT:
+        if current_platform == 'windows':
+            status["install_instructions"] = {
+                "tesseract": "Download from https://github.com/UB-Mannheim/tesseract/wiki and add to PATH",
+                "poppler": "Run: choco install poppler  OR download from https://github.com/osborn/Poppler/releases"
+            }
+        elif current_platform == 'darwin':
+            status["install_instructions"] = {
+                "tesseract": "Run: brew install tesseract",
+                "poppler": "Run: brew install poppler"
+            }
+        else:
+            status["install_instructions"] = {
+                "tesseract": "Run: sudo apt-get install tesseract-ocr tesseract-ocr-eng",
+                "poppler": "Run: sudo apt-get install poppler-utils"
+            }
+
+    return status
+
+
+def reconfigure_ocr():
+    """
+    Re-run OCR configuration. Useful after installing dependencies.
+    """
+    if OCR_PACKAGES_INSTALLED:
+        _configure_ocr_paths()
+    return get_ocr_status()
+
 
 try:
     from docx import Document
@@ -147,9 +366,95 @@ class ResumeParserService:
             else:
                 raise ValueError(f"Unable to read PDF file: {str(e)[:100]}")
 
-        # Check if we extracted any text
+        # Check if we extracted any text - if not, try OCR
         if not text.strip():
-            raise ValueError("PDF contains no extractable text. The file may be image-only or corrupted.")
+            print("[PDF-PARSER] No text extracted from PDF, attempting OCR fallback...")
+            text = self.extract_text_from_pdf_ocr(file_content)
+
+        if not text.strip():
+            # Provide a more helpful error message based on OCR availability
+            if not OCR_SUPPORT:
+                current_platform = platform.system().lower()
+                if current_platform == 'windows':
+                    install_hint = "Install Tesseract from https://github.com/UB-Mannheim/tesseract/wiki and Poppler via 'choco install poppler'"
+                elif current_platform == 'darwin':
+                    install_hint = "Install with: brew install tesseract poppler"
+                else:
+                    install_hint = "Install with: sudo apt-get install tesseract-ocr tesseract-ocr-eng poppler-utils"
+                raise ValueError(f"PDF contains no extractable text and OCR is not available. This appears to be a scanned/image-based PDF. {install_hint}")
+            else:
+                raise ValueError("PDF contains no extractable text. The file may be image-only, corrupted, or the OCR could not recognize any text.")
+
+        return text.strip()
+
+    def extract_text_from_pdf_ocr(self, file_content: bytes) -> str:
+        """
+        Extract text from image-based PDF using OCR (Tesseract).
+        Fallback when pdfplumber can't extract text.
+        Works cross-platform (Windows, Linux/Ubuntu, macOS).
+        """
+        if not OCR_SUPPORT:
+            print("[PDF-PARSER] OCR not available - missing system dependencies")
+            print("[PDF-PARSER] Please install Tesseract and Poppler for your platform:")
+            current_platform = platform.system().lower()
+            if current_platform == 'windows':
+                print("[PDF-PARSER]   Tesseract: https://github.com/UB-Mannheim/tesseract/wiki")
+                print("[PDF-PARSER]   Poppler: choco install poppler")
+            elif current_platform == 'darwin':
+                print("[PDF-PARSER]   Run: brew install tesseract poppler")
+            else:
+                print("[PDF-PARSER]   Run: sudo apt-get install tesseract-ocr tesseract-ocr-eng poppler-utils")
+            return ""
+
+        text = ""
+        try:
+            # Convert PDF pages to images using platform-configured Poppler path
+            print("[PDF-PARSER] Converting PDF to images for OCR...")
+
+            # Use poppler_path on Windows if configured, otherwise let it use PATH
+            if POPPLER_PATH:
+                print(f"[PDF-PARSER] Using Poppler from: {POPPLER_PATH}")
+                images = convert_from_bytes(file_content, dpi=300, poppler_path=POPPLER_PATH)
+            else:
+                images = convert_from_bytes(file_content, dpi=300)
+
+            print(f"[PDF-PARSER] Converted {len(images)} page(s) to images")
+
+            # Extract text from each image using OCR
+            for i, image in enumerate(images):
+                print(f"[PDF-PARSER] Processing page {i + 1}/{len(images)} with OCR...")
+                try:
+                    page_text = pytesseract.image_to_string(image, lang='eng')
+                    if page_text:
+                        text += page_text + "\n"
+                except Exception as ocr_error:
+                    print(f"[PDF-PARSER] OCR failed for page {i + 1}: {ocr_error}")
+                    continue
+
+            print(f"[PDF-PARSER] OCR extracted {len(text)} characters from {len(images)} page(s)")
+        except Exception as e:
+            error_msg = str(e).lower()
+            print(f"[PDF-PARSER] OCR failed: {e}")
+
+            # Provide helpful error messages
+            if 'poppler' in error_msg or 'pdftoppm' in error_msg or 'pdfinfo' in error_msg:
+                print("[PDF-PARSER] Poppler is not properly installed or not in PATH")
+                current_platform = platform.system().lower()
+                if current_platform == 'windows':
+                    print("[PDF-PARSER] Install: choco install poppler  OR download from https://github.com/osborn/Poppler/releases")
+                elif current_platform == 'darwin':
+                    print("[PDF-PARSER] Install: brew install poppler")
+                else:
+                    print("[PDF-PARSER] Install: sudo apt-get install poppler-utils")
+            elif 'tesseract' in error_msg:
+                print("[PDF-PARSER] Tesseract is not properly installed or not in PATH")
+                current_platform = platform.system().lower()
+                if current_platform == 'windows':
+                    print("[PDF-PARSER] Install from: https://github.com/UB-Mannheim/tesseract/wiki")
+                elif current_platform == 'darwin':
+                    print("[PDF-PARSER] Install: brew install tesseract")
+                else:
+                    print("[PDF-PARSER] Install: sudo apt-get install tesseract-ocr tesseract-ocr-eng")
 
         return text.strip()
 
