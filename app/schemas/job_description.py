@@ -449,10 +449,11 @@ class UnitAvailability(BaseModel):
 
 
 class UnitsValidation(ValidationStatus):
-    """Active units validation for RS/AS/AIU"""
-    RS: UnitAvailability = UnitAvailability()  # Resume Scoring
-    AS: UnitAvailability = UnitAvailability()  # Assessment
-    AIU: UnitAvailability = UnitAvailability()  # AI Interview
+    """Active units validation for RU/RS/AS/AIU - RU/RS/AS are mandatory for JD creation"""
+    RU: UnitAvailability = UnitAvailability()  # Resume Upload - MANDATORY
+    RS: UnitAvailability = UnitAvailability()  # Resume Scoring - MANDATORY
+    AS: UnitAvailability = UnitAvailability()  # Assessment - MANDATORY
+    AIU: UnitAvailability = UnitAvailability()  # AI Interview - Optional
 
 
 class JobQuotaValidation(ValidationStatus):
@@ -965,10 +966,11 @@ class UnitAvailability(BaseModel):
 
 
 class UnitsValidation(ValidationStatus):
-    """Active units validation for RS/AS/AIU"""
-    RS: UnitAvailability = UnitAvailability()  # Resume Scoring
-    AS: UnitAvailability = UnitAvailability()  # Assessment
-    AIU: UnitAvailability = UnitAvailability()  # AI Interview
+    """Active units validation for RU/RS/AS/AIU - RU/RS/AS are mandatory for JD creation"""
+    RU: UnitAvailability = UnitAvailability()  # Resume Upload - MANDATORY
+    RS: UnitAvailability = UnitAvailability()  # Resume Scoring - MANDATORY
+    AS: UnitAvailability = UnitAvailability()  # Assessment - MANDATORY
+    AIU: UnitAvailability = UnitAvailability()  # AI Interview - Optional
 
 
 class JobQuotaValidation(ValidationStatus):
