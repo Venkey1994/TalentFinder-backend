@@ -1,5 +1,4 @@
 """
-"""
 OpenAI Service for AI-powered features
 """
 import json
