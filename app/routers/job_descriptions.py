@@ -114,36 +114,36 @@ async def check_jd_access_preconditions(
 
         if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
             subscription_validation.passed = False
-            subscription_validation.message = "Your organization's account has been suspended."
-            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
+            subscription_validation.message = "Your organization's account has been suspended by the administrator."
+            subscription_validation.code = "ACCOUNT_SUSPENDED"
 
             # Get suspension reason
             if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
                 reason_val = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
                 subscription_validation.suspended_reason = reason_val
 
+            failed_checks.append("Account Suspended")
+            blocking_error = "Account Suspended"
+            blocking_error_code = "ACCOUNT_SUSPENDED"
+
+        elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
+            subscription_validation.passed = False
+            subscription_validation.message = "Your subscription has expired. Please renew to continue."
+            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
+            subscription_validation.expired_at = tenant.expired_at if hasattr(tenant, 'expired_at') else None
+
             failed_checks.append("Subscription Inactive")
             blocking_error = "Subscription Inactive"
             blocking_error_code = "SUBSCRIPTION_INACTIVE"
 
-        elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
-            subscription_validation.passed = False
-            subscription_validation.message = "Your organization's subscription plan has expired."
-            subscription_validation.code = "SUBSCRIPTION_EXPIRED"
-            subscription_validation.expired_at = tenant.expired_at if hasattr(tenant, 'expired_at') else None
-
-            failed_checks.append("Subscription Expired")
-            blocking_error = "Subscription Expired"
-            blocking_error_code = "SUBSCRIPTION_EXPIRED"
-
         elif tenant_status not in [TenantStatus.ACTIVE.value, "ACTIVE"]:
             subscription_validation.passed = False
-            subscription_validation.message = f"Your organization's account is {tenant_status.lower()}."
-            subscription_validation.code = "TENANT_INACTIVE"
+            subscription_validation.message = f"Your subscription is inactive ({tenant_status.lower()})."
+            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
 
-            failed_checks.append("Account Inactive")
-            blocking_error = f"Account {tenant_status}"
-            blocking_error_code = "TENANT_INACTIVE"
+            failed_checks.append("Subscription Inactive")
+            blocking_error = "Subscription Inactive"
+            blocking_error_code = "SUBSCRIPTION_INACTIVE"
     else:
         subscription_validation.passed = False
         subscription_validation.message = "Tenant not found"
