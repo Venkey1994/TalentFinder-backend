@@ -1488,11 +1488,13 @@ async def get_result_details(
     if not attempt:
         raise HTTPException(status_code=404, detail="Result not found")
 
-    # Get the assessment separately
+    # Get the assessment separately with job_description loaded
     assessment_query = await db.execute(
-        select(Assessment).where(Assessment.id == assessment_id)
+        select(Assessment)
+        .options(joinedload(Assessment.job_description))
+        .where(Assessment.id == assessment_id)
     )
-    assessment = assessment_query.scalar_one_or_none()
+    assessment = assessment_query.unique().scalar_one_or_none()
 
     # Get the assessment result (scoring data)
     assessment_result_query = await db.execute(
