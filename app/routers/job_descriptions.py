@@ -42,7 +42,6 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
-from app.services.openai_service import OpenAIQuotaError
 from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
@@ -389,6 +388,17 @@ async def list_job_descriptions(
     """
     from sqlalchemy import text
 
+    # DEBUG: Log tenant info for data isolation investigation
+    safe_print(f"[JD-LIST] tenant_id={current_user.tenant_id}, database={current_user.database_name}, schema={current_user.schema_name}, isolation={current_user.isolation_type}")
+
+    # DEBUG: Check what database we're actually connected to
+    try:
+        db_check = await tenant_db.execute(text("SELECT current_database(), current_schema()"))
+        db_info = db_check.fetchone()
+        safe_print(f"[JD-LIST] Actually connected to: database={db_info[0]}, schema={db_info[1]}")
+    except Exception as e:
+        safe_print(f"[JD-LIST] Error checking DB connection: {e}")
+
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
@@ -405,6 +415,9 @@ async def list_job_descriptions(
         page=page,
         page_size=page_size,
     )
+
+    # DEBUG: Log results
+    safe_print(f"[JD-LIST] Found {total} JDs for tenant {current_user.tenant_id}")
 
     # Get applicants count per JD from resume_scores table
     jd_ids = [str(jd.id) for jd in items]
@@ -585,6 +598,9 @@ async def create_job_description(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create job description"
         )
+
+    # Activity logging temporarily disabled - was causing transaction issues
+    # TODO: Re-implement activity logging without separate commit
 
     return jd_data
 
@@ -906,6 +922,8 @@ async def publish_job_description(
         # Log error but don't fail the publish operation
         safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
+    # Activity logging temporarily disabled - was causing transaction issues
+
     return jd
 
 
@@ -926,6 +944,8 @@ async def archive_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Activity logging temporarily disabled - was causing transaction issues
 
     return jd
 
@@ -1582,7 +1602,6 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
-from app.services.openai_service import OpenAIQuotaError
 from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
@@ -2074,13 +2093,7 @@ async def generate_job_description_stream(
             safe_print(f"[ERROR] JD Streaming failed: {type(e).__name__}: {e}")
             import traceback
             traceback.print_exc()
-
-            # Check for quota/rate limit errors
-            error_msg = str(e).lower()
-            if "quota" in error_msg or "rate" in error_msg or "insufficient" in error_msg or "429" in error_msg:
-                yield f"data: {json.dumps({'type': 'error', 'error_code': 'QUOTA_EXCEEDED', 'message': 'OpenAI API quota exceeded. Please try again later or contact support.'})}\n\n"
-            else:
-                yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -2171,15 +2184,6 @@ async def generate_job_description(
         except UnicodeEncodeError:
             safe_print(f"[DEBUG] Result generated successfully (contains special characters)")
         return result
-    except OpenAIQuotaError as e:
-        safe_print(f"[ERROR] OpenAI quota exceeded: {e}")
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "error_code": "QUOTA_EXCEEDED",
-                "message": "OpenAI API quota exceeded. Please try again later or contact support."
-            }
-        )
     except Exception as e:
         import traceback
         try:

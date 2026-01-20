@@ -33,6 +33,7 @@ from app.utils.file_validation import (
 )
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
+from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
 
 # Import RAG assistant only if available
 try:
@@ -682,6 +683,8 @@ async def upload_single_resume(
     print(f"[RESUME-API] email: {resume_data.get('email')}")
     print(f"[RESUME-API] phone: {resume_data.get('phone')}")
 
+    # Activity logging temporarily disabled - was causing transaction issues
+
     # resume_data is already a dict, can be directly serialized by FastAPI
     return resume_data
 
@@ -1276,6 +1279,8 @@ async def delete_resume(
         ip_address=request.client.host if request.client else None,
     )
     await db.commit()
+
+    # Activity logging temporarily disabled - was causing transaction issues
 
 
 @router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])

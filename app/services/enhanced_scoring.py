@@ -17,6 +17,16 @@ from app.models.resume import Resume
 from app.core.config import settings
 
 
+def safe_float(value, default: float = 0.0) -> float:
+    """Safely convert value to float, returning default if None or invalid."""
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return default
+
+
 class EnhancedScoringService:
     """
     Enhanced scoring service using DevRMS 10-criteria evaluation methodology.
@@ -213,7 +223,7 @@ Return ONLY a JSON object with this exact structure:
             return {
                 "name": "Job Title Match",
                 "type": "essential",
-                "score": float(result.get("score", 0)),
+                "score": safe_float(result.get("score"), 0.0),
                 "reasoning": result.get("reasoning", ""),
                 "evidence": result.get("evidence", {})
             }
@@ -280,7 +290,7 @@ Return JSON:
             return {
                 "name": "Experience Level",
                 "type": "essential",
-                "score": float(result.get("score", 0)),
+                "score": safe_float(result.get("score"), 0.0),
                 "reasoning": result.get("reasoning", ""),
                 "evidence": result.get("evidence", {})
             }
@@ -340,7 +350,7 @@ Return JSON:
             return {
                 "name": "Industry Alignment",
                 "type": "preferred",
-                "score": float(result.get("score", 5)),
+                "score": safe_float(result.get("score"), 5.0),
                 "reasoning": result.get("reasoning", ""),
                 "evidence": result.get("evidence", {})
             }
@@ -421,7 +431,7 @@ Return JSON with skill-by-skill breakdown:
             return {
                 "name": "Must Have Skills",
                 "type": "essential",
-                "score": float(result.get("score", 0)),
+                "score": safe_float(result.get("score"), 0.0),
                 "reasoning": result.get("reasoning", ""),
                 "skill_breakdown": result.get("skill_breakdown", {})
             }
@@ -483,7 +493,7 @@ Return JSON:
             return {
                 "name": "Education Match",
                 "type": "essential",
-                "score": float(result.get("score", 5)),
+                "score": safe_float(result.get("score"), 5.0),
                 "reasoning": result.get("reasoning", ""),
                 "evidence": result.get("evidence", {})
             }
@@ -538,7 +548,7 @@ Return JSON:
             return {
                 "name": "Career Stability",
                 "type": "essential",
-                "score": float(result.get("score", 5)),
+                "score": safe_float(result.get("score"), 5.0),
                 "reasoning": result.get("reasoning", ""),
                 "evidence": result.get("evidence", {})
             }
@@ -597,7 +607,7 @@ Return JSON with skill breakdown:
             return {
                 "name": "Nice To Have Skills",
                 "type": "preferred",
-                "score": float(result.get("score", 5)),
+                "score": safe_float(result.get("score"), 5.0),
                 "reasoning": result.get("reasoning", ""),
                 "skill_breakdown": result.get("skill_breakdown", {})
             }
@@ -658,7 +668,7 @@ Return JSON:
             return {
                 "name": "Strength & Weakness Analysis",
                 "type": "analysis",
-                "score": float(result.get("score", 5)),
+                "score": safe_float(result.get("score"), 5.0),
                 "reasoning": result.get("reasoning", ""),
                 "strengths": result.get("strengths", []),
                 "weaknesses": result.get("weaknesses", []),

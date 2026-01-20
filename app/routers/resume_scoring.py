@@ -13,6 +13,7 @@ from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
 from app.services.pdf_scorecard_service import pdf_scorecard_service
+from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
 from app.database import get_db as get_main_db
 
 router = APIRouter()
@@ -297,6 +298,8 @@ async def score_resume(
         jd_id=str(request.jd_id),
         user_id=current_user.id,
     )
+
+    # Activity logging temporarily disabled - was causing transaction issues
 
     # Convert ResumeScore model to response format
     # Build breakdown array with ALL 10 standard criteria

@@ -22,4 +22,4 @@ class ActivityLog(TenantBase):
     details = Column(JSONB, default={})
     ip_address = Column(String(50))
     user_agent = Column(Text)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), default=datetime.utcnow)

@@ -44,6 +44,66 @@ from app.agents.scoring_agent import (
 router = APIRouter(tags=["Candidate Assessment"])
 
 
+# ==================== AS-20: SCOPE & PERMISSIONS ENFORCEMENT ====================
+
+async def block_authenticated_admin_recruiter(request: Request) -> None:
+    """
+    AS-20 Scope & Permissions: Block authenticated Admin/Recruiter from candidate runtime.
+
+    This function checks if the request contains a valid JWT token for an admin or recruiter.
+    If so, it blocks access to candidate-only endpoints.
+
+    Candidates access via invitation token (no JWT), so they pass through.
+    Admins/Recruiters who try to access candidate URLs with their JWT session are blocked.
+    """
+    from fastapi.security import OAuth2PasswordBearer
+    from jose import jwt, JWTError
+    from app.config import settings
+
+    # Check for Authorization header
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        # No JWT token - this is a candidate accessing via invitation token
+        return
+
+    try:
+        # Extract and validate JWT token
+        token = auth_header.split(" ")[1]
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+
+        # Check if this is a valid authenticated user
+        user_id = payload.get("sub")
+        tenant_id = payload.get("tenant_id")
+
+        if user_id and tenant_id:
+            # This is an authenticated user (admin/recruiter/etc.)
+            # Block access to candidate runtime
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "CANDIDATE_RUNTIME_ACCESS_BLOCKED",
+                    "message": "Recruiters and Administrators cannot access candidate assessment runtime.",
+                    "reason": "AS-20 Scope & Permissions: Assessment flow applies only to candidates.",
+                    "action_required": "Use the Assessment Management interface to view results and manage assessments.",
+                    "help_text": "Candidates receive unique invitation links via email to take assessments."
+                }
+            )
+    except JWTError:
+        # Invalid JWT - allow through (could be candidate with malformed header)
+        pass
+    except HTTPException:
+        # Re-raise our blocking exception
+        raise
+    except Exception as e:
+        # On unexpected errors, allow through (fail open for candidates)
+        print(f"[AS-20] Warning: Error checking auth header: {e}")
+        pass
+
+
 # ==================== PYDANTIC SCHEMAS ====================
 
 class AssessmentInfoResponse(BaseModel):
@@ -406,12 +466,39 @@ async def run_background_scoring_legacy(scoring_info: dict):
             print(f"[SCORING] Assessment config: {json.dumps(assessment_config, indent=2)}")
             print(f"[SCORING] Scoring input questions count: {len(scoring_input.get('questions', []))}")
 
-            # Run scoring agent
-            print(f"[SCORING] Calling scoring agent...")
-            scoring_agent = ScoringAgent()
-            scoring_result = await scoring_agent.evaluate_assessment(
-                assessment_config, scoring_input
-            )
+            # Run scoring agent with retry mechanism (3 attempts)
+            import asyncio
+            MAX_SCORING_RETRIES = 3
+            RETRY_DELAY_SECONDS = 2
+
+            scoring_result = None
+            last_error = None
+
+            for retry_attempt in range(1, MAX_SCORING_RETRIES + 1):
+                try:
+                    print(f"[SCORING] Calling scoring agent (attempt {retry_attempt}/{MAX_SCORING_RETRIES})...")
+                    scoring_agent = ScoringAgent()
+                    scoring_result = await scoring_agent.evaluate_assessment(
+                        assessment_config, scoring_input
+                    )
+
+                    # Validate that we got a valid result
+                    if scoring_result and isinstance(scoring_result.get("overall_score"), (int, float)):
+                        print(f"[SCORING] Scoring agent succeeded on attempt {retry_attempt}")
+                        break
+                    else:
+                        raise ValueError(f"Invalid scoring result: {scoring_result}")
+
+                except Exception as scoring_error:
+                    last_error = scoring_error
+                    print(f"[SCORING] Attempt {retry_attempt} failed: {scoring_error}")
+
+                    if retry_attempt < MAX_SCORING_RETRIES:
+                        print(f"[SCORING] Retrying in {RETRY_DELAY_SECONDS} seconds...")
+                        await asyncio.sleep(RETRY_DELAY_SECONDS)
+                    else:
+                        print(f"[SCORING] All {MAX_SCORING_RETRIES} attempts failed. Raising error.")
+                        raise last_error
 
             overall_score = scoring_result.get("overall_score", 0)
             print(f"[SCORING] Scoring complete! Overall score: {overall_score}%")
@@ -506,10 +593,11 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 print(f"[UN04] Warning: No tenant_id in scoring_info, skipping unit consumption")
 
     except Exception as e:
-        print(f"[SCORING] Background scoring failed: {e}")
+        print(f"[SCORING] AI scoring failed: {e}")
         traceback.print_exc()
 
-        # Try fallback scoring
+        # NO FALLBACK SCORING - Only AI evaluation is used
+        # Create an error result so the frontend knows scoring failed
         try:
             async with TenantDatabaseManager.get_tenant_session_with_schema(
                 scoring_info['tenant_db_name'],
@@ -521,206 +609,36 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 from uuid import UUID
                 attempt_id = UUID(scoring_info['attempt_id'])
 
-                # Get attempt and assessment
-                attempt_result = await db.execute(
-                    select(AssessmentAttempt)
-                    .options(joinedload(AssessmentAttempt.invitation).joinedload(AssessmentInvitation.assessment))
-                    .where(AssessmentAttempt.id == attempt_id)
+                # Check if result already exists
+                existing_result = await db.execute(
+                    select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
                 )
-                attempt = attempt_result.scalar_one_or_none()
-                if not attempt:
-                    return
-
-                assessment = attempt.invitation.assessment
-
-                # Get questions
-                questions_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
-                )
-                quiz_answers = questions_result.scalars().all()
-
-                print(f"[SCORING] Creating fallback results for {len(quiz_answers)} questions")
-
-                # Calculate basic scores and track per-round stats
-                total_points = 0
-                earned_points = 0
-                round_stats = {}
-
-                for q in quiz_answers:
-                    q_points = q.points or 10
-                    total_points += q_points
-                    q_earned = 0
-                    q_is_correct = False
-
-                    rt = q.round_type or "unknown"
-                    if rt not in round_stats:
-                        round_stats[rt] = {"total": 0, "correct": 0, "total_points": 0, "earned_points": 0}
-                    round_stats[rt]["total"] += 1
-                    round_stats[rt]["total_points"] += q_points
-
-                    # Check if MCQ and answered correctly
-                    if q.question_type in ['single_choice', 'multiple_choice']:
-                        if q.candidate_selected_options and q.correct_answer:
-                            correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
-                            if set(q.candidate_selected_options) == set(correct_ans):
-                                q_is_correct = True
-                                q_earned = q_points
-                                round_stats[rt]["correct"] += 1
-                    elif q.candidate_answer_text:
-                        q_earned = q_points * 0.5
-                    elif q.question_type == 'coding' and q.candidate_code_submission:
-                        q_earned = q_points * 0.5
-
-                    earned_points += q_earned
-                    round_stats[rt]["earned_points"] += q_earned
-
-                    # Update question scores
-                    await db.execute(
-                        update(AssessmentQuizAns)
-                        .where(AssessmentQuizAns.id == q.id)
-                        .values(
-                            score=q_earned,
-                            points_earned=q_earned,
-                            is_correct=q_is_correct,
-                            feedback="Evaluated using basic scoring." if q_earned > 0 else "No answer provided or incorrect.",
-                            scored_at=datetime.utcnow(),
-                            status="scored",
-                        )
-                    )
-
-                fallback_score = round((earned_points / total_points * 100) if total_points > 0 else 0, 1)
-                pass_status = "passed" if fallback_score >= 60 else "failed"
-
-                # Build round_scores
-                round_scores_list = []
-                weightage_map = {
-                    "hr": assessment.hr_percentage if assessment else 30,
-                    "technical": assessment.technical_percentage if assessment else 40,
-                    "coding": assessment.coding_percentage if assessment else 30,
-                }
-
-                for rt, stats in round_stats.items():
-                    raw_score = (stats["earned_points"] / stats["total_points"] * 100) if stats["total_points"] > 0 else 0
-                    weightage = weightage_map.get(rt, 30)
-                    round_scores_list.append({
-                        "round_type": rt,
-                        "raw_score": round(raw_score, 1),
-                        "weighted_score": round(raw_score * weightage / 100, 1),
-                        "questions_total": stats["total"],
-                        "questions_correct": stats["correct"],
-                        "weightage_percent": weightage,
-                    })
-
-                # Create result record
-                fallback_result = AssessmentResult(
-                    attempt_id=attempt.id,
-                    overall_score=fallback_score,
-                    pass_status=pass_status,
-                    passing_threshold=60,
-                    round_scores=round_scores_list,
-                    candidate_insights={
-                        "summary": "Results calculated using basic scoring due to AI evaluation unavailability.",
-                        "strengths": [],
-                        "improvement_areas": [],
-                    },
-                    hiring_recommendation="pending_review",
-                    recommendation_reason="AI scoring was unavailable. Manual review recommended.",
-                    summary=f"Basic score: {fallback_score}%.",
-                    total_time_taken_seconds=attempt.time_spent_seconds,
-                )
-                db.add(fallback_result)
-
-                attempt.overall_score = fallback_score
-                attempt.passed = pass_status == "passed"
-
-                await db.commit()
-                print(f"[SCORING] Fallback results stored: {fallback_score}% with {len(round_scores_list)} rounds")
-
-                # UN04: Consume 1 AS unit after successful fallback scoring via Admin API
-                tenant_id = scoring_info.get('tenant_id')
-                if tenant_id:
-                    try:
-                        from app.services.usage_tracking import track_usage_external
-
-                        candidate_email = scoring_info.get('candidate_email', 'unknown')
-                        assessment_id_str = scoring_info.get('assessment_id', str(attempt.id))
-
-                        print(f"[UN04] Consuming 1 AS unit (fallback) for tenant {tenant_id}")
-
-                        usage_result = await track_usage_external(
-                            api_key=tenant_id,
-                            quota_type="AS",
-                            amount=1,
-                            operation_type="assessment_completion",
-                            resource_id=str(attempt.id),
-                            metadata={
-                                "assessment_id": assessment_id_str,
-                                "candidate_email": candidate_email,
-                                "completion_percentage": 100,
-                                "overall_score": fallback_score,
-                                "passed": pass_status == "passed",
-                                "scoring_type": "fallback",
-                            },
-                            tenant_id=tenant_id,
-                        )
-
-                        if usage_result.get("status") == "success":
-                            print(f"[UN04] Successfully consumed 1 AS unit (fallback) for tenant {tenant_id}")
-                        else:
-                            print(f"[UN04] Warning: Failed to consume unit (fallback): {usage_result.get('error', 'Unknown error')}")
-
-                    except Exception as unit_err:
-                        print(f"[UN04] Error consuming units (fallback): {unit_err}")
+                if existing_result.scalar_one_or_none():
+                    print(f"[SCORING] Result already exists for attempt {attempt_id}")
                 else:
-                    print(f"[UN04] Warning: No tenant_id in scoring_info (fallback), skipping unit consumption")
-
-        except Exception as fallback_error:
-            print(f"[SCORING] Even fallback scoring failed: {fallback_error}")
-            traceback.print_exc()
-
-            # LAST RESORT: Create an error result so frontend doesn't hang forever
-            try:
-                async with TenantDatabaseManager.get_tenant_session_with_schema(
-                    scoring_info['tenant_db_name'],
-                    scoring_info['tenant_schema'],
-                    scoring_info['tenant_host'],
-                    int(scoring_info['tenant_port']) if scoring_info['tenant_port'] else None,
-                    scoring_info['isolation_type'],
-                ) as db:
-                    from uuid import UUID
-                    attempt_id = UUID(scoring_info['attempt_id'])
-
-                    # Check if result already exists
-                    existing_result = await db.execute(
-                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    # Create error result - scoring failed, needs retry
+                    error_result = AssessmentResult(
+                        attempt_id=attempt_id,
+                        overall_score=0,
+                        pass_status="error",
+                        passing_threshold=60,
+                        round_scores=[],
+                        candidate_insights={
+                            "summary": "AI scoring failed. Please retry or contact support.",
+                            "strengths": [],
+                            "improvement_areas": [],
+                        },
+                        hiring_recommendation="pending_review",
+                        recommendation_reason=f"AI scoring error: {str(e)[:200]}. Retry required.",
+                        summary="AI scoring failed. Please retry.",
+                        total_time_taken_seconds=0,
                     )
-                    if existing_result.scalar_one_or_none():
-                        print(f"[SCORING] Result already exists for attempt {attempt_id}, skipping error result creation")
-                    else:
-                        # Create error result record
-                        error_result = AssessmentResult(
-                            attempt_id=attempt_id,
-                            overall_score=0,
-                            pass_status="failed",
-                            passing_threshold=60,
-                            round_scores=[],
-                            candidate_insights={
-                                "summary": "Scoring failed due to a technical error. Please contact support for manual review.",
-                                "strengths": [],
-                                "improvement_areas": [],
-                            },
-                            hiring_recommendation="pending_review",
-                            recommendation_reason=f"Scoring error: {str(fallback_error)[:200]}. Manual review required.",
-                            summary="Scoring error occurred. Manual review required.",
-                            total_time_taken_seconds=0,
-                        )
-                        db.add(error_result)
-                        await db.commit()
-                        print(f"[SCORING] Created error result for attempt {attempt_id} to prevent frontend hang")
+                    db.add(error_result)
+                    await db.commit()
+                    print(f"[SCORING] Created error result for attempt {attempt_id} - AI scoring required")
 
-            except Exception as last_resort_error:
-                print(f"[SCORING] CRITICAL: Cannot create error result: {last_resort_error}")
+        except Exception as error_result_error:
+            print(f"[SCORING] CRITICAL: Cannot create error result: {error_result_error}")
 
 
 # ==================== API ENDPOINTS ====================
@@ -771,10 +689,12 @@ async def find_invitation_tenant(token: str):
 
 
 @router.get("/assessment/{token}", response_model=AssessmentInfoResponse)
-async def get_assessment_info(token: str, request: Request):
+async def get_assessment_info(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Get assessment information for a candidate.
     Token is the invitation_token from the email link.
+
+    AS-20: This endpoint is for candidates only. Authenticated Admin/Recruiter users are blocked.
     """
     # First try to get tenant info from query params (if provided)
     tenant_db_name = request.query_params.get("db")
@@ -920,12 +840,13 @@ async def get_assessment_info(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/consent")
-async def accept_consent(token: str, consent: ConsentRequest, request: Request):
+async def accept_consent(token: str, consent: ConsentRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Accept terms & conditions and proctoring consent.
     Must be done before starting the assessment.
 
     Candidate Consent Logging: Creates immutable consent log with all required attributes.
+    AS-20: This endpoint is for candidates only. Authenticated Admin/Recruiter users are blocked.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1017,10 +938,11 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request):
 
 
 @router.post("/assessment/{token}/system-check")
-async def submit_system_check(token: str, check: SystemCheckRequest, request: Request):
+async def submit_system_check(token: str, check: SystemCheckRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Submit system check results.
     Verifies camera, mic, screen share, and browser compatibility.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1351,11 +1273,12 @@ async def _generate_questions_background(
 
 
 @router.post("/assessment/{token}/prepare")
-async def prepare_assessment(token: str, request: Request, background_tasks: BackgroundTasks):
+async def prepare_assessment(token: str, request: Request, background_tasks: BackgroundTasks, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Prepare assessment by creating attempt and triggering question generation in background.
     Called when user clicks "Begin Assessment" - before system check.
     This allows question generation to run in parallel with system check.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1470,10 +1393,11 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
 
 
 @router.get("/assessment/{token}/generation-status")
-async def get_generation_status(token: str, request: Request):
+async def get_generation_status(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Check the status of question generation.
     Called by frontend to poll for generation completion.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -1544,10 +1468,11 @@ async def get_generation_status(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/start", response_model=StartAssessmentResponse)
-async def start_assessment(token: str, request: Request):
+async def start_assessment(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Start the assessment.
     Now checks if questions are already generated (from prepare step).
+    AS-20: This endpoint is for candidates only.
     """
     print(f"[DEBUG] start_assessment called for token: {token[:10]}...")
     tenant_db_name = request.query_params.get("db")
@@ -2047,10 +1972,11 @@ async def start_assessment(token: str, request: Request):
 
 
 @router.get("/assessment/{token}/question")
-async def get_current_question(token: str, request: Request):
+async def get_current_question(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Get the current question for the candidate.
     Supports navigation to specific question via question_number query param.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -2233,9 +2159,10 @@ async def get_current_question(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/answer")
-async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Request):
+async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Submit answer for current question and get next question.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -2561,11 +2488,38 @@ async def run_background_scoring(
 
             print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
 
-            # Run scoring agent
-            scoring_agent = ScoringAgent()
-            scoring_result = await scoring_agent.evaluate_assessment(
-                assessment_config, scoring_input
-            )
+            # Run scoring agent with retry mechanism (3 attempts)
+            MAX_SCORING_RETRIES = 3
+            RETRY_DELAY_SECONDS = 2
+
+            scoring_result = None
+            last_error = None
+
+            for retry_attempt in range(1, MAX_SCORING_RETRIES + 1):
+                try:
+                    print(f"[BACKGROUND_SCORING] Scoring agent attempt {retry_attempt}/{MAX_SCORING_RETRIES}...")
+                    scoring_agent = ScoringAgent()
+                    scoring_result = await scoring_agent.evaluate_assessment(
+                        assessment_config, scoring_input
+                    )
+
+                    # Validate that we got a valid result
+                    if scoring_result and isinstance(scoring_result.get("overall_score"), (int, float)):
+                        print(f"[BACKGROUND_SCORING] Scoring agent succeeded on attempt {retry_attempt}")
+                        break
+                    else:
+                        raise ValueError(f"Invalid scoring result: {scoring_result}")
+
+                except Exception as scoring_error:
+                    last_error = scoring_error
+                    print(f"[BACKGROUND_SCORING] Attempt {retry_attempt} failed: {scoring_error}")
+
+                    if retry_attempt < MAX_SCORING_RETRIES:
+                        print(f"[BACKGROUND_SCORING] Retrying in {RETRY_DELAY_SECONDS} seconds...")
+                        await asyncio.sleep(RETRY_DELAY_SECONDS)
+                    else:
+                        print(f"[BACKGROUND_SCORING] All {MAX_SCORING_RETRIES} agent attempts failed. Raising error.")
+                        raise last_error
 
             print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
 
@@ -2770,10 +2724,11 @@ async def run_background_scoring(
 
 
 @router.post("/assessment/{token}/complete")
-async def complete_assessment(token: str, request: Request):
+async def complete_assessment(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Complete the assessment and trigger background scoring.
     Returns immediately; scoring happens asynchronously.
+    AS-20: This endpoint is for candidates only.
     """
     print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT CALLED for token: {token} ==========")
     tenant_db_name = request.query_params.get("db")
@@ -2985,9 +2940,10 @@ async def complete_assessment(token: str, request: Request):
 
 
 @router.get("/assessment/{token}/result")
-async def get_result(token: str, request: Request):
+async def get_result(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Get assessment results after completion.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -3206,9 +3162,10 @@ async def get_result(token: str, request: Request):
 
 
 @router.post("/assessment/{token}/heartbeat")
-async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Request):
+async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Send heartbeat to keep session alive and track proctoring status.
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
@@ -3298,9 +3255,10 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
 
 
 @router.post("/assessment/{token}/proctor-event")
-async def log_proctor_event(token: str, event: ProctorEventRequest, request: Request):
+async def log_proctor_event(token: str, event: ProctorEventRequest, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Log proctoring event (screenshot, camera snapshot, etc.)
+    AS-20: This endpoint is for candidates only.
     """
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
