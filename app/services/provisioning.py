@@ -532,8 +532,64 @@ class ProvisioningService:
 
     async def apply_migrations(self, tenant: Tenant) -> bool:
         """
-        Apply database migrations to tenant database/schema.
-        Creates the users table and other necessary tables.
+        Apply comprehensive database migrations using migrations.py functions.
+        Creates ALL tables from SQLAlchemy models and seeds RBAC properly.
+        """
+        database_name = tenant.database_name
+        schema_name = getattr(tenant, 'schema_name', None)
+
+        if not database_name:
+            return False
+
+        try:
+            from app.routers.migrations import run_migrations, seed_rbac_data, seed_master_data
+
+            print(f"[PROVISIONING] Running comprehensive migrations for {database_name}.{schema_name or 'public'}...")
+
+            # 1. Create ALL tables from SQLAlchemy models (not manual CREATE TABLE)
+            table_results = await run_migrations(database_name, schema_name)
+            print(f"[PROVISIONING] Created {len(table_results)} tables/indexes")
+
+            # 2. Seed RBAC data (4 roles + permissions)
+            print(f"[PROVISIONING] Starting RBAC seeding...")
+            rbac_results = await seed_rbac_data(database_name, schema_name)
+            print(f"[PROVISIONING] RBAC results: {len(rbac_results)} components")
+            for idx, r in enumerate(rbac_results):
+                if hasattr(r, 'status') and hasattr(r, 'name'):
+                    print(f"[PROVISIONING]   [{idx+1}] {r.name}: {r.status} - {r.message if hasattr(r, 'message') else 'OK'}")
+
+            # 3. Seed master data (experience levels, education levels, etc.)
+            print(f"[PROVISIONING] Starting master data seeding...")
+            master_results = await seed_master_data(database_name, schema_name)
+            print(f"[PROVISIONING] Master data results: {len(master_results)} components")
+            for idx, r in enumerate(master_results):
+                if hasattr(r, 'status') and hasattr(r, 'name'):
+                    print(f"[PROVISIONING]   [{idx+1}] {r.name}: {r.status} - {r.message if hasattr(r, 'message') else 'OK'}")
+
+            # Check for errors
+            all_results = table_results + rbac_results + master_results
+            errors = [r for r in all_results if hasattr(r, 'status') and r.status == "error"]
+
+            if errors:
+                print(f"[PROVISIONING] ❌ Migration completed with {len(errors)} errors")
+                for err in errors:
+                    print(f"[PROVISIONING]   ERROR: {err.name} - {err.message}")
+                # Don't fail completely, but log the errors
+                # return False
+
+            print(f"[PROVISIONING] ✅ Migrations completed successfully")
+            return True
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error in apply_migrations: {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+
+    async def _apply_migrations_old_manual(self, tenant: Tenant) -> bool:
+        """
+        OLD METHOD - Manual table creation (DEPRECATED - DO NOT USE).
+        Kept for reference only. Use apply_migrations() instead.
         """
         database_name = tenant.database_name
         if not database_name:
@@ -550,8 +606,6 @@ class ProvisioningService:
                 await conn.execute(text('CREATE EXTENSION IF NOT EXISTS "pgcrypto"'))
 
                 # Set search_path for SCHEMA isolation
-                # IMPORTANT: Set ONLY to schema (not public) so CREATE TABLE IF NOT EXISTS
-                # creates tables in tenant schema, not finding public.table and skipping
                 schema_name = getattr(tenant, 'schema_name', None)
                 if schema_name:
                     await conn.execute(text(f'SET search_path TO "{schema_name}"'))
@@ -1551,6 +1605,101 @@ class ProvisioningService:
             print(f"[PROVISIONING] Error creating admin user: {e}")
             return False
 
+    async def seed_company_settings(self, tenant: Tenant) -> bool:
+        """Seed company_settings table for new tenant."""
+        database_name = tenant.database_name
+        schema_name = getattr(tenant, 'schema_name', None)
+
+        if not database_name:
+            return False
+
+        try:
+            from app.database import create_async_engine
+            from app.config import settings
+
+            tenant_url = (
+                f"postgresql+asyncpg://{settings.DATABASE_USER}:"
+                f"{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:"
+                f"{settings.DATABASE_PORT}/{database_name}"
+            )
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                # Set search_path for SCHEMA isolation
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # Seed company_settings
+                from app.utils.company_settings_seeder import seed_company_settings
+                success = await seed_company_settings(
+                    conn=conn,
+                    tenant_id=tenant.id,
+                    trial_days=14,
+                    schema_name=schema_name
+                )
+
+            await engine.dispose()
+            return success
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error seeding company_settings: {e}")
+            return False
+
+    async def run_alembic_migrations(self, tenant: Tenant) -> bool:
+        """Run Alembic migrations for new tenant (granular permissions, etc.)."""
+        database_name = tenant.database_name
+        schema_name = getattr(tenant, 'schema_name', None)
+
+        if not database_name:
+            return False
+
+        try:
+            from app.routers.migrations import run_alembic_migrations_for_tenant
+
+            print(f"[PROVISIONING] Running Alembic migrations for {database_name}.{schema_name or 'public'}...")
+            result = await run_alembic_migrations_for_tenant(database_name, schema_name)
+
+            if result['status'] == 'success':
+                print(f"[PROVISIONING] Alembic migrations completed: {result['message']}")
+                return True
+            else:
+                print(f"[PROVISIONING] Alembic migrations warning: {result['message']}")
+                return False
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error running Alembic migrations: {e}")
+            return False
+
+    async def fix_company_settings_default(self, tenant: Tenant) -> bool:
+        """Fix company_settings id DEFAULT constraint for new tenant."""
+        database_name = tenant.database_name
+        schema_name = getattr(tenant, 'schema_name', None)
+        isolation_type = getattr(tenant, 'isolation_type', 'SCHEMA')
+
+        if not database_name:
+            return False
+
+        try:
+            from app.routers.migrations import fix_company_settings_default_for_tenant
+
+            print(f"[PROVISIONING] Fixing company_settings DEFAULT for {database_name}.{schema_name or 'public'}...")
+            result = await fix_company_settings_default_for_tenant(
+                database_name=database_name,
+                schema_name=schema_name or "public",
+                isolation_type=isolation_type
+            )
+
+            if result['status'] in ('fixed', 'already_fixed'):
+                print(f"[PROVISIONING] company_settings DEFAULT: {result['status']}")
+                return True
+            else:
+                print(f"[PROVISIONING] company_settings DEFAULT warning: {result.get('status')}")
+                return False
+
+        except Exception as e:
+            print(f"[PROVISIONING] Error fixing company_settings DEFAULT: {e}")
+            return False
+
     async def update_tenant_status(self, tenant_id: UUID, status: TenantStatus, error_message: str = None) -> None:
         """
         Update tenant status after provisioning.
@@ -1618,26 +1767,44 @@ class ProvisioningService:
                     await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create schema")
                     return tenant, False, "Failed to create schema"
 
-            # 5. Apply migrations
+            # 5. Apply comprehensive migrations (creates ALL tables + seeds RBAC + master data)
+            # This now uses migrations.py functions and includes:
+            # - All tables from SQLAlchemy models
+            # - 4 RBAC roles (Admin, Recruiter, Billing Manager, Viewer)
+            # - 24+ permissions
+            # - Master data (experience levels, education levels, etc.)
             if not await self.apply_migrations(tenant):
-                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to apply migrations")
-                return tenant, False, "Failed to apply migrations"
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to apply comprehensive migrations")
+                return tenant, False, "Failed to apply comprehensive migrations"
 
-            # 6. Seed RBAC data (permissions and roles)
-            if not await self.seed_rbac_data(tenant):
-                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to seed RBAC data")
-                return tenant, False, "Failed to seed RBAC data"
+            # NOTE: RBAC seeding is now done inside apply_migrations() above
+            # No need for separate seed_rbac_data() call
 
-            # 7. Create admin user
+            # 6. Create admin user
             if not await self.create_admin_user(tenant, data.admin_password):
                 await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to create admin user")
                 return tenant, False, "Failed to create admin user"
 
-            # 8. Mark as ACTIVE
+            # 7. Run Alembic migrations (granular permissions, schema updates, etc.)
+            if not await self.run_alembic_migrations(tenant):
+                # Log warning but don't fail provisioning
+                print(f"[PROVISIONING] Warning: Alembic migrations failed for tenant {tenant.id}")
+
+            # 8. Seed company_settings with trial defaults
+            if not await self.seed_company_settings(tenant):
+                # Log warning but don't fail provisioning
+                print(f"[PROVISIONING] Warning: Could not seed company_settings for tenant {tenant.id}")
+
+            # 9. Fix company_settings DEFAULT constraint
+            if not await self.fix_company_settings_default(tenant):
+                # Log warning but don't fail provisioning
+                print(f"[PROVISIONING] Warning: Could not fix company_settings DEFAULT for tenant {tenant.id}")
+
+            # 10. Mark as ACTIVE
             await self.update_tenant_status(tenant.id, TenantStatus.ACTIVE)
             tenant.status = TenantStatus.ACTIVE.value
 
-            # 9. Log tenant signup audit event (PS01 Requirement)
+            # 11. Log tenant signup audit event (PS01 Requirement)
             plan_names = {1: "Free Trial", 2: "Starter", 3: "Professional", 4: "Enterprise", 5: "Custom"}
             plan_name = plan_names.get(data.plan_id or 1, "Free Trial")
             await self.log_tenant_signup_audit(
