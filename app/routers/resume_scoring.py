@@ -93,6 +93,81 @@ class BulkScoringRequest(BaseModel):
     resume_ids: List[UUID]
 
 
+class CheckExistingScoreRequest(BaseModel):
+    jd_id: UUID
+    resume_ids: List[UUID]
+
+
+@router.post("/check-existing")
+async def check_existing_scores(
+    request: CheckExistingScoreRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Check if resumes have already been scored against a JD.
+    Returns list of resumes that have existing scores with their details.
+    Used to show alert before re-scoring.
+    """
+    from app.models.resume_score import ResumeScore
+    from app.models.resume import Resume
+    from app.models.job_description import JobDescription
+    from sqlalchemy import select
+
+    existing_scores = []
+
+    for resume_id in request.resume_ids:
+        # Check if score exists
+        score_query = (
+            select(ResumeScore, Resume.candidate_name, Resume.candidate_email)
+            .join(Resume, ResumeScore.resume_id == Resume.id)
+            .where(
+                ResumeScore.job_description_id == request.jd_id,
+                ResumeScore.resume_id == resume_id,
+            )
+        )
+        result = await db.execute(score_query)
+        row = result.first()
+
+        if row:
+            score = row[0]
+            candidate_name = row[1]
+            candidate_email = row[2]
+
+            # Calculate match status
+            overall = float(score.overall_score) if score.overall_score else 0
+            if overall >= 70:
+                match_status = "Exact Match"
+            elif overall >= 50:
+                match_status = "Partial Match"
+            else:
+                match_status = "No Match"
+
+            existing_scores.append({
+                "resume_id": str(resume_id),
+                "score_id": str(score.id),
+                "candidate_name": candidate_name or "Unknown",
+                "candidate_email": candidate_email or "",
+                "overall_score": overall,
+                "match_status": match_status,
+                "scored_at": score.created_at.isoformat() if score.created_at else None,
+            })
+
+    # Get JD title for display
+    jd_query = select(JobDescription.title).where(JobDescription.id == request.jd_id)
+    jd_result = await db.execute(jd_query)
+    jd_title = jd_result.scalar_one_or_none() or "Unknown Job"
+
+    return {
+        "jd_id": str(request.jd_id),
+        "jd_title": jd_title,
+        "total_checked": len(request.resume_ids),
+        "existing_count": len(existing_scores),
+        "existing_scores": existing_scores,
+        "new_count": len(request.resume_ids) - len(existing_scores),
+    }
+
+
 @router.post("/score")
 async def score_resume(
     request: ScoringRequest,
@@ -298,6 +373,29 @@ async def score_resume(
         jd_id=str(request.jd_id),
         user_id=current_user.id,
     )
+
+    # Track usage to external admin API (quota decrease) - only for new scoring
+    if unit_consumed:
+        try:
+            from app.services.usage_tracking import track_usage_external
+
+            await track_usage_external(
+                api_key=str(current_user.tenant_id),
+                quota_type="RS",
+                amount=1,
+                operation_type="resume_scoring",
+                resource_id=str(score.id),
+                metadata={
+                    "resume_id": str(request.resume_id),
+                    "jd_id": str(request.jd_id),
+                    "user_id": str(current_user.id),
+                    "overall_score": float(score.overall_score) if score.overall_score else None,
+                },
+                tenant_id=str(current_user.tenant_id),
+            )
+        except Exception as e:
+            # Log error but don't fail the scoring operation
+            print(f"[SCORING] Failed to record usage to external API: {e}")
 
     # Activity logging temporarily disabled - was causing transaction issues
 
@@ -524,6 +622,193 @@ async def get_bulk_scoring_status(
         "job_id": job_id,
         "status": "completed",
         "message": "Bulk scoring completed",
+    }
+
+
+@router.get("/all")
+async def list_all_scored_resumes(
+    match_status: Optional[str] = Query(None, description="exact_match, partial_match, no_match"),
+    score_min: Optional[float] = None,
+    score_max: Optional[float] = None,
+    search: Optional[str] = None,
+    jd_search: Optional[str] = Query(None, description="Search by job title"),
+    date_from: Optional[str] = Query(None, description="Filter by scored date from (YYYY-MM-DD)"),
+    date_to: Optional[str] = Query(None, description="Filter by scored date to (YYYY-MM-DD)"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
+):
+    """
+    List all scored resumes across all JDs for the tenant (Global Search).
+    Returns scored resumes with job title information for global view.
+    """
+    from sqlalchemy import select, func, or_, and_
+    from app.models.resume_score import ResumeScore
+    from app.models.resume import Resume
+    from app.models.job_description import JobDescription
+    from datetime import datetime
+
+    # Resume Scoring Usage Logging: Audit log for GLOBAL_LIST access
+    from app.middleware.unit_validation import log_scoring_log_access
+    await log_scoring_log_access(
+        db=main_db,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        action="VIEW_GLOBAL_LIST",
+        filters={"match_status": match_status, "search": search, "page": page},
+    )
+
+    # Base query joining scores with resumes and JDs
+    query = (
+        select(
+            ResumeScore,
+            Resume.candidate_name,
+            Resume.candidate_email,
+            Resume.phone,
+            Resume.skills,
+            Resume.experience,
+            Resume.education,
+            Resume.certifications,
+            Resume.current_title,
+            Resume.current_company,
+            Resume.location,
+            JobDescription.title.label("jd_title"),
+            JobDescription.id.label("jd_id"),
+        )
+        .join(Resume, ResumeScore.resume_id == Resume.id)
+        .join(JobDescription, ResumeScore.job_description_id == JobDescription.id)
+        .order_by(ResumeScore.created_at.desc())
+    )
+
+    # Apply filters
+    conditions = []
+
+    # Match status filter (based on score ranges)
+    if match_status:
+        if match_status == "exact_match":
+            conditions.append(ResumeScore.overall_score >= 70)
+        elif match_status == "partial_match":
+            conditions.append(and_(ResumeScore.overall_score >= 50, ResumeScore.overall_score < 70))
+        elif match_status == "no_match":
+            conditions.append(ResumeScore.overall_score < 50)
+
+    # Score range filters
+    if score_min is not None:
+        conditions.append(ResumeScore.overall_score >= score_min)
+    if score_max is not None:
+        conditions.append(ResumeScore.overall_score <= score_max)
+
+    # Search filter (candidate name, email, phone)
+    if search:
+        search_term = f"%{search}%"
+        conditions.append(
+            or_(
+                Resume.candidate_name.ilike(search_term),
+                Resume.candidate_email.ilike(search_term),
+                Resume.phone.ilike(search_term),
+            )
+        )
+
+    # JD search filter (job title)
+    if jd_search:
+        conditions.append(JobDescription.title.ilike(f"%{jd_search}%"))
+
+    # Date range filters
+    if date_from:
+        try:
+            from_date = datetime.strptime(date_from, "%Y-%m-%d")
+            conditions.append(ResumeScore.created_at >= from_date)
+        except ValueError:
+            pass
+    if date_to:
+        try:
+            to_date = datetime.strptime(date_to, "%Y-%m-%d")
+            # Add 1 day to include the entire to_date
+            to_date = to_date.replace(hour=23, minute=59, second=59)
+            conditions.append(ResumeScore.created_at <= to_date)
+        except ValueError:
+            pass
+
+    if conditions:
+        query = query.where(and_(*conditions))
+
+    # Get total count
+    count_query = select(func.count()).select_from(
+        query.subquery()
+    )
+    total_result = await db.execute(count_query)
+    total = total_result.scalar() or 0
+
+    # Apply pagination
+    offset = (page - 1) * page_size
+    query = query.offset(offset).limit(page_size)
+
+    # Execute query
+    result = await db.execute(query)
+    rows = result.all()
+
+    # Format response
+    items = []
+    for row in rows:
+        score = row[0]  # ResumeScore object
+        overall = float(score.overall_score) if score.overall_score else 0
+
+        # Calculate match status from score
+        if overall >= 70:
+            computed_match_status = "Exact Match"
+        elif overall >= 50:
+            computed_match_status = "Partial Match"
+        else:
+            computed_match_status = "No Match"
+
+        items.append({
+            "id": str(score.id),
+            "jd_id": str(row.jd_id),
+            "jd_title": row.jd_title,
+            "resume_id": str(score.resume_id),
+            "candidate_name": row.candidate_name or "Unknown",
+            "email": row.candidate_email or "",
+            "phone": row.phone or "",
+            "current_title": row.current_title,
+            "current_company": row.current_company,
+            "location": row.location,
+            "overall_score": overall,
+            "match_status": computed_match_status,
+            "ai_summary": score.ai_summary,
+            "strengths": score.strengths or [],
+            "gaps": score.weaknesses or [],
+            "skills": row.skills or [],
+            "experience": row.experience,
+            "education": row.education,
+            "certifications": row.certifications or [],
+            "scored_by": str(score.scored_by) if score.scored_by else None,
+            "created_at": score.created_at.isoformat() if score.created_at else None,
+        })
+
+    # Count by match status (global)
+    excellent_query = select(func.count(ResumeScore.id)).where(ResumeScore.overall_score >= 70)
+    partial_query = select(func.count(ResumeScore.id)).where(
+        and_(ResumeScore.overall_score >= 50, ResumeScore.overall_score < 70)
+    )
+    no_match_query = select(func.count(ResumeScore.id)).where(ResumeScore.overall_score < 50)
+
+    excellent_count = (await db.execute(excellent_query)).scalar() or 0
+    partial_count = (await db.execute(partial_query)).scalar() or 0
+    no_match_count = (await db.execute(no_match_query)).scalar() or 0
+
+    total_pages = (total + page_size - 1) // page_size if total > 0 else 1
+
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "excellent_count": excellent_count,
+        "partial_count": partial_count,
+        "no_match_count": no_match_count,
     }
 
 
