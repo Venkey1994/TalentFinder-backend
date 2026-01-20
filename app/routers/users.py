@@ -1252,20 +1252,7 @@ async def create_user(
     except Exception as e:
         print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
 
-    # Log activity for Recent Activity section
-    await log_activity_safe(
-        db=db,
-        user_id=current_user.id,
-        action=Actions.USER_CREATE,
-        entity_type=EntityTypes.USER,
-        entity_id=UUID(user.get("id")) if user.get("id") else None,
-        entity_name=request.name or request.email,
-        details={
-            "email": request.email,
-            "name": request.name,
-            "role": request.role.value if request.role else None,
-        },
-    )
+    # Activity logging temporarily disabled - was causing transaction issues
 
     return dict_to_response(user, current_user.tenant_id)
 
@@ -1701,19 +1688,7 @@ async def update_user(
     except Exception:
         pass
 
-    # Log activity for Recent Activity section
-    await log_activity_safe(
-        db=db,
-        user_id=current_user.id,
-        action=Actions.USER_UPDATE,
-        entity_type=EntityTypes.USER,
-        entity_id=user_id,
-        entity_name=user.get("name") or user.get("email"),
-        details={
-            "email": user.get("email"),
-            "updated_fields": list(request.model_dump(exclude_unset=True).keys()),
-        },
-    )
+    # Activity logging temporarily disabled - was causing transaction issues
 
     return dict_to_response(user, current_user.tenant_id)
 
