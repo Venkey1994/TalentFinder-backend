@@ -42,6 +42,7 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
+from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
 from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
@@ -579,6 +580,17 @@ async def create_job_description(
             detail="Failed to create job description"
         )
 
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_CREATE,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=UUID(jd_data.get("id")) if jd_data.get("id") else None,
+        entity_name=jd_data.get("title"),
+        details={"title": jd_data.get("title"), "status": jd_data.get("status")},
+    )
+
     return jd_data
 
 
@@ -890,6 +902,17 @@ async def publish_job_description(
         # Log error but don't fail the publish operation
         safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_PUBLISH,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=jd_id,
+        entity_name=jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
+        details={"title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None)},
+    )
+
     return jd
 
 
@@ -910,6 +933,17 @@ async def archive_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_ARCHIVE,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=jd_id,
+        entity_name=jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
+        details={"title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None)},
+    )
 
     return jd
 
@@ -1028,6 +1062,16 @@ async def delete_job_description(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete published job descriptions",
         )
+
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_DELETE,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=jd_id,
+        details={"jd_id": str(jd_id)},
+    )
 
 
 @router.get("/{jd_id}/scored-resumes")
@@ -1566,6 +1610,7 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
+from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
 from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
@@ -2119,6 +2164,17 @@ async def create_job_description(
             detail="Failed to create job description"
         )
 
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_CREATE,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=UUID(jd_data.get("id")) if jd_data.get("id") else None,
+        entity_name=jd_data.get("title"),
+        details={"title": jd_data.get("title"), "status": jd_data.get("status")},
+    )
+
     return jd_data
 
 
@@ -2430,6 +2486,17 @@ async def publish_job_description(
         # Log error but don't fail the publish operation
         safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_PUBLISH,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=jd_id,
+        entity_name=jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
+        details={"title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None)},
+    )
+
     return jd
 
 
@@ -2450,6 +2517,17 @@ async def archive_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_ARCHIVE,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=jd_id,
+        entity_name=jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
+        details={"title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None)},
+    )
 
     return jd
 
@@ -2568,6 +2646,16 @@ async def delete_job_description(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete published job descriptions",
         )
+
+    # Log activity
+    await log_activity_safe(
+        db=tenant_db,
+        user_id=current_user.id,
+        action=Actions.JD_DELETE,
+        entity_type=EntityTypes.JOB_DESCRIPTION,
+        entity_id=jd_id,
+        details={"jd_id": str(jd_id)},
+    )
 
 
 @router.get("/{jd_id}/scored-resumes")
