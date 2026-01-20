@@ -1356,7 +1356,17 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('roles:create', 'Create Roles', 'Create custom roles', 'roles', 'create', TRUE),
 ('roles:read', 'View Roles', 'View role list and permissions', 'roles', 'read', TRUE),
 ('roles:update', 'Update Roles', 'Modify role permissions', 'roles', 'update', TRUE),
-('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE)
+('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE),
+-- Billing (RBAC03 - for Billing Manager role)
+('billing:read', 'View Billing', 'View billing information and payment methods', 'billing', 'read', TRUE),
+('billing:update', 'Manage Billing', 'Update billing information and payment methods', 'billing', 'update', TRUE),
+-- Invoices (RBAC03 - for Billing Manager role)
+('invoices:read', 'View Invoices', 'View invoices and payment history', 'invoices', 'read', TRUE),
+('invoices:create', 'Create Invoices', 'Generate new invoices', 'invoices', 'create', TRUE),
+('invoices:update', 'Update Invoices', 'Edit invoice details', 'invoices', 'update', TRUE),
+-- Usage (RBAC03 - for Billing Manager role)
+('usage:read', 'View Usage', 'View usage metrics and quota information', 'usage', 'read', TRUE),
+('usage:update', 'Manage Usage', 'Update usage quotas and limits', 'usage', 'update', TRUE)
 ON CONFLICT (code) DO NOTHING
 """
 
@@ -2705,7 +2715,7 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
                 results.append(TableInfo(
                     name="rbac_permissions_seed",
                     status="created",
-                    message="24 default permissions seeded"
+                    message="31 default permissions seeded (includes billing/invoices/usage for Billing Manager)"
                 ))
             except Exception as e:
                 print(f"[RBAC] ✗ Error seeding permissions: {e}")

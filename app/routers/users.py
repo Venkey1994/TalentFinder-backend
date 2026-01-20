@@ -15,7 +15,7 @@ from app.services.user import UserService
 from app.services.tenant_user import TenantUserService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
 from app.models.user import User, UserRole
 from app.config import settings
 from app.services.email import (
@@ -785,7 +785,7 @@ async def list_users(
     is_active: Optional[bool] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -808,7 +808,7 @@ async def list_users(
 @router.get("/{user_id}", response_model=UserResponse)
 async def get_user(
     user_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -830,7 +830,7 @@ async def get_user(
 async def create_user(
     request: UserCreate,
     req: Request,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -1259,7 +1259,7 @@ async def update_user(
     user_id: UUID,
     request: UserUpdate,
     req: Request,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:update")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -1772,7 +1772,7 @@ async def deactivate_user_post(
 async def deactivate_user(
     user_id: UUID,
     req: Request,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:delete")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):

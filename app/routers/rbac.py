@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 from uuid import UUID
 
-from app.dependencies import get_current_user, CurrentUser, require_tenant_admin, get_tenant_db
+from app.dependencies import get_current_user, CurrentUser, require_tenant_admin, require_rbac_permission, get_tenant_db
 from app.services.rbac import RBACService
 from app.schemas.rbac import (
     PermissionResponse, PermissionListResponse,
@@ -28,7 +28,7 @@ router = APIRouter()
 @router.get("/permissions", response_model=PermissionListResponse)
 async def list_permissions(
     module: Optional[str] = None,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("roles:read")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """
@@ -48,7 +48,7 @@ async def list_permissions(
 
 @router.get("/permissions/modules")
 async def list_permission_modules(
-    current_user: CurrentUser = Depends(get_current_user)
+    current_user: CurrentUser = Depends(require_rbac_permission("roles:read"))
 ):
     """Get list of permission modules with display names"""
     return PERMISSION_MODULES
@@ -60,7 +60,7 @@ async def list_permission_modules(
 
 @router.get("/roles", response_model=RoleListResponse)
 async def list_roles(
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("roles:read")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Get all roles for the current tenant"""
@@ -71,7 +71,7 @@ async def list_roles(
 @router.get("/roles/{role_id}", response_model=RoleResponse)
 async def get_role(
     role_id: int,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("roles:read")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Get a specific role with its permissions"""
@@ -122,7 +122,7 @@ async def get_role(
 @router.post("/roles", response_model=RoleResponse, status_code=status.HTTP_201_CREATED)
 async def create_role(
     role_data: RoleCreate,
-    current_user: CurrentUser = Depends(require_tenant_admin),
+    current_user: CurrentUser = Depends(require_rbac_permission("roles:create")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Create a new role (tenant admin only)"""
@@ -160,7 +160,7 @@ async def create_role(
 async def update_role(
     role_id: int,
     role_data: RoleUpdate,
-    current_user: CurrentUser = Depends(require_tenant_admin),
+    current_user: CurrentUser = Depends(require_rbac_permission("roles:update")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Update an existing role (tenant admin only)"""
@@ -212,7 +212,7 @@ async def update_role(
 @router.delete("/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_role(
     role_id: int,
-    current_user: CurrentUser = Depends(require_tenant_admin),
+    current_user: CurrentUser = Depends(require_rbac_permission("roles:delete")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Delete a role (tenant admin only, system roles cannot be deleted)"""

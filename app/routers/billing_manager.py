@@ -16,7 +16,7 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from app.database import get_db
-from app.dependencies import get_current_user, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, get_tenant_db, require_rbac_permission, CurrentUser
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 
@@ -163,7 +163,7 @@ async def log_billing_access(
 @router.get("/subscription", response_model=SubscriptionDetailsResponse)
 async def get_subscription_details(
     req: Request,
-    current_user: CurrentUser = Depends(require_billing_access),
+    current_user: CurrentUser = Depends(require_rbac_permission("billing:read")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -228,7 +228,7 @@ async def get_subscription_details(
 @router.get("/resource-limits", response_model=ResourceLimitsResponse)
 async def get_resource_limits(
     req: Request,
-    current_user: CurrentUser = Depends(require_billing_access),
+    current_user: CurrentUser = Depends(require_rbac_permission("billing:read")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -286,7 +286,7 @@ async def list_invoices(
     req: Request,
     page: int = 1,
     page_size: int = 20,
-    current_user: CurrentUser = Depends(require_billing_access),
+    current_user: CurrentUser = Depends(require_rbac_permission("invoices:read")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -343,7 +343,7 @@ async def list_invoices(
 async def get_invoice(
     invoice_id: UUID,
     req: Request,
-    current_user: CurrentUser = Depends(require_billing_access),
+    current_user: CurrentUser = Depends(require_rbac_permission("invoices:read")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -406,7 +406,7 @@ async def get_invoice(
 @router.get("/usage-summary", response_model=UsageSummaryResponse)
 async def get_usage_summary(
     req: Request,
-    current_user: CurrentUser = Depends(require_billing_access),
+    current_user: CurrentUser = Depends(require_rbac_permission("usage:read")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -467,7 +467,7 @@ async def get_usage_summary(
 @router.get("/billing-cycle", response_model=BillingCycleResponse)
 async def get_billing_cycle(
     req: Request,
-    current_user: CurrentUser = Depends(require_billing_access),
+    current_user: CurrentUser = Depends(require_rbac_permission("billing:read")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -518,7 +518,7 @@ async def get_billing_cycle(
 
 @router.get("/my-permissions")
 async def get_billing_manager_permissions(
-    current_user: CurrentUser = Depends(require_billing_access),
+    current_user: CurrentUser = Depends(require_rbac_permission("billing:read")),
 ):
     """
     Get current user's billing-related permissions.
