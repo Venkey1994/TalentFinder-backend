@@ -642,6 +642,37 @@ def require_permission(permission: str) -> Callable:
     return permission_checker
 
 
+def require_any_permission(permissions: list) -> Callable:
+    """
+    Dependency factory to require ANY of the specified permissions.
+    Useful for backward compatibility - allows either specific permission OR manage permission.
+
+    Example:
+        require_any_permission(["can_view_users", "can_manage_users"])
+        This allows users with EITHER can_view_users OR can_manage_users
+    """
+    async def permission_checker(
+        current_user: CurrentUser = Depends(get_current_user),
+    ) -> CurrentUser:
+        # Tenant admin has all permissions
+        if current_user.is_tenant_admin:
+            return current_user
+
+        # Check if user has ANY of the specified permissions
+        for permission in permissions:
+            if getattr(current_user, permission, False):
+                return current_user
+
+        # None of the permissions matched
+        permission_names = [p.replace('can_', '').replace('_', ' ') for p in permissions]
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission denied: requires one of [{', '.join(permission_names)}]",
+        )
+
+    return permission_checker
+
+
 def require_tenant_admin(
     current_user: CurrentUser = Depends(get_current_user),
 ) -> CurrentUser:

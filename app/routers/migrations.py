@@ -82,6 +82,7 @@ MIGRATION_TABLES = {
             last_login TIMESTAMP,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            -- Legacy permissions (backward compatibility)
             can_create_jd BOOLEAN DEFAULT FALSE,
             can_manage_jd BOOLEAN DEFAULT FALSE,
             can_upload_resumes BOOLEAN DEFAULT FALSE,
@@ -91,9 +92,77 @@ MIGRATION_TABLES = {
             can_view_analytics BOOLEAN DEFAULT FALSE,
             can_manage_settings BOOLEAN DEFAULT FALSE,
             can_manage_users BOOLEAN DEFAULT FALSE,
+            can_manage_roles BOOLEAN DEFAULT FALSE,
             can_view_billing BOOLEAN DEFAULT FALSE,
             can_view_invoices BOOLEAN DEFAULT FALSE,
-            can_view_usage BOOLEAN DEFAULT FALSE
+            can_view_usage BOOLEAN DEFAULT FALSE,
+
+            -- GRANULAR PERMISSIONS - Full CRUD for every resource
+            -- Job Descriptions
+            can_view_jd BOOLEAN DEFAULT FALSE,
+            can_update_jd BOOLEAN DEFAULT FALSE,
+            can_delete_jd BOOLEAN DEFAULT FALSE,
+
+            -- Resumes
+            can_view_resumes_granular BOOLEAN DEFAULT FALSE,
+            can_create_resumes BOOLEAN DEFAULT FALSE,
+            can_update_resumes BOOLEAN DEFAULT FALSE,
+            can_delete_resumes BOOLEAN DEFAULT FALSE,
+
+            -- Internal Database
+            can_view_internal_db BOOLEAN DEFAULT FALSE,
+            can_create_internal_db BOOLEAN DEFAULT FALSE,
+            can_update_internal_db BOOLEAN DEFAULT FALSE,
+            can_delete_internal_db BOOLEAN DEFAULT FALSE,
+
+            -- Assessments
+            can_view_assessments BOOLEAN DEFAULT FALSE,
+            can_update_assessments BOOLEAN DEFAULT FALSE,
+            can_delete_assessments BOOLEAN DEFAULT FALSE,
+
+            -- Analytics
+            can_view_analytics_granular BOOLEAN DEFAULT FALSE,
+            can_export_analytics BOOLEAN DEFAULT FALSE,
+
+            -- Settings
+            can_view_settings BOOLEAN DEFAULT FALSE,
+            can_update_settings BOOLEAN DEFAULT FALSE,
+            can_delete_settings BOOLEAN DEFAULT FALSE,
+
+            -- Users
+            can_view_users BOOLEAN DEFAULT FALSE,
+            can_create_users BOOLEAN DEFAULT FALSE,
+            can_update_users BOOLEAN DEFAULT FALSE,
+            can_delete_users BOOLEAN DEFAULT FALSE,
+
+            -- Roles
+            can_view_roles BOOLEAN DEFAULT FALSE,
+            can_create_roles BOOLEAN DEFAULT FALSE,
+            can_update_roles BOOLEAN DEFAULT FALSE,
+            can_delete_roles BOOLEAN DEFAULT FALSE,
+
+            -- Billing & Subscriptions
+            can_view_billing_granular BOOLEAN DEFAULT FALSE,
+            can_manage_billing BOOLEAN DEFAULT FALSE,
+            can_update_billing BOOLEAN DEFAULT FALSE,
+
+            -- Invoices & Payments
+            can_view_invoices_granular BOOLEAN DEFAULT FALSE,
+            can_create_invoices BOOLEAN DEFAULT FALSE,
+            can_update_invoices BOOLEAN DEFAULT FALSE,
+            can_delete_invoices BOOLEAN DEFAULT FALSE,
+
+            -- Usage & Quotas
+            can_view_usage_granular BOOLEAN DEFAULT FALSE,
+            can_manage_usage BOOLEAN DEFAULT FALSE,
+
+            -- Feature Flags
+            can_run_scoring BOOLEAN DEFAULT FALSE,
+            can_run_ai_interviews BOOLEAN DEFAULT FALSE,
+            can_run_ai_match BOOLEAN DEFAULT FALSE,
+            can_bulk_operations BOOLEAN DEFAULT FALSE,
+            can_export BOOLEAN DEFAULT FALSE,
+            can_api_access BOOLEAN DEFAULT FALSE
         )
     """,
 
