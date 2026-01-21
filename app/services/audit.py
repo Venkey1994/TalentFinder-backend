@@ -71,9 +71,9 @@ class AuditService:
             tenant_schema = f"tenant_{str(tenant_id).replace('-', '_')}"
             print(f"[AUDIT-DEBUG] Derived tenant schema: {tenant_schema}")
 
-            # For SCHEMA-based multi-tenancy, always use the shared database
+            # For SCHEMA-based multi-tenancy, use the main database (contains tenant schemas)
             # The tenant schema contains the audit_logs table with VARCHAR action column
-            db_name = getattr(settings, 'SHARED_DATABASE_NAME', None) or getattr(settings, 'TENANT_DATABASE_NAME', None) or 'talentflow_shared'
+            db_name = settings.DATABASE_NAME
             print(f"[AUDIT-DEBUG] Connecting to database: {db_name}, host: {settings.DATABASE_HOST}, port: {settings.DATABASE_PORT}")
 
             # Create independent connection for audit log (autocommit mode)
