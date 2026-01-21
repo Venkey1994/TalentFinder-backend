@@ -905,12 +905,13 @@ async def create_user(
                 role_permission_ids = [row[0] for row in perm_result.fetchall()]
                 print(f"[DEBUG] Auto-fetched {len(role_permission_ids)} permissions for role '{request.role}'")
 
-                # MERGE LOGIC: Combine role defaults with manually selected extra permissions
+                # GRANULAR PERMISSIONS LOGIC:
+                # If permission_ids is provided, use ONLY those (custom granular selection)
+                # Do NOT merge with role defaults - this allows selecting only specific permissions
                 if request.permission_ids:
-                    # Merge: start with role defaults, add extra permissions
-                    merged_permission_ids = list(set(role_permission_ids + request.permission_ids))
-                    request.permission_ids = merged_permission_ids
-                    print(f"[DEBUG] Merged {len(role_permission_ids)} role permissions + {len(request.permission_ids) - len(role_permission_ids)} extra = {len(merged_permission_ids)} total")
+                    # Use ONLY the manually selected permissions (custom granular selection)
+                    # This allows users to select ONLY JD permissions without getting role defaults
+                    print(f"[DEBUG] Using {len(request.permission_ids)} custom granular permissions (no merge with role defaults)")
                 else:
                     # No manual selection, use role's default permissions
                     request.permission_ids = role_permission_ids
@@ -1315,12 +1316,13 @@ async def update_user(
                 role_permission_ids = [row[0] for row in perm_result.fetchall()]
                 print(f"[DEBUG] Auto-fetched {len(role_permission_ids)} permissions for role '{request.role}'")
 
-                # MERGE LOGIC: Combine role defaults with manually selected extra permissions
+                # GRANULAR PERMISSIONS LOGIC:
+                # If permission_ids is provided, use ONLY those (custom granular selection)
+                # Do NOT merge with role defaults - this allows selecting only specific permissions
                 if request.permission_ids:
-                    # Merge: start with role defaults, add extra permissions
-                    merged_permission_ids = list(set(role_permission_ids + request.permission_ids))
-                    request.permission_ids = merged_permission_ids
-                    print(f"[DEBUG] Merged {len(role_permission_ids)} role permissions + {len(request.permission_ids) - len(role_permission_ids)} extra = {len(merged_permission_ids)} total")
+                    # Use ONLY the manually selected permissions (custom granular selection)
+                    # This allows users to select ONLY JD permissions without getting role defaults
+                    print(f"[DEBUG] Using {len(request.permission_ids)} custom granular permissions (no merge with role defaults)")
                 else:
                     # No manual selection, use role's default permissions
                     request.permission_ids = role_permission_ids

@@ -711,13 +711,14 @@ class TenantUserService:
 
         # Build SQL based on which columns exist
         if has_password_col and has_password_hash_col:
-            # Both columns exist - store plain in 'password', hash in 'password_hash'
+            # Both columns exist - store HASH in BOTH columns (NEVER store plain text!)
+            # This ensures authentication works regardless of which column is read
             sql_str = """
                 INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
                                    can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
                                    can_view_billing, can_view_invoices, can_view_usage)
-                VALUES (:id, :email, :password_plain, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                VALUES (:id, :email, :password_hash, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
                         :can_view_billing, :can_view_invoices, :can_view_usage)
@@ -726,8 +727,7 @@ class TenantUserService:
             params = {
                 "id": user_id,
                 "email": data.email,
-                "password_plain": data.password,  # Original password
-                "password_hash": password_hashed,  # Hashed password
+                "password_hash": password_hashed,  # HASH stored in BOTH columns
                 "full_name": data.name,
                 "phone": data.phone,
                 "role": role_value,
@@ -750,7 +750,7 @@ class TenantUserService:
                 "can_view_invoices": permissions.get("can_view_invoices", False),
                 "can_view_usage": permissions.get("can_view_usage", False),
             }
-            print(f"[DEBUG] Storing BOTH: password (plain) and password_hash (bcrypt)")
+            print(f"[DEBUG] Storing HASH in BOTH columns: password and password_hash (for compatibility)")
         elif has_password_hash_col:
             # Only password_hash column - store hash
             pwd_col = 'password_hash' if 'password_hash' in cols else 'hashed_password'
@@ -851,8 +851,8 @@ class TenantUserService:
                     )
                     verify_row = verify_result.fetchone()
                     if verify_row:
-                        print(f"[DEBUG] VERIFICATION - password column: {verify_row[2][:20] if verify_row[2] else 'NULL'}...")
-                        print(f"[DEBUG] VERIFICATION - password_hash column: {verify_row[3][:20] if verify_row[3] else 'NULL'}...")
+                        print(f"[DEBUG] VERIFICATION - password column (should be HASH): {verify_row[2][:30] if verify_row[2] else 'NULL'}...")
+                        print(f"[DEBUG] VERIFICATION - password_hash column (should be HASH): {verify_row[3][:30] if verify_row[3] else 'NULL'}...")
                 else:
                     verify_result = await self.db.execute(
                         text("SELECT id, email, password FROM users WHERE id = :id"),
@@ -860,7 +860,7 @@ class TenantUserService:
                     )
                     verify_row = verify_result.fetchone()
                     if verify_row:
-                        print(f"[DEBUG] VERIFICATION - password: {verify_row[2][:30] if verify_row[2] else 'NULL'}...")
+                        print(f"[DEBUG] VERIFICATION - password column (should be HASH): {verify_row[2][:30] if verify_row[2] else 'NULL'}...")
             except Exception as ve:
                 print(f"[DEBUG] VERIFICATION ERROR: {ve}")
 
