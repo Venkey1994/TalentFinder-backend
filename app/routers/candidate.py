@@ -1545,13 +1545,27 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             current_ip = request.client.host if request.client else None
             incoming_session_token = request.headers.get("X-Session-Token")
 
-            # If attempt is already in_progress, enforce single session
-            if attempt.status == "in_progress" and attempt.session_token:
-                # Check if this is the same session (browser refresh/resume) or different device
-                is_same_session = incoming_session_token == attempt.session_token
+            # DEBUG: Log session state for troubleshooting
+            print(f"[SESSION-DEBUG] Attempt status: {attempt.status}")
+            print(f"[SESSION-DEBUG] Attempt session_token exists: {bool(attempt.session_token)}")
+            print(f"[SESSION-DEBUG] Incoming X-Session-Token exists: {bool(incoming_session_token)}")
 
-                if not is_same_session:
-                    # Different device/browser trying to access - BLOCK
+            # If attempt is already in_progress, enforce single session
+            if attempt.status == "in_progress":
+                # Handle legacy attempts (in_progress but no session_token) - set token for first device
+                if not attempt.session_token:
+                    print(f"[SESSION-DEBUG] Legacy attempt detected - setting session token for first request")
+                    attempt.session_token = secrets.token_hex(32)
+                    attempt.ip_address = current_ip
+                    attempt.user_agent = current_user_agent
+                    await db.commit()
+                    # Continue with assessment - this is the first device claiming this session
+                elif incoming_session_token == attempt.session_token:
+                    # Same session - allow (browser refresh/resume)
+                    print(f"[SESSION-DEBUG] Same session token - allowing resume for invitation {invitation.id}")
+                else:
+                    # Different device/browser trying to access - BLOCK (incoming is None or different)
+                    print(f"[SECURITY] ========== BLOCKING MULTI-DEVICE ATTEMPT ==========")
                     print(f"[SECURITY] Multi-device attempt detected for invitation {invitation.id}")
                     print(f"[SECURITY] Original session: {attempt.session_token[:20]}..., IP: {attempt.ip_address}")
                     print(f"[SECURITY] Incoming session: {incoming_session_token[:20] if incoming_session_token else 'None'}..., IP: {current_ip}")
