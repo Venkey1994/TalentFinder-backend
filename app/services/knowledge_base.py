@@ -155,7 +155,7 @@ class KnowledgeBaseService:
             file_ext = os.path.splitext(file_path)[1].lower()
 
             # Validate file type
-            allowed_extensions = ['.pdf', '.docx', '.doc']
+            allowed_extensions = ['.pdf', '.docx', '.doc', '.rtf', '.txt']
             if file_ext not in allowed_extensions:
                 print(f"[WARNING] Unsupported file type: {file_ext}")
                 return False

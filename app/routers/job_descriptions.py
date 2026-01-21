@@ -50,7 +50,7 @@ from app.services.activity_logging import (
 )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, require_permission, CurrentUser, get_tenant_db
+from app.dependencies import get_current_user, require_permission,  require_rbac_permission,CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
 router = APIRouter()
@@ -121,36 +121,36 @@ async def check_jd_access_preconditions(
 
         if tenant_status == TenantStatus.SUSPENDED.value or tenant_status == "SUSPENDED":
             subscription_validation.passed = False
-            subscription_validation.message = "Your organization's account has been suspended by the administrator."
-            subscription_validation.code = "ACCOUNT_SUSPENDED"
+            subscription_validation.message = "Your organization's account has been suspended."
+            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
 
             # Get suspension reason
             if hasattr(tenant, 'suspension_reason') and tenant.suspension_reason:
                 reason_val = tenant.suspension_reason.value if hasattr(tenant.suspension_reason, 'value') else str(tenant.suspension_reason)
                 subscription_validation.suspended_reason = reason_val
 
-            failed_checks.append("Account Suspended")
-            blocking_error = "Account Suspended"
-            blocking_error_code = "ACCOUNT_SUSPENDED"
+            failed_checks.append("Subscription Inactive")
+            blocking_error = "Subscription Inactive"
+            blocking_error_code = "SUBSCRIPTION_INACTIVE"
 
         elif tenant_status == TenantStatus.EXPIRED.value or tenant_status == "EXPIRED":
             subscription_validation.passed = False
-            subscription_validation.message = "Your subscription has expired. Please renew to continue."
-            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
+            subscription_validation.message = "Your organization's subscription plan has expired."
+            subscription_validation.code = "SUBSCRIPTION_EXPIRED"
             subscription_validation.expired_at = tenant.expired_at if hasattr(tenant, 'expired_at') else None
 
-            failed_checks.append("Subscription Inactive")
-            blocking_error = "Subscription Inactive"
-            blocking_error_code = "SUBSCRIPTION_INACTIVE"
+            failed_checks.append("Subscription Expired")
+            blocking_error = "Subscription Expired"
+            blocking_error_code = "SUBSCRIPTION_EXPIRED"
 
         elif tenant_status not in [TenantStatus.ACTIVE.value, "ACTIVE"]:
             subscription_validation.passed = False
-            subscription_validation.message = f"Your subscription is inactive ({tenant_status.lower()})."
-            subscription_validation.code = "SUBSCRIPTION_INACTIVE"
+            subscription_validation.message = f"Your organization's account is {tenant_status.lower()}."
+            subscription_validation.code = "TENANT_INACTIVE"
 
-            failed_checks.append("Subscription Inactive")
-            blocking_error = "Subscription Inactive"
-            blocking_error_code = "SUBSCRIPTION_INACTIVE"
+            failed_checks.append("Account Inactive")
+            blocking_error = f"Account {tenant_status}"
+            blocking_error_code = "TENANT_INACTIVE"
     else:
         subscription_validation.passed = False
         subscription_validation.message = "Tenant not found"
@@ -182,9 +182,14 @@ async def check_jd_access_preconditions(
         authorization_validation.message = "User has JD creation permission"
 
     # ==========================================
-    # 4. ACTIVE UNITS VALIDATION (RS, AS, AIU)
+    # 4. ACTIVE UNITS VALIDATION (RU, RS, AS)
+    # JD creation blocked if ANY of these mandatory units are missing:
+    # - Resume Upload Units (RU)
+    # - Resume Scoring Units (RS)
+    # - Assessment Units (AS)
     # ==========================================
     # Check unit availability from external API or local unit pool
+    ru_unit = UnitAvailability(available=0, required=1, sufficient=False)
     rs_unit = UnitAvailability(available=0, required=1, sufficient=False)
     as_unit = UnitAvailability(available=0, required=1, sufficient=False)
     aiu_unit = UnitAvailability(available=0, required=1, sufficient=False)
@@ -193,6 +198,20 @@ async def check_jd_access_preconditions(
     insufficient_units = []
 
     try:
+        # Check RU (Resume Upload) units
+        ru_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
+        )
+        ru_remaining = ru_quota.get("remaining", 0)
+        ru_is_unlimited = ru_quota.get("is_unlimited", False) or ru_remaining == -1
+        ru_unit = UnitAvailability(
+            available=ru_remaining if ru_remaining != -1 else 999999,
+            required=1,
+            sufficient=ru_is_unlimited or ru_remaining >= 1,
+            is_unlimited=ru_is_unlimited,
+        )
+
         # Check RS (Resume Scoring) units
         rs_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
@@ -206,9 +225,6 @@ async def check_jd_access_preconditions(
             sufficient=rs_is_unlimited or rs_remaining >= 1,
             is_unlimited=rs_is_unlimited,
         )
-        if not rs_unit.sufficient:
-            insufficient_units.append("Resume Scoring")
-            units_all_sufficient = False
 
         # Check AS (Assessment) units
         as_quota = await check_quota_external(
@@ -223,11 +239,8 @@ async def check_jd_access_preconditions(
             sufficient=as_is_unlimited or as_remaining >= 1,
             is_unlimited=as_is_unlimited,
         )
-        if not as_unit.sufficient:
-            insufficient_units.append("Assessment")
-            units_all_sufficient = False
 
-        # Check AIU (AI Interview) units
+        # Check AIU (AI Interview) units - optional, just for display
         aiu_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
             quota_type="AIU",
@@ -240,13 +253,27 @@ async def check_jd_access_preconditions(
             sufficient=aiu_is_unlimited or aiu_remaining >= 1,
             is_unlimited=aiu_is_unlimited,
         )
-        if not aiu_unit.sufficient:
-            insufficient_units.append("AI Interview")
+
+        # Block JD creation ONLY if ALL THREE mandatory units are insufficient
+        # If at least one of RU, RS, AS has units, allow JD creation
+        if not ru_unit.sufficient:
+            insufficient_units.append("Resume Upload")
+        if not rs_unit.sufficient:
+            insufficient_units.append("Resume Scoring")
+        if not as_unit.sufficient:
+            insufficient_units.append("Assessment")
+
+        # Block only if ALL three are insufficient (empty)
+        all_three_empty = (not ru_unit.sufficient and not rs_unit.sufficient and not as_unit.sufficient)
+        if all_three_empty:
             units_all_sufficient = False
+        else:
+            units_all_sufficient = True
 
     except Exception as e:
         safe_print(f"[JD01] Error checking unit availability: {e}")
         # On error, allow access (fail-open for units check)
+        ru_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         rs_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         as_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         aiu_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
@@ -255,6 +282,7 @@ async def check_jd_access_preconditions(
 
     units_validation = UnitsValidation(
         passed=units_all_sufficient,
+        RU=ru_unit,
         RS=rs_unit,
         AS=as_unit,
         AIU=aiu_unit,
@@ -338,13 +366,18 @@ async def check_jd_access_preconditions(
     )
 
     # Can create JD if all critical checks pass
-    # (subscription, auth, authorization, job_quota are critical)
-    # Unit availability is a warning, not a blocker for JD creation
+    # All of these are BLOCKING conditions:
+    # - Subscription active
+    # - User authenticated
+    # - User authorized
+    # - Job quota available
+    # - Unit availability (RU, RS, AS) - NOW MANDATORY
     can_create = (
         subscription_validation.passed and
         auth_validation.passed and
         authorization_validation.passed and
-        job_quota_validation.passed
+        job_quota_validation.passed and
+        units_validation.passed  # Units are now MANDATORY for JD creation
     )
 
     # Log the access check
@@ -375,7 +408,7 @@ async def list_job_descriptions(
     sort_by: Optional[str] = Query("latest", description="Sort order: 'latest', 'oldest', 'a-z', 'z-a', 'created_latest', 'created_oldest'"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_permission("can_view_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -396,17 +429,6 @@ async def list_job_descriptions(
     """
     from sqlalchemy import text
 
-    # DEBUG: Log tenant info for data isolation investigation
-    safe_print(f"[JD-LIST] tenant_id={current_user.tenant_id}, database={current_user.database_name}, schema={current_user.schema_name}, isolation={current_user.isolation_type}")
-
-    # DEBUG: Check what database we're actually connected to
-    try:
-        db_check = await tenant_db.execute(text("SELECT current_database(), current_schema()"))
-        db_info = db_check.fetchone()
-        safe_print(f"[JD-LIST] Actually connected to: database={db_info[0]}, schema={db_info[1]}")
-    except Exception as e:
-        safe_print(f"[JD-LIST] Error checking DB connection: {e}")
-
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
@@ -423,9 +445,6 @@ async def list_job_descriptions(
         page=page,
         page_size=page_size,
     )
-
-    # DEBUG: Log results
-    safe_print(f"[JD-LIST] Found {total} JDs for tenant {current_user.tenant_id}")
 
     # Get applicants count per JD from resume_scores table
     jd_ids = [str(jd.id) for jd in items]
@@ -523,17 +542,33 @@ async def generate_job_description_stream(
 
             safe_print(f"[DEBUG] Markdown streaming complete, accumulated {len(accumulated_markdown)} characters")
 
-            # Send completion event immediately - don't wait for parameter extraction
-            # Parameters are extracted separately when user clicks "Next" button
-            # This avoids the 10-second delay from making another OpenAI call
-            complete_data = {
-                'type': 'complete',
-                'title': extracted_title or "Job Description",
-                'description': accumulated_markdown,
-                'extracted_params': {}  # Empty - will be extracted on "Next" click
-            }
-            yield f"data: {json.dumps(complete_data)}\n\n"
-            safe_print(f"[DEBUG] Stream complete event sent")
+            # Now extract parameters using the non-streaming method
+            # This runs the full prompt to get extracted_params
+            safe_print("[DEBUG] Extracting parameters from generated JD...")
+            try:
+                full_result = await openai_service.generate_jd_from_prompt(prompt)
+                extracted_params = full_result.get("extracted_params", {})
+                safe_print(f"[DEBUG] Parameter extraction complete")
+
+                # Send completion event with full data
+                complete_data = {
+                    'type': 'complete',
+                    'title': extracted_title or full_result.get("title", ""),
+                    'description': accumulated_markdown,
+                    'extracted_params': extracted_params
+                }
+                yield f"data: {json.dumps(complete_data)}\n\n"
+
+            except Exception as param_error:
+                safe_print(f"[ERROR] Parameter extraction failed: {param_error}")
+                # Still send complete event, but with empty params
+                complete_data = {
+                    'type': 'complete',
+                    'title': extracted_title or "Job Description",
+                    'description': accumulated_markdown,
+                    'extracted_params': {}
+                }
+                yield f"data: {json.dumps(complete_data)}\n\n"
 
         except Exception as e:
             safe_print(f"[ERROR] JD Streaming failed: {type(e).__name__}: {e}")
@@ -555,7 +590,7 @@ async def generate_job_description_stream(
 @router.get("/{jd_id}", response_model=JDResponse)
 async def get_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -579,7 +614,7 @@ async def get_job_description(
 @router.post("", response_model=JDResponse, status_code=status.HTTP_201_CREATED)
 async def create_job_description(
     request: JDCreate,
-    current_user: CurrentUser = Depends(require_permission("can_create_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -633,7 +668,7 @@ async def create_job_description(
 @router.post("/generate", response_model=JDGenerateResponse)
 async def generate_job_description(
     request: JDGenerateRequest,
-    current_user: CurrentUser = Depends(require_permission("can_create_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -726,7 +761,7 @@ async def format_generated_jd(
 @router.post("/{jd_id}/extract-params", response_model=JDExtractedParams)
 async def extract_jd_parameters(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -748,7 +783,7 @@ async def extract_jd_parameters(
 async def reformat_jd_with_parameters(
     jd_id: UUID,
     request: JDUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -829,7 +864,7 @@ async def reformat_jd_with_parameters(
 async def update_job_description(
     jd_id: UUID,
     request: JDUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -865,7 +900,7 @@ async def update_job_description(
 @router.post("/{jd_id}/publish", response_model=JDResponse)
 async def publish_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -969,7 +1004,7 @@ async def publish_job_description(
 @router.post("/{jd_id}/archive", response_model=JDResponse)
 async def archive_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1015,7 +1050,7 @@ async def archive_job_description(
 @router.post("/{jd_id}/disable", response_model=JDResponse)
 async def disable_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1046,7 +1081,7 @@ async def disable_job_description(
 @router.post("/{jd_id}/republish", response_model=JDResponse)
 async def republish_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1112,7 +1147,7 @@ async def check_jd_usage(
 @router.delete("/{jd_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_jd")),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:delete")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """

@@ -516,6 +516,7 @@ async def check_quota_external(
 
         try:
             async with AsyncSessionLocal() as db:
+                # Check tenant trial credits as fallback
                 result = await db.execute(
                     text("""
                         SELECT trial_credits_ru, trial_credits_rs, trial_credits_as, trial_credits_aiu,
@@ -526,8 +527,7 @@ async def check_quota_external(
                 )
                 row = result.fetchone()
                 if row:
-                    # Use actual values from tenant record - no hardcoded defaults
-                    # If values are NULL, return 0 to indicate no quota allocated
+                    # Use actual values from tenant record
                     quota_map = {
                         "RU": row[0] if row[0] is not None else 0,
                         "RS": row[1] if row[1] is not None else 0,
@@ -535,7 +535,7 @@ async def check_quota_external(
                         "AIU": row[3] if row[3] is not None else 0,
                         "max_seats": row[4] if row[4] is not None else 0,
                         "storage_gb": row[5] if row[5] is not None else 0,
-                        "max_jobs": 0,  # Should be fetched from subscription/plan
+                        "max_jobs": 0,
                     }
                     limit = quota_map.get(quota_type, 0)
                     return {
@@ -547,14 +547,14 @@ async def check_quota_external(
                         "used": 0,
                         "quota_type": quota_type,
                         "can_fulfill": True,
-                        "source": "local",
+                        "source": "local_tenant",
                     }
         except Exception as e:
             print(f"[QUOTA-CHECK] Local quota lookup error: {e}")
         return None
 
     try:
-        # FIRST: Try external admin API (talentflowapi.mo.vc)
+        # FIRST: Try external admin API (talentflowapi.mo.vc) - this is the source of truth
         print(f"[QUOTA-CHECK] Checking quota from external API for tenant {tenant_id}, type={quota_type}, amount={amount}")
 
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:

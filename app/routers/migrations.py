@@ -1362,7 +1362,17 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('roles:create', 'Create Roles', 'Create custom roles', 'roles', 'create', TRUE),
 ('roles:read', 'View Roles', 'View role list and permissions', 'roles', 'read', TRUE),
 ('roles:update', 'Update Roles', 'Modify role permissions', 'roles', 'update', TRUE),
-('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE)
+('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE),
+-- Billing (RBAC03 - for Billing Manager role)
+('billing:read', 'View Billing', 'View billing information and payment methods', 'billing', 'read', TRUE),
+('billing:update', 'Manage Billing', 'Update billing information and payment methods', 'billing', 'update', TRUE),
+-- Invoices (RBAC03 - for Billing Manager role)
+('invoices:read', 'View Invoices', 'View invoices and payment history', 'invoices', 'read', TRUE),
+('invoices:create', 'Create Invoices', 'Generate new invoices', 'invoices', 'create', TRUE),
+('invoices:update', 'Update Invoices', 'Edit invoice details', 'invoices', 'update', TRUE),
+-- Usage (RBAC03 - for Billing Manager role)
+('usage:read', 'View Usage', 'View usage metrics and quota information', 'usage', 'read', TRUE),
+('usage:update', 'Manage Usage', 'Update usage quotas and limits', 'usage', 'update', TRUE)
 ON CONFLICT (code) DO NOTHING
 """
 
@@ -2593,6 +2603,16 @@ async def apply_migrations_to_database(
     table_results.extend(rbac_results)
     table_results.extend(master_results)
 
+    # Run Alembic migrations for this tenant (includes granular permissions, etc.)
+    print(f"[MIGRATION] Running Alembic migrations for {database_name}.{schema_name or 'public'}...")
+    alembic_result = await run_alembic_migrations_for_tenant(database_name, schema_name)
+    table_results.append(TableInfo(
+        name="alembic_migrations",
+        status="created" if alembic_result["status"] == "success" else "warning",
+        message=alembic_result["message"]
+    ))
+    print(f"[MIGRATION] Alembic migrations: {alembic_result['status']}")
+
     # Copy tenant admin to users table
     # Priority: use request params if provided, otherwise use tenant_info from database lookup
     admin_email = request.admin_email or (tenant_info.get("admin_email") if tenant_info else None)
@@ -2714,13 +2734,18 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
 
             # Seed permissions
             try:
+                print(f"[RBAC] Seeding permissions...")
                 await conn.execute(text(RBAC_SEED_PERMISSIONS))
+                print(f"[RBAC] ✓ Permissions seeded successfully")
                 results.append(TableInfo(
                     name="rbac_permissions_seed",
                     status="created",
-                    message="24 default permissions seeded"
+                    message="31 default permissions seeded (includes billing/invoices/usage for Billing Manager)"
                 ))
             except Exception as e:
+                print(f"[RBAC] ✗ Error seeding permissions: {e}")
+                import traceback
+                traceback.print_exc()
                 results.append(TableInfo(
                     name="rbac_permissions_seed",
                     status="error",
@@ -2728,21 +2753,33 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
                 ))
 
             # Seed roles (must be in order due to parent_role_id references)
+            role_errors = []
             for i, role_sql in enumerate(RBAC_SEED_ROLES):
                 try:
+                    print(f"[RBAC] Seeding role {i+1}/4...")
                     await conn.execute(text(role_sql))
+                    print(f"[RBAC] ✓ Role {i+1} seeded")
                 except Exception as e:
+                    print(f"[RBAC] ✗ Error seeding role {i+1}: {e}")
+                    role_errors.append(f"Role {i}: {str(e)}")
                     results.append(TableInfo(
                         name=f"rbac_role_{i}",
                         status="error",
                         message=str(e)
                     ))
 
-            results.append(TableInfo(
-                name="rbac_roles_seed",
-                status="created",
-                message="3 default roles seeded (Admin, Recruiter, Viewer)"
-            ))
+            if not role_errors:
+                results.append(TableInfo(
+                    name="rbac_roles_seed",
+                    status="created",
+                    message="4 default roles seeded (Admin, Recruiter, Billing Manager, Viewer)"
+                ))
+            else:
+                results.append(TableInfo(
+                    name="rbac_roles_seed",
+                    status="error",
+                    message=f"Failed to seed some roles: {', '.join(role_errors)}"
+                ))
 
             # Fix: Make recruiter and viewer roles editable (not system roles)
             try:
@@ -2760,21 +2797,33 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
                 ))
 
             # Seed role permissions
+            perm_errors = []
             for i, perm_sql in enumerate(RBAC_SEED_ROLE_PERMISSIONS):
                 try:
+                    print(f"[RBAC] Assigning permissions to role {i+1}...")
                     await conn.execute(text(perm_sql))
+                    print(f"[RBAC] ✓ Permissions assigned to role {i+1}")
                 except Exception as e:
+                    print(f"[RBAC] ✗ Error assigning permissions to role {i+1}: {e}")
+                    perm_errors.append(f"Role {i}: {str(e)}")
                     results.append(TableInfo(
                         name=f"rbac_role_permissions_{i}",
                         status="error",
                         message=str(e)
                     ))
 
-            results.append(TableInfo(
-                name="rbac_role_permissions_seed",
-                status="created",
-                message="Role permissions assigned"
-            ))
+            if not perm_errors:
+                results.append(TableInfo(
+                    name="rbac_role_permissions_seed",
+                    status="created",
+                    message="Role permissions assigned"
+                ))
+            else:
+                results.append(TableInfo(
+                    name="rbac_role_permissions_seed",
+                    status="error",
+                    message=f"Failed to assign some permissions: {', '.join(perm_errors)}"
+                ))
 
         await engine.dispose()
 
@@ -5734,3 +5783,658 @@ async def cleanup_tenant_fk_constraints(db: AsyncSession = Depends(get_db)):
 
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+
+# ============================================================================
+# Alembic Migration Runner for New Tenants
+# ============================================================================
+
+async def run_alembic_migrations_for_tenant(
+    database_name: str,
+    schema_name: Optional[str] = None
+) -> dict:
+    """
+    Run all Alembic migrations on a tenant schema.
+    This applies migrations like granular permissions, RBAC updates, etc.
+
+    Returns dict with status and message.
+    """
+    import subprocess
+    import os
+
+    try:
+        # Set environment variables for Alembic
+        env = os.environ.copy()
+        env["TENANT_DATABASE"] = database_name
+        if schema_name:
+            env["TENANT_SCHEMA"] = schema_name
+
+        # Change to project root
+        project_root = "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend"
+
+        # Run Alembic upgrade head
+        result = subprocess.run(
+            ["python", "-m", "alembic", "upgrade", "head"],
+            cwd=project_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60
+        )
+
+        if result.returncode == 0:
+            print(f"[ALEMBIC] ✓ Applied Alembic migrations to {database_name}.{schema_name or 'public'}")
+            return {
+                "status": "success",
+                "message": f"Applied Alembic migrations successfully",
+                "output": result.stdout[-500:] if result.stdout else ""
+            }
+        else:
+            print(f"[ALEMBIC] Error applying migrations: {result.stderr}")
+            return {
+                "status": "error",
+                "message": f"Failed to apply Alembic migrations: {result.stderr[:200]}",
+                "output": result.stderr[-500:] if result.stderr else ""
+            }
+
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "error",
+            "message": "Alembic migration timeout (60s)",
+            "output": ""
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"Error running Alembic: {str(e)}",
+            "output": ""
+        }
+
+
+# ============================================================================
+# Company Settings ID Default Fix
+# ============================================================================
+
+async def fix_company_settings_default_for_tenant(
+    database_name: str,
+    schema_name: str,
+    isolation_type: str = "SCHEMA"
+) -> dict:
+    """
+    Fix company_settings id column DEFAULT for a single tenant schema.
+    Returns status dict with result.
+    """
+    from app.database import TenantDatabaseManager
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=database_name,
+            schema_name=schema_name,
+            isolation_type=isolation_type
+        ) as conn:
+            # Determine schema to check
+            check_schema = 'public' if isolation_type == "DATABASE" else schema_name
+
+            # Set search_path for SCHEMA isolation
+            if isolation_type == "SCHEMA":
+                await conn.execute(text(f"SET search_path TO {schema_name}, public"))
+
+            # Check if table exists
+            table_exists = await conn.execute(text("""
+                SELECT EXISTS (
+                    SELECT FROM information_schema.tables
+                    WHERE table_name = 'company_settings'
+                    AND table_schema = :schema
+                )
+            """), {"schema": check_schema})
+
+            if not table_exists.scalar():
+                return {"status": "skipped", "reason": "table_not_found"}
+
+            # Check current default
+            default_result = await conn.execute(text("""
+                SELECT column_default
+                FROM information_schema.columns
+                WHERE table_name = 'company_settings'
+                AND column_name = 'id'
+                AND table_schema = :schema
+            """), {"schema": check_schema})
+
+            current_default = default_result.scalar()
+
+            if current_default and 'gen_random_uuid' in str(current_default):
+                return {"status": "already_fixed", "default": current_default}
+
+            # Apply fix
+            await conn.execute(text("""
+                ALTER TABLE company_settings
+                ALTER COLUMN id SET DEFAULT gen_random_uuid()
+            """))
+            await conn.commit()
+
+            return {"status": "fixed", "old_default": current_default}
+
+    except Exception as e:
+        import traceback
+        return {"status": "error", "error": str(e), "traceback": traceback.format_exc()}
+
+
+@router.post("/admin/fix-company-settings-default")
+async def fix_company_settings_default_all_tenants(
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Apply company_settings DEFAULT fix to all tenant schemas.
+    Admin only endpoint.
+    """
+    async with db.begin():
+        result = await db.execute(text("""
+            SELECT id, database_name, schema_name, isolation_type
+            FROM tenants
+            WHERE status = 'ACTIVE'
+        """))
+        tenants = result.fetchall()
+
+    results = []
+    for tenant_id, db_name, schema_name, isolation in tenants:
+        migration_result = await fix_company_settings_default_for_tenant(
+            database_name=db_name,
+            schema_name=schema_name or "public",
+            isolation_type=isolation or "SCHEMA"
+        )
+
+        results.append({
+            "tenant_id": str(tenant_id),
+            "database": db_name,
+            "schema": schema_name,
+            "result": migration_result
+        })
+
+    # Summary
+    fixed = sum(1 for r in results if r["result"]["status"] == "fixed")
+    already_fixed = sum(1 for r in results if r["result"]["status"] == "already_fixed")
+    errors = sum(1 for r in results if r["result"]["status"] == "error")
+
+    return {
+        "status": "completed",
+        "summary": {
+            "total": len(results),
+            "fixed": fixed,
+            "already_fixed": already_fixed,
+            "errors": errors
+        },
+        "details": results
+    }
+
+
+# ============================================================================
+# Company Settings Seeding for Existing Tenants
+# ============================================================================
+
+@router.post("/seed-company-settings")
+async def seed_company_settings_for_existing_tenants(
+    tenant_id: Optional[str] = None,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Seed company_settings for existing tenants missing it.
+    Backfill operation for tenants created before seeding was added.
+
+    Examples:
+    - POST /api/v1/migrations/seed-company-settings {"tenant_id": "550e..."}  # Single tenant
+    - POST /api/v1/migrations/seed-company-settings {}  # All tenants
+    """
+    from app.utils.company_settings_seeder import seed_company_settings
+    from app.database import create_async_engine
+    from app.config import settings
+
+    results = []
+
+    try:
+        async with db.begin():
+            if tenant_id:
+                query = text("""
+                    SELECT id, database_name, schema_name, subdomain
+                    FROM tenants
+                    WHERE id = :tenant_id AND status = 'ACTIVE'
+                """)
+                result = await db.execute(query, {"tenant_id": tenant_id})
+            else:
+                query = text("""
+                    SELECT id, database_name, schema_name, subdomain
+                    FROM tenants
+                    WHERE status = 'ACTIVE'
+                    ORDER BY created_at ASC
+                """)
+                result = await db.execute(query)
+
+            tenants = result.fetchall()
+
+        print(f"[SEED] Processing {len(tenants)} tenant(s)")
+
+        for t_id, db_name, schema_name, subdomain in tenants:
+            try:
+                tenant_url = (
+                    f"postgresql+asyncpg://{settings.DATABASE_USER}:"
+                    f"{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:"
+                    f"{settings.DATABASE_PORT}/{db_name}"
+                )
+                engine = create_async_engine(tenant_url)
+
+                async with engine.begin() as conn:
+                    if schema_name:
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                    success = await seed_company_settings(
+                        conn=conn,
+                        tenant_id=t_id,
+                        trial_days=14,
+                        schema_name=schema_name
+                    )
+
+                    results.append({
+                        "tenant_id": str(t_id),
+                        "subdomain": subdomain,
+                        "database_name": db_name,
+                        "schema_name": schema_name,
+                        "success": success,
+                        "message": "Seeded successfully" if success else "Already exists"
+                    })
+
+                await engine.dispose()
+
+            except Exception as e:
+                results.append({
+                    "tenant_id": str(t_id),
+                    "subdomain": subdomain,
+                    "database_name": db_name,
+                    "schema_name": schema_name,
+                    "success": False,
+                    "message": f"Error: {str(e)}"
+                })
+
+        successful = sum(1 for r in results if r["success"])
+
+        return {
+            "success": True,
+            "total": len(tenants),
+            "successful": successful,
+            "failed": len(tenants) - successful,
+            "results": results,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+
+# ============================================================================
+# Auto-Migration for Plan Changes
+# ============================================================================
+
+@router.post("/auto-migrate-on-plan-change")
+async def auto_migrate_on_plan_change(
+    tenant_id: str,
+    new_plan_id: int,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Automatically run migrations when a tenant's plan changes.
+    This ensures the tenant has all features/schema changes for their new plan.
+
+    Called by plan upgrade/downgrade services.
+
+    Examples:
+    - POST /api/v1/migrations/auto-migrate-on-plan-change {"tenant_id": "550e...", "new_plan_id": 2}
+    """
+    try:
+        # Get tenant info
+        result = await db.execute(
+            text("""
+                SELECT database_name, schema_name, isolation_type, subdomain
+                FROM tenants
+                WHERE id = :tenant_id AND status = 'ACTIVE'
+            """),
+            {"tenant_id": tenant_id}
+        )
+        tenant_row = result.fetchone()
+
+        if not tenant_row:
+            return {
+                "success": False,
+                "error": "Tenant not found or not active",
+                "tenant_id": tenant_id
+            }
+
+        database_name = tenant_row[0]
+        schema_name = tenant_row[1]
+        isolation_type = tenant_row[2]
+        subdomain = tenant_row[3]
+
+        if not database_name:
+            return {
+                "success": False,
+                "error": "Tenant has no database_name",
+                "tenant_id": tenant_id
+            }
+
+        print(f"[AUTO-MIGRATE] Plan change detected for tenant {subdomain}: new plan {new_plan_id}")
+        print(f"[AUTO-MIGRATE] Running migrations for {database_name}.{schema_name or 'public'}...")
+
+        results = []
+
+        # 1. Run Alembic migrations (apply any new schema changes)
+        alembic_result = await run_alembic_migrations_for_tenant(database_name, schema_name)
+        results.append({
+            "step": "alembic_migrations",
+            "status": alembic_result["status"],
+            "message": alembic_result["message"]
+        })
+
+        # 2. Sync company_settings if needed
+        from app.utils.company_settings_seeder import seed_company_settings
+        from app.database import create_async_engine
+
+        try:
+            tenant_url = (
+                f"postgresql+asyncpg://{settings.DATABASE_USER}:"
+                f"{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:"
+                f"{settings.DATABASE_PORT}/{database_name}"
+            )
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # Check if company_settings exists
+                check_result = await conn.execute(
+                    text("SELECT COUNT(*) FROM company_settings WHERE tenant_id = :tenant_id"),
+                    {"tenant_id": tenant_id}
+                )
+                count = check_result.scalar()
+
+                if count == 0:
+                    # Seed company_settings if missing
+                    success = await seed_company_settings(conn, UUID(tenant_id), schema_name=schema_name)
+                    results.append({
+                        "step": "company_settings_seed",
+                        "status": "success" if success else "error",
+                        "message": "Seeded company_settings" if success else "Failed to seed"
+                    })
+                else:
+                    results.append({
+                        "step": "company_settings_check",
+                        "status": "skipped",
+                        "message": "company_settings already exists"
+                    })
+
+            await engine.dispose()
+
+        except Exception as e:
+            results.append({
+                "step": "company_settings_check",
+                "status": "error",
+                "message": f"Error: {str(e)}"
+            })
+
+        # 3. Fix company_settings id DEFAULT if needed
+        default_fix_result = await fix_company_settings_default_for_tenant(
+            database_name=database_name,
+            schema_name=schema_name or "public",
+            isolation_type=isolation_type or "SCHEMA"
+        )
+        results.append({
+            "step": "company_settings_default_fix",
+            "status": default_fix_result["status"],
+            "message": default_fix_result.get("default", "checked")
+        })
+
+        # 4. Ensure RBAC is up-to-date
+        rbac_results = await seed_rbac_data(database_name, schema_name)
+        rbac_status = "success" if all(r.status != "error" for r in rbac_results) else "partial"
+        results.append({
+            "step": "rbac_sync",
+            "status": rbac_status,
+            "message": f"Synced {len(rbac_results)} RBAC components"
+        })
+
+        # Check for any errors
+        has_errors = any(r["status"] == "error" for r in results)
+
+        return {
+            "success": not has_errors,
+            "tenant_id": tenant_id,
+            "subdomain": subdomain,
+            "new_plan_id": new_plan_id,
+            "migration_steps": results,
+            "timestamp": datetime.utcnow().isoformat(),
+            "message": "Auto-migration completed" if not has_errors else "Auto-migration completed with some errors"
+        }
+
+    except Exception as e:
+        return {
+            "success": False,
+            "error": str(e),
+            "tenant_id": tenant_id,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+
+@router.post("/test-rbac-seeding")
+async def test_rbac_seeding(
+    database_name: str,
+    schema_name: Optional[str] = None,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Test endpoint to manually run RBAC seeding for debugging.
+    
+    Usage:
+    POST /api/v1/migrations/test-rbac-seeding
+    {
+        "database_name": "tenant_testcorp",
+        "schema_name": "testcorp"
+    }
+    """
+    try:
+        print(f"\n{'='*60}")
+        print(f"[TEST] Starting RBAC seeding test")
+        print(f"[TEST] Database: {database_name}")
+        print(f"[TEST] Schema: {schema_name or 'public'}")
+        print(f"{'='*60}\n")
+
+        results = await seed_rbac_data(database_name, schema_name)
+
+        print(f"\n{'='*60}")
+        print(f"[TEST] Completed: {len(results)} components")
+        print(f"{'='*60}\n")
+
+        # Format results for API response
+        formatted_results = []
+        for r in results:
+            formatted_results.append({
+                "name": r.name,
+                "status": r.status,
+                "message": r.message
+            })
+
+        errors = [r for r in results if r.status == "error"]
+
+        return {
+            "success": len(errors) == 0,
+            "database_name": database_name,
+            "schema_name": schema_name,
+            "total_components": len(results),
+            "errors_count": len(errors),
+            "results": formatted_results,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+    except Exception as e:
+        print(f"\n[TEST] ❌ Exception: {e}")
+        import traceback
+        traceback.print_exc()
+
+        return {
+            "success": False,
+            "error": str(e),
+            "database_name": database_name,
+            "schema_name": schema_name,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+
+@router.post("/fix-role-permission-constraint")
+async def fix_role_permission_constraint_all_tenants(db: AsyncSession = Depends(get_db)):
+    """
+    Add UNIQUE constraint to role_permissions table for all active tenants.
+    This constraint is required for ON CONFLICT clause in RBAC seeding.
+
+    Run this ONCE to fix all existing tenant schemas.
+    """
+    from app.config import settings
+
+    print("\n" + "="*60)
+    print("Adding role_permissions UNIQUE constraint to all tenants")
+    print("="*60 + "\n")
+
+    # Get all active tenants
+    result = await db.execute(text("""
+        SELECT id, subdomain, database_name, schema_name
+        FROM tenants
+        WHERE status = 'ACTIVE'
+        ORDER BY created_at ASC
+    """))
+    tenants = result.fetchall()
+
+    print(f"Found {len(tenants)} active tenants\n")
+
+    results = []
+    for tenant_id, subdomain, db_name, schema_name in tenants:
+        print(f"[MIGRATE] Processing: {subdomain} ({db_name}.{schema_name})")
+
+        try:
+            # Create engine for tenant database
+            tenant_url = (
+                f"postgresql+asyncpg://{settings.DATABASE_USER}:"
+                f"{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:"
+                f"{settings.DATABASE_PORT}/{db_name}"
+            )
+            from app.database import create_async_engine
+            engine = create_async_engine(tenant_url, echo=False)
+
+            async with engine.begin() as conn:
+                # Set search path
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # Check if table exists
+                table_check = await conn.execute(text("""
+                    SELECT EXISTS (
+                        SELECT FROM information_schema.tables
+                        WHERE table_name = 'role_permissions'
+                        AND table_schema = CURRENT_SCHEMA()
+                    )
+                """))
+                table_exists = table_check.scalar()
+
+                if not table_exists:
+                    print(f"[MIGRATE]   ⚠️  role_permissions table not found, skipping")
+                    results.append({
+                        "tenant_id": str(tenant_id),
+                        "subdomain": subdomain,
+                        "status": "skipped",
+                        "reason": "table_not_found"
+                    })
+                    continue
+
+                # Check if constraint already exists
+                constraint_check = await conn.execute(text("""
+                    SELECT EXISTS (
+                        SELECT FROM pg_constraint
+                        WHERE conname = 'uq_role_permission'
+                        AND connamespace = (
+                            SELECT oid FROM pg_namespace WHERE nspname = CURRENT_SCHEMA()
+                        )
+                    )
+                """))
+                constraint_exists = constraint_check.scalar()
+
+                if constraint_exists:
+                    print(f"[MIGRATE]   ✓ Constraint already exists")
+                    results.append({
+                        "tenant_id": str(tenant_id),
+                        "subdomain": subdomain,
+                        "status": "already_exists"
+                    })
+                    continue
+
+                # Remove any duplicate rows before adding constraint
+                print(f"[MIGRATE]   Removing duplicates (if any)...")
+                await conn.execute(text("""
+                    DELETE FROM role_permissions a USING role_permissions b
+                    WHERE a.id > b.id
+                    AND a.role_id = b.role_id
+                    AND a.permission_id = b.permission_id
+                """))
+
+                # Add unique constraint
+                print(f"[MIGRATE]   Adding UNIQUE constraint...")
+                await conn.execute(text("""
+                    ALTER TABLE role_permissions
+                    ADD CONSTRAINT uq_role_permission
+                    UNIQUE (role_id, permission_id)
+                """))
+
+                print(f"[MIGRATE]   ✅ Constraint added successfully")
+                results.append({
+                    "tenant_id": str(tenant_id),
+                    "subdomain": subdomain,
+                    "status": "added"
+                })
+
+            await engine.dispose()
+
+        except Exception as e:
+            print(f"[MIGRATE]   ❌ Error: {e}")
+            results.append({
+                "tenant_id": str(tenant_id),
+                "subdomain": subdomain,
+                "status": "error",
+                "error": str(e)
+            })
+
+    # Summary
+    print("\n" + "="*60)
+    print("Migration Summary")
+    print("="*60)
+
+    added = sum(1 for r in results if r["status"] == "added")
+    already_exists = sum(1 for r in results if r["status"] == "already_exists")
+    skipped = sum(1 for r in results if r["status"] == "skipped")
+    errors = sum(1 for r in results if r["status"] == "error")
+
+    print(f"Total tenants: {len(tenants)}")
+    print(f"  ✅ Constraint added: {added}")
+    print(f"  ✓  Already exists: {already_exists}")
+    print(f"  ⚠️  Skipped: {skipped}")
+    print(f"  ❌ Errors: {errors}")
+    print("="*60 + "\n")
+
+    return {
+        "success": errors == 0,
+        "total": len(tenants),
+        "summary": {
+            "added": added,
+            "already_exists": already_exists,
+            "skipped": skipped,
+            "errors": errors
+        },
+        "results": results,
+        "timestamp": datetime.utcnow().isoformat()
+    }

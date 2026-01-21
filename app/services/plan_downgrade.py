@@ -166,6 +166,49 @@ class PlanDowngradeService:
                     new_limits=new_limits,
                 )
 
+            # Step 9: Trigger auto-migration for plan change (apply schema updates, RBAC sync)
+            try:
+                from app.routers.migrations import run_alembic_migrations_for_tenant, seed_rbac_data, fix_company_settings_default_for_tenant
+
+                # Get tenant database/schema info
+                tenant_info_result = await self.db.execute(
+                    text("SELECT database_name, schema_name, isolation_type FROM tenants WHERE id = :tenant_id"),
+                    {"tenant_id": tenant_id}
+                )
+                tenant_info = tenant_info_result.fetchone()
+
+                if tenant_info:
+                    db_name = tenant_info[0]
+                    schema_name = tenant_info[1]
+                    isolation_type = tenant_info[2] or "SCHEMA"
+
+                    logger.info(f"[PS06] Triggering auto-migration for tenant {tenant_id} after downgrade")
+
+                    # Run Alembic migrations (granular permissions, etc.)
+                    alembic_result = await run_alembic_migrations_for_tenant(db_name, schema_name)
+                    logger.info(f"[PS06] Alembic migrations: {alembic_result['status']}")
+
+                    # Fix company_settings DEFAULT if needed
+                    default_fix = await fix_company_settings_default_for_tenant(
+                        database_name=db_name,
+                        schema_name=schema_name or "public",
+                        isolation_type=isolation_type
+                    )
+                    logger.info(f"[PS06] company_settings DEFAULT: {default_fix['status']}")
+
+                    # Sync RBAC (ensure all roles and permissions are up-to-date)
+                    rbac_results = await seed_rbac_data(db_name, schema_name)
+                    logger.info(f"[PS06] RBAC sync: {len(rbac_results)} components processed")
+
+                    logger.info(f"[PS06] Auto-migration completed for tenant {tenant_id}")
+                else:
+                    logger.warning(f"[PS06] Could not find tenant database info for auto-migration")
+
+            except Exception as migration_err:
+                logger.error(f"[PS06] Auto-migration failed (non-blocking): {migration_err}")
+                # Don't fail the downgrade if auto-migration fails
+                # Migrations can be manually triggered later if needed
+
             # Build downgrade details
             downgrade_details = {
                 "tenant_id": str(tenant_id),

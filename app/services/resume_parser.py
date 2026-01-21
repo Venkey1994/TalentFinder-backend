@@ -246,6 +246,13 @@ except ImportError:
     DOCX_SUPPORT = False
     print("Warning: python-docx not installed. DOCX parsing disabled.")
 
+try:
+    from striprtf.striprtf import rtf_to_text
+    RTF_SUPPORT = True
+except ImportError:
+    RTF_SUPPORT = False
+    print("Warning: striprtf not installed. RTF parsing will use basic extraction.")
+
 from app.config import settings
 
 
@@ -624,13 +631,17 @@ class ResumeParserService:
             except Exception as e:
                 raise ValueError(f"Unable to read TXT file: {str(e)[:100]}")
         elif filename_lower.endswith('.rtf'):
-            # RTF files - basic text extraction
+            # RTF files - use striprtf library if available
             try:
-                text = file_content.decode('utf-8', errors='ignore')
-                # Remove RTF control codes (basic cleanup)
-                import re
-                text = re.sub(r'\\[a-z]+\d*\s?', '', text)
-                text = re.sub(r'[{}]', '', text)
+                rtf_content = file_content.decode('utf-8', errors='ignore')
+                if RTF_SUPPORT:
+                    # Use striprtf for proper RTF parsing
+                    text = rtf_to_text(rtf_content)
+                else:
+                    # Fallback: basic RTF control code removal
+                    import re
+                    text = re.sub(r'\\[a-z]+\d*\s?', '', rtf_content)
+                    text = re.sub(r'[{}]', '', text)
             except Exception as e:
                 raise ValueError(f"Unable to read RTF file: {str(e)[:100]}")
         else:

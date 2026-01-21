@@ -2,7 +2,7 @@
 Company Settings Model
 Stores tenant's subscription and plan information in their isolated database
 """
-from sqlalchemy import Column, String, DateTime, Integer, Enum as SQLEnum, Text, Numeric, ForeignKey, Boolean
+from sqlalchemy import Column, String, DateTime, Integer, Enum as SQLEnum, Text, Numeric, ForeignKey, Boolean, text as sql_text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from datetime import datetime
 import uuid
@@ -43,7 +43,12 @@ class CompanySettings(TenantBase):
     """
     __tablename__ = "company_settings"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=sql_text("gen_random_uuid()"),  # Database-side default
+        default=uuid.uuid4  # Keep for ORM compatibility
+    )
     tenant_id = Column(UUID(as_uuid=True), nullable=False, unique=True)
 
     # Plan information
@@ -154,7 +159,12 @@ class BillingTransaction(TenantBase):
     """
     __tablename__ = "billing_transactions"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=sql_text("gen_random_uuid()"),  # Database-side default
+        default=uuid.uuid4  # Keep for ORM compatibility
+    )
     tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
 
     # Transaction identifiers

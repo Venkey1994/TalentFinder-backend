@@ -15,7 +15,7 @@ from app.services.user import UserService
 from app.services.tenant_user import TenantUserService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
 from app.models.user import User, UserRole
 from app.config import settings
 from app.services.email import (
@@ -173,6 +173,8 @@ async def get_user_limits(
         active_count = result.scalar() or 0
     except Exception as e:
         print(f"[DEBUG] Error getting active user count: {e}")
+        # Rollback to clear failed transaction state
+        await tenant_db.rollback()
         active_count = 0
 
     # Fetch max_seats from Control Plane API
@@ -786,7 +788,7 @@ async def list_users(
     is_active: Optional[bool] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -809,7 +811,7 @@ async def list_users(
 @router.get("/{user_id}", response_model=UserResponse)
 async def get_user(
     user_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:read")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -831,7 +833,7 @@ async def get_user(
 async def create_user(
     request: UserCreate,
     req: Request,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -918,6 +920,8 @@ async def create_user(
                     print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
+            # Rollback to clear failed transaction state
+            await db.rollback()
 
     # RBAC Integration: Convert permission_ids to legacy booleans if provided
     if request.permission_ids:
@@ -1043,11 +1047,17 @@ async def create_user(
             request.can_manage_billing = False
 
         # Fetch permission codes for the selected permission IDs
-        result = await db.execute(
-            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
-            {"perm_ids": request.permission_ids}
-        )
-        permissions = result.fetchall()
+        permissions = []
+        try:
+            result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": request.permission_ids}
+            )
+            permissions = result.fetchall()
+        except Exception as e:
+            print(f"[DEBUG] Error fetching permission codes: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
@@ -1221,6 +1231,8 @@ async def create_user(
             print(f"[DEBUG] Created user_role assignment: user={user.get('email')}, role_id={request.role_id}")
         except Exception as e:
             print(f"[DEBUG] Failed to create user_role assignment: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # Log audit
     try:
@@ -1290,7 +1302,7 @@ async def update_user(
     user_id: UUID,
     request: UserUpdate,
     req: Request,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:update")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):
@@ -1358,6 +1370,8 @@ async def update_user(
                     print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # RBAC02: If role is being changed, validate it won't leave tenant without admin
     if request.role:
@@ -1503,11 +1517,17 @@ async def update_user(
             request.can_manage_billing = False
 
         # Fetch permission codes for the selected permission IDs
-        result = await db.execute(
-            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
-            {"perm_ids": request.permission_ids}
-        )
-        permissions = result.fetchall()
+        permissions = []
+        try:
+            result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": request.permission_ids}
+            )
+            permissions = result.fetchall()
+        except Exception as e:
+            print(f"[DEBUG] Error fetching permission codes: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
@@ -1696,6 +1716,8 @@ async def update_user(
             print(f"[DEBUG] Updated user_role assignment: user_id={user_id}, role_id={request.role_id}")
         except Exception as e:
             print(f"[DEBUG] Failed to update user_role assignment: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # Log to local audit trail (tenant database)
     try:
@@ -1814,7 +1836,7 @@ async def deactivate_user_post(
 async def deactivate_user(
     user_id: UUID,
     req: Request,
-    current_user: CurrentUser = Depends(require_permission("can_manage_users")),
+    current_user: CurrentUser = Depends(require_rbac_permission("users:delete")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_db),
 ):

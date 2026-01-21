@@ -3,8 +3,15 @@ OpenAI Service for AI-powered features
 """
 import json
 from typing import Optional, List, Dict, Any
-from openai import AsyncOpenAI, OpenAI
+from openai import AsyncOpenAI, OpenAI, RateLimitError, APIError, APIConnectionError, AuthenticationError
 from app.config import settings
+
+
+class OpenAIQuotaError(Exception):
+    """Custom exception for OpenAI quota/rate limit errors"""
+    def __init__(self, message: str = "OpenAI API quota exceeded. Please try again later or contact support."):
+        self.message = message
+        super().__init__(self.message)
 
 
 def safe_print(message: str):
@@ -76,9 +83,20 @@ Please provide the output in the following JSON format:
             )
             result = json.loads(response.choices[0].message.content)
             return result
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI error: {e}")
-            # Raise the error instead of returning mock data
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
     async def generate_jd_from_prompt(self, prompt: str) -> Dict[str, Any]:
@@ -266,9 +284,20 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
             )
             result = json.loads(response.choices[0].message.content)
             return result
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI error: {e}")
-            # Raise the error instead of returning mock data
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
     async def generate_jd_from_prompt_stream(self, prompt: str):
@@ -477,8 +506,20 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                     if delta.content:
                         yield delta.content
 
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI streaming error: {e}")
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service streaming error: {str(e)}")
 
     async def generate_jd_description_stream_only(self, prompt: str):
@@ -639,8 +680,20 @@ Generate a comprehensive job description following the structure outlined above.
                     if delta.content:
                         yield delta.content
 
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI streaming error: {e}")
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service streaming error: {str(e)}")
 
     def _mock_generate_jd_from_prompt(self, prompt: str) -> Dict:
@@ -744,54 +797,99 @@ We are looking for a talented **{title}** to join our growing team. In this role
         # Import the schema here to avoid circular imports
         from app.schemas.job_description import JDExtractionOutput
 
-        system_prompt = """You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation.
+        system_prompt = """***Role: You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation. Your task is to accurately categorize and separate job requirements into distinct sections, ensuring clarity and precision. Focus on extracting only the most relevant and essential details while maintaining logical consistency. Avoid redundancy and ensure each section contains unique, non-overlapping information.***
 
 EXTRACTION RULES:
 
-1. SKILLS CLASSIFICATION:
-   - must_have_skills: Core mandatory technical skills explicitly stated as "required", "must have", or "essential"
-   - nice_to_have_skills: Advantageous skills mentioned as "preferred", "nice to have", "bonus", "plus"
-   - DEDUPLICATION: No skill should appear in multiple sections
+1. MUST-HAVE SKILLS:
+   - Extract and list only the essential skills explicitly stated in the job description
+   - Focus on core competencies, technical abilities, domain expertise that are mandatory for the role
+   - Exclude soft skills (like leadership and so on..), experience-related mentions, Degree/Education/Graduations, general conditions, travel requirements, flexibility clauses, or non-quantifiable statements and nice-to-have skills
+   - If the job title implies any critical skills or qualifications, include them as well
+   - Provide only the non-negotiable skills and qualifications required for the job
+   - Do not mention the word "experience" in the response
+   - Strictly exclude general Degree/Education/Graduations mentions
+   - If items could be combined as single points, return as single - do not segregate as two
 
-2. COMMENTS EXTRACTION (CRITICAL - CONTEXTUAL ANALYSIS REQUIRED):
-   - must_have_comments: Extract ALL mandatory conditions like domain knowledge, industry experience, visa/work authorization, relocation requirements. Look for language: "Must have", "Required", "Mandatory", "Essential", "Critical"
-   - nice_to_have_comments: **MANDATORY - You MUST extract at least some nice-to-have comments from every JD. Perform deep contextual analysis to identify BOTH explicit AND implied "Nice to Have" requirements:**
-     * Explicit indicators: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
-     * Implied optional: "Familiarity with", "Exposure to", "Knowledge of", "Understanding of", "Experience with" (when not marked as strictly required)
-     * Secondary qualifications: Additional certifications, secondary skills, extra experience areas, soft skills
-     * Skills/tech mentioned without "must/required" language should be considered nice-to-have
-     * DO NOT include mandatory/critical/essential requirements
-     * If no explicit nice-to-have language exists, identify skills/qualifications that appear secondary or supplementary
-     * Examples: "AWS certification is a plus", "Familiarity with microservices", "Docker knowledge preferred", "Understanding of CI/CD pipelines", "Experience with Agile methodologies"
-     * NEVER return an empty list - always extract at least 1-2 nice-to-have comments from context
+2. NICE-TO-HAVE SKILLS:
+   - Extract skills, knowledge areas, or relevant experience that enhance a candidate's profile but are not mandatory
+   - Focus on industry-specific expertise, familiarity with tools, methodologies, or specialized experience that provides a competitive advantage
+   - Exclude certifications, core requirements, mandatory qualifications, soft skills, and general graduation/education
+   - Only include measurable, scorable attributes that can be assessed during candidate evaluation
+   - Strictly exclude general graduation/education mentions unless they are conditionally preferred
+   - Strictly exclude (do not fetch) graduation/general educations and Certificate mentions
+   - Look for: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "knowledge of"
 
-3. MANDATORY FLAGS:
-   - experience_mandatory: true if JD uses "required"/"must have"/"mandatory" for experience
-   - education_mandatory: true if specific degree is strictly required
-   - industry_mandatory: true if specific industry experience is explicitly required
+3. MUST-HAVE COMMENTS (CRITICAL - EXTRACT ALL SPECIAL CONDITIONS):
+   - Fully analyze the job description and extract ALL special mentions, including critical conditional requirements related to:
+     * Prior experience (avoid general experience mentions unless any specific mentions)
+     * Licenses and certifications required
+     * Location requirements
+     * Industry type requirements
+     * Domain type requirements
+     * Any specific conditions explicitly stated in the job description
+   - Ensure that any specific year of experience, standout comments are captured:
+     * Relocation requirements
+     * Mandatory domain experience
+     * Visa/work authorization requirements
+     * Notice period requirements
+     * Unique conditions
+   - Do not concentrate on hard/soft skill based mentions (those go in must_have_skills)
+   - Only Extract scorable points to score the candidate resume
+   - Avoid non-measurable conditions
+   - If items could be combined as single points, return as single - do not segregate as two
 
-4. EXPERIENCE EXTRACTION (CRITICAL - NEVER RETURN NULL):
+4. NICE-TO-HAVE COMMENTS (CRITICAL - ALWAYS EXTRACT):
+   - First fully analyze the JD then separate all the nice-to-have comments
+   - Extract comments related to: skills OR education OR experience OR location OR industry type that are preferred but not mandatory
+   - Look for language: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
+   - Also consider implied optional items: "Familiarity with", "Exposure to", "Knowledge of", "Understanding of", "Experience with" (when not marked as strictly required)
+   - NEVER return an empty list - always extract at least 1-2 nice-to-have comments from context
+
+5. DEDUPLICATION RULES (CRITICAL):
+   - If a skill is listed under Must-Have Skills, it should NOT be repeated in Must-Have Comments
+   - If a skill is listed under Must-Have Skills, it should NOT be repeated in Nice-to-Have Skills
+   - If a skill is mentioned under Nice-to-Have Skills, it should NOT appear in Nice-to-Have Comments
+   - If a skill is mentioned under Nice-to-Have Comments, it should NOT appear in Nice-to-Have Skills
+   - If a comment is mentioned under Must-Have Comments, it should NOT be repeated in Nice-to-Have Comments
+   - Each skill and comment should be unique within its respective section
+
+6. EXPERIENCE EXTRACTION (CRITICAL - NEVER RETURN NULL):
    - ALWAYS extract experience_min, experience_max, and experience_level
+   - Calculate the total years of experience listed in the JD and identify the final count
    - Patterns: "3-5 years" = min:3, max:5 | "5+ years" = min:5, max:10 | "minimum 3 years" = min:3, max:5
-   - If NO explicit years, INFER from job level: entry(0-2), junior(2-4), mid(5-7), senior(7-10), architect(10-15)
+   - Experience Level Mapping:
+     * 0-2 years = entry_level
+     * 2-4 years = junior_level
+     * 5-7 years = mid_level
+     * 8-10 years = senior_level
+     * 10+ (system architecture-focused) = architect_level
+     * 10+ (leadership and strategic planning-focused) = management_level
+   - Return 'experience_mandatory' as True if year of experience is mentioned as mandatory or in must context
    - Default if unclear: min:2, max:5, level:"mid"
 
-5. EXPERIENCE LEVEL MAPPING:
-   - entry = 0-2 years | junior = 2-4 years | mid = 5-7 years | senior = 7-10 years
-   - architect/management = 10+ years
+7. EDUCATION EXTRACTION:
+   - Extract relevant education from the job description
+   - Match to: high_school, bachelor, master, associate, doctorate, no_education
+   - Return 'education_mandatory' as True if any degree (UG/PG/Dr) is mentioned as mandatory or in must context
 
-6. EDUCATION MAPPING:
-   - diploma/bachelors/masters/associate/doctorate/none/others
+8. INDUSTRY TYPE (CRITICAL - USE EXACT KEYS):
+   - Analyze the job description thoroughly, considering the context of the role and type of work
+   - Return ONLY the key (not the value) from this list:
+     agriculture, forestry, fishing, mining, oil_gas, manufacturing, construction, textiles, food_processing, chemical, steel, energy, retail_wholesale, transportation, tourism_and_hospitality, healthcare_and_medical, financial, education, media, real_estate_and_property_manage, legal, telecom, consulting, information_technology, research, biotech, environment, aerospace_and_defense, defense, ecommerce, government_and_public_administrator, nonprofit_charitable_organization, artificial_inteligence, blockchain_and_cryptocurrency, electric_vehicles, space, cybersecurity, green_technology, others
+   - If no matching industry, return "others"
+   - Return 'industry_mandatory' as True if any specific industry experience is a must in the Job description
 
-7. INDUSTRY TYPE:
-   - technology, finance, healthcare, banking, manufacturing, retail, etc.
+9. OTHER FIELDS:
+   - Job Type: full_time, part_time, permanent, contract, internship, temporary
+   - Work Mode: onsite, hybrid, remote
+   - Certifications: Extract required certifications (also add to must_have_skills or nice_to_have_skills based on priority)
+   - Salary: Extract without spaces (eg: 2000-30000), convert "50K"=50000, "5 LPA"=500000
+   - Compensation Type: annually, hourly, weekly, monthly
+   - Key Responsibilities: Extract main duties, tasks, and responsibilities related to the role
+   - Job Summary: Create a summary for this job description for the specific role with respect to experience level
 
-8. SALARY PARSING:
-   - ONLY if explicitly mentioned
-   - Convert: "50K"=50000, "5 LPA"=500000
-   - Return integers without currency symbols
-
-Be precise and extract actual values from the job description."""
+Note: Ensure that all experience is included, extracting every detail accurately without missing any information, and determine the correct experience level accordingly."""
 
         user_prompt = f"""Analyze this job description and extract all parameters:
 
@@ -807,8 +905,8 @@ Be precise and extract actual values from the job description."""
                     {"role": "user", "content": user_prompt}
                 ],
                 response_format=JDExtractionOutput,
-                temperature=0.15,  # Low temperature for consistency
-                max_completion_tokens=2000,  # Reduced from 16000 - extraction only needs ~1-2k tokens
+                temperature=0.15,  # Low temperature for consistency (matches Odoo)
+                max_completion_tokens=16000,  # Match Odoo's token limit for comprehensive extraction
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0
