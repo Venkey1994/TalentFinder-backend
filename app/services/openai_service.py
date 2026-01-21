@@ -1176,10 +1176,9 @@ Create a professional job description with these sections in this exact order:
 3. **Key Responsibilities:** Bullet points with - prefix
 4. **Required Skills and Experience:** Detailed bullet points combining must-have skills and experience
 5. **Preferred Skills:** (if nice-to-have skills exist)
-6. **Education:** (if specified)
-7. **Experience Level:** (if specified)
-8. **Industry:** (if specified)
-9. **Why Join Us:** 2-3 compelling benefit points
+6. **Why Join Us:** 2-3 compelling benefit points
+
+**DO NOT INCLUDE separate sections for Education, Experience Level, or Industry - these should be integrated naturally into the "Required Skills and Experience" or "Preferred Skills" sections if needed.**
 
 **IMPORTANT RULES:**
 - Use clear section headers with proper formatting
@@ -1212,15 +1211,7 @@ Required Skills and Experience:
 Preferred Skills:
 - Experience with Azure or other cloud platforms
 - Familiarity with unit testing and test-driven development (TDD)
-
-Education:
-Bachelor's degree in Computer Science, Information Technology, or related field
-
-Experience Level:
-Junior Level (2-4 years) - Required
-
-Industry:
-Information Technology - Preferred
+- Bachelor's degree in Computer Science or related field preferred
 
 Why Join Us:
 - Competitive salary and benefits
