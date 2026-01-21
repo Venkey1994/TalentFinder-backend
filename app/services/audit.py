@@ -15,6 +15,72 @@ from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
+# Map audit actions to categories (lowercase for compatibility)
+ACTION_CATEGORY_MAP = {
+    # Authentication
+    "login": "authentication",
+    "logout": "authentication",
+    "login_failed": "authentication",
+    "password_change": "authentication",
+    "password_reset": "authentication",
+    "password_reset_requested": "authentication",
+    "password_reset_otp_sent": "authentication",
+    "password_reset_otp_verified": "authentication",
+    "password_reset_completed": "authentication",
+    "password_reset_failed": "authentication",
+    "password_reset_rate_limited": "authentication",
+    # User management
+    "user_create": "data_access",
+    "user_update": "data_access",
+    "user_delete": "data_access",
+    "user_activate": "data_access",
+    "user_deactivate": "data_access",
+    "user_invite": "data_access",
+    "user_role_change": "authorization",
+    # Data operations
+    "jd_create": "data_access",
+    "jd_update": "data_access",
+    "jd_delete": "data_access",
+    "jd_publish": "data_access",
+    "jd_archive": "data_access",
+    "resume_upload": "data_access",
+    "resume_update": "data_access",
+    "resume_delete": "data_access",
+    "resume_version": "data_access",
+    "resume_move": "data_access",
+    "folder_create": "data_access",
+    "folder_update": "data_access",
+    "folder_delete": "data_access",
+    "assessment_create": "data_access",
+    "assessment_update": "data_access",
+    "assessment_delete": "data_access",
+    "assessment_publish": "data_access",
+    "assessment_invite": "data_access",
+    "assessment_start": "data_access",
+    "assessment_complete": "data_access",
+    "scoring_submit": "data_access",
+    "scoring_complete": "data_access",
+    "ai_match_run": "data_access",
+    # Settings & admin
+    "settings_update": "system",
+    "company_settings_update": "system",
+    "role_create": "authorization",
+    "role_update": "authorization",
+    "role_delete": "authorization",
+    "permission_update": "authorization",
+    # Tenant & subscription
+    "tenant_signup": "compliance",
+    "plan_selection": "compliance",
+    "billing_cycle_selection": "compliance",
+    "subscription_upgrade": "compliance",
+    "subscription_downgrade": "compliance",
+    "subscription_cancel": "compliance",
+}
+
+def get_category_for_action(action_value: str) -> str:
+    """Get the audit category for an action. Defaults to 'system' if not mapped."""
+    return ACTION_CATEGORY_MAP.get(action_value, "system")
+
 
 class AuditService:
     def __init__(self, db: AsyncSession):
@@ -92,20 +158,24 @@ class AuditService:
                 print(f"[AUDIT-DEBUG] Set search_path to: {tenant_schema}, public")
 
                 # Insert audit log - this will auto-commit in asyncpg
+                # Get category from action
+                category = get_category_for_action(action.value)
+
                 await conn.execute(
                     """
                     INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action, entity_type, entity_id,
+                        id, tenant_id, user_id, action, category, entity_type, entity_id,
                         details, ip_address, user_agent, units_consumed, unit_type, created_at
                     ) VALUES (
-                        $1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid,
-                        $7::jsonb, $8, $9, $10, $11, CURRENT_TIMESTAMP
+                        $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7::uuid,
+                        $8::jsonb, $9, $10, $11, $12, CURRENT_TIMESTAMP
                     )
                     """,
                     str(audit_id),
                     str(tenant_id) if tenant_id else None,
                     str(user_id) if user_id else None,
                     action.value,
+                    category,
                     entity_type,
                     str(entity_id) if entity_id else None,
                     details_json,

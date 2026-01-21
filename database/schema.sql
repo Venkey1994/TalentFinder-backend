@@ -1,8 +1,8 @@
 -- TalentFlow PostgreSQL Schema
--- Database: talentflow_recruiter
--- Host: 143.1.1.102:5432
--- User: talentflow
--- Password: test1234
+-- Database: configured via DATABASE_NAME env var
+-- Host: configured via DATABASE_HOST env var
+-- User: configured via DATABASE_USER env var
+-- Password: configured via DATABASE_PASSWORD env var
 
 -- Enable UUID extension
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";

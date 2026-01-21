@@ -14,7 +14,7 @@ from app.config import settings
 from app.models.user import User, UserSession
 from app.models.tenant import Tenant, TenantStatus
 from app.models.tenant_user import TenantUser
-from app.schemas.auth import LoginResponse, TokenResponse, UserResponse, PermissionsResponse
+from app.schemas.auth import LoginResponse, TokenResponse, UserResponse, PermissionsResponse, LoginError, LoginErrorCode, LoginResult
 from app.tenant_db import TenantDatabaseManager
 
 
@@ -206,12 +206,14 @@ class AuthService:
 
         return 'password'  # Default fallback
 
-    async def login(self, email: str, password: str) -> Optional[LoginResponse]:
+    async def login(self, email: str, password: str) -> LoginResult:
         """
         Login with email + password.
         1. Find tenant by admin_email - check tenant password first
         2. If not found, search all tenants for user with this email
         3. Authenticate against tenant DB users table
+
+        Returns LoginResponse on success, LoginError on failure with specific error code.
         """
         import json
 
@@ -229,7 +231,10 @@ class AuthService:
             # Verify password against tenant.password
             if not self.verify_password(password, tenant.password):
                 print(f"[DEBUG] Login - Tenant admin password mismatch")
-                return None
+                return LoginError(
+                    code=LoginErrorCode.INVALID_PASSWORD,
+                    message="Invalid email or password"
+                )
 
             print(f"[DEBUG] Login - Tenant admin authenticated successfully")
             is_tenant_admin_login = True
@@ -241,11 +246,17 @@ class AuthService:
 
         if not tenant:
             print(f"[DEBUG] Login - No tenant found for email: {email}")
-            return None
+            return LoginError(
+                code=LoginErrorCode.USER_NOT_FOUND,
+                message="No account found with this email address. Please check your email or sign up for a new account."
+            )
 
         if not tenant.database_name:
             print(f"[DEBUG] Login - Tenant has no database configured")
-            return None
+            return LoginError(
+                code=LoginErrorCode.TENANT_NOT_CONFIGURED,
+                message="Your account is being set up. Please try again in a few moments."
+            )
 
         print(f"[DEBUG] Login - Found tenant: {tenant.name}")
         print(f"[DEBUG] Login - database_name: {tenant.database_name}, schema_name: {tenant.schema_name}")
@@ -305,18 +316,27 @@ class AuthService:
 
                 if not user_row:
                     print(f"[DEBUG] Login - User not found in users table")
-                    return None
+                    return LoginError(
+                        code=LoginErrorCode.USER_NOT_FOUND,
+                        message="No account found with this email address. Please check your email or sign up for a new account."
+                    )
 
                 # Verify password (skip if already authenticated as tenant admin)
                 if not is_tenant_admin_login:
                     stored_password = user_row[2]
                     if not stored_password:
                         print(f"[DEBUG] Login - No password stored for user")
-                        return None
+                        return LoginError(
+                            code=LoginErrorCode.INVALID_PASSWORD,
+                            message="Invalid email or password"
+                        )
 
                     if not self.verify_password(password, stored_password):
                         print(f"[DEBUG] Login - Password mismatch")
-                        return None
+                        return LoginError(
+                            code=LoginErrorCode.INVALID_PASSWORD,
+                            message="Invalid email or password"
+                        )
 
                     print(f"[DEBUG] Login - User authenticated successfully")
 
@@ -433,7 +453,10 @@ class AuthService:
                 )
         except Exception as e:
             print(f"[DEBUG] Login - Error: {e}")
-            return None
+            return LoginError(
+                code=LoginErrorCode.DATABASE_ERROR,
+                message="Unable to process login. Please try again later."
+            )
 
     async def refresh_tokens(self, refresh_token: str) -> Optional[TokenResponse]:
         payload = self.decode_token(refresh_token)

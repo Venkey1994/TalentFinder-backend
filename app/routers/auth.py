@@ -11,6 +11,8 @@ from app.database import get_db
 from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
+    LoginError,
+    LoginErrorCode,
     TokenResponse,
     UserResponse,
     RefreshTokenRequest,
@@ -49,7 +51,8 @@ async def login(
     auth_service = AuthService(db)
     result = await auth_service.login(request.email, request.password)
 
-    if not result:
+    # Check if result is a LoginError
+    if isinstance(result, LoginError):
         # Log failed login attempt
         try:
             await log_audit(
@@ -58,15 +61,21 @@ async def login(
                 user_id=None,
                 action=AuditAction.LOGIN_FAILED,
                 entity_type="user",
-                details={"email": request.email, "reason": "Invalid credentials"},
+                details={
+                    "email": request.email,
+                    "reason": result.code.value,
+                    "error_message": result.message
+                },
                 ip_address=req.client.host if req.client else None,
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
             pass  # Don't fail login on audit error
+
+        # Return user-friendly error message based on error code
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
+            detail=result.message,
         )
 
     # Log successful login
@@ -108,10 +117,11 @@ async def login_form(
     auth_service = AuthService(db)
     result = await auth_service.login(form_data.username, form_data.password)
 
-    if not result:
+    # Check if result is a LoginError
+    if isinstance(result, LoginError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
+            detail=result.message,
         )
 
     return result

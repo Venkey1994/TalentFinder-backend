@@ -2,10 +2,27 @@
 Authentication Schemas
 """
 from pydantic import BaseModel, EmailStr, Field
-from typing import Optional
+from typing import Optional, Union
 from uuid import UUID
 from datetime import datetime
+from enum import Enum
 from app.models.user import UserRole
+
+
+class LoginErrorCode(str, Enum):
+    """Error codes for login failures"""
+    USER_NOT_FOUND = "user_not_found"
+    INVALID_PASSWORD = "invalid_password"
+    ACCOUNT_INACTIVE = "account_inactive"
+    TENANT_NOT_FOUND = "tenant_not_found"
+    TENANT_NOT_CONFIGURED = "tenant_not_configured"
+    DATABASE_ERROR = "database_error"
+
+
+class LoginError(BaseModel):
+    """Login error with code and message"""
+    code: LoginErrorCode
+    message: str
 
 
 class LoginRequest(BaseModel):
@@ -67,6 +84,10 @@ class LoginResponse(BaseModel):
     user: UserResponse
     tenant_name: str
     tokens: TokenResponse
+
+
+# Union type for login result - either success response or error
+LoginResult = Union[LoginResponse, LoginError]
 
 
 class UserCreate(BaseModel):
