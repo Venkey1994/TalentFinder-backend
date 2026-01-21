@@ -534,6 +534,10 @@ async def generate_job_description_stream(
 
             safe_print(f"[DEBUG] Markdown streaming complete, accumulated {len(accumulated_markdown)} characters")
 
+            # Send text_complete event to tell frontend streaming is done
+            # This allows frontend to hide "Generating..." while we extract params
+            yield f"data: {json.dumps({'type': 'text_complete'})}\n\n"
+
             # Now extract parameters using the non-streaming method
             # This runs the full prompt to get extracted_params
             safe_print("[DEBUG] Extracting parameters from generated JD...")
@@ -872,38 +876,13 @@ async def publish_job_description(
     """
     Publish a job description, making it available for scoring and assessments.
     Creates a version snapshot for audit trail.
-    Records usage to external admin API.
-    **Requires available max_jobs quota**
 
     Note: JD description is reformatted by AI in the frontend BEFORE reaching this endpoint,
     so we publish the JD as-is without additional formatting.
+
+    Note: Quota check and unit deduction removed - JD creation is now blocked at entry
+    only when RS=0, RU=0, and AS=0 (all units exhausted).
     """
-    # Check quota before publishing
-    from app.services.usage_tracking import check_quota_external
-
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="max_jobs",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "max_jobs",
-                "quota_name": "Job Creation",
-                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to publish more job descriptions.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
-
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id, current_user.id)
 
@@ -912,32 +891,6 @@ async def publish_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
-
-    # Record usage to external admin API (talentflowapi.mo.vc)
-    try:
-        from app.services.usage_tracking import track_usage_external
-
-        # Convert datetime to string for JSON serialization
-        published_at = jd.get("published_at") if isinstance(jd, dict) else None
-        if published_at:
-            published_at = str(published_at)
-
-        await track_usage_external(
-            api_key=str(current_user.tenant_id),
-            quota_type="max_jobs",
-            amount=1,
-            operation_type="jd_publish",
-            resource_id=str(jd_id),
-            metadata={
-                "jd_title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
-                "user_id": str(current_user.id),
-                "published_at": published_at,
-            },
-            tenant_id=str(current_user.tenant_id),
-        )
-    except Exception as e:
-        # Log error but don't fail the publish operation
-        safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
     return jd
 

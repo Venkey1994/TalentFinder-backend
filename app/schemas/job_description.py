@@ -280,8 +280,14 @@ class JDExtractionOutput(BaseModel):
     """
     Pydantic model for OpenAI structured output parsing.
     This model is used with client.beta.chat.completions.parse() to get type-safe extraction.
-    Matches Odoo's JobDescriptionOutput approach.
+    Matches Odoo's ExampleOutput approach exactly.
     """
+    # Job Title (extracted or inferred)
+    job_title: Optional[str] = Field(None, description="Extracted job title, or inferred from JD context")
+
+    # Department
+    department: Optional[str] = Field(None, description="Department or team name (e.g., Engineering, Marketing, Sales, HR)")
+
     # Skills
     must_have_skills: List[str] = Field(default_factory=list, description="Core mandatory technical skills explicitly stated as required/must have/essential")
     nice_to_have_skills: List[str] = Field(default_factory=list, description="Advantageous skills mentioned as preferred/nice to have/bonus")
@@ -293,16 +299,17 @@ class JDExtractionOutput(BaseModel):
     # Experience
     experience_min: Optional[int] = Field(None, description="Minimum years of experience required")
     experience_max: Optional[int] = Field(None, description="Maximum years of experience")
-    experience_level: Optional[str] = Field(None, description="Experience level: entry/junior/mid/senior/architect/management")
+    years_of_experience: Optional[str] = Field(None, description="Raw experience text (e.g., '3-5 years')")
+    experience_level: Optional[str] = Field(None, description="Experience level: entry_level/junior_level/mid_level/senior_level/architect_level/management_level")
     experience_mandatory: bool = Field(False, description="Whether experience is a strict requirement")
 
     # Education
-    education_degree: Optional[str] = Field(None, description="Required degree: diploma/bachelors/masters/associate/doctorate/none/others")
+    education_degree: Optional[str] = Field(None, description="Required degree: high_school/bachelor/master/associate/doctorate/no_education")
     education_field: Optional[str] = Field(None, description="Field of study (e.g., Computer Science)")
     education_mandatory: bool = Field(False, description="Whether education is a strict requirement")
 
     # Industry & Job Details
-    industry_type: Optional[str] = Field(None, description="Industry: technology/finance/healthcare/banking/etc")
+    industry_type: Optional[str] = Field(None, description="Industry key from predefined list (e.g., information_technology, healthcare_and_medical)")
     industry_mandatory: bool = Field(False, description="Whether industry experience is required")
     job_level: Optional[str] = Field(None, description="Job level: junior/mid/senior/lead/executive")
     work_mode: Optional[str] = Field(None, description="Work mode: onsite/hybrid/remote")
@@ -316,16 +323,19 @@ class JDExtractionOutput(BaseModel):
 
     # Location & Salary
     locations: List[ExtractedLocation] = Field(default_factory=list, description="Job locations extracted from JD")
+    zip_code: Optional[str] = Field(None, description="Zip/postal code if location specified")
     salary_min: Optional[int] = Field(None, description="Minimum salary (as integer)")
     salary_max: Optional[int] = Field(None, description="Maximum salary (as integer)")
+    salary: Optional[str] = Field(None, description="Raw salary text (e.g., '50000-70000')")
     salary_currency: Optional[str] = Field("INR", description="Salary currency code")
-    compensation_type: Optional[str] = Field("yearly", description="Compensation type: yearly/monthly/hourly/daily")
+    compensation_type: Optional[str] = Field("yearly", description="Compensation type: annually/hourly/weekly/monthly")
 
     # Descriptive Fields
-    job_summary: Optional[str] = Field(None, description="Brief executive summary of the role (2-3 sentences)")
+    job_summary: Optional[str] = Field(None, description="Brief executive summary of the role with respect to experience level")
     key_responsibilities: List[str] = Field(default_factory=list, description="Main job duties and responsibilities")
     why_join_us: Optional[str] = Field(None, description="Value proposition for candidates")
     personal_attributes: Optional[str] = Field(None, description="Required soft skills and traits")
+    vacancy: Optional[int] = Field(None, description="Number of positions available")
 
 
 class JDExtractedParams(BaseModel):
@@ -797,8 +807,14 @@ class JDExtractionOutput(BaseModel):
     """
     Pydantic model for OpenAI structured output parsing.
     This model is used with client.beta.chat.completions.parse() to get type-safe extraction.
-    Matches Odoo's JobDescriptionOutput approach.
+    Matches Odoo's ExampleOutput approach exactly.
     """
+    # Job Title (extracted or inferred)
+    job_title: Optional[str] = Field(None, description="Extracted job title, or inferred from JD context")
+
+    # Department
+    department: Optional[str] = Field(None, description="Department or team name (e.g., Engineering, Marketing, Sales, HR)")
+
     # Skills
     must_have_skills: List[str] = Field(default_factory=list, description="Core mandatory technical skills explicitly stated as required/must have/essential")
     nice_to_have_skills: List[str] = Field(default_factory=list, description="Advantageous skills mentioned as preferred/nice to have/bonus")
@@ -810,16 +826,17 @@ class JDExtractionOutput(BaseModel):
     # Experience
     experience_min: Optional[int] = Field(None, description="Minimum years of experience required")
     experience_max: Optional[int] = Field(None, description="Maximum years of experience")
-    experience_level: Optional[str] = Field(None, description="Experience level: entry/junior/mid/senior/architect/management")
+    years_of_experience: Optional[str] = Field(None, description="Raw experience text (e.g., '3-5 years')")
+    experience_level: Optional[str] = Field(None, description="Experience level: entry_level/junior_level/mid_level/senior_level/architect_level/management_level")
     experience_mandatory: bool = Field(False, description="Whether experience is a strict requirement")
 
     # Education
-    education_degree: Optional[str] = Field(None, description="Required degree: diploma/bachelors/masters/associate/doctorate/none/others")
+    education_degree: Optional[str] = Field(None, description="Required degree: high_school/bachelor/master/associate/doctorate/no_education")
     education_field: Optional[str] = Field(None, description="Field of study (e.g., Computer Science)")
     education_mandatory: bool = Field(False, description="Whether education is a strict requirement")
 
     # Industry & Job Details
-    industry_type: Optional[str] = Field(None, description="Industry: technology/finance/healthcare/banking/etc")
+    industry_type: Optional[str] = Field(None, description="Industry key from predefined list (e.g., information_technology, healthcare_and_medical)")
     industry_mandatory: bool = Field(False, description="Whether industry experience is required")
     job_level: Optional[str] = Field(None, description="Job level: junior/mid/senior/lead/executive")
     work_mode: Optional[str] = Field(None, description="Work mode: onsite/hybrid/remote")
@@ -833,16 +850,19 @@ class JDExtractionOutput(BaseModel):
 
     # Location & Salary
     locations: List[ExtractedLocation] = Field(default_factory=list, description="Job locations extracted from JD")
+    zip_code: Optional[str] = Field(None, description="Zip/postal code if location specified")
     salary_min: Optional[int] = Field(None, description="Minimum salary (as integer)")
     salary_max: Optional[int] = Field(None, description="Maximum salary (as integer)")
+    salary: Optional[str] = Field(None, description="Raw salary text (e.g., '50000-70000')")
     salary_currency: Optional[str] = Field("INR", description="Salary currency code")
-    compensation_type: Optional[str] = Field("yearly", description="Compensation type: yearly/monthly/hourly/daily")
+    compensation_type: Optional[str] = Field("yearly", description="Compensation type: annually/hourly/weekly/monthly")
 
     # Descriptive Fields
-    job_summary: Optional[str] = Field(None, description="Brief executive summary of the role (2-3 sentences)")
+    job_summary: Optional[str] = Field(None, description="Brief executive summary of the role with respect to experience level")
     key_responsibilities: List[str] = Field(default_factory=list, description="Main job duties and responsibilities")
     why_join_us: Optional[str] = Field(None, description="Value proposition for candidates")
     personal_attributes: Optional[str] = Field(None, description="Required soft skills and traits")
+    vacancy: Optional[int] = Field(None, description="Number of positions available")
 
 
 class JDExtractedParams(BaseModel):
