@@ -173,6 +173,8 @@ async def get_user_limits(
         active_count = result.scalar() or 0
     except Exception as e:
         print(f"[DEBUG] Error getting active user count: {e}")
+        # Rollback to clear failed transaction state
+        await tenant_db.rollback()
         active_count = 0
 
     # Fetch max_seats from Control Plane API
@@ -918,6 +920,8 @@ async def create_user(
                     print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
+            # Rollback to clear failed transaction state
+            await db.rollback()
 
     # RBAC Integration: Convert permission_ids to legacy booleans if provided
     if request.permission_ids:
@@ -1043,11 +1047,17 @@ async def create_user(
             request.can_manage_billing = False
 
         # Fetch permission codes for the selected permission IDs
-        result = await db.execute(
-            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
-            {"perm_ids": request.permission_ids}
-        )
-        permissions = result.fetchall()
+        permissions = []
+        try:
+            result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": request.permission_ids}
+            )
+            permissions = result.fetchall()
+        except Exception as e:
+            print(f"[DEBUG] Error fetching permission codes: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
@@ -1221,6 +1231,8 @@ async def create_user(
             print(f"[DEBUG] Created user_role assignment: user={user.get('email')}, role_id={request.role_id}")
         except Exception as e:
             print(f"[DEBUG] Failed to create user_role assignment: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # Log audit
     try:
@@ -1330,6 +1342,8 @@ async def update_user(
                     print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # RBAC02: If role is being changed, validate it won't leave tenant without admin
     if request.role:
@@ -1475,11 +1489,17 @@ async def update_user(
             request.can_manage_billing = False
 
         # Fetch permission codes for the selected permission IDs
-        result = await db.execute(
-            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
-            {"perm_ids": request.permission_ids}
-        )
-        permissions = result.fetchall()
+        permissions = []
+        try:
+            result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": request.permission_ids}
+            )
+            permissions = result.fetchall()
+        except Exception as e:
+            print(f"[DEBUG] Error fetching permission codes: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
@@ -1668,6 +1688,8 @@ async def update_user(
             print(f"[DEBUG] Updated user_role assignment: user_id={user_id}, role_id={request.role_id}")
         except Exception as e:
             print(f"[DEBUG] Failed to update user_role assignment: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # Log audit
     try:
