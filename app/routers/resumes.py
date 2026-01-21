@@ -481,70 +481,60 @@ async def upload_single_resume(
             }
         )
 
-    # VALIDATION: Multi-layer strict validation for resumes
-    # Layer 1: Check is_valid_resume flag from GPT-4o-mini
-    # Layer 2: Check field count (must have 4+ fields)
-    # Layer 3: Check field quality (experience must have companies, education must have degrees)
-
+    # VALIDATION: VERY LENIENT - Accept if document has ANY resume-like content
     # Check individual field availability with quality checks
     has_name = bool(parsed_resume.candidate_name and parsed_resume.candidate_name.strip() and parsed_resume.candidate_name.lower() != 'n/a')
     has_email = bool(parsed_resume.email and parsed_resume.email.strip() and '@' in parsed_resume.email)
-    has_skills = bool(parsed_resume.skills and len(parsed_resume.skills) >= 2)  # At least 2 skills
+    has_phone = bool(parsed_resume.phone and parsed_resume.phone.strip())
+    has_skills = bool(parsed_resume.skills and len(parsed_resume.skills) >= 1)  # At least 1 skill
 
-    # Experience must have at least one entry with company name
-    has_experience = False
-    if parsed_resume.experience and len(parsed_resume.experience) > 0:
-        for exp in parsed_resume.experience:
-            if isinstance(exp, dict) and exp.get('company'):
-                has_experience = True
-                break
+    # Experience - check for any entry
+    has_experience = bool(parsed_resume.experience and len(parsed_resume.experience) > 0)
 
-    # Education must have at least one entry with institution or degree
-    has_education = False
-    if parsed_resume.education and len(parsed_resume.education) > 0:
-        for edu in parsed_resume.education:
-            if isinstance(edu, dict) and (edu.get('institution') or edu.get('degree')):
-                has_education = True
-                break
+    # Education - check for any entry
+    has_education = bool(parsed_resume.education and len(parsed_resume.education) > 0)
 
-    has_summary = bool(parsed_resume.professional_summary and len(parsed_resume.professional_summary.strip()) > 30)
+    has_summary = bool(parsed_resume.professional_summary and len(parsed_resume.professional_summary.strip()) > 20)
 
     # Count how many key fields we have
-    field_count = sum([has_name, has_email, has_skills, has_experience, has_education, has_summary])
+    field_count = sum([has_name, has_email, has_phone, has_skills, has_experience, has_education, has_summary])
 
-    # LAYER 1: Check GPT's is_valid_resume flag
-    if not parsed_resume.is_valid_resume:
+    # Debug logging
+    import re
+    print(f"[RESUME-VALIDATION] File: {file.filename}")
+    print(f"  - is_valid_resume flag: {parsed_resume.is_valid_resume}")
+    print(f"  - Name: {has_name} ({parsed_resume.candidate_name})")
+    print(f"  - Email: {has_email} ({parsed_resume.email})")
+    print(f"  - Phone: {has_phone} ({parsed_resume.phone})")
+    print(f"  - Skills: {has_skills} ({len(parsed_resume.skills) if parsed_resume.skills else 0} items)")
+    print(f"  - Experience: {has_experience} ({len(parsed_resume.experience) if parsed_resume.experience else 0} items)")
+    print(f"  - Education: {has_education} ({len(parsed_resume.education) if parsed_resume.education else 0} items)")
+    print(f"  - Summary: {has_summary}")
+    print(f"  - TOTAL FIELD COUNT: {field_count}")
+
+    # VERY LENIENT VALIDATION:
+    # Accept if we have at least 2 fields OR if AI says valid
+    # Only reject if BOTH AI says invalid AND we have less than 2 fields
+
+    # Check if document has ANY resume-like content
+    has_any_resume_content = field_count >= 2 or has_experience or has_education or has_skills or has_name
+
+    # If AI says valid, always accept
+    if parsed_resume.is_valid_resume:
+        print(f"[RESUME-VALIDATION] ACCEPTED - AI flagged as valid resume")
+    # If AI says invalid but we have some content, accept anyway
+    elif has_any_resume_content:
+        print(f"[RESUME-VALIDATION] OVERRIDE - AI flagged invalid but document has {field_count} resume fields")
+    # Only reject if AI says invalid AND we have almost no content
+    else:
+        print(f"[RESUME-VALIDATION] REJECTED - AI flagged invalid and only {field_count} fields found")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "error": "INVALID_RESUME",
-                "message": "Invalid resume - GPT-4o-mini determined this is not a valid resume document. It may be a scorecard, invoice, performance review, or other document type.",
+                "message": "Invalid resume - This does not appear to be a valid resume document. It may be a scorecard, invoice, performance review, or other document type.",
                 "file_name": file.filename,
                 "suggestion": "Please upload a valid resume file containing candidate information, work history, skills, and education."
-            }
-        )
-
-    # LAYER 2: Check field count (must have at least 4 fields)
-    if field_count < 4:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": "INVALID_RESUME",
-                "message": f"Invalid resume - file does not contain enough resume information. Found only {field_count} key field(s). A valid resume should have at least 4 of: name, email, skills, experience, education, or summary.",
-                "file_name": file.filename,
-                "suggestion": "Please upload a complete resume file with candidate information including at least 4 of: name, email, skills, work experience, education, or professional summary."
-            }
-        )
-
-    # LAYER 3: Must have experience OR education (not neither)
-    if not has_experience and not has_education:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": "INVALID_RESUME",
-                "message": "Invalid resume - missing both work experience and education. A valid resume must have employment history or educational background.",
-                "file_name": file.filename,
-                "suggestion": "Please upload a resume that includes work experience or educational background."
             }
         )
 

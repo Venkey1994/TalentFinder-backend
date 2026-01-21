@@ -60,22 +60,45 @@ class ScoringService:
         if not jd or not resume:
             raise ValueError("JD or Resume not found")
 
-        # Use OpenAI for multi-criteria scoring
-        from app.services.openai_service import openai_service
+        # Use Odoo-style multi-criteria scoring (separate API calls for each criterion)
+        from app.services.odoo_scoring import odoo_scoring_service
 
-        score_result = await openai_service.score_resume(
+        # Build experience level string from min/max
+        exp_min = jd.experience_min or 0
+        exp_max = jd.experience_max or 0
+        if exp_min == 0 and exp_max == 0:
+            experience_level = "Entry Level"
+        elif exp_min <= 2:
+            experience_level = f"Junior Level ({exp_min}-{exp_max} years)"
+        elif exp_min <= 5:
+            experience_level = f"Mid Level ({exp_min}-{exp_max} years)"
+        else:
+            experience_level = f"Senior Level ({exp_min}-{exp_max} years)"
+
+        # Build education level string
+        edu_req = jd.education_requirements or {}
+        education_level = edu_req.get("degree", "") if isinstance(edu_req, dict) else str(edu_req)
+
+        # Build location string
+        location = jd.location or ""
+        if not location and hasattr(jd, 'locations') and jd.locations:
+            # Try to get location from locations array
+            locs = jd.locations if isinstance(jd.locations, list) else []
+            location_parts = [loc.get('city', '') for loc in locs if isinstance(loc, dict) and loc.get('city')]
+            location = ", ".join(location_parts)
+
+        score_result = await odoo_scoring_service.score_resume_odoo_style(
             resume_text=resume.extracted_text or "",
-            jd_text=jd.description or "",
+            jd_title=jd.title or "",
+            jd_description=jd.description or "",
             must_have_skills=jd.must_have_skills or [],
             nice_to_have_skills=jd.nice_to_have_skills or [],
-            jd_title=jd.title or "",
-            experience_min=jd.experience_min or 0,
-            experience_max=jd.experience_max or 0,
-            education_requirements=jd.education_requirements or {},
-            industry_type=jd.industry_type or "",
-            location=jd.location or "",
             must_have_comments=jd.must_have_comments or [],
             nice_to_have_comments=jd.nice_to_have_comments or [],
+            experience_level=experience_level,
+            education_level=education_level,
+            industry_type=jd.industry_type or "",
+            location=location,
         )
 
         # Extract criteria scores
@@ -87,18 +110,45 @@ class ScoringService:
             score_val = criteria.get("score")
             return float(score_val) if score_val is not None else 0.0
 
+        # Get overall score first (handle None)
+        overall_score_val = score_result.get("overall_score")
+        overall_score = float(overall_score_val) if overall_score_val is not None else 0.0
+
         # Get individual criterion scores (default to 0 if not present or None)
         experience_score = safe_get_score(criteria_scores, "experience") * 10
         education_score = safe_get_score(criteria_scores, "education") * 10
         skills_score = safe_get_score(criteria_scores, "must_have_skills") * 10
         cultural_fit_score = safe_get_score(criteria_scores, "nice_to_have_skills") * 10
 
-        # Get overall score (handle None)
-        overall_score_val = score_result.get("overall_score")
-        overall_score = float(overall_score_val) if overall_score_val is not None else 0.0
+        # Fallback: If we have overall_score but criteria_scores is empty/all zeros,
+        # estimate individual scores from overall_score to match devrms-staging behavior
+        total_component_score = experience_score + education_score + skills_score + cultural_fit_score
+        if overall_score > 0 and total_component_score == 0:
+            print(f"[SCORING-WARNING] Overall score is {overall_score} but criteria_scores are all 0. Estimating from overall.")
+            # Estimate: assume overall represents average of all criteria
+            # Convert overall (0-100) to individual scores (0-100 scale, stored as 0-100)
+            estimated_score = overall_score  # Use overall as estimate for each component
+            experience_score = estimated_score
+            education_score = estimated_score
+            skills_score = estimated_score
+            cultural_fit_score = estimated_score * 0.8  # Nice-to-have slightly lower
 
-        # If overall not calculated by AI, calculate it
-        if overall_score == 0:
+            # Build estimated criteria_scores for storage
+            criteria_scores = {
+                "job_title": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
+                "experience": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
+                "must_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
+                "education": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
+                "must_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
+                "nice_to_have_skills": {"score": (overall_score * 0.8) / 10, "eligible": (overall_score * 0.8) >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
+                "nice_to_have_comments": {"score": (overall_score * 0.8) / 10, "eligible": (overall_score * 0.8) >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
+                "industry": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
+                "location": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
+                "job_hopping": {"score": 8, "eligible": True, "reasoning": "Default - career stability assumed stable", "is_essential": False},
+            }
+
+        # If overall not calculated by AI, calculate it from components
+        if overall_score == 0 and total_component_score > 0:
             overall_score = round((skills_score + experience_score + education_score + cultural_fit_score) / 4, 2)
 
         # Build matched/missing skills lists
