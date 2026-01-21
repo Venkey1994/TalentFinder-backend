@@ -703,20 +703,29 @@ async def complete_registration(
                                 plans_response = await plan_client.get(f"{settings.ADMIN_API_URL}/public/plans")
                                 if plans_response.status_code == 200:
                                     api_data = plans_response.json()
-                                    plans_list = api_data.get("data", {}).get("plans", [])
+
+                                    # Safely extract plans list with null checks
+                                    data_obj = api_data.get("data") if api_data else None
+                                    if data_obj is None:
+                                        data_obj = {}
+                                    plans_list = data_obj.get("plans") if isinstance(data_obj, dict) else []
+                                    if plans_list is None:
+                                        plans_list = []
 
                                     for grouped_plan in plans_list:
-                                        billing_options = grouped_plan.get("billing_options", {})
-                                        monthly_plan = billing_options.get("monthly", {})
-                                        annual_plan = billing_options.get("annual", {})
+                                        if not grouped_plan or not isinstance(grouped_plan, dict):
+                                            continue
+                                        billing_options = grouped_plan.get("billing_options") or {}
+                                        monthly_plan = billing_options.get("monthly") or {}
+                                        annual_plan = billing_options.get("annual") or {}
 
                                         if monthly_plan.get("id") == selected_plan_id:
-                                            plan_data = monthly_plan
+                                            plan_data = dict(monthly_plan)  # Copy to avoid mutation issues
                                             plan_data["plan_name"] = grouped_plan.get("plan_name")
                                             plan_data["plan_tier"] = grouped_plan.get("plan_tier")
                                             break
                                         elif annual_plan.get("id") == selected_plan_id:
-                                            plan_data = annual_plan
+                                            plan_data = dict(annual_plan)  # Copy to avoid mutation issues
                                             plan_data["plan_name"] = grouped_plan.get("plan_name")
                                             plan_data["plan_tier"] = grouped_plan.get("plan_tier")
                                             break
@@ -875,30 +884,48 @@ async def process_signup_payment(
 
         # Get plan details from Admin API
         plan_data = None
-        async with httpx.AsyncClient(timeout=10.0, verify=False) as plan_client:
-            plans_response = await plan_client.get(f"{settings.ADMIN_API_URL}/public/plans")
-            if plans_response.status_code == 200:
-                api_data = plans_response.json()
-                plans_list = api_data.get("data", {}).get("plans", [])
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as plan_client:
+                plans_response = await plan_client.get(f"{settings.ADMIN_API_URL}/public/plans")
+                print(f"[SIGNUP-PAYMENT] Plans API response: status={plans_response.status_code}")
 
-                for grouped_plan in plans_list:
-                    billing_options = grouped_plan.get("billing_options", {})
-                    monthly_plan = billing_options.get("monthly", {})
-                    annual_plan = billing_options.get("annual", {})
+                if plans_response.status_code == 200:
+                    api_data = plans_response.json()
+                    print(f"[SIGNUP-PAYMENT] Plans API data: {api_data}")
 
-                    if monthly_plan.get("id") == plan_id:
-                        plan_data = monthly_plan
-                        plan_data["plan_name"] = grouped_plan.get("plan_name")
-                        plan_data["plan_tier"] = grouped_plan.get("plan_tier")
-                        break
-                    elif annual_plan.get("id") == plan_id:
-                        plan_data = annual_plan
-                        plan_data["plan_name"] = grouped_plan.get("plan_name")
-                        plan_data["plan_tier"] = grouped_plan.get("plan_tier")
-                        break
+                    # Safely extract plans list with null checks
+                    data_obj = api_data.get("data") if api_data else None
+                    if data_obj is None:
+                        data_obj = {}
+                    plans_list = data_obj.get("plans") if isinstance(data_obj, dict) else []
+                    if plans_list is None:
+                        plans_list = []
+
+                    for grouped_plan in plans_list:
+                        if not grouped_plan or not isinstance(grouped_plan, dict):
+                            continue
+                        billing_options = grouped_plan.get("billing_options") or {}
+                        monthly_plan = billing_options.get("monthly") or {}
+                        annual_plan = billing_options.get("annual") or {}
+
+                        if monthly_plan.get("id") == plan_id:
+                            plan_data = dict(monthly_plan)  # Copy to avoid mutation issues
+                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                            plan_data["plan_tier"] = grouped_plan.get("plan_tier")
+                            break
+                        elif annual_plan.get("id") == plan_id:
+                            plan_data = dict(annual_plan)  # Copy to avoid mutation issues
+                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                            plan_data["plan_tier"] = grouped_plan.get("plan_tier")
+                            break
+                else:
+                    print(f"[SIGNUP-PAYMENT] Plans API error: {plans_response.text}")
+        except Exception as plan_fetch_err:
+            print(f"[SIGNUP-PAYMENT] Error fetching plans: {plan_fetch_err}")
+            logger.error(f"Error fetching plans from Admin API: {plan_fetch_err}")
 
         if not plan_data:
-            raise HTTPException(status_code=404, detail="Plan not found")
+            raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found. Please select a valid plan.")
 
         now = datetime.utcnow()
         plan_end = now + timedelta(days=365 if billing_interval == "ANNUAL" else 30)
@@ -956,7 +983,8 @@ async def process_signup_payment(
             await tenant_db.commit()
             print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan")
 
-        # POST to Admin API to sync
+        # POST to Admin API to sync - THIS IS MANDATORY
+        # If Admin API fails, payment should NOT be marked as successful
         try:
             async with httpx.AsyncClient(timeout=30.0, verify=False) as admin_client:
                 sync_response = await admin_client.post(
@@ -973,8 +1001,36 @@ async def process_signup_payment(
                     },
                 )
                 print(f"[SIGNUP-PAYMENT] Admin API sync response: {sync_response.status_code}")
-        except Exception as sync_err:
-            print(f"[SIGNUP-PAYMENT] Admin API sync warning (non-fatal): {sync_err}")
+                print(f"[SIGNUP-PAYMENT] Admin API response body: {sync_response.text}")
+
+                # Check if Admin API returned an error
+                if sync_response.status_code >= 400:
+                    error_detail = "Failed to activate plan in control plane"
+                    try:
+                        error_data = sync_response.json()
+                        error_detail = error_data.get("detail", error_data.get("message", str(error_data)))
+                    except:
+                        error_detail = sync_response.text or error_detail
+
+                    logger.error(f"Admin API error: status={sync_response.status_code}, detail={error_detail}")
+                    print(f"[SIGNUP-PAYMENT] Admin API error: {error_detail}")
+
+                    raise HTTPException(
+                        status_code=sync_response.status_code,
+                        detail=f"Payment activation failed: {error_detail}"
+                    )
+
+        except httpx.RequestError as req_err:
+            # Network error, timeout, connection refused, etc.
+            logger.error(f"Admin API connection error: {req_err}")
+            print(f"[SIGNUP-PAYMENT] Admin API connection error: {req_err}")
+            raise HTTPException(
+                status_code=503,
+                detail=f"Unable to connect to payment service. Please try again later."
+            )
+        except HTTPException:
+            # Re-raise HTTPException from above
+            raise
 
         logger.info(f"Payment processed successfully for tenant {tenant_id}")
         print(f"[SIGNUP-PAYMENT] Payment processed successfully!")

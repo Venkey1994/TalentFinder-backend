@@ -425,7 +425,11 @@ async def run_background_scoring_legacy(scoring_info: dict):
 
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
-                .options(joinedload(AssessmentAttempt.invitation).joinedload(AssessmentInvitation.assessment))
+                .options(
+                    joinedload(AssessmentAttempt.invitation)
+                    .joinedload(AssessmentInvitation.assessment)
+                    .joinedload(Assessment.job_description)  # Eager load JD for scoring
+                )
                 .where(AssessmentAttempt.id == attempt_id)
             )
             attempt = attempt_result.scalar_one_or_none()
