@@ -227,6 +227,10 @@ class AssessmentInvitation(Base):
     consent_accepted_at = Column(DateTime)
     consent_ip = Column(String(50))
 
+    # Session enforcement - prevent multi-device/tab access
+    session_token = Column(String(64))  # Set when consent is accepted
+    session_user_agent = Column(String(500))  # Browser info for the session
+
     # Refund tracking
     refund_status = Column(Enum(RefundStatus, native_enum=False), default=RefundStatus.NONE)
     refund_reason = Column(Text)

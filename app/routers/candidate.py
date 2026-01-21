@@ -893,6 +893,48 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
             # Get client info for consent logging
             ip_address = consent.ip_address or (request.client.host if request.client else "unknown")
             user_agent = request.headers.get("User-Agent", "unknown")
+            incoming_session_token = request.headers.get("X-Session-Token")
+
+            # ==========================================
+            # SINGLE SESSION ENFORCEMENT (at consent level)
+            # Block if another device/browser already accepted consent
+            # ==========================================
+            import secrets
+
+            print(f"[CONSENT-SESSION] Invitation ID: {invitation.id}")
+            print(f"[CONSENT-SESSION] Consent already accepted: {invitation.consent_accepted}")
+            print(f"[CONSENT-SESSION] Existing session_token: {bool(invitation.session_token)}")
+            print(f"[CONSENT-SESSION] Incoming X-Session-Token: {bool(incoming_session_token)}")
+
+            if invitation.consent_accepted and invitation.session_token:
+                # Consent was already accepted - check if this is the same session
+                if incoming_session_token == invitation.session_token:
+                    # Same session - allow (browser refresh)
+                    print(f"[CONSENT-SESSION] Same session - allowing refresh")
+                    return {
+                        "success": True,
+                        "message": "Consent already accepted",
+                        "session_token": invitation.session_token,
+                    }
+                else:
+                    # Different session trying to accept - BLOCK
+                    print(f"[CONSENT-SESSION] ========== BLOCKING MULTI-DEVICE ATTEMPT ==========")
+                    print(f"[CONSENT-SESSION] Original session: {invitation.session_token[:20]}...")
+                    print(f"[CONSENT-SESSION] Blocked session: {incoming_session_token[:20] if incoming_session_token else 'None'}...")
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "SESSION_ALREADY_ACTIVE",
+                            "message": "This assessment is already in progress on another device or browser. Only one active session is allowed.",
+                            "action_required": "Please continue on your original device/browser."
+                        }
+                    )
+
+            # First time accepting consent - create session token
+            new_session_token = secrets.token_hex(32)
+            invitation.session_token = new_session_token
+            invitation.session_user_agent = user_agent[:500]
+            print(f"[CONSENT-SESSION] New session created: {new_session_token[:20]}...")
 
             # Update consent on invitation (legacy field)
             invitation.consent_accepted = True
@@ -929,6 +971,7 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
                 "success": True,
                 "message": "Consent accepted",
                 "consent_log_id": consent_log_result["id"],
+                "session_token": new_session_token,  # Return session token for frontend to store
             }
 
     except HTTPException:

@@ -200,6 +200,14 @@ Your thinking process:
    - Set appropriate complexity based on experience level
    - These questions get a CODE EDITOR (not text area)
 
+   **CRITICAL - STANDARD LIBRARY ONLY:**
+   - The code execution environment ONLY has Python standard library installed
+   - **DO NOT use any third-party packages in starter code or expected solutions!**
+   - **FORBIDDEN packages (NOT available):** flask, django, fastapi, requests, pandas, numpy, scipy, matplotlib, tensorflow, pytorch, sqlalchemy, beautifulsoup, selenium, PIL, opencv, sklearn, etc.
+   - **ALLOWED modules (standard library):** json, re, collections, itertools, functools, math, random, datetime, time, os, sys, string, heapq, bisect, copy, typing, dataclasses, enum, abc, io, csv, xml, html, urllib.parse, http.server, socket, threading, multiprocessing, queue, asyncio, etc.
+   - Focus on algorithmic problems, data structures, string manipulation, file handling - NOT web frameworks or data science libraries
+   - If the JD mentions Flask/Django/etc., test the CONCEPTS (routing logic, request handling patterns) using standard library, NOT the actual frameworks
+
 **REMEMBER: If a question asks to write/implement code → Coding Round. If it asks to explain/describe → Technical Round.**
 
 ---
@@ -252,7 +260,7 @@ Your thinking process:
   "problem_title": "Problem Name",
   "question_text": "Detailed problem description",
   "starter_code": {{
-    "<language>": "// Your code here"
+    "python": "# Your code here\\n# ONLY use Python standard library - no pip packages!\\n\\ndef solution():\\n    pass"
   }},
   "test_cases": [
     {{"input": "...", "expected_output": "...", "is_hidden": false}},
@@ -260,6 +268,12 @@ Your thinking process:
   ]
 }}
 ```
+
+**IMPORTANT for Coding Questions:**
+- Starter code must ONLY import from Python standard library
+- NO: `from flask import...`, `import pandas`, `import requests`, `import numpy`
+- YES: `import json`, `import re`, `from collections import...`, `import math`
+- Focus on algorithms, data structures, and logic - NOT framework-specific code
 
 ---
 
@@ -369,6 +383,11 @@ Return ONLY valid JSON:
 11. **Are ALL "write code/implement/create function" questions in the Coding Round?**
 12. **Does the Technical Round contain ONLY MCQ and conceptual/explanation text questions?**
 13. **Did I accidentally put any coding questions in Technical Round? If yes → MOVE them to Coding Round!**
+
+### CRITICAL - Standard Library Check (for Coding Round):
+14. **Does my starter code ONLY use Python standard library imports?**
+15. **Did I accidentally use flask, django, pandas, numpy, requests, or any other pip package? → REMOVE IT!**
+16. **Are my coding problems focused on algorithms/data structures, NOT framework-specific code?**
 
 ### Intelligence Check:
 - Would a human expert agree with my coding decision?

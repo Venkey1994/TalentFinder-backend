@@ -199,10 +199,10 @@ class AssessmentProgressResponse(BaseModel):
 
 
 class AssessmentAttemptResponse(BaseModel):
-    id: UUID
+    id: Optional[UUID] = None  # None for pending candidates (no attempt yet)
     invitation_id: UUID
     assessment_id: UUID  # AS-22: Assessment Definition ID
-    jd_id: UUID  # AS-22: JD ID for JD-wise mapping
+    jd_id: Optional[UUID] = None  # AS-22: JD ID for JD-wise mapping (optional if no JD linked)
     candidate_name: str
     candidate_email: str
     candidate_phone: Optional[str] = None
@@ -237,6 +237,7 @@ class AssessmentResultsListResponse(BaseModel):
     passed_count: int = 0
     failed_count: int = 0
     in_progress_count: int = 0  # Added for "Progressing" stat
+    pending_count: int = 0  # Invited but not started
     average_score: Optional[Decimal] = None
 
 

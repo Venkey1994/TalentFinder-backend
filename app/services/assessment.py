@@ -923,25 +923,35 @@ class AssessmentService:
         search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> Tuple[List[AssessmentAttempt], int]:
-        """Internal implementation of list_results."""
+    ) -> Tuple[List, int]:
+        """Internal implementation of list_results.
+
+        Returns ALL candidates including:
+        - Completed: finished the assessment
+        - In Progress: started but not completed
+        - Pending: invited but not started (invitation without attempt)
+        """
+        from sqlalchemy.orm import outerjoin
+
         # Get all attempts for this assessment
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return [], 0
 
+        # Query from AssessmentInvitation and LEFT JOIN AssessmentAttempt
+        # This ensures we get ALL invitations, even those without attempts (pending)
         query = (
-            select(AssessmentAttempt)
-            .join(AssessmentInvitation)
-            .options(selectinload(AssessmentAttempt.invitation))  # Eagerly load invitation
-            .where(
-                AssessmentInvitation.assessment_id == assessment_id,
-                AssessmentAttempt.completed_at.isnot(None),
-            )
+            select(AssessmentInvitation, AssessmentAttempt)
+            .outerjoin(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+            .where(AssessmentInvitation.assessment_id == assessment_id)
         )
 
+        # Only apply passed filter for completed attempts
         if passed is not None:
-            query = query.where(AssessmentAttempt.passed == passed)
+            query = query.where(
+                AssessmentAttempt.completed_at.isnot(None),
+                AssessmentAttempt.passed == passed
+            )
 
         if score_min is not None:
             query = query.where(AssessmentAttempt.overall_score >= score_min)
@@ -962,13 +972,23 @@ class AssessmentService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
-        query = query.order_by(AssessmentAttempt.overall_score.desc().nullslast())
+        # Order by completion status first (completed > in_progress > pending), then by score
+        query = query.order_by(
+            # Completed first, then in_progress, then pending
+            case(
+                (AssessmentAttempt.completed_at.isnot(None), 0),
+                (AssessmentAttempt.started_at.isnot(None), 1),
+                else_=2
+            ),
+            AssessmentAttempt.overall_score.desc().nullslast()
+        )
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
-        attempts = result.scalars().all()
+        rows = result.all()
 
-        return list(attempts), total
+        # Return list of (invitation, attempt) tuples - attempt may be None for pending
+        return list(rows), total
 
     async def get_jd_assessments(
         self, jd_id: UUID, tenant_id: UUID

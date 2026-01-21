@@ -896,6 +896,25 @@ async def update_assessment(
     )
     jd_title = jd_result.scalar() or "Unknown"
 
+    # Log to audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_UPDATE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment update: {e}")
+
     return AssessmentResponse(
         id=assessment.id,
         tenant_id=assessment.tenant_id,
@@ -977,6 +996,26 @@ async def publish_assessment(
     )
     jd_title = jd_result.scalar() or "Unknown"
 
+    # Log to audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_PUBLISH,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+                "published_at": assessment.published_at.isoformat() if assessment.published_at else None,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment publish: {e}")
+
     return AssessmentResponse(
         id=assessment.id,
         tenant_id=assessment.tenant_id,
@@ -1031,6 +1070,23 @@ async def delete_assessment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Assessment not found",
         )
+
+    # Log to audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_DELETE,
+            entity_type="assessment",
+            entity_id=assessment_id,
+            details={
+                "assessment_id": str(assessment_id),
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment delete: {e}")
 
 
 # ==================== INVITATION ENDPOINTS ====================
@@ -1365,7 +1421,7 @@ async def list_assessment_results(
     if assessment.job_description:
         jd_title = assessment.job_description.title or jd_title
 
-    attempts, total = await assessment_service.list_results(
+    results, total = await assessment_service.list_results(
         assessment_id=assessment_id,
         tenant_id=current_user.tenant_id,
         passed=passed,
@@ -1376,20 +1432,25 @@ async def list_assessment_results(
         page_size=page_size,
     )
 
-    # Calculate stats including in_progress
+    # Calculate stats including in_progress and pending
     passed_count = 0
     failed_count = 0
     in_progress_count = 0
+    pending_count = 0
     scores = []
 
-    # Build response items
+    # Build response items - results are (invitation, attempt) tuples
     items = []
-    for attempt in attempts:
-        # Get invitation info for candidate details
-        invitation = attempt.invitation
+    for row in results:
+        invitation = row[0]  # AssessmentInvitation
+        attempt = row[1]  # AssessmentAttempt or None
 
-        # Determine status
-        if attempt.completed_at:
+        # Determine status based on attempt state
+        if attempt is None:
+            # No attempt - candidate hasn't started yet
+            attempt_status = "pending"
+            pending_count += 1
+        elif attempt.completed_at:
             attempt_status = "completed"
             if attempt.passed:
                 passed_count += 1
@@ -1402,30 +1463,31 @@ async def list_assessment_results(
             in_progress_count += 1
         else:
             attempt_status = "pending"
+            pending_count += 1
 
         # Apply status filter if provided
         if status_filter and attempt_status != status_filter:
             continue
 
         items.append(AssessmentAttemptResponse(
-            id=attempt.id,
-            invitation_id=attempt.invitation_id,
+            id=attempt.id if attempt else None,
+            invitation_id=invitation.id,
             assessment_id=assessment_id,  # AS-22: Assessment Definition ID
             jd_id=jd_id,  # AS-22: JD ID for JD-wise mapping
-            candidate_name=invitation.candidate_name if invitation else "Unknown",
-            candidate_email=invitation.candidate_email if invitation else "",
-            candidate_phone=invitation.candidate_phone if invitation else None,
-            invite_source=invitation.invite_source if invitation else None,
+            candidate_name=invitation.candidate_name,
+            candidate_email=invitation.candidate_email,
+            candidate_phone=invitation.candidate_phone,
+            invite_source=invitation.invite_source,
             assessment_title=assessment_title,
             jd_title=jd_title,
-            started_at=attempt.started_at,
-            completed_at=attempt.completed_at,
-            time_spent_seconds=attempt.time_spent_seconds,
-            hr_score=attempt.hr_score,
-            technical_score=attempt.technical_score,
-            coding_score=attempt.coding_score,
-            overall_score=attempt.overall_score,
-            passed=attempt.passed,
+            started_at=attempt.started_at if attempt else None,
+            completed_at=attempt.completed_at if attempt else None,
+            time_spent_seconds=attempt.time_spent_seconds if attempt else None,
+            hr_score=attempt.hr_score if attempt else None,
+            technical_score=attempt.technical_score if attempt else None,
+            coding_score=attempt.coding_score if attempt else None,
+            overall_score=attempt.overall_score if attempt else None,
+            passed=attempt.passed if attempt else None,
             status=attempt_status,
         ))
 
@@ -1440,6 +1502,7 @@ async def list_assessment_results(
         passed_count=passed_count,
         failed_count=failed_count,
         in_progress_count=in_progress_count,
+        pending_count=pending_count,
         average_score=average_score,
     )
 
