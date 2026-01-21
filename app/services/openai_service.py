@@ -1148,23 +1148,23 @@ In Industry if no matching industry means you should return "others", and strict
 
         system_prompt = """You are a professional HR document formatter specializing in creating polished,
 recruiter-friendly job descriptions. Your task is to reformat job descriptions into a clean, professional
-format that's easy to read and understand."""
+format that's easy to read and understand. You MUST preserve all content and details - never summarize or shorten."""
 
         user_prompt = f"""Reformat the following job description into a professional, well-structured format.
 
 **Current Job Title:** {title}
 
-**Current Description/Details:**
+**Current Description/Details (use as reference for context and responsibilities ONLY):**
 {current_description}
 
-**Extracted Information:**
-- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'Not specified'}
-- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
+**AUTHORITATIVE Extracted Information (USE ONLY THESE - ignore any skills/comments from the description above that are NOT listed here):**
+- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'None'}
+- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
 - Experience Required: {f"{experience_min}-{experience_max} years" if experience_min or experience_max else "Not specified"}
 - Education: {education.get('degree', '') + (' in ' + education.get('field', '') if education.get('field') else '') if isinstance(education, dict) and education else (str(education) if education else 'Not specified')}
-- Certifications: {', '.join(certifications) if certifications else 'Not specified'}
-- Mandatory Requirements (Must-Have): {', '.join(must_have_comments) if must_have_comments else 'Not specified'}
-- Optional Requirements (Nice-to-Have): {', '.join(nice_to_have_comments) if nice_to_have_comments else 'Not specified'}
+- Certifications: {', '.join(certifications) if certifications else 'None'}
+- Mandatory Requirements (Must-Have Comments): {', '.join(must_have_comments) if must_have_comments else 'None'}
+- Optional Requirements (Nice-to-Have Comments): {', '.join(nice_to_have_comments) if nice_to_have_comments else 'None'}
 - Industry: {industry or 'Not specified'}
 - Job Level: {job_level or 'Not specified'}
 
@@ -1173,24 +1173,29 @@ Create a professional job description with these sections in this exact order:
 
 1. **Job Title:** (use the provided title)
 2. **Job Overview:** A 2-3 sentence compelling summary
-3. **Key Responsibilities:** Bullet points with - prefix
+3. **Key Responsibilities:** Bullet points with - prefix (extract from current description)
 4. **Required Skills and Experience:** Detailed bullet points combining must-have skills and experience
 5. **Preferred Skills:** (if nice-to-have skills exist)
 6. **Why Join Us:** 2-3 compelling benefit points
 
 **DO NOT INCLUDE separate sections for Education, Experience Level, or Industry - these should be integrated naturally into the "Required Skills and Experience" or "Preferred Skills" sections if needed.**
 
-**IMPORTANT RULES:**
+**CRITICAL RULES:**
+- **DO NOT REDUCE OR SHORTEN THE CONTENT** - preserve all details from the current description, expand if needed
+- **ONLY USE SKILLS AND COMMENTS FROM THE "AUTHORITATIVE Extracted Information" SECTION ABOVE**
+- **DO NOT include any skills or requirements from the "Current Description" that are NOT in the Extracted Information**
+- If a skill/comment was removed by the user (not in Extracted Information), DO NOT include it
 - Use clear section headers with proper formatting
 - Use bullet points (- prefix) for all lists
 - Keep language professional but engaging
-- **CRITICAL: Incorporate ALL must-have skills into "Required Skills and Experience" section**
-- **CRITICAL: Incorporate ALL must-have comments (Mandatory Requirements) into "Required Skills and Experience" section** - these are mandatory conditions like domain experience, certifications, licenses that MUST be included
-- **CRITICAL: Incorporate ALL nice-to-have skills into "Preferred Skills" section**
-- **CRITICAL: Incorporate ALL nice-to-have comments (Optional Requirements) into "Preferred Skills" section** - these are preferred/optional conditions that should be included
+- **Incorporate ALL must-have skills into "Required Skills and Experience" section**
+- **Incorporate ALL must-have comments (Mandatory Requirements) into "Required Skills and Experience" section**
+- **Incorporate ALL nice-to-have skills into "Preferred Skills" section**
+- **Incorporate ALL nice-to-have comments (Optional Requirements) into "Preferred Skills" section**
 - If certifications exist, mention in appropriate section (Required if mandatory, Preferred if optional)
 - Make the tone professional and welcoming
 - Return ONLY the formatted description, no JSON, no extra explanation
+- **The output should be AT LEAST as long as the input description - do not summarize**
 
 **Example Format:**
 Job Title: .NET Developer

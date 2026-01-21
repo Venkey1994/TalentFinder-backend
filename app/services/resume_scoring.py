@@ -253,6 +253,29 @@ class ScoringService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar() or 0
 
+        # Count by match status (based on overall_score thresholds)
+        # Excellent/Exact Match: score >= 70
+        excellent_query = select(func.count()).where(
+            ResumeScore.job_description_id == jd_id,
+            ResumeScore.overall_score >= 70
+        )
+        excellent_count = (await self.db.execute(excellent_query)).scalar() or 0
+
+        # Partial Match: 50 <= score < 70
+        partial_query = select(func.count()).where(
+            ResumeScore.job_description_id == jd_id,
+            ResumeScore.overall_score >= 50,
+            ResumeScore.overall_score < 70
+        )
+        partial_count = (await self.db.execute(partial_query)).scalar() or 0
+
+        # No Match: score < 50
+        no_match_query = select(func.count()).where(
+            ResumeScore.job_description_id == jd_id,
+            ResumeScore.overall_score < 50
+        )
+        no_match_count = (await self.db.execute(no_match_query)).scalar() or 0
+
         # Paginate
         query = query.order_by(ResumeScore.overall_score.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
@@ -370,4 +393,7 @@ class ScoringService:
             "page": page,
             "page_size": page_size,
             "total_pages": total_pages,
+            "excellent_count": excellent_count,
+            "partial_count": partial_count,
+            "no_match_count": no_match_count,
         }
