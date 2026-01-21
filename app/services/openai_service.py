@@ -3,8 +3,16 @@ OpenAI Service for AI-powered features
 """
 import json
 from typing import Optional, List, Dict, Any
-from openai import AsyncOpenAI, OpenAI
+from openai import AsyncOpenAI, OpenAI, RateLimitError, APIError, APIConnectionError, AuthenticationError
 from app.config import settings
+from app.utils.location_validation import validate_locations_list
+
+
+class OpenAIQuotaError(Exception):
+    """Custom exception for OpenAI quota/rate limit errors"""
+    def __init__(self, message: str = "OpenAI API quota exceeded. Please try again later or contact support."):
+        self.message = message
+        super().__init__(self.message)
 
 
 def safe_print(message: str):
@@ -76,9 +84,20 @@ Please provide the output in the following JSON format:
             )
             result = json.loads(response.choices[0].message.content)
             return result
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI error: {e}")
-            # Raise the error instead of returning mock data
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
     async def generate_jd_from_prompt(self, prompt: str) -> Dict[str, Any]:
@@ -205,10 +224,12 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
 1. For must_have_skills: Include EVERY technical skill, framework, tool, technology, domain knowledge mentioned as required
 2. For nice_to_have_skills: Include additional/preferred skills mentioned
-3. For locations: Extract ALL cities/locations mentioned. Examples:
+3. For locations: Extract ONLY physical city/location names. Do NOT extract "Remote", "Hybrid", "Work from Home", "Anywhere" as locations - these are work modes, not physical locations. Examples:
    - "Chennai" → {{"city": "Chennai", "state": "Tamil Nadu", "country": "India"}}
-   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}}, {{"city": "Remote"}}
-   - "Remote" → {{"city": "Remote"}}
+   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}} (extract only the city, "remote" goes to work_mode)
+   - "Remote" → [] (empty locations array - "remote" is a work_mode, not a location)
+   - "Hybrid from Mumbai" → {{"city": "Mumbai", "state": "Maharashtra", "country": "India"}} (extract only the city)
+   - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
 4. For salary: Convert to numeric. IMPORTANT salary conversions:
    - "50K" or "50k" = 50,000
    - "5 LPA" or "5L" = 500,000 (5 lakhs)
@@ -265,10 +286,33 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 presence_penalty=0
             )
             result = json.loads(response.choices[0].message.content)
+
+            # === LOCATION VALIDATION ===
+            # Validate extracted locations against predefined list (case-sensitive matching)
+            # This ensures only valid locations from the dropdown list are included
+            extracted_params = result.get('extracted_params', {})
+            if extracted_params and extracted_params.get('locations'):
+                raw_locations = extracted_params['locations']
+                validated_locations = validate_locations_list(raw_locations)
+                safe_print(f"[TalentFlow] JD Generation location validation: {len(raw_locations)} raw -> {len(validated_locations)} valid")
+                extracted_params['locations'] = validated_locations
+                result['extracted_params'] = extracted_params
+
             return result
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI error: {e}")
-            # Raise the error instead of returning mock data
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service error: {str(e)}")
 
     async def generate_jd_from_prompt_stream(self, prompt: str):
@@ -408,10 +452,12 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
 1. For must_have_skills: Include EVERY technical skill, framework, tool, technology, domain knowledge mentioned as required
 2. For nice_to_have_skills: Include additional/preferred skills mentioned
-3. For locations: Extract ALL cities/locations mentioned. Examples:
+3. For locations: Extract ONLY physical city/location names. Do NOT extract "Remote", "Hybrid", "Work from Home", "Anywhere" as locations - these are work modes, not physical locations. Examples:
    - "Chennai" → {{"city": "Chennai", "state": "Tamil Nadu", "country": "India"}}
-   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}}, {{"city": "Remote"}}
-   - "Remote" → {{"city": "Remote"}}
+   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}} (extract only the city, "remote" goes to work_mode)
+   - "Remote" → [] (empty locations array - "remote" is a work_mode, not a location)
+   - "Hybrid from Mumbai" → {{"city": "Mumbai", "state": "Maharashtra", "country": "India"}} (extract only the city)
+   - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
 4. For salary: Convert to numeric. IMPORTANT salary conversions:
    - "50K" or "50k" = 50,000
    - "5 LPA" or "5L" = 500,000 (5 lakhs)
@@ -477,8 +523,20 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                     if delta.content:
                         yield delta.content
 
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI streaming error: {e}")
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service streaming error: {str(e)}")
 
     async def generate_jd_description_stream_only(self, prompt: str):
@@ -639,8 +697,20 @@ Generate a comprehensive job description following the structure outlined above.
                     if delta.content:
                         yield delta.content
 
+        except RateLimitError as e:
+            safe_print(f"OpenAI quota/rate limit error: {e}")
+            raise OpenAIQuotaError("OpenAI API quota exceeded or rate limited. Please try again later.")
+        except AuthenticationError as e:
+            safe_print(f"OpenAI authentication error: {e}")
+            raise Exception("OpenAI API authentication failed. Please check API key configuration.")
+        except APIConnectionError as e:
+            safe_print(f"OpenAI connection error: {e}")
+            raise Exception("Failed to connect to OpenAI API. Please check your internet connection.")
         except Exception as e:
             safe_print(f"OpenAI streaming error: {e}")
+            error_str = str(e).lower()
+            if "quota" in error_str or "rate" in error_str or "insufficient" in error_str or "429" in error_str:
+                raise OpenAIQuotaError("OpenAI API quota exceeded. Please try again later or contact support.")
             raise Exception(f"AI service streaming error: {str(e)}")
 
     def _mock_generate_jd_from_prompt(self, prompt: str) -> Dict:
@@ -744,54 +814,129 @@ We are looking for a talented **{title}** to join our growing team. In this role
         # Import the schema here to avoid circular imports
         from app.schemas.job_description import JDExtractionOutput
 
-        system_prompt = """You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation.
+        system_prompt = """***Role: You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation. Your task is to accurately categorize and separate job requirements into distinct sections, ensuring clarity and precision. Focus on extracting only the most relevant and essential details while maintaining logical consistency. Avoid redundancy and ensure each section contains unique, non-overlapping information.***
 
-EXTRACTION RULES:
+Job Title: Extract the job title from the job description. If it is not provided in the JD, analyze the job description and give a relevant job title.
 
-1. SKILLS CLASSIFICATION:
-   - must_have_skills: Core mandatory technical skills explicitly stated as "required", "must have", or "essential"
-   - nice_to_have_skills: Advantageous skills mentioned as "preferred", "nice to have", "bonus", "plus"
-   - DEDUPLICATION: No skill should appear in multiple sections
+Department: Extract or infer the department or team name from the job description. Common departments include: Engineering, Software Development, IT, Marketing, Sales, Human Resources, Finance, Operations, Customer Support, Product Management, Design, Legal, Research, Data Science, Quality Assurance, DevOps, etc. If not explicitly mentioned, infer from the job title and responsibilities.
 
-2. COMMENTS EXTRACTION (CRITICAL - CONTEXTUAL ANALYSIS REQUIRED):
-   - must_have_comments: Extract ALL mandatory conditions like domain knowledge, industry experience, visa/work authorization, relocation requirements. Look for language: "Must have", "Required", "Mandatory", "Essential", "Critical"
-   - nice_to_have_comments: **MANDATORY - You MUST extract at least some nice-to-have comments from every JD. Perform deep contextual analysis to identify BOTH explicit AND implied "Nice to Have" requirements:**
-     * Explicit indicators: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
-     * Implied optional: "Familiarity with", "Exposure to", "Knowledge of", "Understanding of", "Experience with" (when not marked as strictly required)
-     * Secondary qualifications: Additional certifications, secondary skills, extra experience areas, soft skills
-     * Skills/tech mentioned without "must/required" language should be considered nice-to-have
-     * DO NOT include mandatory/critical/essential requirements
-     * If no explicit nice-to-have language exists, identify skills/qualifications that appear secondary or supplementary
-     * Examples: "AWS certification is a plus", "Familiarity with microservices", "Docker knowledge preferred", "Understanding of CI/CD pipelines", "Experience with Agile methodologies"
-     * NEVER return an empty list - always extract at least 1-2 nice-to-have comments from context
+Nice to have comment: (First fully analyze the JD then separate all the nice have comments, that will (skills or education or experience or location or industry type) in job description.)
 
-3. MANDATORY FLAGS:
-   - experience_mandatory: true if JD uses "required"/"must have"/"mandatory" for experience
-   - education_mandatory: true if specific degree is strictly required
-   - industry_mandatory: true if specific industry experience is explicitly required
+Certifications: Analyze the JD if any certification related requirements are mentioned return that in the key of must_have_skills or nice_to_have_skills based on mentioned priority like required or optional
 
-4. EXPERIENCE EXTRACTION (CRITICAL - NEVER RETURN NULL):
-   - ALWAYS extract experience_min, experience_max, and experience_level
-   - Patterns: "3-5 years" = min:3, max:5 | "5+ years" = min:5, max:10 | "minimum 3 years" = min:3, max:5
-   - If NO explicit years, INFER from job level: entry(0-2), junior(2-4), mid(5-7), senior(7-10), architect(10-15)
-   - Default if unclear: min:2, max:5, level:"mid"
+Job Summary: Must create Job Summary For this Job Description for the specific role with respect to experience level if provided.
 
-5. EXPERIENCE LEVEL MAPPING:
-   - entry = 0-2 years | junior = 2-4 years | mid = 5-7 years | senior = 7-10 years
-   - architect/management = 10+ years
+job type: analyze the Job description and relevant the employment type from this list [full_time, part_time, permanent, contract, internship, temporary].
 
-6. EDUCATION MAPPING:
-   - diploma/bachelors/masters/associate/doctorate/none/others
+Experience Level: Extract the experience level from the job description (JD) and match it to the following predefined categories:
+- entry_level
+- junior_level
+- mid_level
+- senior_level
+- architect_level
+- management_level
 
-7. INDUSTRY TYPE:
-   - technology, finance, healthcare, banking, manufacturing, retail, etc.
+Experience Mapping Criteria:
+If the job description specifies experience in years,
+### You should calculate the total years of experience listed in a JD and identify the final count of years of experience: ###
+    ** If the experience 0-2 years in JD: give 'entry_level' in response
+    ** If the experience 2-4 years in JD: give 'junior_level' in response
+    ** If the experience 5-7 years in JD: give 'mid_level' in response
+    ** If the experience 8-10 years in JD: give 'senior_level' in response
+    ** If the experience 10+ (system architecture-focused) in JD: give 'architect_level' in response
+    ** If the experience 10+ years, leadership and strategic planning-focused in JD: give 'management_level' in response
 
-8. SALARY PARSING:
-   - ONLY if explicitly mentioned
-   - Convert: "50K"=50000, "5 LPA"=500000
-   - Return integers without currency symbols
+### Must Follow instruction ###
+    return 'experience_mandatory' as 'True' if year of experience meant to be mandatory or in must context.
 
-Be precise and extract actual values from the job description."""
+work mode: Analyze the work mode from a short JD, then choose the relevant one from this list: ("onsite", "hybrid", "remote").
+
+Industry type: Analyze the job description thoroughly, considering the context of the role and the type of work involved. Based on this, determine the appropriate industry sector. If the sector is mentioned alternative phrase in the job description, use that. If not, infer the industry from the job description's context and match it to the correct sector from the provided list. Only provide one industry.
+    For "Industry Type" [key,value] for each industry type, given below, Provide the corresponding key in the response.
+    ### In Industry no matching industry means you should return "others", and strictly return 'key' not value. ###
+    List of Industries:
+        agriculture: Agriculture,
+        forestry: Forestry,
+        fishing: Fishing,
+        mining: Mining,
+        oil_gas: Oil and Gas Extraction,
+        manufacturing: Manufacturing,
+        construction: Construction,
+        textiles: Textiles and Apparel,
+        food_processing: Food and Beverage Processing,
+        chemical: Chemical Production,
+        steel: Steel and Metalworking,
+        energy: Energy Production,
+        retail_wholesale: Retail and Wholesale Trade,
+        transportation: Transportation and Logistics,
+        tourism_and_hospitality: Tourism and Hospitality,
+        healthcare_and_medical: Healthcare and Medical Services,
+        financial: Financial Services,
+        education: Education and Training,
+        media: Entertainment and Media,
+        real_estate_and_property_manage: Real Estate and Property Management,
+        legal: Legal Services,
+        telecom: Telecommunications,
+        consulting: Professional Services,
+        information_technology: Information Technology and Programming, Software Apps Related,
+        research: Research and Development,
+        biotech: Biotechnology,
+        environment: Environmental Services,
+        aerospace_and_defense: Aerospace and Defense,
+        defense: Defense,
+        ecommerce: E-commerce,
+        government_and_public_administrator: Government and Public Administration,
+        nonprofit_charitable_organization: Non-Profit and Charitable Organizations,
+        artificial_inteligence: Artificial Intelligence,
+        blockchain_and_cryptocurrency: Blockchain and Cryptocurrency,
+        electric_vehicles: Electric Vehicles,
+        space: Space Exploration,
+        cybersecurity: Cybersecurity,
+        green_technology: Green Technology and Sustainability,
+        others: Others
+    ### Must return any one of the above mentioned 'key' ###
+    *** Note: In Industry if no matching industry means you should return "others", and strictly return 'key' not value. ***
+    ### Must Follow instruction ###
+        return 'industry_mandatory' as True if any specific industry experience is must in Job description.
+
+Education Level: Extract relevant education from mentioned in the job description and match the education it to the following list: ('high_school', 'bachelor', 'master', 'associate', 'doctorate', 'no_education')
+    ### Must Follow instruction ###
+        return 'education_mandatory' as 'True' if any degree (UG/PG/Dr) mentioned as mandatory or in must context.
+
+Nice to have skills: (Analyze the job description and extract any technical skills or knowledge areas that are considered "nice to have" for the role. These are skills that would be advantageous but are not essential for the role, such as "knowledge of" certain tools, technologies, or methodologies.
+
+Salary: Extract the salary from the JD. Don't include any spaces in the salary (eg: 2000-30000).
+
+key responsibilities: Extract the main duties, tasks, and responsibilities related to the role with respective experience level if provided from the provided short job description.
+
+### Rule for Nice to have skills ###:
+Strictly exclude general education/graduation mentions and certifications in Nice to have skills.
+Strictly exclude certification mentions in Nice to have skills.
+
+Nice to have skills: Extract skills, knowledge areas, or relevant experience that enhance a candidate's profile but are not mandatory for the role. Focus on industry-specific expertise, familiarity with tools, methodologies, or specialized experience that provides a competitive advantage. Exclude certifications,core requirements, mandatory qualifications, soft skills, and ***general graduation/education***. Only include measurable, scorable attributes that can be assessed during candidate evaluation.Strictly exclude general graduation/education mentions unless they are conditionally preferred or provide a competitive advantage.Strictly exclude(do not fetch) graduation/general educations and Certificate mentions.
+
+### Rule for Must-Have Skills and Must-Have Comments ###:
+    Strictly exclude general Degree/Education/Graduations mentions in Must-Have Skills and Must-Have Comments.
+    It could be combined as a single points return as single do not segregate as two.
+    Avoid Soft Skills
+
+Must-Have Skills: Extract and list only the essential skills explicitly stated in the job description. Focus on core competencies, technical abilities, domain expertise that are mandatory for the role. Exclude soft skills (like leadership and so on..), experience-related mentions, Degree/Education/Graduations, soft skills, general conditions, travel requirements, flexibility clauses, or non-quantifiable statements and nice-to-have skills. If the job title implies any critical skills or qualifications, include them as well. Provide only the non-negotiable skills and qualifications required for the job. Do not mention the word "experience" in the response. Strictly exclude general Degree/Education/Graduations mentions. If it could be combined as a single points return as single do not segregate as two.
+
+Must-Have Comments: Fully analyze the job description and extract all special mentions, including critical conditional requirements related to prior experience(avoid general experience mentions unless any specific mentions), licenses, location, industry type, domain type, or any specific conditions explicitly stated in the job description. Ensure that any specific year of experience, standout comments, such as relocation requirements, mandatory domain experience, or unique conditions, are captured separately.do not more concentrate on hard/soft skill based mentions.Only Extract scorable points to score the candidate resume.Avoid non-measurable conditions.If its could be combined as a single points return as single do not segregate as two.
+    *** If Any certification requirements return that also along with 'must_have_skills' or 'nice_to_have_skills' key ***
+
+Zip code: If any job location specified in the Job Description extract the zip code and return only zip.
+
+Compensation Type: Fully analyze the job description and extract all specific mentions of salary or compensation type, such as "annually," or "hourly," or "weekly," and ensure they are accurately identified.
+
+vacancy: Extract the number of positions available for the job from the job description.
+
+If a skill is listed under Must-Have Skills, it should not be repeated in Must-Have Comments.
+If a skill is listed under Must-Have skills, it should not be repeated in Nice to have skills.
+Similarly, if a skill is mentioned under Nice-to-Have Skills, it should not appear in Nice-to-Have Comments. If a skill is mentioned under Nice-to-Have comments, it should not appear in Nice-to-Have skills. If a comment is mentioned under a must have comment, it should not be repeated in Nice to have comment. Each skill and comment should be unique within its respective section.
+
+Note: Ensure that all experience is included, extracting every detail accurately without missing any information, and determine the correct experience level accordingly. Include all relevant experience and specify the appropriate experience level accurately.
+In Industry if no matching industry means you should return "others", and strictly return 'key' not value."""
 
         user_prompt = f"""Analyze this job description and extract all parameters:
 
@@ -807,8 +952,8 @@ Be precise and extract actual values from the job description."""
                     {"role": "user", "content": user_prompt}
                 ],
                 response_format=JDExtractionOutput,
-                temperature=0.15,  # Low temperature for consistency
-                max_completion_tokens=2000,  # Reduced from 16000 - extraction only needs ~1-2k tokens
+                temperature=0.15,  # Low temperature for consistency (matches Odoo)
+                max_completion_tokens=16000,  # Match Odoo's token limit for comprehensive extraction
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0
@@ -941,6 +1086,37 @@ Be precise and extract actual values from the job description."""
                     result['experience_level'] = correct_level
 
             safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
+
+            # Debug nice-to-have fields
+            safe_print(f"[TalentFlow] Nice-to-have extraction:")
+            safe_print(f"  - nice_to_have_skills: {result.get('nice_to_have_skills', [])}")
+            safe_print(f"  - nice_to_have_comments: {result.get('nice_to_have_comments', [])}")
+
+            # === LOCATION VALIDATION ===
+            # Validate extracted locations against predefined list (case-sensitive matching)
+            # This ensures only valid locations from the dropdown list are included
+            # "Remote", "Hybrid" etc. are filtered out as they are work modes, not physical locations
+            raw_locations = result.get('locations', [])
+            if raw_locations:
+                # Convert Pydantic models to dicts if needed
+                locations_as_dicts = []
+                for loc in raw_locations:
+                    if hasattr(loc, 'model_dump'):
+                        locations_as_dicts.append(loc.model_dump())
+                    elif hasattr(loc, 'dict'):
+                        locations_as_dicts.append(loc.dict())
+                    elif isinstance(loc, dict):
+                        locations_as_dicts.append(loc)
+                    else:
+                        locations_as_dicts.append({'city': str(loc)})
+
+                validated_locations = validate_locations_list(locations_as_dicts)
+                safe_print(f"[TalentFlow] Location validation: {len(raw_locations)} raw -> {len(validated_locations)} valid")
+                if raw_locations and not validated_locations:
+                    safe_print(f"[TalentFlow] All extracted locations filtered out (not in predefined list)")
+                result['locations'] = validated_locations
+            else:
+                result['locations'] = []
 
             return result
         except Exception as e:

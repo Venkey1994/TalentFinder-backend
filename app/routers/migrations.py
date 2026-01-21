@@ -255,8 +255,8 @@ MIGRATION_TABLES = {
     "audit_logs": """
         CREATE TABLE IF NOT EXISTS audit_logs (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            tenant_id UUID NOT NULL,
-            user_id UUID,
+            tenant_id UUID,
+            user_id UUID REFERENCES users(id),
             action VARCHAR(100) NOT NULL,
             entity_type VARCHAR(50),
             entity_id UUID,
@@ -711,7 +711,7 @@ MIGRATION_TABLES = {
             details JSONB DEFAULT '{}',
             ip_address VARCHAR(50),
             user_agent TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         )
     """,
 
@@ -1200,6 +1200,78 @@ MIGRATION_TABLES = {
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
         )
     """,
+
+    "teams": """
+        CREATE TABLE IF NOT EXISTS teams (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            name VARCHAR(255) NOT NULL,
+            description TEXT,
+            team_lead_id UUID,
+            is_active BOOLEAN DEFAULT TRUE,
+            created_by UUID,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "team_members": """
+        CREATE TABLE IF NOT EXISTS team_members (
+            team_id UUID NOT NULL,
+            user_id UUID NOT NULL,
+            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (team_id, user_id)
+        )
+    """,
+
+    "team_membership_history": """
+        CREATE TABLE IF NOT EXISTS team_membership_history (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            team_id UUID NOT NULL,
+            user_id UUID NOT NULL,
+            team_name VARCHAR(255) NOT NULL,
+            event_type VARCHAR(20) NOT NULL,
+            event_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+            changed_by UUID
+        )
+    """,
+
+    "scoring_batches": """
+        CREATE TABLE IF NOT EXISTS scoring_batches (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            user_id UUID NOT NULL,
+            jd_id UUID NOT NULL,
+            jd_title VARCHAR(500),
+            total_resumes INTEGER DEFAULT 0,
+            queued INTEGER DEFAULT 0,
+            processing INTEGER DEFAULT 0,
+            completed INTEGER DEFAULT 0,
+            failed INTEGER DEFAULT 0,
+            status VARCHAR(50) DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            started_at TIMESTAMP,
+            completed_at TIMESTAMP
+        )
+    """,
+
+    "scoring_batch_items": """
+        CREATE TABLE IF NOT EXISTS scoring_batch_items (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            batch_id UUID NOT NULL,
+            resume_id UUID NOT NULL,
+            candidate_name VARCHAR(500),
+            status VARCHAR(50) DEFAULT 'queued',
+            score_id UUID,
+            overall_score INTEGER,
+            error_message TEXT,
+            celery_task_id VARCHAR(255),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            started_at TIMESTAMP,
+            completed_at TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -1225,6 +1297,12 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id)",
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_entity_type ON activity_logs(entity_type)",
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at)",
+    # Audit logs indexes
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id)",
     # RBAC indexes
     "CREATE INDEX IF NOT EXISTS idx_permissions_module ON permissions(module)",
     "CREATE INDEX IF NOT EXISTS idx_permissions_code ON permissions(code)",
@@ -1242,6 +1320,21 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_master_experience_active ON master_experience_levels(is_active)",
     "CREATE INDEX IF NOT EXISTS idx_master_education_active ON master_education_levels(is_active)",
     "CREATE INDEX IF NOT EXISTS idx_master_industry_active ON master_industry_types(is_active)",
+    # Teams indexes
+    "CREATE INDEX IF NOT EXISTS idx_teams_tenant ON teams(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_teams_active ON teams(is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id)",
+    "CREATE INDEX IF NOT EXISTS idx_team_members_user ON team_members(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_team_membership_history_tenant ON team_membership_history(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_team_membership_history_team ON team_membership_history(team_id)",
+    "CREATE INDEX IF NOT EXISTS idx_team_membership_history_user ON team_membership_history(user_id)",
+    # Scoring batch indexes
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_tenant ON scoring_batches(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_jd ON scoring_batches(jd_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batches_status ON scoring_batches(status)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch ON scoring_batch_items(batch_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume ON scoring_batch_items(resume_id)",
+    "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON scoring_batch_items(status)",
     # Company settings index
     "CREATE INDEX IF NOT EXISTS idx_company_settings_tenant ON company_settings(tenant_id)",
     # Billing transactions indexes
@@ -1672,64 +1765,59 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 message=f"Extension creation: {str(e)}"
             ))
 
-        # AUTO-CREATE ALL TABLES from models using SQLAlchemy metadata
-        # This automatically includes ALL 63+ tables without manual SQL
+        # CREATE ALL TABLES using raw SQL from MIGRATION_TABLES
+        # This avoids PostgreSQL enum type issues that cause Base.metadata.create_all() to fail
+        # Raw SQL uses VARCHAR for role fields which is more portable
+        # Use AUTOCOMMIT to ensure each table creation is independent
+        tables_created = 0
+        tables_skipped = 0
+        tables_failed = 0
+
+        # Create a new engine with AUTOCOMMIT for independent table creation
+        autocommit_engine = create_async_engine(
+            tenant_url,
+            isolation_level="AUTOCOMMIT",
+            pool_size=1,
+            max_overflow=0
+        )
+
         try:
-            async with engine.begin() as conn:
+            async with autocommit_engine.connect() as conn:
                 if schema_name:
-                    # CRITICAL: Set search_path to ONLY tenant schema (not public)
-                    # This ensures CREATE TABLE IF NOT EXISTS creates tables in tenant schema
-                    # instead of finding them in public schema and skipping
-                    await conn.execute(text(f'SET search_path TO "{schema_name}"'))
+                    # Set search_path to tenant schema AND public (for gen_random_uuid and other functions)
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    print(f"[MIGRATION] Set search_path to: {schema_name}, public")
 
-                # Create tables from main Base (landlord tables)
-                await conn.run_sync(Base.metadata.create_all)
+                # Create tables in dependency order using raw SQL
+                for table_name, create_sql in MIGRATION_TABLES.items():
+                    try:
+                        await conn.execute(text(create_sql))
+                        tables_created += 1
+                        print(f"[MIGRATION] Created table: {table_name}")
+                    except Exception as table_error:
+                        error_msg = str(table_error).lower()
+                        if "already exists" in error_msg or "duplicate" in error_msg:
+                            tables_skipped += 1
+                            print(f"[MIGRATION] Table exists: {table_name}")
+                        else:
+                            tables_failed += 1
+                            print(f"[MIGRATION] Error creating {table_name}: {table_error}")
 
-                # CRITICAL: Drop problematic FK constraints that may have been created
-                # These FKs fail in multi-tenant schema isolation because they may reference wrong schema
-                if schema_name:
-                    fk_to_drop = [
-                        ("job_descriptions", "job_descriptions_created_by_fkey"),
-                        ("job_descriptions", "job_descriptions_tenant_id_fkey"),
-                        ("assessments", "assessments_created_by_fkey"),
-                        ("assessments", "assessments_tenant_id_fkey"),
-                        ("assessment_invitations", "assessment_invitations_invited_by_fkey"),
-                        ("assessment_invitations", "assessment_invitations_tenant_id_fkey"),
-                        ("audit_logs", "audit_logs_user_id_fkey"),
-                        ("audit_logs", "audit_logs_tenant_id_fkey"),
-                        ("resumes", "resumes_uploaded_by_fkey"),
-                        ("users", "users_tenant_id_fkey"),
-                        ("teams", "teams_tenant_id_fkey"),
-                        ("team_membership_history", "team_membership_history_tenant_id_fkey"),
-                    ]
-                    for table, constraint in fk_to_drop:
-                        try:
-                            await conn.execute(text(f'ALTER TABLE IF EXISTS {table} DROP CONSTRAINT IF EXISTS {constraint}'))
-                        except Exception:
-                            pass  # Constraint may not exist
-                    print(f"[MIGRATION] Dropped problematic FK constraints")
-
-                # CRITICAL: Also create tables from TenantBase (tenant-specific tables like users)
-                from app.models.tenant_user import TenantBase
-                await conn.run_sync(TenantBase.metadata.create_all)
-
-            # Count created tables
-            main_count = len(Base.metadata.tables)
-            tenant_count = len(TenantBase.metadata.tables)
-            total_count = main_count + tenant_count
             results.append(TableInfo(
-                name="auto_generated_tables",
-                status="created",
-                message=f"Auto-created {total_count} tables ({main_count} from Base + {tenant_count} from TenantBase)"
+                name="raw_sql_tables",
+                status="created" if tables_failed == 0 else "partial",
+                message=f"Created {tables_created} tables, {tables_skipped} existed, {tables_failed} failed"
             ))
-            print(f"[MIGRATION] Auto-created {total_count} tables ({main_count} Base + {tenant_count} TenantBase)")
+            print(f"[MIGRATION] Raw SQL tables: {tables_created} created, {tables_skipped} existed, {tables_failed} failed")
         except Exception as e:
             results.append(TableInfo(
-                name="auto_generated_tables",
+                name="raw_sql_tables",
                 status="error",
                 message=str(e)
             ))
-            print(f"[MIGRATION] Error auto-creating tables: {e}")
+            print(f"[MIGRATION] Error in raw SQL table creation: {e}")
+        finally:
+            await autocommit_engine.dispose()
 
         # Run ALL ALTER TABLE statements in a SINGLE transaction
         try:
@@ -1862,6 +1950,25 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     END $$;
                 """
                 await conn.execute(text(alter_company_settings_sql))
+
+                # Fix timestamp columns to use TIMESTAMP WITH TIME ZONE
+                # This ensures timezone-aware datetimes work correctly
+                alter_timestamp_tz_sql = """
+                    DO $$
+                    BEGIN
+                        -- Fix audit_logs.created_at
+                        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'audit_logs') THEN
+                            ALTER TABLE audit_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
+                        END IF;
+
+                        -- Fix activity_logs.created_at
+                        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_name = 'activity_logs') THEN
+                            ALTER TABLE activity_logs ALTER COLUMN created_at TYPE TIMESTAMP WITH TIME ZONE USING created_at AT TIME ZONE 'UTC';
+                        END IF;
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_timestamp_tz_sql))
 
             results.append(TableInfo(
                 name="column_updates",
@@ -4318,6 +4425,114 @@ async def add_scoring_batch_tables_all_tenants(
     return {
         "success": error_count == 0,
         "message": f"Added scoring batch tables to {success_count} tenants, {error_count} errors",
+        "total_tenants": len(tenants),
+        "results": results
+    }
+
+
+# ============================================================
+# AUDIT LOGS TABLE MIGRATION
+# ============================================================
+
+AUDIT_LOGS_TABLE_SQL = [
+    """CREATE TABLE IF NOT EXISTS audit_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID,
+        user_id UUID REFERENCES users(id),
+        action VARCHAR(100) NOT NULL,
+        entity_type VARCHAR(50),
+        entity_id UUID,
+        details JSONB DEFAULT '{}',
+        ip_address VARCHAR(50),
+        user_agent TEXT,
+        units_consumed INTEGER DEFAULT 0,
+        unit_type VARCHAR(50),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id)",
+]
+
+
+@router.post("/add-audit-logs-table")
+async def add_audit_logs_table_all_tenants(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add audit_logs table to ALL tenant databases/schemas.
+    This is needed for the audit logging feature to work correctly.
+
+    Example: POST /api/v1/migrations/add-audit-logs-table
+    """
+    # Get all active tenants
+    result = await db.execute(
+        text("""
+            SELECT id, name, subdomain, database_name, schema_name, isolation_type
+            FROM tenants
+            WHERE status IN ('ACTIVE', 'TRIAL', 'PROVISIONING')
+            ORDER BY created_at
+        """)
+    )
+    tenants = result.fetchall()
+
+    results = []
+
+    for tenant in tenants:
+        tenant_id, tenant_name, subdomain, database_name, schema_name, isolation_type = tenant
+
+        if not database_name:
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "status": "skipped",
+                "reason": "No database_name configured"
+            })
+            continue
+
+        try:
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                # Set search_path for schema isolation
+                if isolation_type == "SCHEMA" and schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # Create audit_logs table and indexes
+                for sql in AUDIT_LOGS_TABLE_SQL:
+                    await conn.execute(text(sql))
+
+            await engine.dispose()
+
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "success",
+                "message": "audit_logs table created/verified"
+            })
+
+        except Exception as e:
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "error",
+                "error": str(e)[:200]
+            })
+
+    success_count = len([r for r in results if r.get("status") == "success"])
+    error_count = len([r for r in results if r.get("status") == "error"])
+
+    return {
+        "success": error_count == 0,
+        "message": f"Added audit_logs table to {success_count} tenants, {error_count} errors",
         "total_tenants": len(tenants),
         "results": results
     }

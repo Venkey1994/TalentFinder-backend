@@ -11,6 +11,8 @@ from app.database import get_db
 from app.schemas.auth import (
     LoginRequest,
     LoginResponse,
+    LoginError,
+    LoginErrorCode,
     TokenResponse,
     UserResponse,
     RefreshTokenRequest,
@@ -29,6 +31,7 @@ from app.services.email import send_password_reset_otp, verify_password_reset_ot
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, CurrentUser
+from app.services.activity_logging import log_login, log_logout
 from app.models.user import User
 import re
 
@@ -48,7 +51,8 @@ async def login(
     auth_service = AuthService(db)
     result = await auth_service.login(request.email, request.password)
 
-    if not result:
+    # Check if result is a LoginError
+    if isinstance(result, LoginError):
         # Log failed login attempt
         try:
             await log_audit(
@@ -57,15 +61,21 @@ async def login(
                 user_id=None,
                 action=AuditAction.LOGIN_FAILED,
                 entity_type="user",
-                details={"email": request.email, "reason": "Invalid credentials"},
+                details={
+                    "email": request.email,
+                    "reason": result.code.value,
+                    "error_message": result.message
+                },
                 ip_address=req.client.host if req.client else None,
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
             pass  # Don't fail login on audit error
+
+        # Return user-friendly error message based on error code
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
+            detail=result.message,
         )
 
     # Log successful login
@@ -80,9 +90,18 @@ async def login(
             details={"email": request.email},
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
-    except Exception:
-        pass  # Don't fail login on audit error
+    except Exception as e:
+        print(f"[AUDIT] Failed to log login: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_login(
+        tenant_id=result.user.tenant_id,
+        user_id=result.user.id,
+        user_email=result.user.email,
+        ip_address=req.client.host if req.client else None,
+    )
 
     return result
 
@@ -98,10 +117,11 @@ async def login_form(
     auth_service = AuthService(db)
     result = await auth_service.login(form_data.username, form_data.password)
 
-    if not result:
+    # Check if result is a LoginError
+    if isinstance(result, LoginError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
+            detail=result.message,
         )
 
     return result
@@ -148,9 +168,17 @@ async def logout(
             details={"email": current_user.email},
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
-    except Exception:
-        pass  # Don't fail logout on audit error
+    except Exception as e:
+        print(f"[AUDIT] Failed to log logout: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_logout(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+    )
 
     # For tenant users, we just clear the token on client side
     # For main DB users, we can invalidate the session

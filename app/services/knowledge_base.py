@@ -87,7 +87,7 @@ class KnowledgeBaseService:
             tenant_id: Tenant UUID (used for table naming and file paths)
             database_name: Optional specific database name (defaults to landlord DB)
         """
-        self.tenant_id = tenant_id
+        self.tenant_id = str(tenant_id)  # Ensure it's a string, not UUID object
         self.database_name = database_name
         self._knowledge = None
         self._vector_db = None
@@ -155,7 +155,7 @@ class KnowledgeBaseService:
             file_ext = os.path.splitext(file_path)[1].lower()
 
             # Validate file type
-            allowed_extensions = ['.pdf', '.docx', '.doc']
+            allowed_extensions = ['.pdf', '.docx', '.doc', '.rtf', '.txt']
             if file_ext not in allowed_extensions:
                 print(f"[WARNING] Unsupported file type: {file_ext}")
                 return False

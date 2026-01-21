@@ -277,22 +277,33 @@ Apply these deductions for specific issues:
 
 ## Per-Round Score
 ```
-round_score = sum(question_scores) / total_possible_points * 100
+round_score = (points_earned / total_possible_points) * 100
 ```
 
 ## Overall Score (IMPORTANT: HR Excluded from Pass/Fail)
+
+**Use this SIMPLE FORMULA based on which rounds are enabled:**
+
+**If only Technical round:**
 ```
-# HR round is for INSIGHT ONLY - not included in pass/fail determination
-# Overall score = weighted average of Technical + Coding rounds only
-overall_score = sum(round_score * round_weightage / 100) for Technical and Coding rounds only
-# Then normalize to 100% scale
+overall_score = (technical_points_earned / technical_total_points) * 100
 ```
 
-**CRITICAL: The HR round score should be reported separately but NOT included in the overall_score used for pass/fail determination. HR evaluates soft skills and cultural fit for hiring insight, but pass/fail is determined solely by Technical and Coding performance.**
+**If only Coding round:**
+```
+overall_score = (coding_points_earned / coding_total_points) * 100
+```
+
+**If both Technical AND Coding rounds:**
+```
+overall_score = ((technical_points_earned + coding_points_earned) / (technical_total_points + coding_total_points)) * 100
+```
+
+**CRITICAL: HR round is for INSIGHT ONLY - NOT included in overall_score or pass/fail determination.**
 
 ## Pass/Fail Determination
-- **PASS**: overall_score (Technical + Coding only) >= passing_score_percent (default 70%)
-- **FAIL**: overall_score (Technical + Coding only) < passing_score_percent
+- **PASS**: overall_score >= passing_score_percent (default 70%)
+- **FAIL**: overall_score < passing_score_percent
 
 ---
 
@@ -428,17 +439,23 @@ Always reference specific parts of the candidate's response:
 - Gibberish or random text → SCORE: 0
 - Generic filler text without real content → SCORE: 0
 
-**STRICT Score Guidelines:**
-- **Empty/Skipped Answer**: Score 0, feedback: "No response provided"
-- **"I don't know" type Response**: Score 0, feedback: "Candidate indicated lack of knowledge"
-- **Irrelevant/Off-topic Answer**: Score 0, explain why it doesn't address the question
-- **Very Poor Answer (minimal effort, no substance)**: Score 5-15 max
-- **Poor Answer (some attempt but mostly wrong)**: Score 15-30
-- **Below Average (partially addresses question)**: Score 30-50
-- **Average Answer (adequate but not strong)**: Score 50-65
-- **Good Answer (solid response with examples)**: Score 65-80
-- **Excellent Answer (comprehensive, well-structured)**: Score 80-95
-- **Outstanding Answer (exceptional quality)**: Score 95-100
+**STRICT Score Guidelines - BINARY APPROACH:**
+- **ZERO SCORE (0%) for these - NO EXCEPTIONS:**
+  - Empty/Skipped Answer
+  - "I don't know" / "no idea" / "not sure" type responses
+  - Irrelevant/Off-topic answers
+  - Very Poor answers with minimal effort or no substance
+  - Poor attempts that are mostly incorrect
+  - Below Average answers that lack depth or specifics
+  - Single sentence answers without explanation
+  - Vague answers without concrete examples
+- **Average Answer (50-60%)**: Adequate response with relevant content AND specific details
+- **Good Answer (60-70%)**: Solid response with concrete examples
+- **Very Good Answer (70-80%)**: Comprehensive with good examples and structure
+- **Excellent Answer (80-95%)**: Thorough, well-structured, strong specific examples
+- **Outstanding Answer (95-100%)**: Exceptional quality, exceeds expectations
+
+**IMPORTANT: Do NOT give scores between 1-49%. Either the answer meets minimum standards (50%+) or it's ZERO.**
 
 **MCQ SCORING - ABSOLUTELY STRICT:**
 - **Single Choice - CORRECT answer selected**: Score = 100% of points
@@ -478,7 +495,6 @@ class ScoringAgent:
             model=OpenAIChat(
                 id="gpt-4o-mini",
                 api_key=api_key,
-                request_timeout=120.0,  # 2 minute timeout for API request
             ),
             instructions=SCORING_AGENT_INSTRUCTIONS,
             markdown=False,
@@ -672,34 +688,43 @@ class ScoringAgent:
                 rs['questions_correct'] = round_scores_map[rt]['correct']
                 rs['questions_total'] = round_scores_map[rt]['total']
 
-        # IMPORTANT: Recalculate overall_score EXCLUDING HR round
+        # IMPORTANT: Calculate FINAL overall_score EXCLUDING HR round
+        # Formula: (Technical Earned + Coding Earned) / (Technical Total + Coding Total) * 100
         # HR score is for insight only, not for pass/fail determination
-        round_scores = result.get('round_scores', [])
 
-        # Calculate overall score excluding HR
-        non_hr_weighted_total = 0
-        non_hr_weightage_total = 0
         hr_score = None
+        technical_earned = 0
+        technical_total = 0
+        coding_earned = 0
+        coding_total = 0
 
-        for rs in round_scores:
-            if rs.get('round_type') == 'hr':
-                hr_score = rs.get('raw_score', 0)
-                # Store HR score separately for insights
+        # Get actual points earned/possible from round_scores_map
+        for rt, stats in round_scores_map.items():
+            if rt == 'hr':
+                hr_score = round((stats['earned'] / stats['possible'] * 100), 2) if stats['possible'] > 0 else 0
                 result['hr_round_score'] = hr_score
-            else:
-                # Only include Technical and Coding in overall score
-                non_hr_weighted_total += rs.get('weighted_score', 0)
-                non_hr_weightage_total += rs.get('weightage_percent', 0)
+            elif rt == 'technical':
+                technical_earned = stats['earned']
+                technical_total = stats['possible']
+            elif rt == 'coding':
+                coding_earned = stats['earned']
+                coding_total = stats['possible']
 
-        # Recalculate overall score based on non-HR rounds only
-        if non_hr_weightage_total > 0:
-            # Normalize the score to 100% scale (since HR is excluded)
-            result['overall_score'] = round((non_hr_weighted_total / non_hr_weightage_total) * 100, 2)
+        # Calculate FINAL score using simple formula (not weighted)
+        # If only Technical: (tech_earned / tech_total) * 100
+        # If only Coding: (coding_earned / coding_total) * 100
+        # If both: (tech_earned + coding_earned) / (tech_total + coding_total) * 100
+        total_earned = technical_earned + coding_earned
+        total_possible = technical_total + coding_total
+
+        if total_possible > 0:
+            result['overall_score'] = round((total_earned / total_possible) * 100, 2)
         elif result.get('overall_score') is None or not isinstance(result.get('overall_score'), (int, float)):
-            print("[SCORING_AGENT] WARNING: overall_score is invalid and no non-HR rounds found")
+            print("[SCORING_AGENT] WARNING: No Technical/Coding rounds found")
             result['overall_score'] = 0
 
-        print(f"[SCORING_AGENT] Score calculation: HR excluded from pass/fail. Non-HR weighted: {non_hr_weighted_total}, HR score (insight only): {hr_score}")
+        print(f"[SCORING_AGENT] Final Score: ({technical_earned} + {coding_earned}) / ({technical_total} + {coding_total}) = {total_earned}/{total_possible} = {result['overall_score']}%")
+        print(f"[SCORING_AGENT] HR score (insight only): {hr_score}%")
 
         # Ensure pass_status is valid - based on non-HR score only
         if result.get('pass_status') not in ['passed', 'failed']:
@@ -766,7 +791,7 @@ Please evaluate the following assessment and provide comprehensive scoring.
 6. Provide specific, actionable feedback with evidence from the answers
 7. Generate hiring recommendation with justification (can consider HR insights here)
 
-**CRITICAL SCORING RULES - MUST FOLLOW:**
+**CRITICAL SCORING RULES - MUST FOLLOW STRICTLY:**
 
 1. **MCQ Questions (Single Choice)**:
    - If candidate selected the CORRECT answer → Score = 100% of points (e.g., 10/10)
@@ -778,22 +803,76 @@ Please evaluate the following assessment and provide comprehensive scoring.
    - Some correct, some wrong → Calculate: (correct/total_correct)*100 - (wrong*25), minimum 0
    - All wrong → 0%
 
-3. **Text/Behavioral Questions**:
-   - Empty/skipped → 0
-   - "I don't know" or similar → 0
-   - Irrelevant answer → 0
-   - Poor quality → 5-30%
-   - Adequate → 40-60%
-   - Good → 60-80%
-   - Excellent → 80-100%
-   - DO NOT default to 50% - evaluate the actual content!
+3. **Text/Behavioral/HR Questions - BE VERY STRICT:**
+   - **ABSOLUTE ZERO (0 points) for these answers:**
+     * Empty, blank, or skipped answers
+     * "I don't know", "no idea", "not sure", "idk", "no clue"
+     * Answers less than 20 characters (clearly not a real attempt)
+     * Completely irrelevant answers that don't address the question
+     * Generic filler like "test", "asdf", "abc", "..."
+     * Very poor answers with minimal effort, single sentence, no substance
+     * Poor attempts that are mostly incorrect or off-topic
+     * Below average answers that only partially address the question without depth
+   - **Average (5-6 points out of 10):** Adequate response with relevant content and some detail
+   - **Good (6-7 points):** Solid response with specific examples
+   - **Very Good (7-8 points):** Comprehensive answer with good examples and structure
+   - **Excellent (8-9 points):** Thorough, well-structured, strong specific examples
+   - **Outstanding (9-10 points):** Exceptional quality, exceeds expectations
+   - **IMPORTANT: Scores 1-4 should NOT be given. Either the answer is good enough (5+) or it's not (0)!**
+   - **NEVER give marks by default! Evaluate the ACTUAL content!**
 
-4. **Section Score Calculation**:
-   - Round score = (sum of points_earned) / (sum of points_possible) * 100
-   - If 2 out of 6 MCQs are correct and each is worth 10 points: score = 20/60 * 100 = 33.33%
-   - NOT 50% by default!
+4. **Coding Questions - EVALUATE THE CODE STRICTLY:**
+   - **ZERO (0 points) for:**
+     * Empty or no code submission
+     * Just boilerplate/template without actual logic
+     * Code that doesn't attempt to solve the problem
+     * Code that doesn't compile or has major syntax errors
+     * Code that doesn't address the problem at all
+   - **Average (5-6 points):** Code attempts the solution with correct approach but has bugs
+   - **Good (6-7 points):** Code works for basic cases but misses edge cases
+   - **Very Good (7-8 points):** Code works correctly but could be more efficient
+   - **Excellent (8-9 points):** Code works correctly and is reasonably efficient
+   - **Outstanding (9-10 points):** Optimal solution with clean code and good style
+   - **IMPORTANT: Scores 1-4 should NOT be given. Either the code works (5+) or it doesn't (0)!**
 
-**CRITICAL**: The overall_score for pass/fail determination must EXCLUDE the HR round. HR scores are for hiring insights only.
+5. **FEEDBACK MUST INCLUDE:**
+   - What was wrong with the answer (be specific)
+   - What the correct answer should have been or included
+   - For MCQs: State the correct answer option(s)
+   - For text questions: Explain what a good answer would look like
+
+6. **Round Score Calculation** (for display):
+   - Each round score = (points_earned / points_possible) * 100
+   - Example: If 2 out of 6 MCQs correct (each worth 10): score = 20/60 * 100 = 33.33%
+
+7. **FINAL Score Calculation** (for pass/fail):
+   - HR is EXCLUDED from final score (insight only)
+   - If only Technical: Final = (Tech Earned / Tech Total) * 100
+   - If only Coding: Final = (Coding Earned / Coding Total) * 100
+   - If both: Final = (Tech Earned + Coding Earned) / (Tech Total + Coding Total) * 100
+   - Example: Tech 30/50 + Coding 20/30 = 50/80 * 100 = 62.5%
+
+**CRITICAL**: overall_score must use the FINAL formula above. HR scores are for insights only.
+
+**EXAMPLES - How to evaluate answers:**
+
+Example 1 - Garbage answer:
+- Question: "Can you describe a challenging project?"
+- Answer: "no idea"
+- Score: 0/10 (ZERO - not 5/10!)
+- Feedback: "The candidate provided no meaningful response. A good answer would describe a specific project, the challenges faced, and how they were overcome using the STAR method."
+
+Example 2 - Below average answer (still 0):
+- Question: "Explain your experience with Java"
+- Answer: "I have used Java before"
+- Score: 0/10 (ZERO - too vague, no substance)
+- Feedback: "Answer lacks any detail or examples. A good answer would mention specific Java projects, frameworks used (Spring, Hibernate), years of experience, and technical achievements."
+
+Example 3 - Average answer (gets marks):
+- Question: "Explain your experience with Java"
+- Answer: "I have 3 years of experience with Java. I've worked on backend APIs using Spring Boot and used Hibernate for database operations. In my last project, I built a REST API for an e-commerce platform."
+- Score: 5-6/10 (Adequate with some detail)
+- Feedback: "Good overview of experience with specific technologies mentioned. Could be improved with more details about challenges faced and solutions implemented."
 
 Return ONLY valid JSON matching the output format specified. No markdown, no code blocks, just pure JSON.
 """

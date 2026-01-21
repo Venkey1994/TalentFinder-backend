@@ -16,8 +16,8 @@ from app.config import settings
 async def check_billing_user():
     """Check billing_manager user permissions directly"""
 
-    # Connect to tenant database
-    tenant_db_url = "postgresql+asyncpg://talentflow:test1234@143.1.1.102:5432/talentflow_trail"
+    # Connect to tenant database (use settings from .env)
+    tenant_db_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/talentflow_trail_stg"
     engine = create_async_engine(tenant_db_url, pool_pre_ping=True)
 
     async with engine.begin() as conn:

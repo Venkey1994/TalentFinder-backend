@@ -32,109 +32,79 @@ depends_on = None
 
 def upgrade() -> None:
     """Add ALL granular permission columns to users table"""
+    connection = op.get_bind()
 
-    # Job Descriptions
-    op.add_column('users', sa.Column('can_view_jd', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_jd', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_jd', sa.Boolean(), server_default='false', nullable=False))
+    # List of all columns to add
+    columns_to_add = [
+        # Job Descriptions
+        ('can_view_jd', 'Job Descriptions'),
+        ('can_update_jd', 'Job Descriptions'),
+        ('can_delete_jd', 'Job Descriptions'),
+        # Resumes
+        ('can_view_resumes_granular', 'Resumes'),
+        ('can_create_resumes', 'Resumes'),
+        ('can_update_resumes', 'Resumes'),
+        ('can_delete_resumes', 'Resumes'),
+        # Internal Database
+        ('can_view_internal_db', 'Internal Database'),
+        ('can_create_internal_db', 'Internal Database'),
+        ('can_update_internal_db', 'Internal Database'),
+        ('can_delete_internal_db', 'Internal Database'),
+        # Assessments
+        ('can_view_assessments', 'Assessments'),
+        ('can_update_assessments', 'Assessments'),
+        ('can_delete_assessments', 'Assessments'),
+        # Analytics
+        ('can_view_analytics_granular', 'Analytics'),
+        ('can_export_analytics', 'Analytics'),
+        # Settings
+        ('can_view_settings', 'Settings'),
+        ('can_update_settings', 'Settings'),
+        ('can_delete_settings', 'Settings'),
+        # Users
+        ('can_view_users', 'Users'),
+        ('can_create_users', 'Users'),
+        ('can_update_users', 'Users'),
+        ('can_delete_users', 'Users'),
+        # Roles
+        ('can_view_roles', 'Roles'),
+        ('can_create_roles', 'Roles'),
+        ('can_update_roles', 'Roles'),
+        ('can_delete_roles', 'Roles'),
+        ('can_manage_roles', 'Roles'),
+        # Billing & Subscriptions
+        ('can_view_billing_granular', 'Billing'),
+        ('can_manage_billing', 'Billing'),
+        ('can_update_billing', 'Billing'),
+        # Invoices & Payments
+        ('can_view_invoices_granular', 'Invoices'),
+        ('can_create_invoices', 'Invoices'),
+        ('can_update_invoices', 'Invoices'),
+        ('can_delete_invoices', 'Invoices'),
+        # Usage & Quotas
+        ('can_view_usage_granular', 'Usage'),
+        ('can_manage_usage', 'Usage'),
+    ]
 
-    # Resumes
-    op.add_column('users', sa.Column('can_view_resumes_granular', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_create_resumes', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_resumes', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_resumes', sa.Boolean(), server_default='false', nullable=False))
+    # Add each column if it doesn't exist
+    for col_name, category in columns_to_add:
+        from sqlalchemy import text
+        column_exists = connection.execute(text(f"""
+            SELECT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'users' AND column_name = '{col_name}'
+            )
+        """)).scalar()
 
-    # Internal Database
-    op.add_column('users', sa.Column('can_view_internal_db', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_create_internal_db', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_internal_db', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_internal_db', sa.Boolean(), server_default='false', nullable=False))
+        if not column_exists:
+            op.add_column('users', sa.Column(col_name, sa.Boolean(), server_default='false', nullable=False))
+            print(f"[MIGRATION] Added column: {col_name}")
+        else:
+            print(f"[MIGRATION] Column already exists: {col_name}")
 
-    # Assessments
-    op.add_column('users', sa.Column('can_view_assessments', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_assessments', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_assessments', sa.Boolean(), server_default='false', nullable=False))
-
-    # Analytics
-    op.add_column('users', sa.Column('can_view_analytics_granular', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_export_analytics', sa.Boolean(), server_default='false', nullable=False))
-
-    # Settings
-    op.add_column('users', sa.Column('can_view_settings', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_settings', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_settings', sa.Boolean(), server_default='false', nullable=False))
-
-    # Users
-    op.add_column('users', sa.Column('can_view_users', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_create_users', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_users', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_users', sa.Boolean(), server_default='false', nullable=False))
-
-    # Roles
-    op.add_column('users', sa.Column('can_view_roles', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_create_roles', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_roles', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_roles', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_manage_roles', sa.Boolean(), server_default='false', nullable=False))
-
-    # Billing & Subscriptions
-    op.add_column('users', sa.Column('can_view_billing_granular', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_manage_billing', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_billing', sa.Boolean(), server_default='false', nullable=False))
-
-    # Invoices & Payments
-    op.add_column('users', sa.Column('can_view_invoices_granular', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_create_invoices', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_update_invoices', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_delete_invoices', sa.Boolean(), server_default='false', nullable=False))
-
-    # Usage & Quotas
-    op.add_column('users', sa.Column('can_view_usage_granular', sa.Boolean(), server_default='false', nullable=False))
-    op.add_column('users', sa.Column('can_manage_usage', sa.Boolean(), server_default='false', nullable=False))
-
-    # Update tenant admins to have all granular permissions
-    op.execute("""
-        UPDATE users
-        SET
-            can_view_jd = TRUE,
-            can_update_jd = TRUE,
-            can_delete_jd = TRUE,
-            can_view_resumes_granular = TRUE,
-            can_create_resumes = TRUE,
-            can_update_resumes = TRUE,
-            can_delete_resumes = TRUE,
-            can_view_internal_db = TRUE,
-            can_create_internal_db = TRUE,
-            can_update_internal_db = TRUE,
-            can_delete_internal_db = TRUE,
-            can_view_assessments = TRUE,
-            can_update_assessments = TRUE,
-            can_delete_assessments = TRUE,
-            can_view_analytics_granular = TRUE,
-            can_export_analytics = TRUE,
-            can_view_settings = TRUE,
-            can_update_settings = TRUE,
-            can_delete_settings = TRUE,
-            can_view_users = TRUE,
-            can_create_users = TRUE,
-            can_update_users = TRUE,
-            can_delete_users = TRUE,
-            can_view_roles = TRUE,
-            can_create_roles = TRUE,
-            can_update_roles = TRUE,
-            can_delete_roles = TRUE,
-            can_manage_roles = TRUE,
-            can_view_billing_granular = TRUE,
-            can_manage_billing = TRUE,
-            can_update_billing = TRUE,
-            can_view_invoices_granular = TRUE,
-            can_create_invoices = TRUE,
-            can_update_invoices = TRUE,
-            can_delete_invoices = TRUE,
-            can_view_usage_granular = TRUE,
-            can_manage_usage = TRUE
-        WHERE role = 'tenant_admin' AND is_active = TRUE
-    """)
+    # Note: We do NOT update tenant admins here because the role column no longer exists
+    # Permissions should be managed through the RBAC system instead
+    print("[MIGRATION] ✓ All granular permission columns added/verified")
 
 
 def downgrade() -> None:

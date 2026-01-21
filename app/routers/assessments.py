@@ -13,6 +13,7 @@ import io
 from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.activity_logging import log_assessment_created, log_assessment_invite_sent
 from app.schemas.assessment import (
     AssessmentCreate,
     AssessmentUpdate,
@@ -789,6 +790,34 @@ async def create_assessment(
     )
     jd_title = jd_result.scalar() or "Unknown"
 
+    # Log to local audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_CREATE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment creation: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_assessment_created(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        assessment_id=str(assessment.id),
+        title=assessment.title,
+    )
+
     return AssessmentResponse(
         id=assessment.id,
         tenant_id=assessment.tenant_id,
@@ -1092,22 +1121,35 @@ async def invite_candidate(
         )
 
     # AS-27: Log audit trail for invitation
-    await log_audit(
-        db=db,
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_INVITE,
+            entity_type="assessment_invitation",
+            entity_id=invitation.id,
+            details={
+                "assessment_id": str(assessment_id),
+                "assessment_title": assessment.title,
+                "candidate_email": invitation.candidate_email,
+                "candidate_name": invitation.candidate_name,
+                "invitation_status": invitation.status.value if invitation.status else "pending",
+            },
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment invite: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_assessment_invite_sent(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
-        action=AuditAction.ASSESSMENT_INVITE,
-        entity_type="assessment_invitation",
-        entity_id=invitation.id,
-        details={
-            "assessment_id": str(assessment_id),
-            "assessment_title": assessment.title,
-            "candidate_email": invitation.candidate_email,
-            "candidate_name": invitation.candidate_name,
-            "invitation_status": invitation.status.value if invitation.status else "pending",
-        },
-        ip_address=http_request.client.host if http_request.client else None,
-        user_agent=http_request.headers.get("user-agent"),
+        user_email=current_user.email,
+        assessment_id=str(assessment_id),
+        candidate_email=invitation.candidate_email,
     )
 
     # Build proper response with assessment_title
@@ -1319,6 +1361,7 @@ async def list_assessment_results(
 
     assessment_title = assessment.title or "Untitled Assessment"
     jd_title = "General Assessment"
+    jd_id = assessment.jd_id  # AS-22: JD ID for JD-wise mapping
     if assessment.job_description:
         jd_title = assessment.job_description.title or jd_title
 
@@ -1367,6 +1410,8 @@ async def list_assessment_results(
         items.append(AssessmentAttemptResponse(
             id=attempt.id,
             invitation_id=attempt.invitation_id,
+            assessment_id=assessment_id,  # AS-22: Assessment Definition ID
+            jd_id=jd_id,  # AS-22: JD ID for JD-wise mapping
             candidate_name=invitation.candidate_name if invitation else "Unknown",
             candidate_email=invitation.candidate_email if invitation else "",
             candidate_phone=invitation.candidate_phone if invitation else None,
@@ -1485,11 +1530,13 @@ async def get_result_details(
     if not attempt:
         raise HTTPException(status_code=404, detail="Result not found")
 
-    # Get the assessment separately
+    # Get the assessment separately with job_description loaded
     assessment_query = await db.execute(
-        select(Assessment).where(Assessment.id == assessment_id)
+        select(Assessment)
+        .options(joinedload(Assessment.job_description))
+        .where(Assessment.id == assessment_id)
     )
-    assessment = assessment_query.scalar_one_or_none()
+    assessment = assessment_query.unique().scalar_one_or_none()
 
     # Get the assessment result (scoring data)
     assessment_result_query = await db.execute(
@@ -1577,9 +1624,11 @@ async def get_result_details(
     return {
         "id": str(attempt.id),
         "assessment_id": str(assessment_id),
+        "jd_id": str(assessment.jd_id) if assessment else None,  # AS-22: JD ID for JD-wise mapping
         "candidate_name": attempt.invitation.candidate_name if attempt.invitation else "Unknown",
         "candidate_email": attempt.invitation.candidate_email if attempt.invitation else "",
         "assessment_title": assessment.title if assessment else "Assessment",
+        "jd_title": assessment.job_description.title if assessment and assessment.job_description else "General Assessment",  # AS-22
         "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
         "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
         "time_spent_seconds": attempt.time_spent_seconds,

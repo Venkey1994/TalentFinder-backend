@@ -106,7 +106,7 @@ class EntityTypeFilter(str, Enum):
 class AuditLogResponse(BaseModel):
     """Response model for a single audit log entry"""
     id: str
-    tenant_id: str
+    tenant_id: Optional[str] = None
     user_id: Optional[str] = None
     user_name: Optional[str] = None
     user_email: Optional[str] = None

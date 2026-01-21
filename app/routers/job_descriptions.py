@@ -42,7 +42,15 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, CurrentUser, get_tenant_db
+from app.services.activity_logging import (
+    log_jd_created,
+    log_jd_published,
+    log_jd_archived,
+    log_jd_deleted,
+)
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+from app.dependencies import get_current_user, require_permission,  require_rbac_permission,CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
 router = APIRouter()
@@ -174,9 +182,14 @@ async def check_jd_access_preconditions(
         authorization_validation.message = "User has JD creation permission"
 
     # ==========================================
-    # 4. ACTIVE UNITS VALIDATION (RS, AS, AIU)
+    # 4. ACTIVE UNITS VALIDATION (RU, RS, AS)
+    # JD creation blocked if ANY of these mandatory units are missing:
+    # - Resume Upload Units (RU)
+    # - Resume Scoring Units (RS)
+    # - Assessment Units (AS)
     # ==========================================
     # Check unit availability from external API or local unit pool
+    ru_unit = UnitAvailability(available=0, required=1, sufficient=False)
     rs_unit = UnitAvailability(available=0, required=1, sufficient=False)
     as_unit = UnitAvailability(available=0, required=1, sufficient=False)
     aiu_unit = UnitAvailability(available=0, required=1, sufficient=False)
@@ -185,6 +198,20 @@ async def check_jd_access_preconditions(
     insufficient_units = []
 
     try:
+        # Check RU (Resume Upload) units
+        ru_quota = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
+        )
+        ru_remaining = ru_quota.get("remaining", 0)
+        ru_is_unlimited = ru_quota.get("is_unlimited", False) or ru_remaining == -1
+        ru_unit = UnitAvailability(
+            available=ru_remaining if ru_remaining != -1 else 999999,
+            required=1,
+            sufficient=ru_is_unlimited or ru_remaining >= 1,
+            is_unlimited=ru_is_unlimited,
+        )
+
         # Check RS (Resume Scoring) units
         rs_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
@@ -198,9 +225,6 @@ async def check_jd_access_preconditions(
             sufficient=rs_is_unlimited or rs_remaining >= 1,
             is_unlimited=rs_is_unlimited,
         )
-        if not rs_unit.sufficient:
-            insufficient_units.append("Resume Scoring")
-            units_all_sufficient = False
 
         # Check AS (Assessment) units
         as_quota = await check_quota_external(
@@ -215,11 +239,8 @@ async def check_jd_access_preconditions(
             sufficient=as_is_unlimited or as_remaining >= 1,
             is_unlimited=as_is_unlimited,
         )
-        if not as_unit.sufficient:
-            insufficient_units.append("Assessment")
-            units_all_sufficient = False
 
-        # Check AIU (AI Interview) units
+        # Check AIU (AI Interview) units - optional, just for display
         aiu_quota = await check_quota_external(
             tenant_id=str(current_user.tenant_id),
             quota_type="AIU",
@@ -232,13 +253,27 @@ async def check_jd_access_preconditions(
             sufficient=aiu_is_unlimited or aiu_remaining >= 1,
             is_unlimited=aiu_is_unlimited,
         )
-        if not aiu_unit.sufficient:
-            insufficient_units.append("AI Interview")
+
+        # Block JD creation ONLY if ALL THREE mandatory units are insufficient
+        # If at least one of RU, RS, AS has units, allow JD creation
+        if not ru_unit.sufficient:
+            insufficient_units.append("Resume Upload")
+        if not rs_unit.sufficient:
+            insufficient_units.append("Resume Scoring")
+        if not as_unit.sufficient:
+            insufficient_units.append("Assessment")
+
+        # Block only if ALL three are insufficient (empty)
+        all_three_empty = (not ru_unit.sufficient and not rs_unit.sufficient and not as_unit.sufficient)
+        if all_three_empty:
             units_all_sufficient = False
+        else:
+            units_all_sufficient = True
 
     except Exception as e:
         safe_print(f"[JD01] Error checking unit availability: {e}")
         # On error, allow access (fail-open for units check)
+        ru_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         rs_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         as_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
         aiu_unit = UnitAvailability(available=0, required=1, sufficient=True, is_unlimited=False)
@@ -247,6 +282,7 @@ async def check_jd_access_preconditions(
 
     units_validation = UnitsValidation(
         passed=units_all_sufficient,
+        RU=ru_unit,
         RS=rs_unit,
         AS=as_unit,
         AIU=aiu_unit,
@@ -330,13 +366,18 @@ async def check_jd_access_preconditions(
     )
 
     # Can create JD if all critical checks pass
-    # (subscription, auth, authorization, job_quota are critical)
-    # Unit availability is a warning, not a blocker for JD creation
+    # All of these are BLOCKING conditions:
+    # - Subscription active
+    # - User authenticated
+    # - User authorized
+    # - Job quota available
+    # - Unit availability (RU, RS, AS) - NOW MANDATORY
     can_create = (
         subscription_validation.passed and
         auth_validation.passed and
         authorization_validation.passed and
-        job_quota_validation.passed
+        job_quota_validation.passed and
+        units_validation.passed  # Units are now MANDATORY for JD creation
     )
 
     # Log the access check
@@ -501,6 +542,10 @@ async def generate_job_description_stream(
 
             safe_print(f"[DEBUG] Markdown streaming complete, accumulated {len(accumulated_markdown)} characters")
 
+            # Send text_complete event to tell frontend streaming is done
+            # This allows frontend to hide "Generating..." while we extract params
+            yield f"data: {json.dumps({'type': 'text_complete'})}\n\n"
+
             # Now extract parameters using the non-streaming method
             # This runs the full prompt to get extracted_params
             safe_print("[DEBUG] Extracting parameters from generated JD...")
@@ -594,6 +639,32 @@ async def create_job_description(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to create job description"
         )
+
+    # Log to local audit trail (for /audits/trail page)
+    jd_id_val = jd_data.get("id") if isinstance(jd_data, dict) else jd_data.id
+    jd_title_str = jd_data.get("title") if isinstance(jd_data, dict) else jd_data.title
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_CREATE,
+            entity_type="job_description",
+            entity_id=jd_id_val,
+            details={"title": jd_title_str},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD creation: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_created(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id_val),
+        jd_title=jd_title_str,
+    )
 
     return jd_data
 
@@ -839,38 +910,13 @@ async def publish_job_description(
     """
     Publish a job description, making it available for scoring and assessments.
     Creates a version snapshot for audit trail.
-    Records usage to external admin API.
-    **Requires available max_jobs quota**
 
     Note: JD description is reformatted by AI in the frontend BEFORE reaching this endpoint,
     so we publish the JD as-is without additional formatting.
+
+    Note: Quota check and unit deduction removed - JD creation is now blocked at entry
+    only when RS=0, RU=0, and AS=0 (all units exhausted).
     """
-    # Check quota before publishing
-    from app.services.usage_tracking import check_quota_external
-
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="max_jobs",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "max_jobs",
-                "quota_name": "Job Creation",
-                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to publish more job descriptions.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
-
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id, current_user.id)
 
@@ -906,6 +952,31 @@ async def publish_job_description(
         # Log error but don't fail the publish operation
         safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
 
+    # Log to local audit trail
+    jd_title_str = jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", "")
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_PUBLISH,
+            entity_type="job_description",
+            entity_id=jd_id,
+            details={"title": jd_title_str},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD publish: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_published(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id),
+        jd_title=jd_title_str,
+    )
+
     return jd
 
 
@@ -926,6 +997,31 @@ async def archive_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Log to local audit trail
+    jd_title_str = jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", "")
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_ARCHIVE,
+            entity_type="job_description",
+            entity_id=jd_id,
+            details={"title": jd_title_str},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD archive: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_archived(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id),
+        jd_title=jd_title_str,
+    )
 
     return jd
 
@@ -1044,6 +1140,29 @@ async def delete_job_description(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete published job descriptions",
         )
+
+    # Log to local audit trail
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_DELETE,
+            entity_type="job_description",
+            entity_id=jd_id,
+            details={},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD delete: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_deleted(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id),
+    )
 
 
 @router.get("/{jd_id}/scored-resumes")

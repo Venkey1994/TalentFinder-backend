@@ -79,16 +79,23 @@ class ScoringService:
         )
 
         # Extract criteria scores
-        criteria_scores = score_result.get("criteria_scores", {})
+        criteria_scores = score_result.get("criteria_scores", {}) or {}
 
-        # Get individual criterion scores (default to 0 if not present)
-        experience_score = float(criteria_scores.get("experience", {}).get("score", 0)) * 10
-        education_score = float(criteria_scores.get("education", {}).get("score", 0)) * 10
-        skills_score = float(criteria_scores.get("must_have_skills", {}).get("score", 0)) * 10
-        cultural_fit_score = float(criteria_scores.get("nice_to_have_skills", {}).get("score", 0)) * 10
+        # Helper function to safely get score value (handles None)
+        def safe_get_score(criteria_dict: dict, key: str) -> float:
+            criteria = criteria_dict.get(key, {}) or {}
+            score_val = criteria.get("score")
+            return float(score_val) if score_val is not None else 0.0
 
-        # Get overall score
-        overall_score = float(score_result.get("overall_score", 0))
+        # Get individual criterion scores (default to 0 if not present or None)
+        experience_score = safe_get_score(criteria_scores, "experience") * 10
+        education_score = safe_get_score(criteria_scores, "education") * 10
+        skills_score = safe_get_score(criteria_scores, "must_have_skills") * 10
+        cultural_fit_score = safe_get_score(criteria_scores, "nice_to_have_skills") * 10
+
+        # Get overall score (handle None)
+        overall_score_val = score_result.get("overall_score")
+        overall_score = float(overall_score_val) if overall_score_val is not None else 0.0
 
         # If overall not calculated by AI, calculate it
         if overall_score == 0:

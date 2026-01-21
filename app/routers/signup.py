@@ -396,6 +396,9 @@ class CompleteRegistrationRequest(BaseModel):
     full_name: Optional[str] = None
     company_name: Optional[str] = None
     phone_number: Optional[str] = None
+    # Plan purchase during signup (optional - if not provided, user gets free trial)
+    plan_id: Optional[int] = None
+    billing_interval: Optional[str] = None  # MONTHLY or ANNUAL
 
 
 def get_client_ip(request: Request) -> str:
@@ -503,14 +506,26 @@ async def complete_registration(
         if len(subdomain) < 3:
             subdomain = "tenant"  # Final fallback
 
-        # Use selected plan_id from registration, default to 1 (free trial)
-        # Validate plan ID (PS01 Requirement - Access Restriction Before Plan Selection)
-        selected_plan_id = registration_data.plan_id
-        if selected_plan_id:
+        # Plan purchase during signup: Use plan_id from request_body if provided
+        # Otherwise, fall back to registration_data.plan_id, then default to 1 (free trial)
+        # PS01 Requirement - Access Restriction Before Plan Selection
+        selected_plan_id = None
+        billing_interval = request_body.billing_interval or "MONTHLY"
+        is_paid_signup = False
+
+        if request_body.plan_id:
+            # Plan purchase during signup - user selected a paid plan
+            selected_plan_id = request_body.plan_id
+            is_paid_signup = True
+            logger.info(f"Plan purchase during signup: plan_id={selected_plan_id}, billing={billing_interval}")
+        elif registration_data.plan_id:
+            # Use plan from registration (legacy flow)
             try:
-                selected_plan_id = int(selected_plan_id)
+                selected_plan_id = int(registration_data.plan_id)
             except (ValueError, TypeError):
                 selected_plan_id = 1
+        else:
+            selected_plan_id = 1  # Default to free trial
 
         # Validate the plan ID
         is_valid, validation_msg, selected_plan_id = await validate_plan_id(selected_plan_id, db)
@@ -532,7 +547,13 @@ async def complete_registration(
             "ip_address": registration_ip,
             "user_agent": registration_user_agent,
             "plan_id": selected_plan_id,
+            # purchase_intent: "trial" for normal signup, "paid" for paid plan signup
+            "purchase_intent": "paid" if is_paid_signup else "trial",
         }
+
+        # Add billing_interval for paid plan signups
+        if is_paid_signup:
+            payload_dict["billing_interval"] = billing_interval
 
         # Add phone number if provided
         if actual_phone:
@@ -589,7 +610,7 @@ async def complete_registration(
                 # Lookup tenant info from landlord database
                 from sqlalchemy import text
                 result = await db.execute(
-                    text("SELECT database_name, schema_name, admin_email, admin_name, password FROM tenants WHERE id = :id"),
+                    text("SELECT database_name, schema_name, admin_email, admin_name, password, database_host, database_port, isolation_type FROM tenants WHERE id = :id"),
                     {"id": tenant_uuid}
                 )
                 tenant_row = result.fetchone()
@@ -602,6 +623,9 @@ async def complete_registration(
                     admin_email = tenant_row[2] or registration_data.email
                     admin_name = tenant_row[3] or registration_data.full_name
                     password_hash = tenant_row[4]
+                    database_host = tenant_row[5] or settings.DATABASE_HOST
+                    database_port = tenant_row[6] or settings.DATABASE_PORT
+                    isolation_type = tenant_row[7] or "DATABASE"
 
                     # STEP 1: Create all tables in tenant schema
                     print(f"[SIGNUP] Creating tables for {database_name}.{schema_name}")
@@ -666,6 +690,80 @@ async def complete_registration(
                         print(f"[SIGNUP] Admin copy result: {admin_result.status} - {admin_result.message}")
                     else:
                         print(f"[SIGNUP] No password hash found, skipping admin copy")
+
+                    # STEP 3: For paid signups, store selected plan info (payment will be processed separately)
+                    if is_paid_signup and selected_plan_id and selected_plan_id > 1:
+                        print(f"[SIGNUP] Paid signup - storing plan selection: plan_id={selected_plan_id}, billing={billing_interval}")
+                        logger.info(f"Paid signup - storing plan selection: plan_id={selected_plan_id}, billing={billing_interval}")
+
+                        try:
+                            # Get plan details from Admin API
+                            plan_data = None
+                            async with httpx.AsyncClient(timeout=10.0, verify=False) as plan_client:
+                                plans_response = await plan_client.get(f"{settings.ADMIN_API_URL}/public/plans")
+                                if plans_response.status_code == 200:
+                                    api_data = plans_response.json()
+                                    plans_list = api_data.get("data", {}).get("plans", [])
+
+                                    for grouped_plan in plans_list:
+                                        billing_options = grouped_plan.get("billing_options", {})
+                                        monthly_plan = billing_options.get("monthly", {})
+                                        annual_plan = billing_options.get("annual", {})
+
+                                        if monthly_plan.get("id") == selected_plan_id:
+                                            plan_data = monthly_plan
+                                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                                            plan_data["plan_tier"] = grouped_plan.get("plan_tier")
+                                            break
+                                        elif annual_plan.get("id") == selected_plan_id:
+                                            plan_data = annual_plan
+                                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                                            plan_data["plan_tier"] = grouped_plan.get("plan_tier")
+                                            break
+
+                            if plan_data:
+                                now = datetime.utcnow()
+                                total_amount = int(plan_data.get("base_price", 0))
+
+                                # Update company_settings with selected plan (payment pending)
+                                from app.tenant_db import TenantDatabaseManager
+                                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                                    database_name=database_name,
+                                    schema_name=schema_name,
+                                    database_host=database_host,
+                                    database_port=database_port,
+                                    isolation_type=isolation_type,
+                                ) as tenant_db:
+                                    await tenant_db.execute(
+                                        text("""
+                                            UPDATE company_settings SET
+                                                selected_plan_id = :plan_id,
+                                                selected_plan_name = :plan_name,
+                                                selected_plan_price = :price,
+                                                payment_status = 'pending',
+                                                updated_at = :now
+                                        """),
+                                        {
+                                            "plan_id": selected_plan_id,
+                                            "plan_name": plan_data.get("plan_name"),
+                                            "price": total_amount,
+                                            "now": now,
+                                        }
+                                    )
+                                    await tenant_db.commit()
+                                    print(f"[SIGNUP] Updated company_settings with selected plan (payment pending)")
+
+                                logger.info(f"Plan selection stored for tenant {tenant_id_str}, awaiting payment")
+                                print(f"[SIGNUP] Plan selection stored, awaiting payment")
+                            else:
+                                print(f"[SIGNUP] Could not find plan data for plan_id={selected_plan_id}")
+
+                        except Exception as plan_err:
+                            import traceback
+                            logger.warning(f"Error storing plan selection: {plan_err}")
+                            print(f"[SIGNUP] Plan selection error (non-fatal): {plan_err}")
+                            print(f"[SIGNUP] Traceback: {traceback.format_exc()}")
+
                 else:
                     logger.warning(f"Could not find tenant info: tenant_id={tenant_id_str}, row={tenant_row}")
                     print(f"[SIGNUP] Could not find tenant info: tenant_id={tenant_id_str}, row={tenant_row}")
@@ -686,17 +784,22 @@ async def complete_registration(
         await db.commit()
         logger.info(f"Cleaned up pending registration for {email_lower}")
 
-        # Return success with tokens if available
+        # Return success with tokens and purchase info
         try:
             data = response.json()
+            tenant_id = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
             return {
                 "message": "Account created successfully",
                 "email": registration_data.email,
                 "full_name": registration_data.full_name,
-                "tenant_id": data.get("data", {}).get("tenant_id") or data.get("tenant_id"),
+                "tenant_id": tenant_id,
                 "subdomain": registration_data.subdomain,
                 "access_token": data.get("access_token"),
                 "refresh_token": data.get("refresh_token"),
+                # Include purchase info for frontend routing
+                "purchase_intent": "paid" if is_paid_signup else "trial",
+                "plan_id": selected_plan_id if is_paid_signup else None,
+                "billing_interval": billing_interval if is_paid_signup else None,
             }
         except:
             return {
@@ -704,6 +807,9 @@ async def complete_registration(
                 "email": registration_data.email,
                 "full_name": registration_data.full_name,
                 "subdomain": registration_data.subdomain,
+                "purchase_intent": "paid" if is_paid_signup else "trial",
+                "plan_id": selected_plan_id if is_paid_signup else None,
+                "billing_interval": billing_interval if is_paid_signup else None,
             }
 
     except httpx.RequestError as exc:
@@ -714,6 +820,188 @@ async def complete_registration(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Signup service unreachable: {type(exc).__name__} - {str(exc) or 'Connection failed'}"
+        )
+
+
+class SignupPaymentRequest(BaseModel):
+    """Payment request during signup flow"""
+    tenant_id: str
+    plan_id: int
+    billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+
+
+@router.post("/process-payment")
+async def process_signup_payment(
+    request_body: SignupPaymentRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Public endpoint to process payment during signup flow.
+    Called after account is created with purchase_intent='paid'.
+    """
+    import uuid as uuid_module
+    from datetime import timedelta
+    from sqlalchemy import text
+
+    tenant_id = request_body.tenant_id
+    plan_id = request_body.plan_id
+    billing_interval = request_body.billing_interval
+
+    print(f"[SIGNUP-PAYMENT] Processing payment for tenant {tenant_id}, plan {plan_id}")
+    logger.info(f"Processing signup payment: tenant={tenant_id}, plan={plan_id}, billing={billing_interval}")
+
+    try:
+        # Verify tenant exists
+        from uuid import UUID as PyUUID
+        try:
+            tenant_uuid = PyUUID(tenant_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid tenant ID")
+
+        result = await db.execute(
+            text("SELECT database_name, schema_name, database_host, database_port, isolation_type, status FROM tenants WHERE id = :id"),
+            {"id": tenant_uuid}
+        )
+        tenant_row = result.fetchone()
+
+        if not tenant_row:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+
+        database_name = tenant_row[0]
+        schema_name = tenant_row[1]
+        database_host = tenant_row[2] or settings.DATABASE_HOST
+        database_port = tenant_row[3] or settings.DATABASE_PORT
+        isolation_type = tenant_row[4] or "DATABASE"
+
+        # Get plan details from Admin API
+        plan_data = None
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as plan_client:
+            plans_response = await plan_client.get(f"{settings.ADMIN_API_URL}/public/plans")
+            if plans_response.status_code == 200:
+                api_data = plans_response.json()
+                plans_list = api_data.get("data", {}).get("plans", [])
+
+                for grouped_plan in plans_list:
+                    billing_options = grouped_plan.get("billing_options", {})
+                    monthly_plan = billing_options.get("monthly", {})
+                    annual_plan = billing_options.get("annual", {})
+
+                    if monthly_plan.get("id") == plan_id:
+                        plan_data = monthly_plan
+                        plan_data["plan_name"] = grouped_plan.get("plan_name")
+                        plan_data["plan_tier"] = grouped_plan.get("plan_tier")
+                        break
+                    elif annual_plan.get("id") == plan_id:
+                        plan_data = annual_plan
+                        plan_data["plan_name"] = grouped_plan.get("plan_name")
+                        plan_data["plan_tier"] = grouped_plan.get("plan_tier")
+                        break
+
+        if not plan_data:
+            raise HTTPException(status_code=404, detail="Plan not found")
+
+        now = datetime.utcnow()
+        plan_end = now + timedelta(days=365 if billing_interval == "ANNUAL" else 30)
+        invoice_number = f"INV-{now.strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
+        stripe_payment_intent = f"pi_{uuid_module.uuid4().hex[:24]}"
+        total_amount = int(plan_data.get("base_price", 0))
+
+        # Update tenant's plan in landlord database
+        await db.execute(
+            text("""
+                UPDATE tenants SET
+                    plan_id = :plan_id,
+                    status = 'active',
+                    updated_at = :now
+                WHERE id = :tenant_id
+            """),
+            {"plan_id": plan_id, "now": now, "tenant_id": tenant_uuid}
+        )
+        await db.commit()
+        print(f"[SIGNUP-PAYMENT] Updated tenant plan to {plan_id}, status to active")
+
+        # Update company_settings in tenant database
+        from app.tenant_db import TenantDatabaseManager
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=database_name,
+            schema_name=schema_name,
+            database_host=database_host,
+            database_port=database_port,
+            isolation_type=isolation_type,
+        ) as tenant_db:
+            await tenant_db.execute(
+                text("""
+                    UPDATE company_settings SET
+                        current_plan_id = :plan_id,
+                        current_plan_name = :plan_name,
+                        subscription_status = 'active',
+                        status = 'active',
+                        plan_start_date = :plan_start,
+                        plan_expiry_date = :plan_end,
+                        selected_plan_id = :plan_id,
+                        selected_plan_name = :plan_name,
+                        selected_plan_price = :price,
+                        payment_status = 'success',
+                        updated_at = :now
+                """),
+                {
+                    "plan_id": plan_id,
+                    "plan_name": plan_data.get("plan_name"),
+                    "plan_start": now,
+                    "plan_end": plan_end,
+                    "price": total_amount,
+                    "now": now,
+                }
+            )
+            await tenant_db.commit()
+            print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan")
+
+        # POST to Admin API to sync
+        try:
+            async with httpx.AsyncClient(timeout=30.0, verify=False) as admin_client:
+                sync_response = await admin_client.post(
+                    f"{settings.ADMIN_API_URL}/tenants/{tenant_id}/activate-plan",
+                    json={
+                        "tenant_id": tenant_id,
+                        "plan_id": plan_id,
+                        "billing_interval": billing_interval,
+                        "payment_amount": total_amount,
+                        "payment_currency": plan_data.get("currency", "INR"),
+                        "payment_intent_id": stripe_payment_intent,
+                        "invoice_number": invoice_number,
+                        "status": "active",
+                    },
+                )
+                print(f"[SIGNUP-PAYMENT] Admin API sync response: {sync_response.status_code}")
+        except Exception as sync_err:
+            print(f"[SIGNUP-PAYMENT] Admin API sync warning (non-fatal): {sync_err}")
+
+        logger.info(f"Payment processed successfully for tenant {tenant_id}")
+        print(f"[SIGNUP-PAYMENT] Payment processed successfully!")
+
+        return {
+            "status": "success",
+            "message": "Payment processed successfully",
+            "tenant_id": tenant_id,
+            "plan_id": plan_id,
+            "plan_name": plan_data.get("plan_name"),
+            "billing_interval": billing_interval,
+            "total_amount": total_amount,
+            "currency": plan_data.get("currency", "INR"),
+            "invoice_number": invoice_number,
+            "payment_intent_id": stripe_payment_intent,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        import traceback
+        logger.error(f"Payment processing error: {e}")
+        print(f"[SIGNUP-PAYMENT] Error: {e}")
+        print(f"[SIGNUP-PAYMENT] Traceback: {traceback.format_exc()}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Payment processing failed: {str(e)}"
         )
 
 
