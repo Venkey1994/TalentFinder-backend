@@ -42,7 +42,15 @@ from app.schemas.job_description import (
     JobQuotaValidation,
 )
 from app.services.job_description import JDService
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, CurrentUser, get_tenant_db
+from app.services.activity_logging import (
+    log_jd_created,
+    log_jd_published,
+    log_jd_archived,
+    log_jd_deleted,
+)
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+from app.dependencies import get_current_user, require_permission,  require_rbac_permission,CurrentUser, get_tenant_db
 from app.models.job_description import JDStatus
 
 router = APIRouter()
@@ -632,6 +640,32 @@ async def create_job_description(
             detail="Failed to create job description"
         )
 
+    # Log to local audit trail (for /audits/trail page)
+    jd_id_val = jd_data.get("id") if isinstance(jd_data, dict) else jd_data.id
+    jd_title_str = jd_data.get("title") if isinstance(jd_data, dict) else jd_data.title
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_CREATE,
+            entity_type="job_description",
+            entity_id=jd_id_val,
+            details={"title": jd_title_str},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD creation: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_created(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id_val),
+        jd_title=jd_title_str,
+    )
+
     return jd_data
 
 
@@ -892,6 +926,57 @@ async def publish_job_description(
             detail="Job description not found",
         )
 
+    # Record usage to external admin API (talentflowapi.mo.vc)
+    try:
+        from app.services.usage_tracking import track_usage_external
+
+        # Convert datetime to string for JSON serialization
+        published_at = jd.get("published_at") if isinstance(jd, dict) else None
+        if published_at:
+            published_at = str(published_at)
+
+        await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="max_jobs",
+            amount=1,
+            operation_type="jd_publish",
+            resource_id=str(jd_id),
+            metadata={
+                "jd_title": jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", None),
+                "user_id": str(current_user.id),
+                "published_at": published_at,
+            },
+            tenant_id=str(current_user.tenant_id),
+        )
+    except Exception as e:
+        # Log error but don't fail the publish operation
+        safe_print(f"[PUBLISH] Failed to record usage to external API: {e}")
+
+    # Log to local audit trail
+    jd_title_str = jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", "")
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_PUBLISH,
+            entity_type="job_description",
+            entity_id=jd_id,
+            details={"title": jd_title_str},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD publish: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_published(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id),
+        jd_title=jd_title_str,
+    )
+
     return jd
 
 
@@ -912,6 +997,31 @@ async def archive_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Log to local audit trail
+    jd_title_str = jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", "")
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_ARCHIVE,
+            entity_type="job_description",
+            entity_id=jd_id,
+            details={"title": jd_title_str},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD archive: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_archived(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id),
+        jd_title=jd_title_str,
+    )
 
     return jd
 
@@ -1030,6 +1140,29 @@ async def delete_job_description(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot delete published job descriptions",
         )
+
+    # Log to local audit trail
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_DELETE,
+            entity_type="job_description",
+            entity_id=jd_id,
+            details={},
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD delete: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_jd_deleted(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id),
+    )
 
 
 @router.get("/{jd_id}/scored-resumes")

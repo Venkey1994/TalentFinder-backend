@@ -12,6 +12,8 @@ from app.database import get_db
 from app.services.ai_talent_match import AITalentMatchService
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.models.user import User
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 router = APIRouter()
 
@@ -109,6 +111,25 @@ async def run_ai_talent_match(
         # Get results from session object (already built before commit)
         results = getattr(session, '_results_data', []) or getattr(session, 'results_data', [])
         print(f"[AI-MATCH] Returning {len(results)} results to client")
+
+        # Log audit
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.AI_MATCH_RUN,
+                entity_type="ai_talent_match_session",
+                entity_id=session.id,
+                details={
+                    "jd_id": str(request.jd_id) if request.jd_id else None,
+                    "search_query": request.search_query,
+                    "total_matches": session.total_matches or 0,
+                },
+                auto_commit=True,
+            )
+        except Exception as e:
+            print(f"[AUDIT] Failed to log AI match: {e}")
 
         return AIMatchSessionResponse(
             id=session.id,

@@ -1,7 +1,7 @@
 # TalentFlow API Documentation
 
 **Base URL**: `http://localhost:8000/api/v1`
-**Database**: PostgreSQL (143.1.1.102:5432/talentflow_recruiter)
+**Database**: PostgreSQL (configured via DATABASE_HOST env var)
 **DB User**: talentflow
 
 ## Authentication

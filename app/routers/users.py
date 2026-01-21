@@ -27,7 +27,7 @@ from app.services.tenant_admin import (
     validate_tenant_admin_role_change,
     TenantAdminService,
 )
-from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
+from app.services.activity_logging import log_user_created, log_user_updated
 
 router = APIRouter()
 
@@ -173,6 +173,8 @@ async def get_user_limits(
         active_count = result.scalar() or 0
     except Exception as e:
         print(f"[DEBUG] Error getting active user count: {e}")
+        # Rollback to clear failed transaction state
+        await tenant_db.rollback()
         active_count = 0
 
     # Fetch max_seats from Control Plane API
@@ -918,6 +920,8 @@ async def create_user(
                     print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
+            # Rollback to clear failed transaction state
+            await db.rollback()
 
     # RBAC Integration: Convert permission_ids to legacy booleans if provided
     if request.permission_ids:
@@ -1043,11 +1047,17 @@ async def create_user(
             request.can_manage_billing = False
 
         # Fetch permission codes for the selected permission IDs
-        result = await db.execute(
-            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
-            {"perm_ids": request.permission_ids}
-        )
-        permissions = result.fetchall()
+        permissions = []
+        try:
+            result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": request.permission_ids}
+            )
+            permissions = result.fetchall()
+        except Exception as e:
+            print(f"[DEBUG] Error fetching permission codes: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
@@ -1221,6 +1231,8 @@ async def create_user(
             print(f"[DEBUG] Created user_role assignment: user={user.get('email')}, role_id={request.role_id}")
         except Exception as e:
             print(f"[DEBUG] Failed to create user_role assignment: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # Log audit
     try:
@@ -1252,7 +1264,35 @@ async def create_user(
     except Exception as e:
         print(f"[USER-SYNC] Failed to notify Admin API of user creation: {e}")
 
-    # Activity logging temporarily disabled - was causing transaction issues
+    # Log to local audit trail
+    role_str_log = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else "recruiter"
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USER_CREATE,
+            entity_type="user",
+            entity_id=user.get("id"),
+            details={
+                "email": request.email,
+                "name": request.name,
+                "role": role_str_log,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log user creation: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_user_created(
+        tenant_id=current_user.tenant_id,
+        admin_user_id=current_user.id,
+        admin_email=current_user.email,
+        new_user_id=str(user.get("id")),
+        new_user_email=request.email,
+        role=role_str_log,
+    )
 
     return dict_to_response(user, current_user.tenant_id)
 
@@ -1330,6 +1370,8 @@ async def update_user(
                     print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
     # RBAC02: If role is being changed, validate it won't leave tenant without admin
     if request.role:
@@ -1475,11 +1517,17 @@ async def update_user(
             request.can_manage_billing = False
 
         # Fetch permission codes for the selected permission IDs
-        result = await db.execute(
-            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
-            {"perm_ids": request.permission_ids}
-        )
-        permissions = result.fetchall()
+        permissions = []
+        try:
+            result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": request.permission_ids}
+            )
+            permissions = result.fetchall()
+        except Exception as e:
+            print(f"[DEBUG] Error fetching permission codes: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
@@ -1668,14 +1716,16 @@ async def update_user(
             print(f"[DEBUG] Updated user_role assignment: user_id={user_id}, role_id={request.role_id}")
         except Exception as e:
             print(f"[DEBUG] Failed to update user_role assignment: {e}")
+            # Rollback to clear failed transaction state for existing tenants
+            await db.rollback()
 
-    # Log audit
+    # Log to local audit trail (tenant database)
     try:
         update_data = request.model_dump(exclude_unset=True)
         if "password" in update_data:
             update_data["password"] = "***"  # Don't log password
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_UPDATE,
@@ -1684,11 +1734,20 @@ async def update_user(
             details={"updated_fields": list(update_data.keys()), "email": user.get("email")},
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[AUDIT] Failed to log user update: {e}")
 
-    # Activity logging temporarily disabled - was causing transaction issues
+    # Log activity (fire-and-forget, won't block or affect transaction)
+    log_user_updated(
+        tenant_id=current_user.tenant_id,
+        admin_user_id=current_user.id,
+        admin_email=current_user.email,
+        updated_user_id=str(user_id),
+        updated_user_email=user.get("email"),
+        changes=list(update_data.keys()),
+    )
 
     return dict_to_response(user, current_user.tenant_id)
 

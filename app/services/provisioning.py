@@ -988,6 +988,35 @@ class ProvisioningService:
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resume_scores_jd ON resume_scores(job_description_id)"))
 
                 # ============================================
+                # Audit Logs Table
+                # ============================================
+
+                # Create audit_logs table for tenant audit trail
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS audit_logs (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID,
+                        user_id UUID REFERENCES users(id),
+                        action VARCHAR(100) NOT NULL,
+                        entity_type VARCHAR(50),
+                        entity_id UUID,
+                        details JSONB DEFAULT '{}',
+                        ip_address VARCHAR(50),
+                        user_agent TEXT,
+                        units_consumed INTEGER DEFAULT 0,
+                        unit_type VARCHAR(50),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create indexes for audit_logs
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id)"))
+
+                # ============================================
                 # RBAC Tables
                 # ============================================
 
