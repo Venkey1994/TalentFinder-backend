@@ -143,6 +143,28 @@ class TenantInactiveException(HTTPException):
         )
 
 
+class TenantPendingPaymentException(HTTPException):
+    """Exception raised when tenant has pending payment (allows redirect to payment page)"""
+    def __init__(self, tenant_id: str = None, plan_id: int = None, plan_name: str = None):
+        # Special error format that tells frontend to redirect to payment completion
+        detail = {
+            "error_code": "PAYMENT_PENDING",
+            "message": "Please complete your payment to activate your account.",
+            "status": "PENDING_PAYMENT",
+            "action_required": "complete_payment",
+            "redirect_to": "/complete-payment",
+            "tenant_id": tenant_id,
+            "plan_id": plan_id,
+            "plan_name": plan_name,
+            "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
+        }
+        super().__init__(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,  # 402 Payment Required
+            detail=detail,
+            headers={"X-Tenant-Status": "PENDING_PAYMENT", "X-Payment-Required": "true"}
+        )
+
+
 async def log_blocked_access_audit(
     db: AsyncSession,
     tenant_id: UUID,
@@ -350,6 +372,89 @@ async def get_current_user(
         print(f"[PS04] Warning extracting tenant attributes: {e}")
 
     if tenant_status != TenantStatus.ACTIVE.value and tenant_status != "ACTIVE":
+        # Check if this is a pending payment situation
+        # For PENDING status, check if user selected a paid plan but payment is incomplete
+        print(f"[AUTH] Tenant status is {tenant_status}, checking for pending payment...")
+        if tenant_status in ["PENDING", "PENDING_ACTIVATION", "PROVISIONING"]:
+            try:
+                # Check company_settings for pending payment using direct asyncpg connection
+                # (avoids triggering auto-migrations which can cause timeouts)
+                if tenant.database_name:
+                    print(f"[AUTH] Checking company_settings in {tenant.database_name}.{tenant.schema_name}")
+                    import asyncpg
+
+                    db_host = tenant.database_host or settings.DATABASE_HOST
+                    db_port = tenant.database_port or settings.DATABASE_PORT
+
+                    try:
+                        conn = await asyncpg.connect(
+                            host=db_host,
+                            port=db_port,
+                            user=settings.DATABASE_USER,
+                            password=settings.DATABASE_PASSWORD,
+                            database=tenant.database_name,
+                            timeout=5,  # Short timeout
+                        )
+                        try:
+                            # Set search_path for schema isolation
+                            if tenant.schema_name:
+                                await conn.execute(f'SET search_path TO "{tenant.schema_name}", public')
+
+                            # Check if company_settings table exists and query it
+                            payment_row = await conn.fetchrow("""
+                                SELECT selected_plan_id, selected_plan_name, payment_status
+                                FROM company_settings LIMIT 1
+                            """)
+                            print(f"[AUTH] company_settings row: {payment_row}")
+
+                            if payment_row:
+                                selected_plan_id = payment_row['selected_plan_id']
+                                selected_plan_name = payment_row['selected_plan_name']
+                                payment_status = payment_row['payment_status']
+                                print(f"[AUTH] Payment check: plan_id={selected_plan_id}, plan_name={selected_plan_name}, payment_status={payment_status}")
+
+                                if payment_status == 'pending' and selected_plan_id:
+                                    # User has a pending payment - allow them to complete it
+                                    print(f"[AUTH] Tenant {tenant.id} has pending payment for plan {selected_plan_id}")
+                                    raise TenantPendingPaymentException(
+                                        tenant_id=str(tenant.id),
+                                        plan_id=selected_plan_id,
+                                        plan_name=selected_plan_name,
+                                    )
+                            else:
+                                print(f"[AUTH] No company_settings row found")
+                                # Fallback: Check tenant's plan_id from tenants table
+                                # If plan_id > 1 and status is PENDING, assume pending payment
+                                tenant_plan_id = tenant.plan_id if hasattr(tenant, 'plan_id') else None
+                                print(f"[AUTH] Fallback check - tenant.plan_id: {tenant_plan_id}")
+                                if tenant_plan_id and tenant_plan_id > 1:
+                                    # Paid plan selected but status is PENDING = pending payment
+                                    print(f"[AUTH] Tenant {tenant.id} has paid plan {tenant_plan_id} but status PENDING - treating as pending payment")
+                                    raise TenantPendingPaymentException(
+                                        tenant_id=str(tenant.id),
+                                        plan_id=tenant_plan_id,
+                                        plan_name=None,  # Unknown
+                                    )
+                        finally:
+                            await conn.close()
+                    except TenantPendingPaymentException:
+                        raise  # Re-raise pending payment exception
+                    except asyncpg.exceptions.UndefinedTableError:
+                        print(f"[AUTH] company_settings table doesn't exist yet")
+                    except asyncpg.exceptions.UndefinedColumnError as col_err:
+                        print(f"[AUTH] company_settings missing column: {col_err}")
+                    except Exception as conn_err:
+                        print(f"[AUTH] Database connection error: {conn_err}")
+                else:
+                    print(f"[AUTH] Tenant has no database_name configured")
+            except TenantPendingPaymentException:
+                raise  # Re-raise the pending payment exception
+            except Exception as e:
+                print(f"[AUTH] Error checking pending payment: {e}")
+                import traceback
+                traceback.print_exc()
+                # Continue with normal status check if payment check fails
+
         # Log blocked access attempt
         await log_blocked_access_audit(
             db=db,
