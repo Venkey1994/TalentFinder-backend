@@ -411,9 +411,15 @@ class JDService:
             if new_status not in ['disabled', 'archived']:
                 update_data.pop('status', None)
 
+        # Debug: Log what's being updated for nice_to_have_comments
+        if 'nice_to_have_comments' in update_data:
+            print(f"[DEBUG] Updating nice_to_have_comments: {update_data['nice_to_have_comments']}")
+
         for key, value in update_data.items():
             if hasattr(jd, key):
                 setattr(jd, key, value)
+                if key == 'nice_to_have_comments':
+                    print(f"[DEBUG] Set nice_to_have_comments on JD object: {value}")
 
         # Update locations if provided
         if new_locations is not None:
@@ -1976,9 +1982,15 @@ class JDService:
             if new_status not in ['disabled', 'archived']:
                 update_data.pop('status', None)
 
+        # Debug: Log what's being updated for nice_to_have_comments
+        if 'nice_to_have_comments' in update_data:
+            print(f"[DEBUG] Updating nice_to_have_comments: {update_data['nice_to_have_comments']}")
+
         for key, value in update_data.items():
             if hasattr(jd, key):
                 setattr(jd, key, value)
+                if key == 'nice_to_have_comments':
+                    print(f"[DEBUG] Set nice_to_have_comments on JD object: {value}")
 
         # Update locations if provided
         if new_locations is not None:

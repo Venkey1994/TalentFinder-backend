@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 13  # Bumped to 13 for auto-create tables from SQLAlchemy models
+SCHEMA_VERSION = 14  # Bumped to 14 for nice_to_have_comments column
 
 
 class TenantDatabaseManager:
