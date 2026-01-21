@@ -629,7 +629,7 @@ async def complete_registration(
 
                     # STEP 1: Create all tables in tenant schema
                     print(f"[SIGNUP] Creating tables for {database_name}.{schema_name}")
-                    from app.routers.migrations import run_migrations
+                    from app.routers.migrations import run_migrations, seed_rbac_data, seed_master_data
 
                     try:
                         table_results = await run_migrations(database_name, schema_name)
@@ -639,6 +639,40 @@ async def complete_registration(
                         print(f"[SIGNUP] Error creating tables: {e}")
                         logger.error(f"Error creating tables for tenant {subdomain}: {e}")
                         raise
+
+                    # STEP 1.5: Seed RBAC data (permissions, roles, role-permissions)
+                    print(f"[SIGNUP] Seeding RBAC data for {database_name}.{schema_name}")
+                    try:
+                        rbac_results = await seed_rbac_data(database_name, schema_name)
+                        print(f"[SIGNUP] RBAC seeding completed: {len(rbac_results)} components")
+                        for idx, r in enumerate(rbac_results):
+                            if hasattr(r, 'status') and hasattr(r, 'name'):
+                                status_icon = "✓" if r.status != "error" else "✗"
+                                print(f"[SIGNUP]   [{idx+1}] {status_icon} {r.name}: {r.status}")
+                                if hasattr(r, 'message'):
+                                    print(f"[SIGNUP]       {r.message}")
+                        logger.info(f"RBAC seeded for tenant {subdomain}: {len(rbac_results)} components")
+                    except Exception as e:
+                        print(f"[SIGNUP] Error seeding RBAC data: {e}")
+                        logger.error(f"Error seeding RBAC data for tenant {subdomain}: {e}")
+                        import traceback
+                        traceback.print_exc()
+                        # Continue anyway - RBAC can be seeded manually later
+
+                    # STEP 1.6: Seed master data (experience levels, education levels, etc.)
+                    print(f"[SIGNUP] Seeding master data for {database_name}.{schema_name}")
+                    try:
+                        master_results = await seed_master_data(database_name, schema_name)
+                        print(f"[SIGNUP] Master data seeding completed: {len(master_results)} components")
+                        for idx, r in enumerate(master_results):
+                            if hasattr(r, 'status') and hasattr(r, 'name'):
+                                status_icon = "✓" if r.status != "error" else "✗"
+                                print(f"[SIGNUP]   [{idx+1}] {status_icon} {r.name}: {r.status}")
+                        logger.info(f"Master data seeded for tenant {subdomain}: {len(master_results)} components")
+                    except Exception as e:
+                        print(f"[SIGNUP] Error seeding master data: {e}")
+                        logger.error(f"Error seeding master data for tenant {subdomain}: {e}")
+                        # Continue anyway - master data can be seeded manually later
 
                     # STEP 2: Copy admin user to tenant's users table
                     if password_hash:

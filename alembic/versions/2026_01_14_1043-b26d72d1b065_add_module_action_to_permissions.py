@@ -21,9 +21,25 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    # Add module and action columns to permissions table
-    op.add_column('permissions', sa.Column('module', sa.String(length=50), nullable=True))
-    op.add_column('permissions', sa.Column('action', sa.String(length=50), nullable=True))
+    # Add module and action columns to permissions table if they don't exist
+    op.execute("""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'permissions' AND column_name = 'module'
+            ) THEN
+                ALTER TABLE permissions ADD COLUMN module VARCHAR(50);
+            END IF;
+
+            IF NOT EXISTS (
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = 'permissions' AND column_name = 'action'
+            ) THEN
+                ALTER TABLE permissions ADD COLUMN action VARCHAR(50);
+            END IF;
+        END $$;
+    """)
 
     # Set default values for existing rows based on code
     # For codes with ':' separator, split them
@@ -38,11 +54,20 @@ def upgrade() -> None:
                 WHEN code LIKE '%:%' THEN split_part(code, ':', 2)
                 ELSE code
             END
+        WHERE module IS NULL OR action IS NULL
     """)
 
     # Now make the columns NOT NULL
-    op.alter_column('permissions', 'module', nullable=False)
-    op.alter_column('permissions', 'action', nullable=False)
+    op.execute("""
+        DO $$
+        BEGIN
+            ALTER TABLE permissions ALTER COLUMN module SET NOT NULL;
+            ALTER TABLE permissions ALTER COLUMN action SET NOT NULL;
+        EXCEPTION WHEN others THEN
+            -- Already NOT NULL
+            NULL;
+        END $$;
+    """)
 
 
 def downgrade() -> None:

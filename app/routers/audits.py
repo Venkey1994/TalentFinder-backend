@@ -9,7 +9,6 @@ from uuid import UUID
 from datetime import datetime
 import math
 
-from app.database import get_db
 from app.dependencies import get_current_user, require_tenant_admin, get_tenant_db, CurrentUser
 from app.services.audit import AuditService
 from app.schemas.audit import (
@@ -37,13 +36,33 @@ async def list_audit_logs(
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(50, ge=1, le=100, description="Items per page"),
     current_user: CurrentUser = Depends(require_tenant_admin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get paginated list of audit logs with optional filters.
     Only tenant admins can access this endpoint.
     """
     try:
+        from sqlalchemy import text
+        # Debug: Check current schema and table
+        schema_result = await db.execute(text("SHOW search_path"))
+        current_schema = schema_result.scalar()
+        print(f"[AUDIT-TRAIL] Current search_path: {current_schema}")
+
+        # Count total rows in audit_logs (NO FILTER)
+        count_result = await db.execute(text("SELECT COUNT(*) FROM audit_logs"))
+        total_rows = count_result.scalar()
+        print(f"[AUDIT-TRAIL] Total rows in audit_logs (no filter): {total_rows}")
+
+        # Sample first 5 rows to see what's there
+        sample_result = await db.execute(text(
+            "SELECT id, tenant_id, action, created_at FROM audit_logs ORDER BY created_at DESC LIMIT 5"
+        ))
+        sample_rows = sample_result.fetchall()
+        for row in sample_rows:
+            print(f"[AUDIT-TRAIL] Sample row: id={row.id}, tenant_id={row.tenant_id}, action={row.action}, created_at={row.created_at}")
+
+        print(f"[AUDIT-TRAIL] Fetching audit logs for tenant {current_user.tenant_id}")
         audit_service = AuditService(db)
 
         # Convert filter enums to model enums
@@ -68,17 +87,28 @@ async def list_audit_logs(
             page_size=page_size,
         )
 
+        print(f"[AUDIT-TRAIL] Found {total} total logs, returning {len(logs)} items")
+
+        # Debug: Print actual log data
+        for i, log in enumerate(logs):
+            print(f"[AUDIT-TRAIL] Log {i+1}: id={log.get('id')}, action={log.get('action')}, entity_type={log.get('entity_type')}, created_at={log.get('created_at')}")
+
         total_pages = math.ceil(total / page_size) if total > 0 else 1
 
+        items = [AuditLogResponse(**log) for log in logs]
+        print(f"[AUDIT-TRAIL] Successfully created {len(items)} AuditLogResponse items")
+
         return AuditLogListResponse(
-            items=[AuditLogResponse(**log) for log in logs],
+            items=items,
             total=total,
             page=page,
             page_size=page_size,
             total_pages=total_pages,
         )
     except Exception as e:
-        print(f"[DEBUG] Error fetching audit logs: {e}")
+        import traceback
+        print(f"[AUDIT-TRAIL-ERROR] Error fetching audit logs: {e}")
+        print(f"[AUDIT-TRAIL-ERROR] Traceback: {traceback.format_exc()}")
         # Check if the error is because the table doesn't exist
         error_str = str(e).lower()
         if "audit_logs" in error_str and ("does not exist" in error_str or "relation" in error_str):
@@ -100,7 +130,7 @@ async def list_audit_logs(
 async def get_audit_stats(
     days: int = Query(30, ge=1, le=365, description="Number of days to include in stats"),
     current_user: CurrentUser = Depends(require_tenant_admin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get audit statistics for the tenant.
@@ -129,7 +159,7 @@ async def get_audit_stats(
 async def get_recent_activity(
     limit: int = Query(20, ge=1, le=100, description="Number of recent logs to return"),
     current_user: CurrentUser = Depends(require_tenant_admin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get the most recent audit activity.
@@ -155,7 +185,7 @@ async def get_entity_history(
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(20, ge=1, le=100, description="Items per page"),
     current_user: CurrentUser = Depends(require_tenant_admin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get the audit history for a specific entity.
@@ -189,7 +219,7 @@ async def get_user_activity(
     page: int = Query(1, ge=1, description="Page number"),
     page_size: int = Query(50, ge=1, le=100, description="Items per page"),
     current_user: CurrentUser = Depends(require_tenant_admin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get all audit activity for a specific user.
@@ -220,7 +250,7 @@ async def get_user_activity(
 async def get_audit_log(
     audit_id: UUID,
     current_user: CurrentUser = Depends(require_tenant_admin),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get a single audit log entry by ID.

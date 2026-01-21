@@ -145,9 +145,11 @@ def validate_file_format(file_name: str, content_type: Optional[str] = None) -> 
         # Some browsers send 'text/rtf' instead of 'application/rtf'
         normalized_content_type = content_type.lower().strip()
 
-        # Special handling for RTF (can be text/rtf or application/rtf)
+        # Special handling for RTF (browsers may send various content types)
         if file_ext == '.rtf':
-            if normalized_content_type not in ['application/rtf', 'text/rtf', 'application/x-rtf']:
+            # Accept multiple content types as browsers are inconsistent with RTF
+            valid_rtf_types = ['application/rtf', 'text/rtf', 'application/x-rtf', 'application/msword', 'text/richtext']
+            if normalized_content_type not in valid_rtf_types:
                 error = FileValidationError(
                     file_name=file_name,
                     error_type="format",
