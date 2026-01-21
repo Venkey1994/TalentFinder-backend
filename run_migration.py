@@ -3,14 +3,25 @@ Migration script to create missing assessment tables in public schema
 """
 import asyncio
 import asyncpg
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# Database connection from environment
+DATABASE_HOST = os.getenv('DATABASE_HOST', '143.1.1.66')
+DATABASE_PORT = int(os.getenv('DATABASE_PORT', 5432))
+DATABASE_USER = os.getenv('DATABASE_USER', 'talentflow')
+DATABASE_PASSWORD = os.getenv('DATABASE_PASSWORD', 'test1234')
+DATABASE_NAME = os.getenv('TENANT_DATABASE_NAME', 'talentflow_trail_stg')
 
 async def create_tables():
     conn = await asyncpg.connect(
-        host='143.1.1.102',
-        port=5432,
-        user='talentflow',
-        password='test1234',
-        database='talentflow_trail'
+        host=DATABASE_HOST,
+        port=DATABASE_PORT,
+        user=DATABASE_USER,
+        password=DATABASE_PASSWORD,
+        database=DATABASE_NAME
     )
 
     print('Creating missing assessment tables in public schema...')

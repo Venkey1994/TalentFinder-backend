@@ -3,14 +3,18 @@ Force migration script - creates assessment tables in tenant schema
 """
 import asyncio
 import asyncpg
+import os
+from dotenv import load_dotenv
 
-# Database connection details
-DATABASE_HOST = "143.1.1.102"
-DATABASE_PORT = 5432
-DATABASE_USER = "talentflow"
-DATABASE_PASSWORD = "test1234"
-DATABASE_NAME = "talentflow_trail"  # Tenant database
-SCHEMA_NAME = "tenant_a963f6d5_9f21_4b3e_bbfd_3950dfcaa432"  # Tenant schema
+load_dotenv()
+
+# Database connection from environment
+DATABASE_HOST = os.getenv('DATABASE_HOST', '143.1.1.66')
+DATABASE_PORT = int(os.getenv('DATABASE_PORT', 5432))
+DATABASE_USER = os.getenv('DATABASE_USER', 'talentflow')
+DATABASE_PASSWORD = os.getenv('DATABASE_PASSWORD', 'test1234')
+DATABASE_NAME = os.getenv('TENANT_DATABASE_NAME', 'talentflow_trail_stg')
+SCHEMA_NAME = os.getenv('TENANT_SCHEMA_NAME', 'tenant_a963f6d5_9f21_4b3e_bbfd_3950dfcaa432')
 
 async def run_migration():
     print("=" * 60)

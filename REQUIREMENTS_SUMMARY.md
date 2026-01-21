@@ -2,7 +2,7 @@
 
 ## Product Overview
 - **Product**: TalentFlow SaaS
-- **Database**: PostgreSQL (143.1.1.102:5432/talentflow)
+- **Database**: PostgreSQL (configured via DATABASE_HOST env var)
 - **Backend**: FastAPI
 - **Frontend**: React + Next.js
 - **Billing Model**: Unit-Based (Resume Scoring Units, Assessment Units)
