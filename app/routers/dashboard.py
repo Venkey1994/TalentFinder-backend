@@ -14,7 +14,7 @@ from app.dependencies import get_tenant_db, get_current_user, CurrentUser
 from app.models.resume import Resume
 from app.models.job_description import JobDescription
 from app.models.tenant_user import TenantUser
-from app.models.activity_log import ActivityLog
+from app.models.audit import AuditLog, AuditAction
 
 router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
@@ -84,7 +84,7 @@ class DashboardResponse(BaseModel):
 def get_time_ago(dt: datetime) -> str:
     """Convert datetime to human-readable time ago string"""
     now = datetime.utcnow()
-    # Handle timezone-aware datetimes by removing tzinfo
+    # Handle timezone-aware datetimes by stripping timezone
     if dt.tzinfo is not None:
         dt = dt.replace(tzinfo=None)
     diff = now - dt
@@ -211,29 +211,41 @@ async def get_dashboard(
     )
     active_users = active_users_result.scalar() or 0
 
-    # Get scoring count (from activity logs)
+    # Get scoring count (from audit logs) - using raw SQL for schema isolation compatibility
+    from sqlalchemy import text
     scoring_result = await db.execute(
-        select(func.count(ActivityLog.id)).where(
-            ActivityLog.action.in_(["scoring_submit", "scoring_complete"])
-        )
+        text("""
+            SELECT COUNT(*) FROM audit_logs
+            WHERE (tenant_id = CAST(:tenant_id AS uuid) OR tenant_id IS NULL)
+            AND action IN ('scoring_submit', 'scoring_complete')
+        """),
+        {"tenant_id": str(tenant_id)}
     )
     total_scorings = scoring_result.scalar() or 0
 
-    # Get assessment count (from activity logs)
+    # Get assessment count (from audit logs) - using raw SQL for schema isolation compatibility
     assessment_result = await db.execute(
-        select(func.count(ActivityLog.id)).where(
-            ActivityLog.action.in_(["assessment_create", "assessment_complete"])
-        )
+        text("""
+            SELECT COUNT(*) FROM audit_logs
+            WHERE (tenant_id = CAST(:tenant_id AS uuid) OR tenant_id IS NULL)
+            AND action IN ('assessment_create', 'assessment_complete')
+        """),
+        {"tenant_id": str(tenant_id)}
     )
     total_assessments = assessment_result.scalar() or 0
 
-    # Get recent activity (last 10)
+    # Get recent activity (last 10) - using raw SQL for schema isolation compatibility
     activity_result = await db.execute(
-        select(ActivityLog)
-        .order_by(desc(ActivityLog.created_at))
-        .limit(10)
+        text("""
+            SELECT id, tenant_id, user_id, action, entity_type, entity_id, details, created_at
+            FROM audit_logs
+            WHERE tenant_id = CAST(:tenant_id AS uuid) OR tenant_id IS NULL
+            ORDER BY created_at DESC
+            LIMIT 10
+        """),
+        {"tenant_id": str(tenant_id)}
     )
-    activities = activity_result.scalars().all()
+    activities = activity_result.fetchall()
 
     # Get user names for activities
     user_ids = [a.user_id for a in activities if a.user_id]
@@ -243,17 +255,17 @@ async def get_dashboard(
             select(TenantUser.id, TenantUser.full_name).where(TenantUser.id.in_(user_ids))
         )
         for user_id, name in users_result.all():
-            user_names[user_id] = name
+            user_names[str(user_id)] = name
 
     recent_activity = [
         RecentActivity(
             id=str(a.id),
-            action=a.action,
-            action_display=get_action_display(a.action),
-            user_name=user_names.get(a.user_id, "System"),
+            action=a.action if isinstance(a.action, str) else str(a.action),
+            action_display=get_action_display(a.action if isinstance(a.action, str) else str(a.action)),
+            user_name=user_names.get(str(a.user_id)) if a.user_id else "System",
             entity_type=a.entity_type,
             entity_id=str(a.entity_id) if a.entity_id else None,
-            details=a.details,
+            details=a.details or {},
             time_ago=get_time_ago(a.created_at),
             created_at=a.created_at,
         )
@@ -316,9 +328,19 @@ async def get_dashboard(
     # JD02A: Get JD-Specific Recent Activity
     # ==========================================
     jd_activity_result = await db.execute(
-        select(ActivityLog)
-        .where(ActivityLog.action.in_(["jd_create", "jd_update", "jd_publish", "jd_archive"]))
-        .order_by(desc(ActivityLog.created_at))
+        select(AuditLog)
+        .where(
+            and_(
+                AuditLog.tenant_id == tenant_id,
+                AuditLog.action.in_([
+                    AuditAction.JD_CREATE,
+                    AuditAction.JD_UPDATE,
+                    AuditAction.JD_PUBLISH,
+                    AuditAction.JD_ARCHIVE
+                ])
+            )
+        )
+        .order_by(desc(AuditLog.created_at))
         .limit(5)
     )
     jd_activities = jd_activity_result.scalars().all()
@@ -357,10 +379,10 @@ async def get_dashboard(
         JDActivity(
             id=str(a.id),
             jd_id=str(a.entity_id) if a.entity_id else None,
-            jd_title=jd_titles.get(a.entity_id, a.entity_name) if a.entity_id else (a.details or {}).get("title"),
-            action=a.action,
-            action_display=get_action_display(a.action),
-            user_name=jd_user_names.get(a.user_id, user_names.get(a.user_id, "System")),
+            jd_title=jd_titles.get(a.entity_id) if a.entity_id else (a.details or {}).get("title"),
+            action=a.action.value if hasattr(a.action, 'value') else str(a.action),
+            action_display=get_action_display(a.action.value if hasattr(a.action, 'value') else str(a.action)),
+            user_name=jd_user_names.get(a.user_id) or user_names.get(a.user_id) or "System",
             time_ago=get_time_ago(a.created_at),
             created_at=a.created_at,
         )

@@ -13,7 +13,9 @@ from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
 from app.services.pdf_scorecard_service import pdf_scorecard_service
-from app.services.activity_logging import log_activity_safe, Actions, EntityTypes
+from app.services.activity_logging import log_resume_scored
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
 
 router = APIRouter()
@@ -400,7 +402,38 @@ async def score_resume(
             # Log error but don't fail the scoring operation
             print(f"[SCORING] Failed to record usage to external API: {e}")
 
-    # Activity logging temporarily disabled - was causing transaction issues
+    # Log to local audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.SCORING_COMPLETE,
+            entity_type="resume_score",
+            entity_id=score.id,
+            details={
+                "resume_id": str(request.resume_id),
+                "jd_id": str(request.jd_id),
+                "overall_score": float(score.overall_score) if score.overall_score else 0,
+                "candidate_name": resume.candidate_name if resume else None,
+                "jd_title": jd.title if jd else None,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log scoring: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    log_resume_scored(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(request.resume_id),
+        jd_id=str(request.jd_id),
+        score=float(score.overall_score) if score.overall_score else 0,
+        candidate_name=resume.candidate_name if resume else None,
+        jd_title=jd.title if jd else None,
+    )
 
     # Convert ResumeScore model to response format
     # Build breakdown array with ALL 10 standard criteria
