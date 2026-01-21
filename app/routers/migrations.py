@@ -255,8 +255,8 @@ MIGRATION_TABLES = {
     "audit_logs": """
         CREATE TABLE IF NOT EXISTS audit_logs (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-            tenant_id UUID NOT NULL,
-            user_id UUID,
+            tenant_id UUID,
+            user_id UUID REFERENCES users(id),
             action VARCHAR(100) NOT NULL,
             entity_type VARCHAR(50),
             entity_id UUID,
@@ -265,7 +265,7 @@ MIGRATION_TABLES = {
             user_agent TEXT,
             units_consumed INTEGER DEFAULT 0,
             unit_type VARCHAR(50),
-            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
 
@@ -1225,6 +1225,12 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_user_id ON activity_logs(user_id)",
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_entity_type ON activity_logs(entity_type)",
     "CREATE INDEX IF NOT EXISTS idx_activity_logs_created_at ON activity_logs(created_at)",
+    # Audit logs indexes
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id)",
     # RBAC indexes
     "CREATE INDEX IF NOT EXISTS idx_permissions_module ON permissions(module)",
     "CREATE INDEX IF NOT EXISTS idx_permissions_code ON permissions(code)",
@@ -4337,6 +4343,114 @@ async def add_scoring_batch_tables_all_tenants(
     return {
         "success": error_count == 0,
         "message": f"Added scoring batch tables to {success_count} tenants, {error_count} errors",
+        "total_tenants": len(tenants),
+        "results": results
+    }
+
+
+# ============================================================
+# AUDIT LOGS TABLE MIGRATION
+# ============================================================
+
+AUDIT_LOGS_TABLE_SQL = [
+    """CREATE TABLE IF NOT EXISTS audit_logs (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        tenant_id UUID,
+        user_id UUID REFERENCES users(id),
+        action VARCHAR(100) NOT NULL,
+        entity_type VARCHAR(50),
+        entity_id UUID,
+        details JSONB DEFAULT '{}',
+        ip_address VARCHAR(50),
+        user_agent TEXT,
+        units_consumed INTEGER DEFAULT 0,
+        unit_type VARCHAR(50),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_tenant ON audit_logs(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_user ON audit_logs(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_audit_logs_entity ON audit_logs(entity_type, entity_id)",
+]
+
+
+@router.post("/add-audit-logs-table")
+async def add_audit_logs_table_all_tenants(
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Add audit_logs table to ALL tenant databases/schemas.
+    This is needed for the audit logging feature to work correctly.
+
+    Example: POST /api/v1/migrations/add-audit-logs-table
+    """
+    # Get all active tenants
+    result = await db.execute(
+        text("""
+            SELECT id, name, subdomain, database_name, schema_name, isolation_type
+            FROM tenants
+            WHERE status IN ('ACTIVE', 'TRIAL', 'PROVISIONING')
+            ORDER BY created_at
+        """)
+    )
+    tenants = result.fetchall()
+
+    results = []
+
+    for tenant in tenants:
+        tenant_id, tenant_name, subdomain, database_name, schema_name, isolation_type = tenant
+
+        if not database_name:
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "status": "skipped",
+                "reason": "No database_name configured"
+            })
+            continue
+
+        try:
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url)
+
+            async with engine.begin() as conn:
+                # Set search_path for schema isolation
+                if isolation_type == "SCHEMA" and schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                # Create audit_logs table and indexes
+                for sql in AUDIT_LOGS_TABLE_SQL:
+                    await conn.execute(text(sql))
+
+            await engine.dispose()
+
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "success",
+                "message": "audit_logs table created/verified"
+            })
+
+        except Exception as e:
+            results.append({
+                "tenant_id": str(tenant_id),
+                "tenant_name": tenant_name,
+                "database": database_name,
+                "schema": schema_name,
+                "status": "error",
+                "error": str(e)[:200]
+            })
+
+    success_count = len([r for r in results if r.get("status") == "success"])
+    error_count = len([r for r in results if r.get("status") == "error"])
+
+    return {
+        "success": error_count == 0,
+        "message": f"Added audit_logs table to {success_count} tenants, {error_count} errors",
         "total_tenants": len(tenants),
         "results": results
     }
