@@ -768,6 +768,38 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     attempt_status = "not_started"
                     print(f"[DEBUG] Attempt {attempt_id} not started yet")
 
+            # ========== SINGLE SESSION ENFORCEMENT ==========
+            # Only enforce session validation when assessment is actively in_progress
+            # This allows users to return after closing browser (before starting assessment)
+            # but blocks duplicate tabs once assessment has actually started
+            if attempt_status == "in_progress" and invitation.session_token:
+                incoming_session_token = request.headers.get("X-Session-Token")
+
+                if not incoming_session_token:
+                    print(f"[SESSION-BLOCK] Assessment in progress - no session token provided")
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "session_conflict",
+                            "message": "This assessment is already open in another tab or browser. Please use the original tab to continue.",
+                            "code": "DUPLICATE_SESSION"
+                        }
+                    )
+
+                if incoming_session_token != invitation.session_token:
+                    print(f"[SESSION-BLOCK] Assessment in progress - session token mismatch")
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "error": "session_conflict",
+                            "message": "This assessment is already open in another tab or browser. Please use the original tab to continue.",
+                            "code": "DUPLICATE_SESSION"
+                        }
+                    )
+
+                print(f"[SESSION-OK] Session token validated for in-progress assessment")
+            # ========== END SINGLE SESSION ENFORCEMENT ==========
+
             # Check if attempt has questions (for proper resume detection)
             has_questions = False
             if attempt:
@@ -2225,8 +2257,21 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                         if not question:
                             raise HTTPException(status_code=400, detail="No questions available")
 
-                # Get overall question number
-                overall_question_number = attempt.current_question_index + 1
+                # Get overall question number by counting questions before current one
+                # This ensures the counter doesn't reset between rounds
+                all_questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                all_questions = all_questions_result.scalars().all()
+
+                # Find position of current question in the overall list
+                overall_question_number = 1
+                for idx, q in enumerate(all_questions):
+                    if q.id == question.id:
+                        overall_question_number = idx + 1
+                        break
 
             # Get total questions in current question's round
             count_result = await db.execute(
@@ -2488,6 +2533,21 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 )
                 questions_in_round = len(count_result.scalars().all())
 
+                # Calculate correct overall question number for next question
+                # by finding its position in the overall ordered list
+                all_questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                all_questions = all_questions_result.scalars().all()
+
+                next_overall_question_number = 1
+                for idx, q in enumerate(all_questions):
+                    if q.id == next_question.id:
+                        next_overall_question_number = idx + 1
+                        break
+
                 # Round name mapping
                 round_names = {
                     "hr": "HR Round",
@@ -2498,7 +2558,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                 next_q_response = QuestionResponse(
                     question_id=str(next_question.id),
-                    question_number=attempt.current_question_index + 1,
+                    question_number=next_overall_question_number,
                     total_questions=attempt.total_questions or 0,
                     round_type=next_question.round_type,
                     round_name=round_name,
@@ -2573,17 +2633,17 @@ async def run_background_scoring(
     tenant_port: Optional[int],
     isolation_type: str,
     task_retry: int = 0,
-    max_task_retries: int = 1,  # Only 1 task retry (2 total attempts) to minimize API costs
+    max_task_retries: int = 3,  # More retries for accurate, complete evaluation
 ):
     """
     Background task to run scoring agent and save results.
     This runs independently of the HTTP request with its own database session.
 
-    For production - Cost-optimized retry strategy:
-    - Agent level: 3 attempts (2 retries) per task attempt
-    - Task level: 2 attempts (1 retry)
-    - Total worst case: 3 × 2 = 6 API calls max
-    - No fallback scoring - we need accurate AI scores only
+    PRIORITY: Accurate evaluation over speed.
+    - Agent level: 5 attempts per task attempt
+    - Task level: 4 attempts (3 retries)
+    - Will take time but ensures accurate, complete scoring
+    - NO fallback/partial scoring - only accurate AI evaluation
     """
     import traceback
 
@@ -2639,9 +2699,10 @@ async def run_background_scoring(
 
             print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
 
-            # Run scoring agent with retry mechanism (3 attempts)
-            MAX_SCORING_RETRIES = 3
-            RETRY_DELAY_SECONDS = 2
+            # Run scoring agent with retry mechanism
+            # PRIORITY: Accurate evaluation - allow multiple retries and sufficient time
+            MAX_SCORING_RETRIES = 5  # More retries for reliable completion
+            RETRY_DELAY_SECONDS = 10  # More wait time between retries
 
             scoring_result = None
             last_error = None
@@ -2715,7 +2776,17 @@ async def run_background_scoring(
                 # Handle feedback - could be string or object
                 feedback_data = q_eval.get("feedback", "")
                 if isinstance(feedback_data, dict):
-                    feedback_text = feedback_data.get("summary", "")
+                    # Build comprehensive feedback text including correct answer explanation
+                    summary = feedback_data.get("summary", "")
+                    correct_answer_explanation = feedback_data.get("correct_answer", "")
+                    # Combine summary and correct answer for display
+                    feedback_parts = []
+                    if summary:
+                        feedback_parts.append(summary)
+                    if correct_answer_explanation:
+                        feedback_parts.append(f"Correct Answer: {correct_answer_explanation}")
+                    feedback_text = " | ".join(feedback_parts) if feedback_parts else ""
+
                     strengths = feedback_data.get("strengths", [])
                     improvements = feedback_data.get("improvements", [])
                 else:
@@ -2783,10 +2854,21 @@ async def run_background_scoring(
                 )
                 print(f"[BACKGROUND_SCORING] Updated question {question_uuid}: score={score_percent}%")
 
-            # Update attempt with final scores
-            attempt.overall_score = scoring_result.get("overall_score", 0)
-            attempt.passed = scoring_result.get("pass_status") == "passed"
-            attempt.ai_evaluation = scoring_result
+            # Update attempt with final scores using explicit update() for reliable commit
+            # Direct object modification may not track properly in async sessions
+            pass_status = scoring_result.get("pass_status", "failed")
+            is_passed = pass_status == "passed"
+
+            await db.execute(
+                update(AssessmentAttempt)
+                .where(AssessmentAttempt.id == attempt_id)
+                .values(
+                    overall_score=scoring_result.get("overall_score", 0),
+                    passed=is_passed,
+                    ai_evaluation=scoring_result,
+                )
+            )
+            print(f"[BACKGROUND_SCORING] Updated attempt: overall_score={scoring_result.get('overall_score', 0)}%, passed={is_passed}")
 
             await db.commit()
             print(f"[BACKGROUND_SCORING] [OK] Scoring results stored for attempt {attempt_id}")
@@ -2797,7 +2879,7 @@ async def run_background_scoring(
 
         # Retry the entire task if we haven't exceeded max retries
         if task_retry < max_task_retries:
-            wait_time = (task_retry + 1) * 10  # Progressive backoff: 10s, 20s, 30s
+            wait_time = (task_retry + 1) * 30  # Progressive backoff: 30s, 60s, 90s, 120s
             print(f"[BACKGROUND_SCORING] Will retry in {wait_time} seconds (attempt {task_retry + 2}/{max_task_retries + 1})")
             await asyncio.sleep(wait_time)
 
@@ -2815,10 +2897,11 @@ async def run_background_scoring(
                 max_task_retries=max_task_retries,
             )
         else:
-            # All retries exhausted - create fallback error result so candidate isn't stuck forever
+            # All retries exhausted - mark for MANUAL REVIEW (not fake scores)
+            # This does NOT create fake scores - it flags the submission for human review
             print(f"[BACKGROUND_SCORING] [CRITICAL] All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
             print(f"[BACKGROUND_SCORING] Error: {scoring_error}")
-            print(f"[BACKGROUND_SCORING] Creating fallback error result...")
+            print(f"[BACKGROUND_SCORING] Marking submission for MANUAL REVIEW (no automated scores assigned)...")
 
             # Create a fallback result so the candidate can see something instead of waiting forever
             try:
@@ -2837,33 +2920,35 @@ async def run_background_scoring(
                         print(f"[BACKGROUND_SCORING] Result already exists for attempt {attempt_id}, skipping fallback")
                         return
 
-                    # Create error result so candidate isn't stuck
+                    # Create MANUAL REVIEW marker - NOT fake scores
+                    # This flags the submission for human evaluation
                     error_result = AssessmentResult(
                         attempt_id=attempt_id,
-                        overall_score=0,
-                        pass_status="error",
+                        overall_score=None,  # NULL - no automated score assigned
+                        pass_status="pending_manual_review",  # Requires human review
                         passing_threshold=70,
                         round_scores=[],
                         candidate_insights={
-                            "summary": "We encountered an issue while evaluating your responses. Our team has been notified and will review your submission manually.",
+                            "summary": "Automated evaluation could not be completed. This submission requires manual review by a recruiter.",
                             "strengths": [],
                             "improvement_areas": [],
-                            "error": str(scoring_error)[:500],
+                            "status": "manual_review_required",
+                            "error_details": str(scoring_error)[:500],
                         },
-                        hiring_recommendation="pending_review",
-                        recommendation_reason="Automated scoring encountered an error. Manual review required.",
-                        summary="Scoring error - manual review required",
+                        hiring_recommendation="pending_manual_review",
+                        recommendation_reason="Automated scoring could not complete after multiple attempts. Human review is required to evaluate this candidate's submission accurately.",
+                        summary="Requires manual review - automated scoring unavailable",
                     )
                     db.add(error_result)
 
-                    # Update attempt to show error state
+                    # Update attempt - DO NOT set passed=True/False, leave as None for manual review
                     await db.execute(
                         update(AssessmentAttempt)
                         .where(AssessmentAttempt.id == attempt_id)
                         .values(
-                            overall_score=0,
-                            passed=False,
-                            ai_evaluation={"error": str(scoring_error)[:500], "status": "scoring_failed"},
+                            overall_score=None,  # No automated score
+                            passed=None,  # Requires manual determination
+                            ai_evaluation={"status": "manual_review_required", "error": str(scoring_error)[:500]},
                         )
                     )
 

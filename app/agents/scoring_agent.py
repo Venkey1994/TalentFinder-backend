@@ -25,7 +25,8 @@ openai_key = os.getenv("OPENAI_API_KEY")
 from app.config import settings
 
 # Timeout for OpenAI API calls (in seconds)
-SCORING_TIMEOUT_SECONDS = 150  # 2.5 minutes max for scoring (API timeout is 2 min + buffer)
+# Increased to allow thorough, accurate evaluation - quality over speed
+SCORING_TIMEOUT_SECONDS = 300  # 5 minutes for comprehensive evaluation
 
 
 SCORING_AGENT_INSTRUCTIONS = """
@@ -352,10 +353,11 @@ You MUST return a valid JSON object with this exact structure:
         "communication": <number 0-10>
       },
       "feedback": {
-        "summary": "One-line assessment",
-        "strengths": ["Specific strength with example from answer"],
-        "improvements": ["Specific improvement needed with what was missing"],
-        "penalties_applied": ["Penalty reason if any"]
+        "summary": "REQUIRED: One-line assessment of the answer",
+        "correct_answer": "REQUIRED for MCQ: The correct answer option(s) text. For text/coding: What a good answer should include",
+        "strengths": ["Specific strength with example from answer - can be empty array if none"],
+        "improvements": ["Specific improvement needed - REQUIRED if score < 100%"],
+        "penalties_applied": ["Penalty reason if any - can be empty array"]
       }
     }
   ],
@@ -392,10 +394,34 @@ You MUST return a valid JSON object with this exact structure:
 
 # Feedback Quality Requirements
 
+## ⚠️ CRITICAL: Feedback is MANDATORY for EVERY question!
+
+**You MUST provide feedback for ALL questions, regardless of type:**
+
+### For HR/Behavioral Questions (behavioral, situational):
+- **summary**: Assessment of the response quality
+- **correct_answer**: Describe what a strong answer would include (key points, STAR format, examples)
+- **strengths**: Specific things the candidate did well (cite from their answer)
+- **improvements**: Specific areas where the answer fell short
+
+### For MCQ Questions (single_choice, multiple_choice):
+- **summary**: "Correct" or "Incorrect - selected X instead of Y"
+- **correct_answer**: State the correct option(s) with the full text, e.g., "The correct answer is (b) Functions that modify other functions"
+- **improvements**: If wrong, explain WHY the selected answer is wrong and why the correct answer is right
+
+### For Coding Questions:
+- **summary**: Assessment of the code solution
+- **correct_answer**: Describe the expected approach/algorithm
+- **strengths**: Good coding practices observed
+- **improvements**: Code issues, edge cases missed, efficiency problems
+
 ## Be Specific, Not Generic
 
 ❌ **BAD**: "Good answer with some depth"
 ✅ **GOOD**: "Strong use of STAR format describing the AWS migration project. Quantified impact (30% cost reduction) adds credibility."
+
+❌ **BAD**: "Incorrect answer"
+✅ **GOOD**: "Incorrect - selected 'Classes used to create new instances' instead of 'Functions that modify other functions'. Decorators in Python are functions that take another function as input and extend its behavior without modifying it."
 
 ❌ **BAD**: "Could improve communication"
 ✅ **GOOD**: "Answer lacked structure - jumped between topics without clear transitions. Using STAR format would improve clarity."
@@ -490,10 +516,11 @@ class ScoringAgent:
 
         print(f"[SCORING_AGENT] Initializing Hybrid Scoring Agent with API key: {'Set' if api_key else 'NOT SET'}")
 
+        # Use gpt-5.1-mini for accurate evaluation
         self.agent = Agent(
             name="Assessment Scoring Agent",
             model=OpenAIChat(
-                id="gpt-4o-mini",
+                id="gpt-5.1-mini",
                 api_key=api_key,
             ),
             instructions=SCORING_AGENT_INSTRUCTIONS,
@@ -504,15 +531,18 @@ class ScoringAgent:
         self,
         assessment_config: Dict[str, Any],
         questions_with_answers: Dict[str, Any],
-        max_retries: int = 2,  # Only 2 retries (3 total attempts) to minimize API costs
+        max_retries: int = 5,  # More retries for accurate, complete evaluation
     ) -> Dict[str, Any]:
         """
         Evaluate all candidate responses and generate scores with retry mechanism.
 
+        PRIORITY: Accuracy over speed. Will retry multiple times to ensure
+        complete and accurate evaluation with detailed feedback.
+
         Args:
             assessment_config: Assessment configuration with passing threshold and experience level
             questions_with_answers: All questions with candidate answers
-            max_retries: Maximum number of retry attempts (default 3)
+            max_retries: Maximum number of retry attempts (default 5 for thorough evaluation)
 
         Returns:
             Complete evaluation results with scores, feedback, and recommendations
@@ -568,23 +598,29 @@ class ScoringAgent:
                 last_error = e
                 print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - JSON parsing error: {e}")
                 if attempt < max_retries - 1:
-                    await asyncio.sleep(1)  # Wait before retry
+                    wait_time = 3 * (attempt + 1)  # Progressive: 3s, 6s, 9s, 12s
+                    print(f"[SCORING_AGENT] Waiting {wait_time}s before retry...")
+                    await asyncio.sleep(wait_time)
             except TimeoutError as e:
                 last_error = e
                 print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - Timeout: {e}")
                 if attempt < max_retries - 1:
-                    await asyncio.sleep(2)  # Wait before retry
+                    wait_time = 5 * (attempt + 1)  # Progressive: 5s, 10s, 15s, 20s
+                    print(f"[SCORING_AGENT] Waiting {wait_time}s before retry...")
+                    await asyncio.sleep(wait_time)
             except Exception as e:
                 last_error = e
                 print(f"[SCORING_AGENT] Attempt {attempt + 1} failed - Error: {e}")
                 import traceback
                 traceback.print_exc()
                 if attempt < max_retries - 1:
-                    await asyncio.sleep(2)  # Wait before retry
+                    wait_time = 5 * (attempt + 1)  # Progressive: 5s, 10s, 15s, 20s
+                    print(f"[SCORING_AGENT] Waiting {wait_time}s before retry...")
+                    await asyncio.sleep(wait_time)
 
-        # All retries failed
+        # All retries failed - no fallback, require accurate evaluation
         print(f"[SCORING_AGENT] All {max_retries} attempts failed. Last error: {last_error}")
-        raise last_error or Exception("Scoring failed after all retries")
+        raise last_error or Exception("Scoring failed after all retries - accurate evaluation required")
 
     def _validate_and_fix_result(
         self,
@@ -872,7 +908,28 @@ Example 3 - Average answer (gets marks):
 - Question: "Explain your experience with Java"
 - Answer: "I have 3 years of experience with Java. I've worked on backend APIs using Spring Boot and used Hibernate for database operations. In my last project, I built a REST API for an e-commerce platform."
 - Score: 5-6/10 (Adequate with some detail)
-- Feedback: "Good overview of experience with specific technologies mentioned. Could be improved with more details about challenges faced and solutions implemented."
+- Feedback: {{"summary": "Good overview with specific technologies mentioned", "correct_answer": "A strong answer would include: specific project details, technical challenges solved, impact metrics, architectural decisions made", "strengths": ["Mentioned specific frameworks (Spring Boot, Hibernate)", "Provided context (e-commerce platform)"], "improvements": ["Add quantifiable achievements", "Describe specific challenges and solutions"]}}
+
+Example 4 - MCQ Wrong Answer:
+- Question: "Which of the following best describes Python decorators?"
+- Options: a) Classes used to create new instances, b) Functions that modify other functions, c) Variables that store multiple values
+- Candidate selected: a
+- Correct answer: b
+- Score: 0/10 (ZERO for wrong MCQ)
+- Feedback: {{"summary": "Incorrect - selected 'Classes used to create new instances'", "correct_answer": "The correct answer is (b) Functions that modify other functions. Decorators are functions that take another function as input and extend its behavior without modifying it.", "strengths": [], "improvements": ["Review Python decorator concepts - they are a way to modify functions/classes"]}}
+
+Example 5 - MCQ Correct Answer:
+- Question: "What is the time complexity of binary search?"
+- Candidate selected: b) O(log n)
+- Correct answer: b) O(log n)
+- Score: 10/10 (Full marks)
+- Feedback: {{"summary": "Correct!", "correct_answer": "O(log n) - Binary search halves the search space with each comparison", "strengths": ["Correctly identified logarithmic complexity"], "improvements": []}}
+
+**CRITICAL REMINDER:**
+- EVERY question_evaluation MUST have a "feedback" object with "summary" and "correct_answer" fields
+- For MCQ: ALWAYS state what the correct answer option is in the "correct_answer" field
+- For HR/Text: State what a good answer should include
+- For Coding: Describe the expected approach
 
 Return ONLY valid JSON matching the output format specified. No markdown, no code blocks, just pure JSON.
 """

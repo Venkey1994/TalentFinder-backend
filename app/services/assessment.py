@@ -1023,7 +1023,7 @@ class AssessmentService:
 
     async def _get_stats_impl(self, tenant_id: UUID) -> Dict[str, Any]:
         """Internal implementation of get_stats."""
-        from app.models.activity_log import ActivityLog
+        from app.models.audit import AuditLog, AuditAction
 
         try:
             # Assessment counts by status
@@ -1040,27 +1040,32 @@ class AssessmentService:
             assessment_result = await self.db.execute(assessment_query)
             assessment_stats = assessment_result.first()
 
-            # Count total ever created from activity logs (never decreases)
+            # Count total ever created from audit logs (never decreases)
             total_ever_created = 0
             total_deleted = 0
             try:
-                created_query = select(func.count(ActivityLog.id)).where(
-                    ActivityLog.action == "assessment_created",
-                    ActivityLog.entity_type == "assessment"
+                # Query audit_logs for assessment_create actions
+                created_query = select(func.count(AuditLog.id)).where(
+                    AuditLog.action == AuditAction.ASSESSMENT_CREATE,
+                    AuditLog.entity_type == "assessment"
                 )
+                if not self.skip_tenant_filter:
+                    created_query = created_query.where(AuditLog.tenant_id == tenant_id)
                 created_result = await self.db.execute(created_query)
                 total_ever_created = created_result.scalar() or 0
 
-                # Count total deleted from activity logs
-                deleted_query = select(func.count(ActivityLog.id)).where(
-                    ActivityLog.action == "assessment_deleted",
-                    ActivityLog.entity_type == "assessment"
+                # Count total deleted from audit logs
+                deleted_query = select(func.count(AuditLog.id)).where(
+                    AuditLog.action == AuditAction.ASSESSMENT_DELETE,
+                    AuditLog.entity_type == "assessment"
                 )
+                if not self.skip_tenant_filter:
+                    deleted_query = deleted_query.where(AuditLog.tenant_id == tenant_id)
                 deleted_result = await self.db.execute(deleted_query)
                 total_deleted = deleted_result.scalar() or 0
             except Exception as e:
-                print(f"[STATS] Failed to get counts from activity logs: {e}")
-                # Fallback to current total if activity logs not available
+                print(f"[STATS] Failed to get counts from audit logs: {e}")
+                # Fallback to current total if audit logs not available
                 total_ever_created = assessment_stats.total or 0
                 total_deleted = 0
 
