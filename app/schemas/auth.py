@@ -17,17 +17,27 @@ class LoginErrorCode(str, Enum):
     TENANT_NOT_FOUND = "tenant_not_found"
     TENANT_NOT_CONFIGURED = "tenant_not_configured"
     DATABASE_ERROR = "database_error"
+    MULTIPLE_TENANTS = "multiple_tenants"  # User exists in multiple tenants
+
+
+class TenantOption(BaseModel):
+    """Tenant option for multi-tenant users"""
+    tenant_id: str
+    tenant_name: str
+    subdomain: str
 
 
 class LoginError(BaseModel):
     """Login error with code and message"""
     code: LoginErrorCode
     message: str
+    tenants: Optional[list[TenantOption]] = None  # Available tenants if MULTIPLE_TENANTS error
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=6)
+    subdomain: Optional[str] = Field(None, description="Tenant subdomain (optional, required if user exists in multiple tenants)")
 
 
 class TokenResponse(BaseModel):
@@ -38,6 +48,7 @@ class TokenResponse(BaseModel):
 
 
 class PermissionsResponse(BaseModel):
+    # Legacy permissions (backward compatibility)
     can_create_jd: bool
     can_manage_jd: bool
     can_upload_resumes: bool
@@ -47,10 +58,70 @@ class PermissionsResponse(BaseModel):
     can_view_analytics: bool
     can_manage_settings: bool
     can_manage_users: bool
+    can_manage_roles: Optional[bool] = False
     # RBAC03: Billing permissions
     can_view_billing: Optional[bool] = False
     can_view_invoices: Optional[bool] = False
     can_view_usage: Optional[bool] = False
+
+    # Granular permissions - Job Descriptions
+    can_view_jd: Optional[bool] = False
+    can_update_jd: Optional[bool] = False
+    can_delete_jd: Optional[bool] = False
+
+    # Granular permissions - Resumes
+    can_view_resumes_granular: Optional[bool] = False
+    can_create_resumes: Optional[bool] = False
+    can_update_resumes: Optional[bool] = False
+    can_delete_resumes: Optional[bool] = False
+
+    # Granular permissions - Internal Database
+    can_view_internal_db: Optional[bool] = False
+    can_create_internal_db: Optional[bool] = False
+    can_update_internal_db: Optional[bool] = False
+    can_delete_internal_db: Optional[bool] = False
+
+    # Granular permissions - Assessments
+    can_view_assessments: Optional[bool] = False
+    can_update_assessments: Optional[bool] = False
+    can_delete_assessments: Optional[bool] = False
+
+    # Granular permissions - Analytics
+    can_view_analytics_granular: Optional[bool] = False
+    can_export_analytics: Optional[bool] = False
+
+    # Granular permissions - Settings
+    can_view_settings: Optional[bool] = False
+    can_update_settings: Optional[bool] = False
+    can_delete_settings: Optional[bool] = False
+
+    # Granular permissions - Users
+    can_view_users: Optional[bool] = False
+    can_create_users: Optional[bool] = False
+    can_update_users: Optional[bool] = False
+    can_delete_users: Optional[bool] = False
+
+    # Granular permissions - Roles
+    can_view_roles: Optional[bool] = False
+    can_create_roles: Optional[bool] = False
+    can_update_roles: Optional[bool] = False
+    can_delete_roles: Optional[bool] = False
+
+    # Granular permissions - Billing
+    can_view_billing_granular: Optional[bool] = False
+    can_manage_billing: Optional[bool] = False
+    can_update_billing: Optional[bool] = False
+
+    # Granular permissions - Invoices
+    can_view_invoices_granular: Optional[bool] = False
+    can_create_invoices: Optional[bool] = False
+    can_update_invoices: Optional[bool] = False
+    can_delete_invoices: Optional[bool] = False
+
+    # Granular permissions - Usage
+    can_view_usage_granular: Optional[bool] = False
+    can_manage_usage: Optional[bool] = False
+
     # RBAC06: Feature flags permissions
     can_run_scoring: Optional[bool] = False
     can_run_ai_interviews: Optional[bool] = False
@@ -75,6 +146,9 @@ class UserResponse(BaseModel):
     # Subscription info
     plan_id: Optional[int] = None
     is_trial: Optional[bool] = None
+    # UI control flags
+    can_upgrade_plan: bool = False  # Only tenant admins can upgrade plan
+    can_manage_billing: bool = False  # Only tenant admins can manage billing
 
     class Config:
         from_attributes = True

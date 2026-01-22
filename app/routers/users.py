@@ -36,6 +36,55 @@ ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 # ============================================
+# Email Validation for Multi-Tenant Users
+# ============================================
+
+@router.get("/check-email/{email}", status_code=status.HTTP_200_OK)
+async def check_email_availability(
+    email: str,
+    current_user: CurrentUser = Depends(get_current_user),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """
+    Check if email exists in other tenants.
+    Returns warning if email is already used in another organization.
+    Used for real-time validation during user creation.
+    """
+    from app.services.auth import AuthService
+
+    auth_service = AuthService(main_db)
+
+    # Find all tenants where this email exists
+    matching_tenants = await auth_service._find_all_tenants_by_user_email(email)
+
+    # Filter out current tenant
+    other_tenants = [
+        t for t in matching_tenants
+        if str(t.id) != str(current_user.tenant_id)
+    ]
+
+    if other_tenants:
+        return {
+            "available": True,  # Can still create, but with warning
+            "exists_in_other_tenants": True,
+            "warning": f"This email is already registered in {len(other_tenants)} other organization(s). The user will need to select the correct organization during login.",
+            "other_tenants": [
+                {
+                    "tenant_name": t.name,
+                    "subdomain": t.subdomain
+                }
+                for t in other_tenants
+            ]
+        }
+
+    return {
+        "available": True,
+        "exists_in_other_tenants": False,
+        "warning": None
+    }
+
+
+# ============================================
 # Admin API User Sync (Control Plane Integration)
 # ============================================
 
@@ -1310,7 +1359,36 @@ async def update_user(
     """
     Update a user's information and permissions.
     RBAC02: Validates role changes to ensure at least one Tenant Admin remains.
+
+    PERMISSION LOGIC:
+    - If permission_ids is explicitly provided → use those permissions
+    - If permission_ids is NOT provided AND role is being changed → use new role's default permissions
+    - If permission_ids is NOT provided AND role is NOT being changed → preserve existing permissions
     """
+    # Fetch existing user to check if role is being changed
+    user_service = TenantUserService(db)
+    existing_user = await user_service.get_user_by_id(user_id=user_id)
+
+    if not existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+    # Determine if role is being changed
+    is_role_changing = False
+    if request.role or request.role_id:
+        new_role = None
+        if request.role:
+            new_role = request.role.value if hasattr(request.role, 'value') else str(request.role)
+        # Compare with existing role
+        existing_role = existing_user.get("role", "").lower()
+        if new_role and new_role.lower() != existing_role:
+            is_role_changing = True
+            print(f"[DEBUG] Role is changing from '{existing_role}' to '{new_role}'")
+        else:
+            print(f"[DEBUG] Role is NOT changing (current: '{existing_role}')")
+
     # RBAC Integration: If role_id OR role is provided, fetch permissions
     # Case 1: role_id is provided - fetch role code and permissions
     # Case 2: role is provided but role_id is not - lookup role_id from role code, then fetch permissions
@@ -1359,17 +1437,22 @@ async def update_user(
                 role_permission_ids = [row[0] for row in perm_result.fetchall()]
                 print(f"[DEBUG] Auto-fetched {len(role_permission_ids)} permissions for role '{request.role}'")
 
-                # GRANULAR PERMISSIONS LOGIC:
-                # If permission_ids is provided, use ONLY those (custom granular selection)
-                # Do NOT merge with role defaults - this allows selecting only specific permissions
-                if request.permission_ids:
+                # GRANULAR PERMISSIONS LOGIC FOR UPDATE:
+                # If permission_ids is explicitly provided, use ONLY those (custom granular selection)
+                # If role is changing and no permission_ids → use new role defaults
+                # If role is NOT changing and no permission_ids → preserve existing permissions
+                if request.permission_ids is not None:
                     # Use ONLY the manually selected permissions (custom granular selection)
                     # This allows users to select ONLY JD permissions without getting role defaults
-                    print(f"[DEBUG] Using {len(request.permission_ids)} custom granular permissions (no merge with role defaults)")
-                else:
-                    # No manual selection, use role's default permissions
+                    print(f"[DEBUG] Using {len(request.permission_ids)} explicitly provided permissions (no merge with role defaults)")
+                elif is_role_changing:
+                    # Role is changing and no custom permissions provided → use new role's defaults
                     request.permission_ids = role_permission_ids
-                    print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
+                    print(f"[DEBUG] Role changing: Using new role's default {len(role_permission_ids)} permissions")
+                else:
+                    # Role NOT changing and no custom permissions provided → preserve existing permissions
+                    # Don't set permission_ids, let update logic skip permission update
+                    print(f"[DEBUG] Role NOT changing and no permission_ids provided: Preserving existing user permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
             # Rollback to clear failed transaction state for existing tenants
@@ -1396,8 +1479,9 @@ async def update_user(
                 }
             )
 
-    # RBAC Integration: Convert permission_ids to legacy booleans if provided
-    if request.permission_ids:
+    # RBAC Integration: Convert permission_ids to legacy booleans if explicitly provided
+    # If permission_ids is None, skip this block to preserve existing permissions
+    if request.permission_ids is not None:
         from sqlalchemy import text
 
         # FIX: Don't reset ALL permissions to False - instead, initialize with role defaults
@@ -1685,7 +1769,7 @@ async def update_user(
             request.can_access_internal_db = True
         # Otherwise keep whatever was set by role defaults
 
-    user_service = TenantUserService(db)
+    # user_service already declared at the beginning of function
     user = await user_service.update_user(
         user_id=user_id,
         data=request,

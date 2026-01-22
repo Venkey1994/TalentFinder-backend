@@ -130,6 +130,7 @@ class AuthService:
         """
         Search all tenants to find one that has a user with the given email.
         Used for non-admin user login.
+        Returns the first matching tenant found.
         """
         # Get all active tenants with databases
         # Use raw SQL to handle PostgreSQL enum type properly
@@ -180,6 +181,60 @@ class AuthService:
 
         return None
 
+    async def _find_all_tenants_by_user_email(self, email: str) -> list[Tenant]:
+        """
+        Search all tenants to find ALL tenants that have a user with the given email.
+        Used to detect multi-tenant users and return all tenant options.
+        """
+        # Get all active tenants with databases
+        result = await self.db.execute(
+            text("""
+                SELECT * FROM tenants
+                WHERE database_name IS NOT NULL
+                AND status::text IN ('ACTIVE', 'PROVISIONING')
+            """)
+        )
+        rows = result.fetchall()
+
+        # Convert rows to Tenant objects
+        all_tenants = []
+        for row in rows:
+            tenant = Tenant()
+            tenant.id = row[0]
+            tenant.name = row[1]
+            tenant.subdomain = row[2]
+            tenant.status = row[3]
+            tenant.isolation_type = row[4]
+            tenant.database_name = row[5]
+            tenant.schema_name = row[6]
+            tenant.database_host = row[7]
+            tenant.database_port = row[8]
+            all_tenants.append(tenant)
+
+        matching_tenants = []
+        for tenant in all_tenants:
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    tenant.database_name,
+                    tenant.database_host,
+                    tenant.database_port,
+                ) as tenant_db:
+                    # Set search_path if schema_name is configured
+                    if tenant.schema_name:
+                        await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+
+                    # Check if user exists in this tenant's users table
+                    sql = text("SELECT 1 FROM users WHERE email = :email AND is_active = true LIMIT 1")
+                    check_result = await tenant_db.execute(sql, {"email": email})
+                    if check_result.fetchone():
+                        print(f"[DEBUG] Found user {email} in tenant: {tenant.name}")
+                        matching_tenants.append(tenant)
+            except Exception as e:
+                print(f"[DEBUG] Error checking tenant {tenant.name}: {e}")
+                continue
+
+        return matching_tenants
+
     async def _detect_password_column(self, tenant_db: AsyncSession, schema_name: str = None) -> str:
         """Detect which password column exists in the users table"""
         table_schema = schema_name if schema_name else 'public'
@@ -206,25 +261,43 @@ class AuthService:
 
         return 'password'  # Default fallback
 
-    async def login(self, email: str, password: str) -> LoginResult:
+    async def login(self, email: str, password: str, subdomain: Optional[str] = None) -> LoginResult:
         """
         Login with email + password.
         1. Find tenant by admin_email - check tenant password first
-        2. If not found, search all tenants for user with this email
-        3. Authenticate against tenant DB users table
+        2. If subdomain provided, find tenant by subdomain
+        3. If not found, search all tenants for user with this email
+        4. Authenticate against tenant DB users table
+
+        Args:
+            email: User email
+            password: User password
+            subdomain: Optional tenant subdomain (required if user exists in multiple tenants)
 
         Returns LoginResponse on success, LoginError on failure with specific error code.
         """
         import json
 
-        print(f"[DEBUG] Login - Looking up tenant for email: {email}")
+        print(f"[DEBUG] Login - Looking up tenant for email: {email}, subdomain: {subdomain}")
 
-        # Step 1: Find tenant by admin_email (for tenant admins)
-        tenant = await self.get_tenant_by_admin_email(email)
+        # Step 1: If subdomain provided, find tenant by subdomain first
+        if subdomain:
+            tenant = await self.get_tenant_by_subdomain(subdomain)
+            if not tenant:
+                print(f"[DEBUG] Login - Tenant not found for subdomain: {subdomain}")
+                return LoginError(
+                    code=LoginErrorCode.TENANT_NOT_FOUND,
+                    message=f"No tenant found with subdomain '{subdomain}'"
+                )
+            print(f"[DEBUG] Login - Found tenant by subdomain: {tenant.name}")
+        else:
+            # Step 2: Find tenant by admin_email (for tenant admins)
+            tenant = await self.get_tenant_by_admin_email(email)
+
         is_tenant_admin_login = False
 
         # If found as tenant admin AND has password set, authenticate as tenant admin
-        if tenant and tenant.password:
+        if tenant and tenant.password and not subdomain:
             print(f"[DEBUG] Login - Found tenant admin with password: {email}")
             print(f"[DEBUG] Login - Authenticating against tenants.password")
 
@@ -241,8 +314,33 @@ class AuthService:
 
         if not tenant:
             print(f"[DEBUG] Login - No tenant admin found for email: {email}, searching all tenants...")
-            # Step 2: Search all tenants for a user with this email
-            tenant = await self._find_tenant_by_user_email(email)
+            # Step 3: Search all tenants for a user with this email
+            # First check if user exists in multiple tenants
+            all_matching_tenants = await self._find_all_tenants_by_user_email(email)
+
+            if len(all_matching_tenants) > 1:
+                # User exists in multiple tenants - return list and ask them to choose
+                print(f"[DEBUG] Login - User {email} exists in {len(all_matching_tenants)} tenants")
+                from app.schemas.auth import TenantOption
+                tenant_options = [
+                    TenantOption(
+                        tenant_id=str(t.id),
+                        tenant_name=t.name,
+                        subdomain=t.subdomain
+                    )
+                    for t in all_matching_tenants
+                ]
+                return LoginError(
+                    code=LoginErrorCode.MULTIPLE_TENANTS,
+                    message=f"Your email exists in {len(all_matching_tenants)} organizations. Please select one or login with subdomain.",
+                    tenants=tenant_options
+                )
+            elif len(all_matching_tenants) == 1:
+                # User exists in only one tenant - use it
+                tenant = all_matching_tenants[0]
+            else:
+                # User doesn't exist in any tenant
+                tenant = None
 
         if not tenant:
             print(f"[DEBUG] Login - No tenant found for email: {email}")

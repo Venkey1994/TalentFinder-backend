@@ -1494,7 +1494,9 @@ async def get_available_feature_flags(
     return {
         "plan_id": plan_id,
         "plan_name": plan_info.get("name", "Unknown"),
-        "features": features,
+        "all_features": features,  # All features with availability info (frontend expects this)
+        "available_features": [f["code"] for f in features if f["available_in_plan"]],  # Feature codes available in plan
+        "feature_details": [f for f in features if f["available_in_plan"]],  # Details of features in plan
         "features_by_category": categories,
         "total_features": len(features),
         "available_in_plan": len([f for f in features if f["available_in_plan"]]),
