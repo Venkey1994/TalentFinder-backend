@@ -544,6 +544,12 @@ async def get_quota_status(
                         print(f"[USAGE] Could not fetch local data: {local_err}")
                         traceback.print_exc()
 
+                    # Add isolation_type - prefer plan_info.isolation_type (what user subscribed to)
+                    # Fall back to current_user.isolation_type (current tenant state)
+                    plan_isolation_type = api_data.get("plan_info", {}).get("isolation_type")
+                    api_data["isolation_type"] = plan_isolation_type or current_user.isolation_type or "SCHEMA"
+                    print(f"[USAGE] isolation_type: plan_info={plan_isolation_type}, current_user={current_user.isolation_type}, final={api_data['isolation_type']}")
+
                     return {
                         "status": "success",
                         "data": api_data,
