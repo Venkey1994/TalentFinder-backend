@@ -64,6 +64,9 @@ class ResumeResponse(BaseModel):
     location: Optional[str] = None
     notice_period: Optional[str] = None
 
+    # Full extracted content from resume
+    extracted_text: Optional[str] = None
+
     # File Info
     file_name: str
     file_size_kb: Optional[int] = Field(None, alias="file_size")

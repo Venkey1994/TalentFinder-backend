@@ -530,7 +530,13 @@ async def upload_single_resume(
     # 1. AI parser says it's a valid resume
     # 2. Has at least 1 field (name, email, phone, skills, experience, education)
     # 3. Has any text content at all (even if not structured)
+    # 4. File is DOC/DOCX (parsing is unreliable for these formats)
     # Only reject if document is completely empty or clearly not a resume
+
+    # Check if file is DOC/DOCX - always accept these (parsing can be unreliable)
+    import os
+    file_ext = os.path.splitext(file.filename)[1].lower()
+    is_doc_or_docx = file_ext in ['.doc', '.docx']
 
     # Check if document has ANY resume-like content (lowered threshold to 1 field)
     has_any_resume_content = (
@@ -544,8 +550,11 @@ async def upload_single_resume(
         has_any_text  # Accept if document has any text at all (supports image-heavy resumes)
     )
 
+    # DOC/DOCX files are ALWAYS accepted - parsing is unreliable for these formats
+    if is_doc_or_docx:
+        print(f"[RESUME-VALIDATION] ACCEPTED - DOC/DOCX file (always accepted, parsing can be unreliable): {file.filename}")
     # If AI says valid, always accept
-    if parsed_resume.is_valid_resume:
+    elif parsed_resume.is_valid_resume:
         print(f"[RESUME-VALIDATION] ACCEPTED - AI flagged as valid resume")
     # If we have ANY resume content, accept (very lenient for image-based resumes)
     elif has_any_resume_content:
