@@ -246,6 +246,7 @@ class AssessmentService:
                 "created_by_name": None,
                 "title": a.title,
                 "description": a.description,
+                "version": getattr(a, 'version', 1) or 1,
                 "duration_minutes": a.duration_minutes,
                 "hr_enabled": a.hr_enabled,
                 "hr_percentage": a.hr_percentage,
@@ -257,6 +258,7 @@ class AssessmentService:
                 "coding_percentage": a.coding_percentage,
                 "coding_topics": a.coding_topics or [],
                 "coding_languages": a.coding_languages or [],
+                "proctoring_enabled": getattr(a, 'proctoring_enabled', True),
                 "status": a.status,
                 "published_at": a.published_at,
                 "invitations_count": inv_count,
@@ -280,7 +282,6 @@ class AssessmentService:
     ) -> Assessment:
         # Fetch the full JD to capture metadata snapshot
         from app.models.job_description import JobDescription
-        from app.models.activity_log import ActivityLog
 
         jd_result = await self.db.execute(
             select(JobDescription).where(JobDescription.id == data.jd_id)
@@ -327,18 +328,23 @@ class AssessmentService:
         await self.db.flush()
 
         # Log assessment creation for "total created" tracking (never decreases)
+        # Use AuditLog (not ActivityLog) for proper audit trail that persists
         try:
-            activity_log = ActivityLog(
+            from app.models.audit import AuditLog, AuditAction
+            audit_log = AuditLog(
+                tenant_id=tenant_id,
                 user_id=user_id,
-                action="assessment_created",
+                action=AuditAction.ASSESSMENT_CREATE,
                 entity_type="assessment",
                 entity_id=assessment.id,
-                entity_name=assessment.title,
                 details={"jd_id": str(data.jd_id), "title": data.title}
             )
-            self.db.add(activity_log)
+            self.db.add(audit_log)
+            print(f"[ASSESSMENT] Logged ASSESSMENT_CREATE audit for assessment {assessment.id}")
         except Exception as e:
-            print(f"[ASSESSMENT] Failed to log activity: {e}")
+            print(f"[ASSESSMENT] Failed to log audit: {e}")
+            import traceback
+            traceback.print_exc()
 
         await self.db.commit()
         return assessment
@@ -417,17 +423,30 @@ class AssessmentService:
             return 'low'
 
     async def update_assessment(
-        self, assessment_id: UUID, tenant_id: UUID, data
+        self, assessment_id: UUID, tenant_id: UUID, data, is_admin: bool = False
     ) -> Optional[Assessment]:
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return None
 
-        # AS-07: Block editing of published assessments
-        if assessment.status == "published":
+        # AS-07: Block editing of published assessments (admin can bypass)
+        if assessment.status == "published" and not is_admin:
             raise ValueError(
                 "Cannot edit a published assessment. "
                 "Please unpublish the assessment first or create a new one."
+            )
+
+        # Block editing if candidates have been invited
+        inv_count_result = await self.db.execute(
+            select(func.count(AssessmentInvitation.id))
+            .where(AssessmentInvitation.assessment_id == assessment_id)
+        )
+        invitations_count = inv_count_result.scalar() or 0
+
+        if invitations_count > 0:
+            raise ValueError(
+                f"Cannot edit assessment - {invitations_count} candidate(s) have already been invited. "
+                "Create a new assessment instead."
             )
 
         # Handle both dict and Pydantic model
@@ -435,6 +454,23 @@ class AssessmentService:
         for key, value in update_data.items():
             if hasattr(assessment, key) and value is not None:
                 setattr(assessment, key, value)
+
+        # Increment version and update title with new version
+        current_version = getattr(assessment, 'version', 1) or 1
+        new_version = current_version + 1
+        assessment.version = new_version
+
+        # Update title to reflect new version (replace old version number if present)
+        import re
+        title = assessment.title
+        # Check if title already has version pattern
+        version_pattern = r' - Version \d+$'
+        if re.search(version_pattern, title):
+            # Replace existing version
+            assessment.title = re.sub(version_pattern, f' - Version {new_version}', title)
+        else:
+            # Append version if not present
+            assessment.title = f"{title} - Version {new_version}"
 
         await self.db.commit()
         return assessment
@@ -504,29 +540,54 @@ class AssessmentService:
         await self.db.commit()
         return assessment
 
+    async def close_assessment(
+        self, assessment_id: UUID, tenant_id: UUID
+    ) -> Optional[Assessment]:
+        """
+        Close/complete an assessment.
+        Only published assessments can be closed.
+        """
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not assessment:
+            return None
+
+        # Only published assessments can be closed
+        if assessment.status != "published":
+            raise ValueError(
+                f"Only published assessments can be marked as completed. "
+                f"Current status: {assessment.status}"
+            )
+
+        assessment.status = "closed"
+        await self.db.commit()
+        return assessment
+
     async def delete_assessment(
         self, assessment_id: UUID, tenant_id: UUID, deleted_by: Optional[UUID] = None
     ) -> bool:
         """Delete an assessment and all related data."""
-        from app.models.activity_log import ActivityLog
-
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return False
 
         # Log deletion BEFORE deleting (so we have access to assessment title)
+        # Use AuditLog (not ActivityLog) for proper audit trail that persists
         try:
-            activity_log = ActivityLog(
+            from app.models.audit import AuditLog, AuditAction
+            audit_log = AuditLog(
+                tenant_id=tenant_id,
                 user_id=deleted_by,
-                action="assessment_deleted",
+                action=AuditAction.ASSESSMENT_DELETE,
                 entity_type="assessment",
                 entity_id=assessment_id,
-                entity_name=assessment.title,
                 details={"title": assessment.title, "status": str(assessment.status)}
             )
-            self.db.add(activity_log)
+            self.db.add(audit_log)
+            print(f"[ASSESSMENT] Logged ASSESSMENT_DELETE audit for assessment {assessment_id}")
         except Exception as e:
-            print(f"[ASSESSMENT] Failed to log deletion: {e}")
+            print(f"[ASSESSMENT] Failed to log deletion audit: {e}")
+            import traceback
+            traceback.print_exc()
 
         # Delete related records in correct order to avoid FK constraints
         # 1. Delete quiz answers (references attempts and assessments)
@@ -1040,34 +1101,44 @@ class AssessmentService:
             assessment_result = await self.db.execute(assessment_query)
             assessment_stats = assessment_result.first()
 
-            # Count total ever created from audit logs (never decreases)
+            # Count total ever created and deleted from audit_logs (never decreases)
+            # AuditLog uses AuditAction enum: ASSESSMENT_CREATE = "assessment_create", ASSESSMENT_DELETE = "assessment_delete"
             total_ever_created = 0
             total_deleted = 0
             try:
-                # Query audit_logs for assessment_create actions
+                # Use SQLAlchemy ORM for proper schema handling
                 created_query = select(func.count(AuditLog.id)).where(
                     AuditLog.action == AuditAction.ASSESSMENT_CREATE,
-                    AuditLog.entity_type == "assessment"
+                    AuditLog.entity_type == "assessment",
+                    AuditLog.tenant_id == tenant_id
                 )
-                if not self.skip_tenant_filter:
-                    created_query = created_query.where(AuditLog.tenant_id == tenant_id)
                 created_result = await self.db.execute(created_query)
                 total_ever_created = created_result.scalar() or 0
+                print(f"[STATS] Audit log ASSESSMENT_CREATE count: {total_ever_created}")
 
-                # Count total deleted from audit logs
+                # Count total deleted from audit_logs
                 deleted_query = select(func.count(AuditLog.id)).where(
                     AuditLog.action == AuditAction.ASSESSMENT_DELETE,
-                    AuditLog.entity_type == "assessment"
+                    AuditLog.entity_type == "assessment",
+                    AuditLog.tenant_id == tenant_id
                 )
-                if not self.skip_tenant_filter:
-                    deleted_query = deleted_query.where(AuditLog.tenant_id == tenant_id)
                 deleted_result = await self.db.execute(deleted_query)
                 total_deleted = deleted_result.scalar() or 0
+                print(f"[STATS] Audit log ASSESSMENT_DELETE count: {total_deleted}")
+
+                # If audit logs are empty but we have assessments, use current + deleted as total created
+                # This handles cases where assessments were created before audit logging was added
+                if total_ever_created == 0 and (assessment_stats.total or 0) > 0:
+                    print(f"[STATS] No audit logs found, using fallback: current({assessment_stats.total}) + deleted({total_deleted})")
+                    total_ever_created = (assessment_stats.total or 0) + total_deleted
             except Exception as e:
                 print(f"[STATS] Failed to get counts from audit logs: {e}")
-                # Fallback to current total if audit logs not available
-                total_ever_created = assessment_stats.total or 0
-                total_deleted = 0
+                import traceback
+                traceback.print_exc()
+                # Fallback: total_ever_created = current assessments + deleted count
+                # This ensures the count never goes down on delete
+                total_ever_created = (assessment_stats.total or 0) + total_deleted
+                # Keep total_deleted as is (from any partial query that worked)
 
             # Invitation stats (basic - without new columns that may not exist)
             invitation_query = select(
@@ -1098,10 +1169,37 @@ class AssessmentService:
             total_passed = attempt_stats.passed or 0
             avg_pass_rate = (total_passed / total_tested * 100) if total_tested > 0 else None
 
+            # Calculate units consumed from invitations (sum of actual units_consumed_amount)
+            # Time-based: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
+            units_consumed = 0
+            try:
+                # Sum actual units_consumed_amount from invitations
+                units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
+                if not self.skip_tenant_filter:
+                    units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                units_result = await self.db.execute(units_query)
+                units_consumed = float(units_result.scalar() or 0)
+
+                # Fallback: if units_consumed_amount column is empty/null, use legacy calculation
+                if units_consumed == 0 and (invitation_stats.completed or 0) > 0:
+                    # Legacy: count completed invitations with unit_consumed=True * 0.5
+                    legacy_query = select(func.count(AssessmentInvitation.id)).where(
+                        AssessmentInvitation.unit_consumed == True
+                    )
+                    if not self.skip_tenant_filter:
+                        legacy_query = legacy_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                    legacy_result = await self.db.execute(legacy_query)
+                    legacy_count = legacy_result.scalar() or 0
+                    units_consumed = legacy_count * 0.5
+            except Exception as e:
+                print(f"[STATS] Failed to get units: {e}")
+                # Fallback to legacy count
+                units_consumed = (invitation_stats.completed or 0) * 0.5
+
             return {
                 "total_assessments": assessment_stats.total or 0,
-                "total_ever_created": total_ever_created,  # Never decreases (from activity logs)
-                "total_deleted": total_deleted,  # Never decreases (from activity logs)
+                "total_ever_created": total_ever_created,  # Never decreases (from audit logs)
+                "total_deleted": total_deleted,  # Increases on delete (from audit logs)
                 "active_assessments": assessment_stats.active or 0,
                 "draft_assessments": assessment_stats.draft or 0,
                 "closed_assessments": assessment_stats.closed or 0,
@@ -1112,7 +1210,7 @@ class AssessmentService:
                 "total_failed": attempt_stats.failed or 0,
                 "average_pass_rate": round(avg_pass_rate, 1) if avg_pass_rate else None,
                 "average_score": round(float(attempt_stats.avg_score), 1) if attempt_stats.avg_score else None,
-                "units_consumed": (invitation_stats.completed or 0) * 0.5,  # Each 100% completion = 0.5 units
+                "units_consumed": units_consumed,  # From audit logs - doesn't decrease on delete
                 "units_refunded": 0,  # Not available without new columns
             }
         except Exception as e:
@@ -1318,7 +1416,7 @@ class AssessmentService:
             func.sum(case((AssessmentInvitation.status == InvitationStatus.STARTED, 1), else_=0)).label('in_progress'),
             func.sum(case((AssessmentInvitation.status == InvitationStatus.PENDING, 1), else_=0)).label('not_started'),
             func.sum(case((AssessmentInvitation.status == InvitationStatus.EXPIRED, 1), else_=0)).label('expired'),
-            func.sum(case((AssessmentInvitation.unit_consumed == True, 0.5), else_=0)).label('units_consumed'),  # Each completion = 0.5 units
+            func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0).label('units_consumed'),  # Time-based: 0, 0.5, or 1 units
             func.sum(case((AssessmentInvitation.refund_status == RefundStatus.REQUESTED, 1), else_=0)).label('refunds_pending'),
             func.sum(case((AssessmentInvitation.refund_status == RefundStatus.APPROVED, 1), else_=0)).label('refunds_approved'),
         )

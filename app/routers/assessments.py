@@ -723,6 +723,7 @@ async def get_assessment(
         created_by_name=None,
         title=assessment.title,
         description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -827,6 +828,7 @@ async def create_assessment(
         created_by_name=current_user.name,
         title=assessment.title,
         description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -860,9 +862,10 @@ async def update_assessment(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Update an assessment (only drafts can be updated).
+    Update an assessment (only drafts can be updated by regular users).
 
-    AS-07: Published assessments cannot be edited.
+    AS-07: Published assessments cannot be edited by regular users.
+    Administrators can update published assessments.
     """
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
@@ -871,9 +874,10 @@ async def update_assessment(
             assessment_id=assessment_id,
             tenant_id=current_user.tenant_id,
             data=request,
+            is_admin=current_user.is_tenant_admin,
         )
     except ValueError as e:
-        # AS-07: Handle attempt to edit published assessment
+        # AS-07: Handle attempt to edit published assessment (non-admin)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -924,6 +928,7 @@ async def update_assessment(
         created_by_name=None,
         title=assessment.title,
         description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1025,6 +1030,104 @@ async def publish_assessment(
         created_by_name=None,
         title=assessment.title,
         description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.post("/{assessment_id}/close", response_model=AssessmentResponse)
+async def close_assessment(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Close/complete an assessment.
+    Only published assessments can be closed.
+    Closed assessments can no longer accept new invitations.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        assessment = await assessment_service.close_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "CLOSE_FAILED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    # Log to audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_UPDATE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+                "action": "closed",
+                "new_status": "closed",
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment close: {e}")
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1385,8 +1488,9 @@ async def list_invitations(
     )
 
 
-@router.get("/{assessment_id}/results", response_model=AssessmentResultsListResponse)
+@router.get("/{assessment_id}/results")
 async def list_assessment_results(
+    request: Request,
     assessment_id: UUID,
     passed: Optional[bool] = None,
     score_min: Optional[float] = None,
@@ -1407,104 +1511,208 @@ async def list_assessment_results(
     - Stats: passed, failed, in_progress counts
     """
     from sqlalchemy import func
+    from fastapi.responses import JSONResponse
+    import traceback
 
-    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    # Helper to add CORS headers
+    def cors_response(data, status_code=200):
+        origin = request.headers.get("origin", "http://localhost:3000")
+        response = JSONResponse(content=data, status_code=status_code)
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        return response
 
-    # Get the assessment to get title and JD info
-    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
-    if not assessment:
-        raise HTTPException(status_code=404, detail="Assessment not found")
+    try:
+        assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
-    assessment_title = assessment.title or "Untitled Assessment"
-    jd_title = "General Assessment"
-    jd_id = assessment.jd_id  # AS-22: JD ID for JD-wise mapping
-    if assessment.job_description:
-        jd_title = assessment.job_description.title or jd_title
+        # Get the assessment to get title and JD info
+        assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+        if not assessment:
+            raise HTTPException(status_code=404, detail="Assessment not found")
 
-    results, total = await assessment_service.list_results(
-        assessment_id=assessment_id,
-        tenant_id=current_user.tenant_id,
-        passed=passed,
-        score_min=score_min,
-        score_max=score_max,
-        search=search,
-        page=page,
-        page_size=page_size,
-    )
+        assessment_title = assessment.title or "Untitled Assessment"
+        jd_title = "General Assessment"
+        jd_id = assessment.jd_id  # AS-22: JD ID for JD-wise mapping
+        if assessment.job_description:
+            jd_title = assessment.job_description.title or jd_title
 
-    # Calculate stats including in_progress and pending
-    passed_count = 0
-    failed_count = 0
-    in_progress_count = 0
-    pending_count = 0
-    scores = []
+        results, total = await assessment_service.list_results(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            passed=passed,
+            score_min=score_min,
+            score_max=score_max,
+            search=search,
+            page=page,
+            page_size=page_size,
+        )
 
-    # Build response items - results are (invitation, attempt) tuples
-    items = []
-    for row in results:
-        invitation = row[0]  # AssessmentInvitation
-        attempt = row[1]  # AssessmentAttempt or None
+        # Calculate stats including in_progress and pending
+        passed_count = 0
+        failed_count = 0
+        in_progress_count = 0
+        pending_count = 0
+        scores = []
 
-        # Determine status based on attempt state
-        if attempt is None:
-            # No attempt - candidate hasn't started yet
-            attempt_status = "pending"
-            pending_count += 1
-        elif attempt.completed_at:
-            attempt_status = "completed"
-            if attempt.passed:
-                passed_count += 1
-            elif attempt.passed is False:
-                failed_count += 1
-            if attempt.overall_score is not None:
-                scores.append(float(attempt.overall_score))
-        elif attempt.started_at:
-            attempt_status = "in_progress"
-            in_progress_count += 1
-        else:
-            attempt_status = "pending"
-            pending_count += 1
+        # Build response items - results are (invitation, attempt) tuples
+        items = []
+        # Get passing threshold from assessment (default 60%)
+        passing_threshold = assessment.passing_threshold if assessment and hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 60
 
-        # Apply status filter if provided
-        if status_filter and attempt_status != status_filter:
-            continue
+        # Fetch all AssessmentResult records for this assessment's attempts in one query
+        # This is more efficient than querying for each attempt individually
+        attempt_ids = [row[1].id for row in results if row[1] is not None]
+        assessment_results_map = {}  # Use str(uuid) as key to avoid type mismatches
 
-        items.append(AssessmentAttemptResponse(
-            id=attempt.id if attempt else None,
-            invitation_id=invitation.id,
-            assessment_id=assessment_id,  # AS-22: Assessment Definition ID
-            jd_id=jd_id,  # AS-22: JD ID for JD-wise mapping
-            candidate_name=invitation.candidate_name,
-            candidate_email=invitation.candidate_email,
-            candidate_phone=invitation.candidate_phone,
-            invite_source=invitation.invite_source,
-            assessment_title=assessment_title,
-            jd_title=jd_title,
-            started_at=attempt.started_at if attempt else None,
-            completed_at=attempt.completed_at if attempt else None,
-            time_spent_seconds=attempt.time_spent_seconds if attempt else None,
-            hr_score=attempt.hr_score if attempt else None,
-            technical_score=attempt.technical_score if attempt else None,
-            coding_score=attempt.coding_score if attempt else None,
-            overall_score=attempt.overall_score if attempt else None,
-            passed=attempt.passed if attempt else None,
-            status=attempt_status,
-        ))
+        if attempt_ids:
+            from app.models.assessment import AssessmentResult
+            result_query = await db.execute(
+                select(AssessmentResult).where(AssessmentResult.attempt_id.in_(attempt_ids))
+            )
+            results_found = result_query.scalars().all()
+            for ar in results_found:
+                # Use string key to avoid UUID type comparison issues
+                assessment_results_map[str(ar.attempt_id)] = ar
 
-    average_score = sum(scores) / len(scores) if scores else None
+        for row in results:
+            invitation = row[0]  # AssessmentInvitation
+            attempt = row[1]  # AssessmentAttempt or None
 
-    return AssessmentResultsListResponse(
-        items=items,
-        total=total,
-        page=page,
-        page_size=page_size,
-        completed_count=passed_count + failed_count,
-        passed_count=passed_count,
-        failed_count=failed_count,
-        in_progress_count=in_progress_count,
-        pending_count=pending_count,
-        average_score=average_score,
-    )
+            # Determine status based on attempt state
+            passed_value = None
+            overall_score_value = None
+            if attempt is None:
+                # No attempt - candidate hasn't started yet
+                attempt_status = "pending"
+                pending_count += 1
+            elif attempt.completed_at:
+                attempt_status = "completed"
+
+                # Get AssessmentResult if available (has the authoritative scoring data)
+                # Use string key to match how we stored it in the map
+                assessment_result = assessment_results_map.get(str(attempt.id))
+
+                # Determine passed status - Priority:
+                # 1) AssessmentResult.pass_status if available (most accurate)
+                # 2) attempt.passed if set
+                # 3) Calculate from score and threshold
+                if assessment_result:
+                    # Use AssessmentResult data (most accurate)
+                    if assessment_result.pass_status == "passed":
+                        passed_value = True
+                    elif assessment_result.pass_status == "failed":
+                        passed_value = False
+                    elif assessment_result.pass_status == "error":
+                        # Scoring failed - treat as failed (0% score)
+                        passed_value = False
+                    # Get overall score from AssessmentResult
+                    if assessment_result.overall_score is not None:
+                        overall_score_value = float(assessment_result.overall_score)
+
+                # Fallback to attempt data if no AssessmentResult
+                if passed_value is None:
+                    passed_value = attempt.passed
+                if overall_score_value is None and attempt.overall_score is not None:
+                    overall_score_value = float(attempt.overall_score)
+
+                # If still None, calculate from score
+                if passed_value is None and overall_score_value is not None:
+                    passed_value = overall_score_value >= passing_threshold
+
+                # Count passed/failed
+                if passed_value is True:
+                    passed_count += 1
+                elif passed_value is False:
+                    failed_count += 1
+                # If passed_value is still None (no score yet), don't count either way
+
+                if overall_score_value is not None:
+                    scores.append(overall_score_value)
+            elif attempt.started_at:
+                attempt_status = "in_progress"
+                in_progress_count += 1
+            else:
+                attempt_status = "pending"
+                pending_count += 1
+
+            # Apply status filter if provided
+            if status_filter and attempt_status != status_filter:
+                continue
+
+            # Use overall_score_value if we computed it, otherwise fall back to attempt
+            final_overall_score = overall_score_value if overall_score_value is not None else (attempt.overall_score if attempt else None)
+
+            items.append(AssessmentAttemptResponse(
+                id=attempt.id if attempt else None,
+                invitation_id=invitation.id,
+                assessment_id=assessment_id,  # AS-22: Assessment Definition ID
+                jd_id=jd_id,  # AS-22: JD ID for JD-wise mapping
+                candidate_name=invitation.candidate_name,
+                candidate_email=invitation.candidate_email,
+                candidate_phone=invitation.candidate_phone,
+                invite_source=invitation.invite_source,
+                assessment_title=assessment_title,
+                jd_title=jd_title,
+                started_at=attempt.started_at if attempt else None,
+                completed_at=attempt.completed_at if attempt else None,
+                time_spent_seconds=attempt.time_spent_seconds if attempt else None,
+                hr_score=attempt.hr_score if attempt else None,
+                technical_score=attempt.technical_score if attempt else None,
+                coding_score=attempt.coding_score if attempt else None,
+                overall_score=final_overall_score,
+                passed=passed_value,  # Use calculated passed_value from AssessmentResult or attempt
+                status=attempt_status,
+            ))
+
+        average_score = sum(scores) / len(scores) if scores else None
+
+        # Convert items to dict for JSON serialization
+        items_data = []
+        for item in items:
+            item_dict = {
+                "id": str(item.id) if item.id else None,
+                "invitation_id": str(item.invitation_id),
+                "assessment_id": str(item.assessment_id),
+                "jd_id": str(item.jd_id) if item.jd_id else None,
+                "candidate_name": item.candidate_name,
+                "candidate_email": item.candidate_email,
+                "candidate_phone": item.candidate_phone,
+                "invite_source": item.invite_source,
+                "assessment_title": item.assessment_title,
+                "jd_title": item.jd_title,
+                "started_at": item.started_at.isoformat() if item.started_at else None,
+                "completed_at": item.completed_at.isoformat() if item.completed_at else None,
+                "time_spent_seconds": item.time_spent_seconds,
+                "hr_score": float(item.hr_score) if item.hr_score is not None else None,
+                "technical_score": float(item.technical_score) if item.technical_score is not None else None,
+                "coding_score": float(item.coding_score) if item.coding_score is not None else None,
+                "overall_score": float(item.overall_score) if item.overall_score is not None else None,
+                "passed": item.passed,
+                "status": item.status,
+            }
+            items_data.append(item_dict)
+
+        return cors_response({
+            "items": items_data,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "completed_count": passed_count + failed_count,
+            "passed_count": passed_count,
+            "failed_count": failed_count,
+            "in_progress_count": in_progress_count,
+            "pending_count": pending_count,
+            "average_score": float(average_score) if average_score is not None else None,
+        })
+
+    except Exception as e:
+        logger.error(f"[RESULTS_ERROR] {type(e).__name__}: {e}")
+        traceback.print_exc()
+        return cors_response({
+            "detail": str(e),
+            "type": type(e).__name__,
+            "message": "Failed to fetch assessment results"
+        }, status_code=500)
 
 
 # Export Results API - MUST be before /{result_id} route to avoid route conflict
@@ -1608,6 +1816,17 @@ async def get_result_details(
     )
     assessment_result = assessment_result_query.scalar_one_or_none()
 
+    # DEBUG: Log what data exists
+    print(f"[DEBUG-RESULTS] ========== RESULT DETAILS FOR {result_id} ==========")
+    print(f"[DEBUG-RESULTS] assessment_result exists: {assessment_result is not None}")
+    if assessment_result:
+        print(f"[DEBUG-RESULTS] overall_score: {assessment_result.overall_score}")
+        print(f"[DEBUG-RESULTS] pass_status: {assessment_result.pass_status}")
+        print(f"[DEBUG-RESULTS] candidate_insights: {assessment_result.candidate_insights}")
+        print(f"[DEBUG-RESULTS] hiring_recommendation: {assessment_result.hiring_recommendation}")
+    print(f"[DEBUG-RESULTS] attempt.passed: {attempt.passed}")
+    print(f"[DEBUG-RESULTS] attempt.overall_score: {attempt.overall_score}")
+
     # Get all questions and answers for this attempt
     questions_result = await db.execute(
         select(AssessmentQuizAns)
@@ -1616,16 +1835,90 @@ async def get_result_details(
     )
     questions = questions_result.scalars().all()
 
+    # DEBUG: Log question feedback data
+    print(f"[DEBUG-RESULTS] Total questions: {len(questions)}")
+    for i, q in enumerate(questions[:3]):  # Log first 3 questions
+        print(f"[DEBUG-RESULTS] Q{i+1} ({q.round_type}): feedback={q.feedback[:100] if q.feedback else 'NONE'}...")
+        print(f"[DEBUG-RESULTS] Q{i+1}: strengths={q.strengths}, improvements={q.improvements}")
+
     # Determine scoring status
     scoring_status = "pending"
-    if assessment_result and assessment_result.overall_score is not None:
-        scoring_status = "completed"
+    if assessment_result:
+        # Check if scoring actually completed or if it was an error
+        if assessment_result.pass_status == "error":
+            scoring_status = "error"  # Scoring failed, needs retry
+        elif assessment_result.overall_score is not None:
+            scoring_status = "completed"
     elif attempt.completed_at and not assessment_result:
         scoring_status = "processing"
 
+    # Determine passed status - check multiple sources
+    # Priority: 1) attempt.passed, 2) assessment_result.pass_status, 3) calculate from score
+    # Get passing threshold (default 60%)
+    passing_threshold = 60
+    if assessment_result and assessment_result.passing_threshold:
+        passing_threshold = assessment_result.passing_threshold
+    elif assessment and hasattr(assessment, 'passing_threshold') and assessment.passing_threshold:
+        passing_threshold = assessment.passing_threshold
+
+    passed_value = attempt.passed
+    if passed_value is None:
+        if assessment_result:
+            # Check pass_status from assessment_result
+            if assessment_result.pass_status == "passed":
+                passed_value = True
+            elif assessment_result.pass_status == "failed":
+                passed_value = False
+            elif assessment_result.overall_score is not None:
+                # Calculate from score and threshold
+                passed_value = float(assessment_result.overall_score) >= passing_threshold
+        # Fallback: if still None but attempt has score, calculate from attempt.overall_score
+        if passed_value is None and attempt.overall_score is not None:
+            passed_value = float(attempt.overall_score) >= passing_threshold
+
     # Build question evaluations
     question_evaluations = []
+    import json
     for q in questions:
+        # Parse feedback JSON to extract ideal_answer, summary, strengths, improvements
+        feedback_text = q.feedback
+        ideal_answer = None
+        feedback_strengths = q.strengths or []
+        feedback_improvements = q.improvements or []
+
+        if q.feedback:
+            try:
+                feedback_obj = json.loads(q.feedback)
+                if isinstance(feedback_obj, dict):
+                    # Extract ideal/model answer from feedback.correct_answer
+                    ideal_answer = feedback_obj.get("correct_answer")
+                    # Use summary as the feedback text for display
+                    feedback_text = feedback_obj.get("summary", q.feedback)
+                    # Also extract strengths and improvements from feedback if not already stored
+                    if not feedback_strengths:
+                        feedback_strengths = feedback_obj.get("strengths", [])
+                    if not feedback_improvements:
+                        feedback_improvements = feedback_obj.get("improvements", [])
+            except (json.JSONDecodeError, TypeError):
+                # If not JSON, use the raw feedback
+                feedback_text = q.feedback
+
+        # For MCQ questions, build correct answer text from options if available
+        correct_answer_display = q.correct_answer
+        if q.question_type in ("single_choice", "multiple_choice") and q.options and q.correct_answer:
+            # Map option IDs to their text for display
+            try:
+                options_list = q.options if isinstance(q.options, list) else []
+                correct_ids = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
+                correct_texts = []
+                for opt in options_list:
+                    if isinstance(opt, dict) and opt.get("id") in correct_ids:
+                        correct_texts.append(f"({opt.get('id')}) {opt.get('text', '')}")
+                if correct_texts:
+                    correct_answer_display = correct_texts
+            except Exception:
+                pass  # Keep original correct_answer if parsing fails
+
         question_evaluations.append({
             "question_id": str(q.id),
             "round_type": q.round_type,
@@ -1635,13 +1928,14 @@ async def get_result_details(
             "candidate_selected_options": q.candidate_selected_options,
             "candidate_code_submission": q.candidate_code_submission,
             "options": q.options,
-            "correct_answer": q.correct_answer,
+            "correct_answer": correct_answer_display,
+            "ideal_answer": ideal_answer,  # Model answer for text questions
             "points_possible": q.points or 10,
             "points_earned": float(q.score) if q.score is not None else 0,
             "is_correct": q.is_correct if q.is_correct is not None else (q.score is not None and float(q.score) >= (q.points or 10) * 0.7),
-            "feedback": q.feedback,
-            "strengths": q.strengths or [],
-            "areas_for_improvement": q.improvements or [],
+            "feedback": feedback_text,
+            "strengths": feedback_strengths,
+            "areas_for_improvement": feedback_improvements,
         })
 
     # Build round scores
@@ -1695,8 +1989,8 @@ async def get_result_details(
         "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
         "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
         "time_spent_seconds": attempt.time_spent_seconds,
-        "overall_score": float(attempt.overall_score) if attempt.overall_score else None,
-        "passed": attempt.passed,
+        "overall_score": float(assessment_result.overall_score) if assessment_result and assessment_result.overall_score is not None else (float(attempt.overall_score) if attempt.overall_score else None),
+        "passed": passed_value,
         "scoring_status": scoring_status,  # "pending", "processing", or "completed"
         "round_scores": round_scores,
         "question_evaluations": question_evaluations,
@@ -1765,6 +2059,112 @@ async def delete_assessment_result(
     await db.commit()
 
     return None
+
+
+# RE-SCORE: Retry scoring for a failed attempt
+@router.post("/{assessment_id}/results/{result_id}/rescore")
+async def rescore_assessment_result(
+    assessment_id: UUID,
+    result_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Re-trigger scoring for an assessment attempt.
+
+    Use this when:
+    - Scoring failed due to AI errors
+    - Scoring shows "AI scoring failed" message
+    - You want to re-evaluate with updated scoring logic
+
+    This will:
+    - Delete existing error results (if any)
+    - Clear existing question scores
+    - Trigger fresh background scoring
+    """
+    import asyncio
+    from sqlalchemy import delete as sql_delete
+    from sqlalchemy.orm import joinedload
+
+    # Verify the attempt exists and belongs to this assessment
+    result = await db.execute(
+        select(AssessmentAttempt)
+        .options(joinedload(AssessmentAttempt.invitation))
+        .where(
+            AssessmentAttempt.id == result_id,
+            AssessmentAttempt.assessment_id == assessment_id,
+        )
+    )
+    attempt = result.unique().scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Result not found",
+        )
+
+    if not attempt.completed_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot rescore - assessment not completed",
+        )
+
+    # Delete existing result record (including error results)
+    await db.execute(
+        sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
+    )
+
+    # Reset question scores
+    await db.execute(
+        update(AssessmentQuizAns)
+        .where(AssessmentQuizAns.attempt_id == result_id)
+        .values(
+            score=None,
+            points_earned=None,
+            is_correct=None,
+            feedback=None,
+            strengths=None,
+            improvements=None,
+            scored_at=None,
+            status="pending",
+        )
+    )
+
+    # Reset attempt scores
+    attempt.overall_score = None
+    attempt.passed = None
+    attempt.hr_score = None
+    attempt.technical_score = None
+    attempt.coding_score = None
+
+    await db.commit()
+
+    # Trigger background scoring using current_user's tenant info
+    from app.routers.candidate import run_background_scoring
+
+    print(f"[RESCORE] Starting re-scoring for attempt {result_id}")
+    print(f"[RESCORE] Tenant: db={current_user.database_name}, schema={current_user.schema_name}")
+
+    asyncio.create_task(
+        run_background_scoring(
+            attempt_id=attempt.id,
+            invitation_id=attempt.invitation.id if attempt.invitation else None,
+            assessment_id=assessment_id,
+            tenant_db_name=current_user.database_name or "",
+            tenant_schema=current_user.schema_name or "",
+            tenant_host=current_user.database_host,
+            tenant_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA",
+            task_retry=0,
+            max_task_retries=2,
+        )
+    )
+
+    return {
+        "success": True,
+        "message": "Re-scoring started. Results will be updated shortly.",
+        "attempt_id": str(result_id),
+    }
 
 
 # 2. Clone Assessment API
@@ -1885,12 +2285,12 @@ async def complete_candidate_assessment(
 ):
     """
     Complete the assessment (manual submit or auto-submit at 30 min).
-    **Consumes 0, 0.5, or 1 Assessment Unit (AS) based on completion** - UN04
+    **Consumes 0, 0.5, or 1 Assessment Unit (AS) based on TIME percentage** - UN04
 
-    UN04 Pattern: Complete → Evaluate completion → Consume based on completion %
-    - 0% completion → 0 units
-    - 1-99% completion → 0.5 units (partial)
-    - 100% completion → 1 unit (full)
+    UN04 Pattern: Complete → Evaluate time used → Consume based on time %
+    - < 20% of duration → 0 units (quick completion)
+    - 20-80% of duration → 0.5 units (normal completion)
+    - > 80% of duration → 1 unit (full time usage)
     """
     # Get attempt and assessment
     attempt_result = await db.execute(
@@ -2013,8 +2413,16 @@ async def complete_candidate_assessment(
         answered_questions=answered_questions,
     )
 
-    # UN04 AC1 & AC2: Determine unit deduction based on completion
-    units_to_deduct = determine_unit_deduction(completion_percentage)
+    # UN04 AC1 & AC2: Determine unit deduction based on TIME percentage
+    # Get time spent and duration for time-based calculation
+    time_spent_seconds = attempt.time_spent_seconds or 0
+    duration_minutes = assessment.duration_minutes if assessment else 30
+
+    units_to_deduct = determine_unit_deduction(
+        completion_percentage=completion_percentage,
+        time_spent_seconds=time_spent_seconds,
+        duration_minutes=duration_minutes,
+    )
 
     print(f"[UN04] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
     print(f"[UN04] Units to deduct: {units_to_deduct} AS")

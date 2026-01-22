@@ -235,10 +235,36 @@ question_score = (relevance + depth + structure + communication) / 4 * 10
 ## Coding Challenge Scoring (0-100 scale)
 
 ### 1. Correctness (50%)
-Based on test case results:
+
+**IMPORTANT: Evaluate correctness using BOTH methods below:**
+
+**Method A - If test_results are provided:**
 ```
 correctness_score = (passed_tests / total_tests) * 50
 ```
+
+**Method B - If NO test_results (null/empty) - ANALYZE THE CODE LOGIC DIRECTLY:**
+You MUST read and understand the code to determine if it solves the problem correctly.
+
+| Score | Description |
+|-------|-------------|
+| 50% | Code logic is correct and would solve the problem for all cases |
+| 40% | Code logic is mostly correct, handles main cases |
+| 30% | Code has the right approach but has bugs or edge case issues |
+| 20% | Partial solution, some correct logic but significant issues |
+| 10% | Attempted solution but fundamentally flawed |
+| 0% | No code, empty submission, or completely wrong approach |
+
+**Example - Palindrome Check:**
+```python
+def is_palindrome(s):
+    s = s.lower().replace(" ", "")
+    return s == s[::-1]
+```
+This code is CORRECT (50%) because:
+- Normalizes string (lowercase, removes spaces)
+- Compares string with its reverse using s[::-1]
+- Returns correct boolean result
 
 ### 2. Code Quality (30%)
 | Aspect | Weight | Criteria |
@@ -516,11 +542,11 @@ class ScoringAgent:
 
         print(f"[SCORING_AGENT] Initializing Hybrid Scoring Agent with API key: {'Set' if api_key else 'NOT SET'}")
 
-        # Use gpt-5.1-mini for accurate evaluation
+        # Use gpt-4o-mini for accurate evaluation (cost-effective)
         self.agent = Agent(
             name="Assessment Scoring Agent",
             model=OpenAIChat(
-                id="gpt-5.1-mini",
+                id="gpt-4o-mini",
                 api_key=api_key,
             ),
             instructions=SCORING_AGENT_INSTRUCTIONS,
@@ -1053,21 +1079,32 @@ def build_assessment_config_for_scoring(assessment, passing_threshold: float = 7
             "weightage_percent": assessment.coding_percentage,
         })
 
-    # Get experience level from JD if available
-    # Note: relationship is named 'job_description', not 'jd'
+    # Get experience level from assessment or JD if available
+    # Assessment has jd_experience_level field, JD has experience_min/experience_max
     experience_level = "mid"  # default
     jd = assessment.job_description
-    if jd:
-        jd_experience = jd.experience_required or getattr(jd, 'job_level', '') or ""
-        jd_experience_lower = jd_experience.lower() if jd_experience else ""
 
-        if any(x in jd_experience_lower for x in ["junior", "entry", "fresher", "0-2", "1-2"]):
+    # First check assessment's jd_experience_level field
+    if assessment.jd_experience_level:
+        exp_level = assessment.jd_experience_level.lower()
+        if exp_level in ["junior", "entry", "fresher"]:
             experience_level = "junior"
-        elif any(x in jd_experience_lower for x in ["mid", "intermediate", "3-5", "2-4"]):
+        elif exp_level in ["mid", "intermediate"]:
             experience_level = "mid"
-        elif any(x in jd_experience_lower for x in ["senior", "5-8", "5+", "6-8"]):
+        elif exp_level in ["senior"]:
             experience_level = "senior"
-        elif any(x in jd_experience_lower for x in ["lead", "principal", "staff", "expert", "8+", "10+"]):
+        elif exp_level in ["lead", "principal", "staff", "expert"]:
+            experience_level = "lead"
+    # Fallback to JD experience_min if available
+    elif jd and jd.experience_min is not None:
+        exp_min = jd.experience_min
+        if exp_min <= 2:
+            experience_level = "junior"
+        elif exp_min <= 5:
+            experience_level = "mid"
+        elif exp_min <= 8:
+            experience_level = "senior"
+        else:
             experience_level = "lead"
 
     return {

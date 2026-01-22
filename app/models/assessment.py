@@ -1,7 +1,7 @@
 """
 Assessment Models
 """
-from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL
+from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL, Numeric
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -161,6 +161,7 @@ class Assessment(Base):
 
     title = Column(String(255), nullable=False)
     description = Column(Text)
+    version = Column(Integer, default=1)  # Assessment version - increments on each edit/publish
 
     # Duration is FIXED at 30 minutes
     duration_minutes = Column(Integer, default=30)
@@ -240,6 +241,7 @@ class AssessmentInvitation(Base):
     refund_processed_at = Column(DateTime)
     refund_rejection_reason = Column(Text)
     unit_consumed = Column(Boolean, default=False)
+    units_consumed_amount = Column(Numeric(3, 1), default=0)  # Actual units consumed: 0, 0.5, or 1
 
     # Error tracking
     errors = Column(JSONB, default=[])

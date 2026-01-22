@@ -10,7 +10,7 @@ from typing import Optional, List, Dict, Any
 from uuid import UUID
 import uuid as uuid_module
 from datetime import datetime, timedelta
-from sqlalchemy import select, update, or_
+from sqlalchemy import select, update, or_, delete
 from sqlalchemy.orm import joinedload
 import asyncio
 
@@ -135,9 +135,11 @@ class AssessmentInfoResponse(BaseModel):
     # Attempt status - ADDED these missing fields!
     attempt_id: Optional[str] = None
     attempt_status: Optional[str] = None
+    attempt_started_at: Optional[datetime] = None  # When attempt started - for timer resume on page refresh
     can_start: bool  # ADDED - was missing!
     can_resume: bool  # ADDED - was missing!
     message: str  # ADDED - was missing!
+    session_token: Optional[str] = None  # Return session token for page refresh support
 
 
 class ConsentRequest(BaseModel):
@@ -309,9 +311,12 @@ class QuestionEvaluationResponse(BaseModel):
     points_earned: float
     points_possible: float
     is_correct: bool
-    feedback: str
+    feedback: str  # Summary/main feedback text
+    feedback_summary: Optional[str] = None  # One-line assessment
+    ideal_answer: Optional[str] = None  # What a correct/good answer should include (for text questions)
     strengths: List[str]
     areas_for_improvement: List[str]
+    penalties_applied: List[str] = []  # Any penalties (buzzwords, etc.)
     # Candidate's answer
     candidate_answer_text: Optional[str] = None
     candidate_selected_options: Optional[List[str]] = None
@@ -530,7 +535,9 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     # Handle feedback - could be string or object
                     feedback_data = q_eval.get("feedback", "")
                     if isinstance(feedback_data, dict):
-                        feedback_text = feedback_data.get("summary", "")
+                        # Store full feedback as JSON string (includes correct_answer for text questions)
+                        import json
+                        feedback_text = json.dumps(feedback_data)
                         strengths = feedback_data.get("strengths", [])
                         improvements = feedback_data.get("improvements", [])
                     else:
@@ -768,37 +775,16 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     attempt_status = "not_started"
                     print(f"[DEBUG] Attempt {attempt_id} not started yet")
 
-            # ========== SINGLE SESSION ENFORCEMENT ==========
-            # Only enforce session validation when assessment is actively in_progress
-            # This allows users to return after closing browser (before starting assessment)
-            # but blocks duplicate tabs once assessment has actually started
-            if attempt_status == "in_progress" and invitation.session_token:
-                incoming_session_token = request.headers.get("X-Session-Token")
-
-                if not incoming_session_token:
-                    print(f"[SESSION-BLOCK] Assessment in progress - no session token provided")
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "error": "session_conflict",
-                            "message": "This assessment is already open in another tab or browser. Please use the original tab to continue.",
-                            "code": "DUPLICATE_SESSION"
-                        }
-                    )
-
-                if incoming_session_token != invitation.session_token:
-                    print(f"[SESSION-BLOCK] Assessment in progress - session token mismatch")
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "error": "session_conflict",
-                            "message": "This assessment is already open in another tab or browser. Please use the original tab to continue.",
-                            "code": "DUPLICATE_SESSION"
-                        }
-                    )
-
-                print(f"[SESSION-OK] Session token validated for in-progress assessment")
-            # ========== END SINGLE SESSION ENFORCEMENT ==========
+            # ========== SINGLE SESSION SUPPORT ==========
+            # NOTE: Session enforcement is NOT done here on GET /assessment/{token}
+            # because page refresh would lose the session token from browser memory.
+            # Instead, we return the existing session_token in the response so the
+            # frontend can use it for subsequent state-changing requests.
+            # Session enforcement is done on POST/PUT endpoints (answer, submit, etc.)
+            existing_session_token = invitation.session_token if attempt_status == "in_progress" else None
+            if existing_session_token:
+                print(f"[SESSION-INFO] Returning existing session token for in-progress assessment")
+            # ========== END SINGLE SESSION SUPPORT ==========
 
             # Check if attempt has questions (for proper resume detection)
             has_questions = False
@@ -860,9 +846,11 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 expires_at=invitation.expires_at,
                 attempt_id=attempt_id,
                 attempt_status=attempt_status,
+                attempt_started_at=attempt.started_at if attempt else None,  # For timer resume on page refresh
                 can_start=can_start,  # CRITICAL - was missing!
                 can_resume=can_resume,  # CRITICAL - was missing!
                 message=message,  # CRITICAL - was missing!
+                session_token=existing_session_token,  # Return for page refresh support
             )
 
     except HTTPException:
@@ -978,31 +966,42 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
                 invitation.status = InvitationStatus.OPENED
                 invitation.opened_at = datetime.utcnow()
 
-            # Candidate Consent Logging: Create immutable consent log
-            from app.services.consent import ConsentService
-            consent_service = ConsentService(db)
-
-            consent_log_result = await consent_service.log_consent(
-                tenant_id=invitation.tenant_id,
-                candidate_email=invitation.candidate_email,
-                feature_name="ASSESSMENT",
-                consent_status=True,
-                ip_address=ip_address,
-                user_agent=user_agent,
-                candidate_name=invitation.candidate_name,
-                feature_context_id=invitation.assessment_id,
-                feature_context_type="assessment_invitation",
-                invitation_id=invitation.id,
-                proctoring_consent=consent.proctoring_consent,
-                data_processing_consent=True,  # Implied by terms acceptance
-            )
-
+            # Commit the core consent changes first (this is the primary record)
             await db.commit()
+
+            # Candidate Consent Logging: Create detailed consent log (optional, non-blocking)
+            # This is supplementary - the invitation.consent_accepted is the primary consent record
+            consent_log_id = None
+            try:
+                from app.services.consent import ConsentService
+                consent_service = ConsentService(db)
+
+                consent_log_result = await consent_service.log_consent(
+                    tenant_id=invitation.tenant_id,
+                    candidate_email=invitation.candidate_email,
+                    feature_name="ASSESSMENT",
+                    consent_status=True,
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    candidate_name=invitation.candidate_name,
+                    feature_context_id=invitation.assessment_id,
+                    feature_context_type="assessment_invitation",
+                    invitation_id=invitation.id,
+                    proctoring_consent=consent.proctoring_consent,
+                    data_processing_consent=True,  # Implied by terms acceptance
+                )
+                consent_log_id = consent_log_result.get("id")
+                await db.commit()
+            except Exception as consent_log_err:
+                # Log the error but don't fail - consent is already recorded on invitation
+                print(f"[CONSENT] Warning: Failed to create detailed consent log (non-critical): {consent_log_err}")
+                # No rollback needed - we already committed the core consent changes
+                # The detailed consent log table may not exist in all tenant schemas
 
             return {
                 "success": True,
                 "message": "Consent accepted",
-                "consent_log_id": consent_log_result["id"],
+                "consent_log_id": consent_log_id,
                 "session_token": new_session_token,  # Return session token for frontend to store
             }
 
@@ -2776,17 +2775,10 @@ async def run_background_scoring(
                 # Handle feedback - could be string or object
                 feedback_data = q_eval.get("feedback", "")
                 if isinstance(feedback_data, dict):
-                    # Build comprehensive feedback text including correct answer explanation
-                    summary = feedback_data.get("summary", "")
-                    correct_answer_explanation = feedback_data.get("correct_answer", "")
-                    # Combine summary and correct answer for display
-                    feedback_parts = []
-                    if summary:
-                        feedback_parts.append(summary)
-                    if correct_answer_explanation:
-                        feedback_parts.append(f"Correct Answer: {correct_answer_explanation}")
-                    feedback_text = " | ".join(feedback_parts) if feedback_parts else ""
-
+                    # Store full feedback as JSON string to preserve all components
+                    # (summary, correct_answer, strengths, improvements, penalties_applied)
+                    import json
+                    feedback_text = json.dumps(feedback_data)
                     strengths = feedback_data.get("strengths", [])
                     improvements = feedback_data.get("improvements", [])
                 else:
@@ -3011,6 +3003,14 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             if not attempt:
                 raise HTTPException(status_code=400, detail="No attempt found")
 
+            # Load assessment to get duration_minutes for time-based unit calculation
+            from app.models.assessment import Assessment
+            assessment_result = await db.execute(
+                select(Assessment).where(Assessment.id == invitation.assessment_id)
+            )
+            assessment = assessment_result.scalar_one_or_none()
+            duration_minutes = assessment.duration_minutes if assessment else 30  # Default 30 minutes
+
             # Mark as completed
             attempt.completed_at = datetime.utcnow()
             if attempt.started_at:
@@ -3043,12 +3043,17 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             await db.commit()
 
             # UN04: Consume units from tenant's pool (landlord DB)
-            # Only deduct 0.5 units if 100% completed, otherwise 0 units
+            # Time-based unit deduction: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
             from app.middleware.unit_validation import determine_unit_deduction, consume_assessment_units, log_assessment_attempt
             from app.database import AsyncSessionLocal
             from app.services.usage_tracking import track_usage_external
 
-            units_to_deduct = determine_unit_deduction(completion_percentage)
+            time_spent_seconds = attempt.time_spent_seconds or 0
+            units_to_deduct = determine_unit_deduction(
+                completion_percentage=completion_percentage,
+                time_spent_seconds=time_spent_seconds,
+                duration_minutes=duration_minutes,
+            )
             print(f"[UNIT] Units to deduct: {units_to_deduct} AS")
 
             if units_to_deduct > 0:
@@ -3069,6 +3074,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
 
                         if unit_consumed:
                             invitation.unit_consumed = True
+                            invitation.units_consumed_amount = units_to_deduct  # Store actual unit amount (0, 0.5, or 1)
                             await db.commit()
                             print(f"[UNIT] Successfully consumed {units_to_deduct} AS units. Remaining: {remaining_units}")
 
@@ -3115,8 +3121,9 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                         print(f"[UNIT] Error during unit consumption: {unit_error}")
                         # Don't fail the completion, just log the error
             else:
-                print(f"[UNIT] No units deducted (completion: {completion_percentage}%)")
+                print(f"[UNIT] No units deducted (time: {time_spent_seconds}s < 20% of {duration_minutes} min)")
                 invitation.unit_consumed = False
+                invitation.units_consumed_amount = 0  # Explicitly set to 0
                 await db.commit()
 
             # Start background scoring task
@@ -3275,6 +3282,36 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                 if q.correct_answer:
                     correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
 
+                # Parse feedback JSON to extract all components
+                feedback_text = ""
+                feedback_summary = ""
+                ideal_answer = ""
+                strengths = q.strengths or []
+                improvements = q.improvements or []
+                penalties_applied = []
+
+                if q.feedback:
+                    try:
+                        import json
+                        feedback_data = json.loads(q.feedback) if isinstance(q.feedback, str) and q.feedback.startswith('{') else None
+                        if feedback_data and isinstance(feedback_data, dict):
+                            feedback_summary = feedback_data.get("summary", "")
+                            ideal_answer = feedback_data.get("correct_answer", "")
+                            # Use from JSON if not already set from columns
+                            if not strengths:
+                                strengths = feedback_data.get("strengths", [])
+                            if not improvements:
+                                improvements = feedback_data.get("improvements", [])
+                            penalties_applied = feedback_data.get("penalties_applied", [])
+                            # Build readable feedback text
+                            feedback_text = feedback_summary
+                        else:
+                            feedback_text = q.feedback
+                            feedback_summary = q.feedback
+                    except (json.JSONDecodeError, TypeError):
+                        feedback_text = q.feedback or ""
+                        feedback_summary = q.feedback or ""
+
                 question_evaluations.append(QuestionEvaluationResponse(
                     question_id=str(q.id),
                     question_text=q.question_text or "",
@@ -3284,9 +3321,12 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                     points_earned=float(q.points_earned or 0),
                     points_possible=float(q.points or 10),
                     is_correct=q.is_correct or False,
-                    feedback=q.feedback or "",
-                    strengths=q.strengths or [],
-                    areas_for_improvement=q.improvements or [],
+                    feedback=feedback_text,
+                    feedback_summary=feedback_summary,
+                    ideal_answer=ideal_answer,
+                    strengths=strengths,
+                    areas_for_improvement=improvements,
+                    penalties_applied=penalties_applied,
                     # Candidate's answer
                     candidate_answer_text=q.candidate_answer_text,
                     candidate_selected_options=q.candidate_selected_options,
@@ -3403,6 +3443,9 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
     Send heartbeat to keep session alive and track proctoring status.
     AS-20: This endpoint is for candidates only.
     """
+    from sqlalchemy.orm.attributes import flag_modified
+    import traceback
+
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -3416,12 +3459,18 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
         tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
         isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
 
+    # Safely convert port to int
+    try:
+        port_int = int(tenant_port) if tenant_port and str(tenant_port).strip() else None
+    except (ValueError, TypeError):
+        port_int = None
+
     try:
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
             tenant_host,
-            int(tenant_port) if tenant_port else None,
+            port_int,
             isolation_type,
         ) as db:
             # Find invitation
@@ -3453,13 +3502,17 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
             # Track tab switch if tab not visible
             if heartbeat.tab_visible is False:  # Explicitly false, not just falsy
                 attempt.tab_switch_count = (attempt.tab_switch_count or 0) + 1
-                violations = attempt.proctoring_violations or []
+                # Create a NEW list to avoid JSONB mutation issues on Windows
+                existing_violations = attempt.proctoring_violations or []
                 event_timestamp = heartbeat.timestamp or datetime.utcnow()
-                violations.append({
+                new_violations = list(existing_violations)  # Create a copy
+                new_violations.append({
                     "type": "tab_not_visible",
-                    "timestamp": event_timestamp.isoformat(),
+                    "timestamp": event_timestamp.isoformat() if hasattr(event_timestamp, 'isoformat') else str(event_timestamp),
                 })
-                attempt.proctoring_violations = violations
+                attempt.proctoring_violations = new_violations
+                # Mark JSONB field as modified for SQLAlchemy dirty tracking
+                flag_modified(attempt, "proctoring_violations")
 
             # Update camera/screen status
             if heartbeat.camera_active is not None:
@@ -3486,7 +3539,8 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
     except HTTPException:
         raise
     except Exception as e:
-        print(f"[CANDIDATE] Error processing heartbeat: {e}")
+        print(f"[CANDIDATE] Error processing heartbeat: {type(e).__name__}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -3952,13 +4006,22 @@ async def retry_scoring(attempt_id: str, request: Request):
             )
             existing_result = result_check.scalar_one_or_none()
 
+            # Allow re-scoring if existing result is an error or has pass_status="error"
             if existing_result:
-                return {
-                    "success": False,
-                    "message": "Results already exist for this attempt",
-                    "overall_score": existing_result.overall_score,
-                    "pass_status": existing_result.pass_status,
-                }
+                if existing_result.pass_status == "error" or existing_result.overall_score == 0:
+                    # Delete the error result to allow re-scoring
+                    print(f"[ADMIN] Deleting error result for attempt {attempt_id} to allow re-scoring")
+                    await db.execute(
+                        delete(AssessmentResult).where(AssessmentResult.attempt_id == attempt_uuid)
+                    )
+                    await db.commit()
+                else:
+                    return {
+                        "success": False,
+                        "message": "Valid results already exist for this attempt",
+                        "overall_score": existing_result.overall_score,
+                        "pass_status": existing_result.pass_status,
+                    }
 
             # Start background scoring task
             print(f"[ADMIN] Starting manual scoring retry for attempt {attempt_id}")

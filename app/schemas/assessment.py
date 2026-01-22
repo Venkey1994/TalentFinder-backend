@@ -67,6 +67,7 @@ class AssessmentResponse(BaseModel):
 
     title: str
     description: Optional[str] = None
+    version: int = 1  # Assessment version - increments on each edit/publish
     duration_minutes: int = 30
 
     hr_enabled: bool
@@ -247,6 +248,8 @@ class AssessmentResultsListResponse(BaseModel):
 class AssessmentStatsResponse(BaseModel):
     """Dashboard stats for assessments"""
     total_assessments: int = 0
+    total_ever_created: int = 0  # Total ever created (from audit logs, never decreases)
+    total_deleted: int = 0  # Total deleted (from audit logs, increases on delete)
     active_assessments: int = 0
     draft_assessments: int = 0
     closed_assessments: int = 0
