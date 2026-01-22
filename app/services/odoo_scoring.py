@@ -80,8 +80,10 @@ class OdooScoringService:
             "industry", "location"
         ]
 
-        essential_criteria = ["job_title", "experience", "must_have_skills", "must_have_comments", "education"]
-        non_essential_criteria = ["job_hopping", "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+        # Required criteria (Must Have only) - as per Odoo scoring
+        essential_criteria = ["must_have_skills", "must_have_comments"]
+        # Preferred criteria (everything else)
+        non_essential_criteria = ["job_title", "experience", "education", "job_hopping", "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
 
         essential_scores = []
         non_essential_scores = []
@@ -118,28 +120,31 @@ class OdooScoringService:
                 "is_essential": is_essential
             })
 
-            if is_essential and score_val > 0:
+            # Include ALL scores (including 0) in the calculation
+            if is_essential:
                 essential_scores.append(score_val)
-            elif not is_essential and score_val > 0:
+            else:
                 non_essential_scores.append(score_val)
 
         # Calculate overall scores (same as Odoo)
+        # Required Score % = (sum of required scores) / (count × 10) × 100
+        # Preferred Score % = (sum of preferred scores) / (count × 10) × 100
         essential_score = (sum(essential_scores) / (len(essential_scores) * 10) * 100) if essential_scores else 0
         non_essential_score = (sum(non_essential_scores) / (len(non_essential_scores) * 10) * 100) if non_essential_scores else 0
 
-        # Overall = 60% essential + 40% non-essential
-        overall_score = (essential_score * 0.6) + (non_essential_score * 0.4)
+        # Overall = (Required % + Preferred %) / 2 (50/50 split as per Odoo)
+        overall_score = (essential_score + non_essential_score) / 2
 
-        # Determine match status
+        # Determine match status based on overall score
+        # All essential criteria must be eligible (score >= 7) for exact match
         essential_eligible = all(
             criteria_scores.get(k, {}).get("eligible", False)
             for k in essential_criteria
-            if criteria_scores.get(k, {}).get("score", 0) > 0
         )
 
-        if essential_score >= 70 and essential_eligible:
+        if overall_score >= 70 and essential_eligible:
             match_status = "exact_match"
-        elif essential_score >= 50:
+        elif overall_score >= 50:
             match_status = "partial_match"
         else:
             match_status = "no_match"
@@ -151,10 +156,10 @@ class OdooScoringService:
             "non_essential_score": round(non_essential_score, 2),
             "overall_score": round(overall_score, 2),
             "match_status": match_status,
-            "evaluation_reasoning": f"Evaluated using Odoo-style multi-criteria scoring. Essential: {essential_score:.1f}%, Non-essential: {non_essential_score:.1f}%",
+            "evaluation_reasoning": f"Required: {essential_score:.1f}% (Must Have Skills + Must Have Comments), Preferred: {non_essential_score:.1f}% (Other criteria). Overall = ({essential_score:.1f}% + {non_essential_score:.1f}%) / 2 = {overall_score:.1f}%",
             "strengths": [],
             "gaps": [],
-            "ai_summary": f"Resume scored {overall_score:.1f}% overall. Match status: {match_status}."
+            "ai_summary": f"Resume scored {overall_score:.1f}% overall. Required: {essential_score:.1f}%, Preferred: {non_essential_score:.1f}%. Match status: {match_status}."
         }
 
     async def evaluate_job_title(self, resume_text: str, job_title: str) -> Tuple[str, float, str]:
@@ -321,35 +326,77 @@ Resume:
 Must have comments:
 
 Action:
-If any one of the requirements mentioned in "Must have comments" are not met by the candidate's Resume, score based on that, do not give full score.
-Analyze the candidate's Location and the recruiter's requirement and score accordingly.
+If any one of the skill mentioned in "Must have skills" are not met by the candidate's Resume means,score based on that, do not give full score, mean time you have to think contaxual based.
+Analys the candidate's Loaction and the recruiter's requirement and score accordinlgy.
 
-To evaluate any must-have comments a candidate provides that address the core qualifications, competencies, or essential experience needed for the role. These must-have qualifications are non-negotiable.
+To evaluate any must-have comments a candidate provides in their resume or application that address the core qualifications, competencies, or essential experience needed for the role. These must-have qualifications are non-negotiable and typically include key skills, experience, certifications, or personal qualities that the company considers crucial to the success of the role.
 
-1. Understand the Must-Have Requirements:
-- Identify Core Requirements: Review which qualifications are clearly labeled as must-have.
-- Common must-have requirements include specific skills, years of experience, and proven competencies.
+1. Understand the Must-Have Requirements in the JD:
+Identify Core Requirements:
+Review the job description to understand which qualifications are clearly labeled as must-have. These are usually found in the "Requirements," "Essential Qualifications," or "Key Responsibilities" sections.
+Common must-have requirements include specific skills (e.g., programming languages, certifications), years of experience, and proven competencies (e.g., leadership, project management).
 
 2. Review the Candidate's Must-Have Comments:
-- Evaluate Relevance: Look for evidence that directly addresses the must-have qualifications.
-- Assess Specificity and Clarity: Specific comments should give clear evidence.
+Evaluate Relevance:
+Look for comments that directly address the must-have qualifications mentioned in the JD. The candidate may provide explanations or clarifications about how their background aligns with the essential requirements of the role.
+Ensure that the comments are directly relevant to the qualifications that are critical for success in the role. This can include experience, skills, certifications, or the ability to perform required tasks.
+Assess Specificity and Clarity:
+Specific comments should give clear evidence of how the candidate meets the must-have requirements. For example:
+"I have managed projects with budgets over $1M for the past 5 years, working with cross-functional teams to ensure successful delivery."
+"I hold a PMP certification and have successfully led teams of up to 15 members in agile environments."
+General or vague comments like "I have experience managing projects" are less helpful unless they provide clear context.
 
-3. Evaluate the Quality and Depth:
-- Demonstrate Experience or Proficiency
-- Relevance to Role
+3. Evaluate the Quality and Depth of the Candidate's Must-Have Comments:
+Demonstrate Experience or Proficiency:
+The candidate should clearly demonstrate how their background satisfies the must-have qualifications. This could include providing examples of past work, mentioning relevant skills or certifications, or explaining key achievements.
+Depth matters. A candidate who describes their experience in detail is more compelling than someone who offers only a superficial statement.
+Relevance to Role:
+The candidate's comments should show that their skills and experience are directly applicable to the position. For example, if the job requires cloud computing skills, the candidate should explain their hands-on experience with specific cloud platforms (e.g., AWS, Azure).
+Avoidance of Red Flags:
+Negative, evasive, or overly vague comments about must-have qualifications may be a red flag. For instance, comments like "I've worked with some cloud technologies" without specifying which technologies or the scope of the work may raise concerns.
 
-4. Assign the Must-Have Comments Score: Assign a score from 0 to 10.
+4. Assign the Must-Have Comments Score:
+Assign a score from 0 to 10, where 10 represents a perfect match, and 0 represents no alignment at all.
 
-If any Location related things mentioned in Must have comments:
-- Perfect Match (same city/region): Score 8-10
-- Different location but willing to relocate: Score 6-7
-- Distant location, no relocation mention: Score 0-5
+5. Provide Justification for the Score:
+Be Clear and Objective:
+Provide a brief rationale for the score based on how well the candidate's comments meet or fail to meet the must-have comments. Highlight specific strengths or gaps in their alignment with the JD's must-have requirements.
+Mention Specific Examples:
+Reference particular details or examples from the candidate's comments that either reinforce or weaken their application. For instance, if the candidate mentions experience managing teams but does not specify the team size or scope, this should be noted as a gap.
 
-Note: Only score for "Must have comments" only.
+If any Location related things mentioned in Must have skills:
+    Evaluate Location Fit:
+
+    Analyze the candidate's location (city, region, or country) as provided in their resume or comments.
+    Compare it to the recruiter's requirements for location (e.g., local, remote, specific region).
+    If the candidate's location aligns perfectly with the job requirement, it positively impacts the score.
+    If the candidate is located far away or not in the required location, this must be noted and factored into the score.
+    Score Adjustment for Location:
+
+    If the candidate's location is ideal (e.g., local or within the specified range), no deduction is necessary.
+    If the location does not meet the recruiter's requirement:
+    Deduct points proportionally.
+    However, consider the context—if the candidate is willing to relocate or the job allows remote work, mention this in the justification.
+    Example Scenarios:
+
+    Perfect Match:
+    "The candidate is located in the same city as the job requirement, which meets the location criteria perfectly."
+    Score: 8–10.
+
+    Non-Ideal Location:
+    "The candidate resides in a different city, but they have stated willingness to relocate."
+    Score: 6–7 (depending on relocation feasibility).
+
+    Location Not Suitable:
+    "The candidate is in a distant location with no mention of relocation or remote work flexibility."
+    Score: 0–5.
+
+Note: Only score for "Must have comments" only, do not take any additional values from Resume.
       Give Name of the criteria as "Must have comments".
       Do not mention ```json.
-      A score of 7 or higher is considered a 'pass', while a score below 7 indicates a 'fail.'
+      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
       If "Must have comments" is False do not return Anything.
+      If any skills are mentioned as 'Must Have' in "Must have comments" score it accordingly.
       If Candidate Resume is not a proper resume score it as 0.
 
 Example output format:
@@ -555,23 +602,60 @@ Resume:
 
         system_prompt = """
 Industry:
-
-To evaluate how closely the candidate's work and skills align with the industry requirements outlined in the Job Description (JD). Score on a scale from 0 to 10.
+To evaluate how closely the candidate's work and skills align with the industry requirements outlined in the Job Description (JD). You will score the relevance of the candidate's industry work and skill experience on a scale from 0 to 10, with 10 representing perfect alignment and 0 indicating no alignment.
 
 ### Rule ###
-Only score for "Industry Type" based on both **work and skills**.
-Consider the 'Job Title' if required for scoring. For Example, If Job title is 'DevOps' and Industry is 'Banking', the Recruiter needs candidates of DevOps Engineer role who worked in Banking sector.
+Only score for "Industry Type" based on both **work and skills**. Do not take any additional values from the resume beyond this criterion.
+Consider the 'Job Title' if required for scoring. For Example, If Job title is 'DevOps' and Industry is 'Banking' in the sense Recruiter need candidates of DevOps Engineer role who worked in Banking sector.
+Give Name of the criteria as "Industry Type".
+A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.'
+If "Industry Type" is 'False' or 'others', strictly do not return anything.
+If Candidate Resume is not a proper resume score it as 0.
 
 Instructions:
-1. Identify and Classify Companies in the Candidate's Resume
-2. Analyze Roles and Skills
-3. Evaluate Alignment Based on Resume Data Alone:
-   - Direct alignment: Candidate worked in the same industry specified in the JD
-   - Indirect alignment: Candidate's industry experience is adjacent or transferable
+Identify and Classify Companies in the Candidate's Resume:
 
-Note: Only score for "Industry Type" based on both **work and skills**.
+Extract company names from the resume.
+Use contextual knowledge to associate companies with industries. For example:
+JPMorgan Chase, Wells Fargo → Banking
+Amazon, Microsoft → Technology
+Pfizer, Novartis → Healthcare
+
+Analyze Roles and Skills:
+Examine the candidate's roles and responsibilities within these companies.
+Evaluate whether their roles align with the industry context outlined in the JD.
+Example: A DevOps Engineer role at JPMorgan Chase aligns with banking-related DevOps needs.
+
+Evaluate Alignment Based on Resume Data Alone:
+Determine alignment using the candidate's experience and the industry inferred from the resume.
+Direct alignment: The candidate worked in the same industry specified in the JD (e.g., banking). If candidate worked in Software and the JD industry is IT means he/she well suited.
+Indirect alignment: The candidate's industry experience is adjacent or transferable.
+
+Assign a Relevance Score:
+Score alignment on a scale from 0 to 10, based solely on the candidate's resume.
+10: Perfect alignment (e.g., candidate has both industry experience and relevant skills).
+0: No alignment (e.g., industry and skills do not overlap with JD requirements).
+
+Provide a Justification:
+Justify the assigned score based on:
+Industry classification of companies in the resume.
+Relevance of roles, skills, and certifications.
+
+Example Evaluation:
+Candidate's Resume Highlights:
+    Role: Cloud DevOps Engineer
+    Companies: JPMorgan Chase, Amazon
+    Certifications: AWS Certified Security Specialty, CCSP
+    Skills: Splunk monitoring, incident response
+Analysis:
+JPMorgan Chase is a major banking institution. This indicates direct alignment with the banking industry.
+The candidate's AWS and security certifications, along with their DevOps role, enhance relevance to banking.
+While Amazon is a technology company, the experience there might provide transferable skills for cloud-based banking roles.
+
+Note: Only score for "Industry Type" based on both **work and skills**. Do not take any additional values from the resume beyond this criterion.
+      Consider the 'Job Title' if required for scoring.
       Give Name of the criteria as "Industry Type".
-      A score of 7 or higher is considered a 'pass', while a score below 7 indicates a 'fail.'
+      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.'
       *** If "Industry Type" is 'False' or 'others', strictly do not return anything. ***
       If Candidate Resume is not a proper resume score it as 0.
       Do not mention ```json.
