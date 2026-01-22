@@ -920,21 +920,21 @@ async def list_users(
             # Roles are just labels, admins control permissions through Edit User page
             if role_ids:
                 # Just update the role name in users table for display
-                role_name_result = await db.execute(
-                    text("SELECT name FROM roles WHERE id = :role_id"),
+                role_code_result = await db.execute(
+                    text("SELECT code FROM roles WHERE id = :role_id"),
                     {"role_id": role_ids[0]}
                 )
-                role_name_row = role_name_result.fetchone()
-                rbac_role_name = role_name_row[0].lower() if role_name_row else None
+                role_code_row = role_code_result.fetchone()
+                rbac_role_code = role_code_row[0] if role_code_row else None
 
                 # Only update role column, don't touch permissions
                 current_role = user.get('role', '').lower()
-                if rbac_role_name and current_role != rbac_role_name:
-                    print(f"[UPDATE ROLE] Updating role column for {user.get('email')}: {current_role} → {rbac_role_name}")
+                if rbac_role_code and current_role != rbac_role_code.lower():
+                    print(f"[UPDATE ROLE] Updating role column for {user.get('email')}: {current_role} → {rbac_role_code}")
                     try:
                         await db.execute(
                             text("UPDATE users SET role = :role WHERE id = :user_id"),
-                            {"role": rbac_role_name, "user_id": user['id']}
+                            {"role": rbac_role_code, "user_id": user['id']}
                         )
                         await db.commit()
 
@@ -1072,19 +1072,19 @@ async def get_user(
         role_ids = [row[0] for row in role_check.fetchall()]
 
         if role_ids:
-            role_name_result = await db.execute(
-                text("SELECT name FROM roles WHERE id = :role_id"),
+            role_code_result = await db.execute(
+                text("SELECT code FROM roles WHERE id = :role_id"),
                 {"role_id": role_ids[0]}
             )
-            role_name_row = role_name_result.fetchone()
-            rbac_role_name = role_name_row[0].lower() if role_name_row else None
+            role_code_row = role_code_result.fetchone()
+            rbac_role_code = role_code_row[0] if role_code_row else None
 
             current_role = user.get('role', '').lower()
-            if rbac_role_name and current_role != rbac_role_name:
-                print(f"[GET USER] Updating role column: {current_role} → {rbac_role_name}")
+            if rbac_role_code and current_role != rbac_role_code.lower():
+                print(f"[GET USER] Updating role column: {current_role} → {rbac_role_code}")
                 await db.execute(
                     text("UPDATE users SET role = :role WHERE id = :user_id"),
-                    {"role": rbac_role_name, "user_id": user_id}
+                    {"role": rbac_role_code, "user_id": user_id}
                 )
                 await db.commit()
                 user = await user_service.get_user_by_id(user_id=user_id)
