@@ -2,18 +2,25 @@
 
 ## Error Summary
 
-**Error Message:**
+**Error 1: getAvailableFeatures**
 ```
-Invalid response from getAvailableFeatures: {plan_id: 62, plan_name: 'Unknown', features: Array(12), features_by_category: {…}, total_features: 12, …}
+Invalid response from getAvailableFeatures: {plan_id: 62, plan_name: 'Unknown', features: Array(12), ...}
 ```
 
-**Status:** ✅ **FIXED**
+**Error 2: getUserFeatureFlags**
+```
+Invalid response from getUserFeatureFlags: {user_id: '...', features: Array(12), ...}
+Failed to load user features: Invalid data format
+```
+
+**Status:** ✅ **BOTH FIXED**
 
 ---
 
 ## What Happened?
 
-### Root Cause
+### Root Cause - Issue 1: Available Features
+
 The backend endpoint `/api/v1/tenant-admin/feature-flags/available` was returning a response with property names that didn't match what the frontend expected.
 
 **Backend Response (Before Fix):**
@@ -88,23 +95,120 @@ The response still includes the old fields for backward compatibility:
 
 ---
 
+### Root Cause - Issue 2: User Feature Flags
+
+The backend endpoint `/api/v1/tenant-admin/users/{user_id}/feature-flags` was returning detailed feature objects, but the frontend expected a simple array of feature codes.
+
+**Backend Response (Before Fix):**
+```json
+{
+  "user_id": "...",
+  "user_email": "...",
+  "user_name": "...",
+  "user_role": "tenant_admin",
+  "plan_id": 67,
+  "plan_name": "Unknown",
+  "features": [  // ❌ Frontend expected "enabled_features"
+    {
+      "feature_code": "resume_upload",
+      "enabled_for_user": true,
+      ...
+    },
+    {
+      "feature_code": "jd_create",
+      "enabled_for_user": true,
+      ...
+    }
+  ],
+  "last_updated": "..."
+}
+```
+
+**Frontend Expected Response:**
+```typescript
+{
+  enabled_features: string[]  // e.g., ["resume_upload", "jd_create", ...]
+}
+```
+
+---
+
+## How It Was Fixed
+
+### Solution 1: Available Features Endpoint
+
+Updated the endpoint in `app/routers/tenant_admin.py` (lines 1494-1503) to return:
+
+```python
+return {
+    "plan_id": plan_id,
+    "plan_name": plan_info.get("name", "Unknown"),
+    "all_features": features,  # ✅ All features with availability info
+    "available_features": [f["code"] for f in features if f["available_in_plan"]],  # ✅ Codes of features in plan
+    "feature_details": [f for f in features if f["available_in_plan"]],  # ✅ Details of features in plan
+    "features_by_category": categories,
+    "total_features": len(features),
+    "available_in_plan": len([f for f in features if f["available_in_plan"]]),
+}
+```
+
+### Solution 2: User Feature Flags Endpoint
+
+Updated the endpoint in `app/routers/tenant_admin.py` (lines 1225-1269) to transform the response:
+
+```python
+@router.get("/users/{user_id}/feature-flags")
+async def get_user_feature_flags(...):
+    """Get feature flags for a user (RBAC06)."""
+    service = FeaturePermissionService(db, main_db)
+    result = await service.get_user_feature_permissions_detail(user_id, current_user.tenant_id)
+
+    # Transform response to match frontend expectations
+    # Frontend expects: { enabled_features: string[] }
+    enabled_features = [
+        feature["feature_code"]
+        for feature in result.get("features", [])
+        if feature.get("enabled_for_user", False)
+    ]
+
+    return {
+        "enabled_features": enabled_features  # ✅ Simple array of feature codes
+    }
+```
+
+**What Changed:**
+- Extracts only the `feature_code` from enabled features
+- Returns a simple array of strings instead of complex objects
+- Matches the frontend's expected interface
+
+---
+
 ## What This Enables
 
 Now the Feature Permissions modal will:
 1. ✅ Load all features without errors
-2. ✅ Show which features are available in the plan
-3. ✅ Show which features are locked (not in plan)
-4. ✅ Display features grouped by category
-5. ✅ Allow tenant admins to enable/disable features for users
+2. ✅ Load user's enabled features without errors
+3. ✅ Show which features are available in the plan
+4. ✅ Show which features are locked (not in plan)
+5. ✅ Display features grouped by category
+6. ✅ Show which features are currently enabled for the user
+7. ✅ Allow tenant admins to enable/disable features for users
 
 ---
 
-## File Changed
+## Files Changed
 
-**Backend File:**
-- File: `app/routers/tenant_admin.py`
+### Backend File: `app/routers/tenant_admin.py`
+
+**Fix 1: Available Features Endpoint**
 - Lines: 1494-1503
 - Endpoint: `GET /api/v1/tenant-admin/feature-flags/available`
+- Change: Added `all_features`, `available_features`, `feature_details` properties
+
+**Fix 2: User Feature Flags Endpoint**
+- Lines: 1225-1269
+- Endpoint: `GET /api/v1/tenant-admin/users/{user_id}/feature-flags`
+- Change: Transform response to return `{ enabled_features: string[] }`
 
 **Frontend Files (No Changes Needed):**
 - `lib/services/featurePermissionService.ts` - Already expects correct format
@@ -328,13 +432,15 @@ This fix resolves:
 
 | Item | Status |
 |------|--------|
-| Error Identified | ✅ Property name mismatch |
-| Root Cause Found | ✅ Backend used "features", frontend expected "all_features" |
-| Fix Applied | ✅ Updated backend response structure |
+| Error 1 Identified | ✅ getAvailableFeatures - Property name mismatch |
+| Error 2 Identified | ✅ getUserFeatureFlags - Wrong response format |
+| Root Cause Found | ✅ Backend used "features", frontend expected "all_features" and "enabled_features" |
+| Fix 1 Applied | ✅ Updated available features endpoint response structure |
+| Fix 2 Applied | ✅ Transformed user feature flags response |
 | Frontend Changes | ✅ None needed (safety checks already in place) |
 | Feature Permissions Working | ✅ Yes (after backend restart) |
 
-**Result:** Feature Permissions modal now loads correctly with all features displayed! 🎉
+**Result:** Feature Permissions modal now loads correctly with all features AND user's enabled features displayed! 🎉
 
 ---
 

@@ -1184,7 +1184,7 @@ async def get_jd_scored_resumes(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1206,7 +1206,7 @@ async def get_jd_scored_resumes(
 @router.get("/{jd_id}/assessments")
 async def get_jd_assessments(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1229,7 +1229,7 @@ async def get_jd_assessment_results(
     search: Optional[str] = Query(None, description="Search by candidate name or email"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1406,7 +1406,7 @@ async def get_jd_assessment_results(
 async def get_published_jds_for_modules(
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=500),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1469,7 +1469,7 @@ async def get_published_jds_for_modules(
 @router.get("/{jd_id}/versions")
 async def get_jd_version_history(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1499,7 +1499,7 @@ async def get_jd_version_history(
 async def get_jd_version(
     jd_id: UUID,
     version_number: int,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1530,7 +1530,7 @@ async def get_jd_version(
 @router.get("/{jd_id}/current-version")
 async def get_jd_current_version(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1591,7 +1591,7 @@ async def list_published_jds_for_downstream(
     search: Optional[str] = Query(None, description="Search in title and department"),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1639,7 +1639,7 @@ async def list_published_jds_for_downstream(
 @router.get("/published/{jd_id}")
 async def get_published_jd_for_downstream(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """

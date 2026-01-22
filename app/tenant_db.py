@@ -7,7 +7,7 @@ from typing import Optional, Dict, Set
 from uuid import UUID
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, AsyncEngine
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy import text
+from sqlalchemy import text, event
 from contextlib import asynccontextmanager
 import asyncio
 
@@ -1979,14 +1979,14 @@ class TenantDatabaseManager:
     ):
         """
         Get async session for tenant with proper isolation.
-        For SCHEMA isolation, sets search_path.
+        For SCHEMA isolation, sets search_path at raw connection level BEFORE yielding.
         For DATABASE isolation, connects to dedicated database.
         """
         if isolation_type == "SCHEMA" and schema_name:
             # Run auto-migration for schema isolation
             await cls.run_schema_migration(database_name, schema_name, database_host, database_port)
 
-            # Connect to tenant's database and set search_path to tenant's schema
+            # Connect to tenant's database
             session_maker = await cls.get_session_maker(
                 database_name,  # Use tenant's database (e.g., talentflow_trail)
                 database_host,
@@ -1994,15 +1994,25 @@ class TenantDatabaseManager:
             )
             async with session_maker() as session:
                 try:
-                    # Set search_path and ensure it sticks by using the raw connection
-                    # This ensures all subsequent queries use the schema
+                    # PERMANENT FIX: Set search_path at raw connection level IMMEDIATELY
+                    # This ensures search_path is set BEFORE any queries run,
+                    # including queries in _get_password_column() or anywhere else
+
+                    # Get the raw asyncpg connection from the pool
                     connection = await session.connection()
-                    await connection.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    raw_connection = await connection.get_raw_connection()
+                    asyncpg_connection = raw_connection._connection
+
+                    # Execute SET search_path directly on the asyncpg connection
+                    # This happens at the driver level, before SQLAlchemy can run any queries
+                    await asyncpg_connection.execute(f'SET search_path TO "{schema_name}", public')
+
+                    print(f"[SCHEMA PERMANENT FIX] search_path set at connection level to: \"{schema_name}\", public")
 
                     # Verify search_path is set
-                    result = await connection.execute(text("SHOW search_path"))
+                    result = await session.execute(text("SHOW search_path"))
                     current_path = result.scalar()
-                    print(f"[SCHEMA] search_path set to: {current_path}")
+                    print(f"[SCHEMA] Verified search_path: {current_path}")
 
                     yield session
                 finally:

@@ -337,6 +337,123 @@ class RBACService:
         return new_user_roles
 
     @staticmethod
+    async def sync_user_permissions_to_columns(
+        db: AsyncSession,
+        user_id: UUID
+    ) -> None:
+        """
+        Sync user's role-based permissions to boolean columns in users table.
+        This ensures legacy permission checks work with RBAC system.
+        Called automatically after role assignment.
+        """
+        from sqlalchemy import text
+
+        # Get user's roles
+        user_roles = await RBACService.get_user_roles(db, user_id)
+
+        # Update users.role column with primary role name
+        if user_roles and len(user_roles) > 0:
+            primary_role_name = user_roles[0].role.name
+            print(f"\n[SYNC PERMISSIONS] Updating role column to: {primary_role_name}")
+            await db.execute(
+                text("UPDATE users SET role = :role WHERE id = :user_id"),
+                {"role": primary_role_name.lower(), "user_id": user_id}
+            )
+            await db.commit()
+
+        # Get all effective permissions for the user
+        permissions = await RBACService.get_user_permissions(db, user_id)
+
+        print(f"[SYNC PERMISSIONS] Syncing {len(permissions)} permissions to boolean columns for user {user_id}")
+        print(f"[SYNC PERMISSIONS] Permission codes: {sorted(permissions)}")
+
+        # Map permission codes to boolean column names
+        permission_mapping = {
+            # Job Descriptions
+            "jd:create": "can_create_jd",
+            "jd:read": "can_view_jd",
+            "jd:update": "can_update_jd",
+            "jd:delete": "can_delete_jd",
+            # Resumes
+            "resumes:create": "can_create_resumes",
+            "resumes:read": "can_view_resumes_granular",
+            "resumes:update": "can_update_resumes",
+            "resumes:delete": "can_delete_resumes",
+            # Internal Database
+            "internal_db:create": "can_create_internal_db",
+            "internal_db:read": "can_view_internal_db",
+            "internal_db:update": "can_update_internal_db",
+            "internal_db:delete": "can_delete_internal_db",
+            # Assessments
+            "assessments:create": "can_create_assessments",
+            "assessments:read": "can_view_assessments",
+            "assessments:update": "can_update_assessments",
+            "assessments:delete": "can_delete_assessments",
+            # Analytics
+            "analytics:read": "can_view_analytics_granular",
+            "analytics:export": "can_export_analytics",
+            # Settings
+            "settings:read": "can_view_settings",
+            "settings:update": "can_update_settings",
+            "settings:delete": "can_delete_settings",
+            # Users
+            "users:create": "can_create_users",
+            "users:read": "can_view_users",
+            "users:update": "can_update_users",
+            "users:delete": "can_delete_users",
+            # Roles
+            "roles:create": "can_create_roles",
+            "roles:read": "can_view_roles",
+            "roles:update": "can_update_roles",
+            "roles:delete": "can_delete_roles",
+            # Billing
+            "billing:read": "can_view_billing_granular",
+            "billing:update": "can_update_billing",
+            "billing:manage": "can_manage_billing",
+            # Invoices
+            "invoices:create": "can_create_invoices",
+            "invoices:read": "can_view_invoices_granular",
+            "invoices:update": "can_update_invoices",
+            "invoices:delete": "can_delete_invoices",
+            # Usage
+            "usage:read": "can_view_usage_granular",
+            "usage:manage": "can_manage_usage",
+        }
+
+        # Build SET clause to update all boolean columns
+        columns_to_set_true = []
+        columns_to_set_false = []
+
+        # Get all possible columns
+        all_columns = set(permission_mapping.values())
+
+        for permission_code, column_name in permission_mapping.items():
+            if permission_code in permissions:
+                columns_to_set_true.append(column_name)
+            elif column_name in all_columns:
+                columns_to_set_false.append(column_name)
+
+        print(f"[SYNC] Setting {len(columns_to_set_true)} columns to TRUE")
+        print(f"[SYNC] Setting {len(columns_to_set_false)} columns to FALSE")
+
+        # Build and execute UPDATE query
+        set_clauses = []
+        set_clauses.extend([f"{col} = true" for col in columns_to_set_true])
+        set_clauses.extend([f"{col} = false" for col in columns_to_set_false])
+
+        if set_clauses:
+            update_sql = f"""
+                UPDATE users
+                SET {', '.join(set_clauses)}
+                WHERE id = :user_id
+            """
+            await db.execute(text(update_sql), {"user_id": user_id})
+            await db.commit()
+            print(f"[SYNC] ✅ Successfully synced permissions to boolean columns")
+        else:
+            print(f"[SYNC] ⚠️  No columns to update")
+
+    @staticmethod
     async def get_user_permissions(
         db: AsyncSession,
         user_id: UUID

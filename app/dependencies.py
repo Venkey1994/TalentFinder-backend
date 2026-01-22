@@ -1390,14 +1390,32 @@ def require_rbac_permission(permission_code: str) -> Callable:
                         )
 
             # Fall back to legacy permission check if no RBAC roles or no tenant database
+            # ✅ IMPORTANT: Query database for latest permission value, don't use JWT token
             legacy_permission = _map_rbac_to_legacy_permission(permission_code)
-            permission_value = getattr(current_user, legacy_permission, False) if legacy_permission else False
+
+            if legacy_permission and current_user.database_name:
+                # Query database for current permission value (not cached in JWT)
+                async with TenantDatabaseManager.get_tenant_session(
+                    current_user.database_name,
+                    current_user.database_host,
+                    current_user.database_port
+                ) as tenant_db:
+                    from sqlalchemy import text
+                    result = await tenant_db.execute(
+                        text(f"SELECT {legacy_permission} FROM users WHERE id = :user_id"),
+                        {"user_id": current_user.id}
+                    )
+                    row = result.fetchone()
+                    permission_value = row[0] if row else False
+            else:
+                # Fallback to JWT token value if no database connection
+                permission_value = getattr(current_user, legacy_permission, False) if legacy_permission else False
 
             print(f"\n[DEBUG PERMISSION CHECK]")
             print(f"  Permission code: {permission_code}")
             print(f"  Mapped to: {legacy_permission}")
             print(f"  User: {current_user.email}")
-            print(f"  Value: {permission_value}")
+            print(f"  Value from database: {permission_value}")
             print(f"  Has permission: {bool(permission_value)}\n")
 
             if legacy_permission and permission_value:
