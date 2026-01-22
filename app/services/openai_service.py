@@ -927,6 +927,8 @@ Must-Have Comments: Fully analyze the job description and extract all special me
 
 Zip code: If any job location specified in the Job Description extract the zip code and return only zip.
 
+Locations: Do NOT extract locations. Always return an empty array [] for locations. Location selection is done manually by the user.
+
 Compensation Type: Fully analyze the job description and extract all specific mentions of salary or compensation type, such as "annually," or "hourly," or "weekly," and ensure they are accurately identified.
 
 vacancy: Extract the number of positions available for the job from the job description.
