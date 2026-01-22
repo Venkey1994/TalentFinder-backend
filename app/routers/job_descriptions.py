@@ -1,7 +1,7 @@
 """
 Job Description Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
@@ -617,6 +617,7 @@ async def get_job_description(
 
 @router.post("", response_model=JDResponse, status_code=status.HTTP_201_CREATED)
 async def create_job_description(
+    http_request: Request,
     request: JDCreate,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
@@ -652,6 +653,8 @@ async def create_job_description(
             entity_type="job_description",
             entity_id=jd_id_val,
             details={"title": jd_title_str},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -910,6 +913,7 @@ async def update_job_description(
 @router.post("/{jd_id}/publish", response_model=JDResponse)
 async def publish_job_description(
     jd_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -969,6 +973,8 @@ async def publish_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -989,6 +995,7 @@ async def publish_job_description(
 @router.post("/{jd_id}/archive", response_model=JDResponse)
 async def archive_job_description(
     jd_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -1015,6 +1022,8 @@ async def archive_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -1132,6 +1141,7 @@ async def check_jd_usage(
 @router.delete("/{jd_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_job_description(
     jd_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:delete")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -1157,6 +1167,8 @@ async def delete_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:

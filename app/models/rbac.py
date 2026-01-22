@@ -2,7 +2,7 @@
 RBAC Models - Role-Based Access Control
 Supports dynamic roles, permissions, and user-role assignments
 """
-from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Integer, JSON, UniqueConstraint
+from sqlalchemy import Column, String, Boolean, ForeignKey, DateTime, Text, Integer, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -116,24 +116,8 @@ class UserRole(Base):
     role = relationship("Role", back_populates="user_roles")
 
 
-class RBACAuditLog(Base):
-    """
-    Audit log for RBAC changes - tracks all permission and role modifications
-    Stored in tenant database (no tenant_id needed)
-    """
-    __tablename__ = "rbac_audit_log"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    action = Column(String(50), nullable=False)  # e.g., "role_created", "permission_granted"
-    entity_type = Column(String(50), nullable=False)  # e.g., "role", "user_role", "role_permission"
-    entity_id = Column(String(100), nullable=False)  # ID of the affected entity
-    entity_name = Column(String(255))  # Name for readability
-    changes = Column(JSON)  # JSON object with before/after values
-    performed_by = Column(UUID(as_uuid=True), nullable=False)
-    performed_by_name = Column(String(255))
-    performed_at = Column(DateTime, default=datetime.utcnow)
-    ip_address = Column(String(50))
-    user_agent = Column(Text)
+# NOTE: RBACAuditLog has been removed - RBAC audit logs now use the main audit_logs table
+# with action filters: role_create, role_update, role_delete, user_role_change, permission_update
 
 
 # Permission codes as constants for easy reference

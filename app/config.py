@@ -28,7 +28,8 @@ class Settings(BaseSettings):
     # Database - ALL values MUST come from environment
     DATABASE_HOST: str = ""  # Required: Set in .env
     DATABASE_PORT: int = 5432
-    DATABASE_NAME: str = "landlord_stg"
+    DATABASE_NAME: str = "landlord_stg"  # Landlord database
+    SHARED_DATABASE_NAME: str = "talentflow_shared"  # Shared database for SCHEMA-based tenants
     DATABASE_USER: str = ""  # Required: Set in .env
     DATABASE_PASSWORD: str = ""  # Required: Set in .env
 
