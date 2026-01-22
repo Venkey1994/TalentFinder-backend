@@ -212,10 +212,13 @@ class ResumeService:
         # Generate unique file path
         file_ext = os.path.splitext(file_name)[1]
         unique_name = f"{uuid4()}{file_ext}"
-        file_path = os.path.join(settings.UPLOAD_DIR, str(tenant_id), unique_name)
 
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        # Create tenant-specific directory (ensures full path exists)
+        tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(tenant_id))
+        os.makedirs(tenant_upload_dir, exist_ok=True)
+
+        # Full file path
+        file_path = os.path.join(tenant_upload_dir, unique_name)
 
         # Save file
         async with aiofiles.open(file_path, "wb") as f:
@@ -390,10 +393,13 @@ class ResumeService:
         # Generate unique file path
         file_ext = os.path.splitext(file_name)[1]
         unique_name = f"{uuid4()}{file_ext}"
-        file_path = os.path.join(settings.UPLOAD_DIR, str(tenant_id), unique_name)
 
-        # Ensure directory exists
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        # Create tenant-specific directory (ensures full path exists)
+        tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(tenant_id))
+        os.makedirs(tenant_upload_dir, exist_ok=True)
+
+        # Full file path
+        file_path = os.path.join(tenant_upload_dir, unique_name)
 
         # Save file
         async with aiofiles.open(file_path, "wb") as f:

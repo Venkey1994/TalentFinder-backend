@@ -465,9 +465,56 @@ class ResumeParserService:
 
         return text.strip()
 
+    def extract_images_from_docx_ocr(self, file_content: bytes) -> str:
+        """
+        Extract text from embedded images in DOCX using OCR.
+        DOCX files are ZIP archives containing images in word/media folder.
+        """
+        if not OCR_SUPPORT:
+            print("[DOCX-OCR] OCR not available - cannot extract text from images")
+            return ""
+
+        text_parts = []
+        try:
+            import zipfile
+            from io import BytesIO
+
+            with zipfile.ZipFile(BytesIO(file_content), 'r') as docx_zip:
+                # List all files in the archive
+                file_list = docx_zip.namelist()
+                image_files = [f for f in file_list if f.startswith('word/media/') and
+                              any(f.lower().endswith(ext) for ext in ['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tiff'])]
+
+                print(f"[DOCX-OCR] Found {len(image_files)} embedded images")
+
+                for img_file in image_files:
+                    try:
+                        img_data = docx_zip.read(img_file)
+                        image = Image.open(BytesIO(img_data))
+
+                        # Convert to RGB if necessary (for RGBA or P mode images)
+                        if image.mode in ('RGBA', 'P'):
+                            image = image.convert('RGB')
+
+                        print(f"[DOCX-OCR] Processing image: {img_file}")
+                        img_text = pytesseract.image_to_string(image, lang='eng')
+
+                        if img_text.strip():
+                            text_parts.append(img_text.strip())
+                            print(f"[DOCX-OCR] Extracted {len(img_text)} chars from {img_file}")
+                    except Exception as e:
+                        print(f"[DOCX-OCR] Failed to process {img_file}: {e}")
+                        continue
+
+        except Exception as e:
+            print(f"[DOCX-OCR] Error extracting images: {e}")
+
+        return "\n".join(text_parts)
+
     def extract_text_from_docx(self, file_content: bytes) -> str:
         """
         Extract text from DOCX file using python-docx.
+        Also extracts text from embedded images using OCR.
         Based on location.py DOCX extraction.
 
         Raises:
@@ -503,99 +550,288 @@ class ResumeParserService:
             else:
                 raise ValueError(f"Unable to read DOCX file: {str(e)[:100]}")
 
+        # If we got little or no text, try to extract from embedded images
+        if len(text.strip()) < 50:
+            print(f"[DOCX-PARSER] Only {len(text.strip())} chars extracted, attempting OCR on embedded images...")
+            ocr_text = self.extract_images_from_docx_ocr(file_content)
+            if ocr_text:
+                text = text + "\n" + ocr_text if text.strip() else ocr_text
+                print(f"[DOCX-PARSER] OCR added {len(ocr_text)} chars from embedded images")
+
         # Check if we extracted any text
         if not text.strip():
             raise ValueError("DOCX contains no extractable text. The file may be empty or corrupted.")
 
         return text.strip()
 
+    def extract_images_from_doc_ocr(self, file_content: bytes) -> str:
+        """
+        Extract text from embedded images in DOC files using OCR.
+        DOC files are OLE compound files that may contain embedded images.
+        """
+        if not OCR_SUPPORT:
+            print("[DOC-OCR] OCR not available - cannot extract text from images")
+            return ""
+
+        text_parts = []
+        try:
+            import olefile
+
+            ole = olefile.OleFileIO(file_content)
+            image_count = 0
+
+            # Look for image streams in OLE structure
+            for stream_path in ole.listdir():
+                stream_name = '/'.join(stream_path)
+                try:
+                    # Images are often in Data, Pictures, or ObjectPool streams
+                    if any(x in stream_name.lower() for x in ['data', 'picture', 'object', 'image']):
+                        data = ole.openstream(stream_path).read()
+
+                        # Check for common image signatures
+                        # PNG: 89 50 4E 47
+                        # JPEG: FF D8 FF
+                        # BMP: 42 4D
+                        # GIF: 47 49 46 38
+                        if (data[:4] == b'\x89PNG' or
+                            data[:3] == b'\xff\xd8\xff' or
+                            data[:2] == b'BM' or
+                            data[:4] == b'GIF8'):
+
+                            try:
+                                image = Image.open(BytesIO(data))
+                                if image.mode in ('RGBA', 'P'):
+                                    image = image.convert('RGB')
+
+                                image_count += 1
+                                print(f"[DOC-OCR] Processing embedded image {image_count} from {stream_name}")
+
+                                img_text = pytesseract.image_to_string(image, lang='eng')
+                                if img_text.strip():
+                                    text_parts.append(img_text.strip())
+                                    print(f"[DOC-OCR] Extracted {len(img_text)} chars from image {image_count}")
+                            except Exception as img_err:
+                                print(f"[DOC-OCR] Failed to process image from {stream_name}: {img_err}")
+
+                except Exception as e:
+                    continue
+
+            ole.close()
+
+            # Also try to find images in the raw binary data
+            if image_count == 0:
+                print("[DOC-OCR] No images found in OLE streams, scanning binary data...")
+                # Look for JPEG markers
+                jpeg_start = 0
+                while True:
+                    pos = file_content.find(b'\xff\xd8\xff', jpeg_start)
+                    if pos == -1:
+                        break
+
+                    # Find end of JPEG (FFD9)
+                    end_pos = file_content.find(b'\xff\xd9', pos + 3)
+                    if end_pos != -1:
+                        img_data = file_content[pos:end_pos + 2]
+                        if len(img_data) > 1000:  # Skip very small images (likely thumbnails)
+                            try:
+                                image = Image.open(BytesIO(img_data))
+                                if image.mode in ('RGBA', 'P'):
+                                    image = image.convert('RGB')
+
+                                image_count += 1
+                                print(f"[DOC-OCR] Found embedded JPEG {image_count} at offset {pos}")
+
+                                img_text = pytesseract.image_to_string(image, lang='eng')
+                                if img_text.strip():
+                                    text_parts.append(img_text.strip())
+                                    print(f"[DOC-OCR] Extracted {len(img_text)} chars from JPEG {image_count}")
+                            except:
+                                pass
+
+                    jpeg_start = pos + 3
+                    if image_count >= 10:  # Limit to 10 images
+                        break
+
+            print(f"[DOC-OCR] Processed {image_count} images total")
+
+        except ImportError:
+            print("[DOC-OCR] olefile not installed, skipping image extraction")
+        except Exception as e:
+            print(f"[DOC-OCR] Error extracting images: {e}")
+
+        return "\n".join(text_parts)
+
     def extract_text_from_doc(self, file_content: bytes, filename: str) -> str:
         """
-        Extract text from DOC file using LibreOffice (if available).
-        Based on location.py DOC extraction.
+        Extract text from DOC file using multiple methods:
+        1. antiword (fastest and most reliable for .doc)
+        2. LibreOffice conversion
+        3. OLE file parsing (Python fallback)
         """
         text = ""
+        tmp_path = None
+
         try:
             # Save to temp file
             with tempfile.NamedTemporaryFile(delete=False, suffix='.doc') as tmp:
                 tmp.write(file_content)
                 tmp_path = tmp.name
 
-            # Try to convert with LibreOffice
-            output_dir = tempfile.gettempdir()
+            print(f"[DOC] Extracting text from: {filename}, temp path: {tmp_path}")
+
+            # Method 1: Try antiword first (fastest and most reliable for .doc)
             try:
-                # Try different LibreOffice paths for Windows/Linux
-                libreoffice_paths = [
-                    'libreoffice',
-                    '/usr/bin/libreoffice',
-                    '/usr/bin/soffice',
-                    'soffice',
-                    r'C:\Program Files\LibreOffice\program\soffice.exe',
-                    r'C:\Program Files (x86)\LibreOffice\program\soffice.exe',
-                ]
-
-                success = False
-                for lo_path in libreoffice_paths:
-                    try:
-                        subprocess.run(
-                            [lo_path, '--headless', '--convert-to', 'txt:Text',
-                             '--outdir', output_dir, tmp_path],
-                            check=True,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            timeout=30
-                        )
-                        success = True
-                        break
-                    except (subprocess.CalledProcessError, FileNotFoundError):
-                        continue
-
-                if success:
-                    txt_path = os.path.join(output_dir, os.path.basename(tmp_path).replace('.doc', '.txt'))
-                    if os.path.exists(txt_path):
-                        with open(txt_path, 'r', encoding='utf-8', errors='ignore') as f:
-                            text = f.read()
-                        os.remove(txt_path)
+                result = subprocess.run(
+                    ['antiword', '-w', '0', tmp_path],  # -w 0 means no line wrapping
+                    capture_output=True,
+                    timeout=30
+                )
+                if result.returncode == 0:
+                    text = result.stdout.decode('utf-8', errors='ignore')
+                    print(f"[DOC] antiword success, extracted {len(text)} chars")
+                    # Changed from >= 10 to >= 1 for ultra-lenient parsing
+                    if len(text.strip()) >= 1:
+                        return text.strip()
                 else:
-                    # LibreOffice not available, try antiword as fallback
-                    try:
-                        result = subprocess.run(
-                            ['antiword', tmp_path],
-                            capture_output=True,
-                            timeout=30
-                        )
-                        if result.returncode == 0:
-                            text = result.stdout.decode('utf-8', errors='ignore')
-                        else:
-                            print(f"[DOC] antiword failed, cannot extract text from .doc file")
-                            text = ""
-                    except (FileNotFoundError, subprocess.TimeoutExpired):
-                        print(f"[DOC] No DOC converter available (LibreOffice/antiword), cannot extract text")
-                        text = ""
+                    stderr = result.stderr.decode('utf-8', errors='ignore')
+                    print(f"[DOC] antiword failed with code {result.returncode}: {stderr}")
+            except FileNotFoundError:
+                print("[DOC] antiword not found")
+            except subprocess.TimeoutExpired:
+                print("[DOC] antiword timed out")
+            except Exception as e:
+                print(f"[DOC] antiword error: {e}")
 
-            except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
-                # LibreOffice not available, try antiword as fallback
+            # Method 2: Try LibreOffice conversion
+            output_dir = tempfile.gettempdir()
+            libreoffice_paths = [
+                '/usr/bin/soffice',
+                '/usr/bin/libreoffice',
+                'soffice',
+                'libreoffice',
+            ]
+
+            for lo_path in libreoffice_paths:
                 try:
+                    print(f"[DOC] Trying LibreOffice: {lo_path}")
                     result = subprocess.run(
-                        ['antiword', tmp_path],
+                        [lo_path, '--headless', '--convert-to', 'txt:Text',
+                         '--outdir', output_dir, tmp_path],
                         capture_output=True,
-                        timeout=30
+                        timeout=60
                     )
-                    if result.returncode == 0:
-                        text = result.stdout.decode('utf-8', errors='ignore')
-                    else:
-                        print(f"[DOC] antiword failed, cannot extract text from .doc file")
-                        text = ""
-                except (FileNotFoundError, subprocess.TimeoutExpired):
-                    print(f"[DOC] No DOC converter available, cannot extract text")
-                    text = ""
 
-            # Cleanup
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+                    if result.returncode == 0:
+                        # Check for output file
+                        base_name = os.path.basename(tmp_path)
+                        txt_name = os.path.splitext(base_name)[0] + '.txt'
+                        txt_path = os.path.join(output_dir, txt_name)
+
+                        if os.path.exists(txt_path):
+                            with open(txt_path, 'r', encoding='utf-8', errors='ignore') as f:
+                                text = f.read()
+                            os.remove(txt_path)
+                            print(f"[DOC] LibreOffice success, extracted {len(text)} chars")
+                            # Changed from >= 10 to >= 1 for ultra-lenient parsing
+                            if len(text.strip()) >= 1:
+                                return text.strip()
+                        else:
+                            print(f"[DOC] LibreOffice ran but no output file at {txt_path}")
+                    else:
+                        stderr = result.stderr.decode('utf-8', errors='ignore')
+                        print(f"[DOC] LibreOffice failed: {stderr[:200]}")
+
+                except FileNotFoundError:
+                    continue
+                except subprocess.TimeoutExpired:
+                    print(f"[DOC] LibreOffice timed out with {lo_path}")
+                except Exception as e:
+                    print(f"[DOC] LibreOffice error with {lo_path}: {e}")
+
+            # Method 3: Try OLE file parsing (Python fallback)
+            try:
+                import olefile
+                print("[DOC] Trying OLE file parsing")
+
+                ole = olefile.OleFileIO(file_content)
+
+                # Try to read WordDocument stream
+                if ole.exists('WordDocument'):
+                    # For complex .doc files, the text is in various streams
+                    # Try to get text from different possible locations
+                    extracted_parts = []
+
+                    # Check for text in different streams
+                    for stream_path in ole.listdir():
+                        stream_name = '/'.join(stream_path)
+                        try:
+                            if any(x in stream_name.lower() for x in ['word', 'text', 'content', 'data']):
+                                data = ole.openstream(stream_path).read()
+                                # Try to decode as text
+                                try:
+                                    decoded = data.decode('utf-16-le', errors='ignore')
+                                    # Filter printable characters
+                                    clean = ''.join(c for c in decoded if c.isprintable() or c in '\n\t\r ')
+                                    if len(clean) > 20:
+                                        extracted_parts.append(clean)
+                                except:
+                                    pass
+                        except:
+                            continue
+
+                    if extracted_parts:
+                        text = '\n'.join(extracted_parts)
+                        print(f"[DOC] OLE parsing extracted {len(text)} chars")
+
+                ole.close()
+
+            except ImportError:
+                print("[DOC] olefile not installed, skipping OLE parsing")
+            except Exception as e:
+                print(f"[DOC] OLE parsing error: {e}")
+
+            # Method 4: Last resort - try to read as binary and extract text
+            if len(text.strip()) < 10:
+                try:
+                    print("[DOC] Trying binary text extraction")
+                    # Try UTF-16 LE (common in .doc files)
+                    try:
+                        decoded = file_content.decode('utf-16-le', errors='ignore')
+                        # Filter to printable ASCII and common characters
+                        text = ''.join(c for c in decoded if c.isprintable() or c in '\n\t\r ')
+                        text = ' '.join(text.split())  # Normalize whitespace
+                        if len(text) > 50:
+                            print(f"[DOC] Binary extraction got {len(text)} chars")
+                    except:
+                        pass
+                except Exception as e:
+                    print(f"[DOC] Binary extraction error: {e}")
 
         except Exception as e:
-            print(f"Error extracting DOC text: {e}")
+            print(f"[DOC] Error extracting text: {e}")
+            import traceback
+            traceback.print_exc()
+
+        finally:
+            # Cleanup temp file
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except:
+                    pass
+
+        # Method 5: If we still have insufficient text OR text looks like binary garbage, try OCR
+        # Check text quality - if less than 30% alphabetic, it's likely binary garbage
+        alpha_count = sum(1 for c in text if c.isalpha())
+        alpha_ratio = alpha_count / len(text) if text else 0
+        needs_ocr = len(text.strip()) < 50 or (len(text) > 100 and alpha_ratio < 0.3)
+
+        if needs_ocr:
+            print(f"[DOC] Text quality check: {len(text.strip())} chars, {alpha_ratio:.1%} alphabetic - attempting OCR...")
+            ocr_text = self.extract_images_from_doc_ocr(file_content)
+            if ocr_text:
+                text = text + "\n" + ocr_text if text.strip() else ocr_text
+                print(f"[DOC] OCR added {len(ocr_text)} chars from embedded images")
 
         return text.strip()
 
@@ -650,9 +886,14 @@ class ResumeParserService:
         # Sanitize to remove null bytes and invalid characters
         sanitized = self._sanitize_text(text)
 
-        # Final check - ensure we have some actual content
-        if not sanitized or len(sanitized.strip()) < 10:
-            raise ValueError("File contains insufficient text content (less than 10 characters). The file may be empty, image-only, or corrupted.")
+        # Ultra lenient check - allow even minimal text (supports image-heavy resumes)
+        # Changed from 10 to 1 character - let the AI validation handle quality
+        if not sanitized or len(sanitized.strip()) < 1:
+            raise ValueError("File contains no text content. The file may be completely empty or corrupted.")
+
+        # Warning for very short content (but still allow it)
+        if len(sanitized.strip()) < 10:
+            print(f"[WARNING] Very short text content ({len(sanitized.strip())} chars) - may be image-heavy resume or parsing issue")
 
         return sanitized
 
@@ -666,68 +907,72 @@ class ResumeParserService:
 
         try:
             # Comprehensive parsing prompt with strict document classification
-            system_prompt = """You are an expert content classifier and structured information extractor.
+            system_prompt = """You are an expert resume parser and information extractor.
 
-You will receive arbitrary text from an unknown source.
-Do NOT assume the nature, purpose, author, or document type in advance.
+You will receive text extracted from a document file (PDF, DOC, DOCX).
+The text may have formatting issues, noise, or special characters due to file conversion.
 
 ━━━━━━━━━━━━━━━━━━━━━━
 PRIMARY OBJECTIVE
 ━━━━━━━━━━━━━━━━━━━━━━
-Determine whether the text represents a self-authored professional
-career document created by an individual to present their own work
-history for employment opportunities.
+Determine if the document is a RESUME/CV - a document created by an individual
+to present their professional background for employment.
 
-If there is ANY uncertainty, ambiguity, mixed intent, or third-party
-perspective, classify it as INVALID.
-
-━━━━━━━━━━━━━━━━━━━━━━
-CORE CRITERIA (ALL MUST BE TRUE)
-━━━━━━━━━━━━━━━━━━━━━━
-Internally evaluate the following:
-
-1. AUTHORSHIP
-   • Is the content written by the individual it describes?
-   • Is it free from third-party opinions, evaluations, or judgments?
-
-2. INTENT
-   • Is the primary purpose to present professional background for
-     potential employment?
-   • Is it NOT created to evaluate, assess, score, summarize, or
-     comment on the individual?
-
-3. PERSPECTIVE
-   • Does the content reflect self-presentation rather than external
-     analysis?
-   • Is the narrative neutral or first-person career-focused?
-
-4. CONTENT PURITY
-   • No ratings, scores, recommendations, feedback, or performance
-     judgments.
-   • No evaluative language from external parties.
-
-If ANY criterion fails → classify as INVALID.
+IMPORTANT: Be LENIENT in classification. If the document contains resume-like
+content (work history, skills, education, contact info), classify it as VALID
+even if the formatting is imperfect or there's some noise in the text.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-STRICT FAILURE SIGNALS
+VALID RESUME INDICATORS (ANY 3+ = VALID)
 ━━━━━━━━━━━━━━━━━━━━━━
-If the text includes ANY of the following, classify as INVALID:
+• Person's name at top or beginning
+• Contact information (email, phone, address)
+• Work experience/employment history with job titles and companies
+• Education section with degrees/institutions
+• Skills or competencies list
+• Professional summary or objective
+• Dates associated with jobs or education
 
-• Document titles containing: "Screening", "Assessment", "Evaluation",
-  "Report", "Scorecard", "Feedback", "Interview Notes", "Summary"
-• Evaluations, assessments, or summaries written by others
-• Feedback, interview notes, or performance commentary
-• Scores, ratings, rankings, or decision outcomes (e.g., "4/5", "Rating: ")
-• Phrases like: "Recruiter assessment", "Interview feedback",
-  "Recommended", "Not recommended"
-• Mixed documents combining self-description with third-party review
-• Any document written BY a recruiter/employer ABOUT a candidate
+If the document has 3 or more of these indicators → is_valid_resume = true
 
 ━━━━━━━━━━━━━━━━━━━━━━
-DECISION PRIORITY
+INVALID DOCUMENT TYPES (REJECT ONLY THESE)
 ━━━━━━━━━━━━━━━━━━━━━━
-Classification ALWAYS comes before extraction.
-Extraction is allowed ONLY if classified as VALID.
+Mark as INVALID only if the document is CLEARLY one of these:
+• Interview scorecards or assessment forms with ratings
+• Performance reviews written BY an employer ABOUT an employee
+• Job descriptions or job postings
+• Invoices, receipts, or financial documents
+• News articles or blog posts
+• Legal contracts or agreements
+• Random text with no career information
+
+━━━━━━━━━━━━━━━━━━━━━━
+HANDLING MESSY TEXT
+━━━━━━━━━━━━━━━━━━━━━━
+Old .DOC files often extract with noise. Look past:
+• Random symbols or formatting characters
+• Garbled text mixed with readable content
+• Missing line breaks or merged words
+If you can identify resume content despite noise → is_valid_resume = true
+
+━━━━━━━━━━━━━━━━━━━━━━
+IMAGE-BASED RESUMES (ACCEPT THESE)
+━━━━━━━━━━━━━━━━━━━━━━
+Resumes with images, photos, or graphics are VALID:
+• Resume with candidate photo/headshot
+• Resumes with logos, icons, or design elements
+• Creative resumes with visual design
+• Resumes with infographics or charts
+• Scanned resumes (extracted via OCR)
+Even if text extraction is partial → is_valid_resume = true if ANY resume content found
+
+━━━━━━━━━━━━━━━━━━━━━━
+DECISION RULE
+━━━━━━━━━━━━━━━━━━━━━━
+When uncertain but resume content is present → is_valid_resume = true
+Accept resumes with images, photos, or minimal text extraction
+Only reject when CLEARLY not a resume.
 
 ━━━━━━━━━━━━━━━━━━━━━━
 OUTPUT RULES
@@ -762,8 +1007,8 @@ OUTPUT SCHEMA
 }
 
 FINAL RULE:
-When uncertain → is_valid_resume = false.
-False negatives are acceptable. False positives are not.
+When uncertain but resume-like content exists → is_valid_resume = true.
+Be lenient - only reject documents that are CLEARLY not resumes.
 
 Return JSON with extracted data (if resume) or minimal data (if not):
 {
@@ -878,68 +1123,72 @@ CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just mat
             return ParsedResume(is_valid_resume=False)
 
         try:
-            system_prompt = """You are an expert content classifier and structured information extractor.
+            system_prompt = """You are an expert resume parser and information extractor.
 
-You will receive arbitrary text from an unknown source.
-Do NOT assume the nature, purpose, author, or document type in advance.
+You will receive text extracted from a document file (PDF, DOC, DOCX).
+The text may have formatting issues, noise, or special characters due to file conversion.
 
 ━━━━━━━━━━━━━━━━━━━━━━
 PRIMARY OBJECTIVE
 ━━━━━━━━━━━━━━━━━━━━━━
-Determine whether the text represents a self-authored professional
-career document created by an individual to present their own work
-history for employment opportunities.
+Determine if the document is a RESUME/CV - a document created by an individual
+to present their professional background for employment.
 
-If there is ANY uncertainty, ambiguity, mixed intent, or third-party
-perspective, classify it as INVALID.
-
-━━━━━━━━━━━━━━━━━━━━━━
-CORE CRITERIA (ALL MUST BE TRUE)
-━━━━━━━━━━━━━━━━━━━━━━
-Internally evaluate the following:
-
-1. AUTHORSHIP
-   • Is the content written by the individual it describes?
-   • Is it free from third-party opinions, evaluations, or judgments?
-
-2. INTENT
-   • Is the primary purpose to present professional background for
-     potential employment?
-   • Is it NOT created to evaluate, assess, score, summarize, or
-     comment on the individual?
-
-3. PERSPECTIVE
-   • Does the content reflect self-presentation rather than external
-     analysis?
-   • Is the narrative neutral or first-person career-focused?
-
-4. CONTENT PURITY
-   • No ratings, scores, recommendations, feedback, or performance
-     judgments.
-   • No evaluative language from external parties.
-
-If ANY criterion fails → classify as INVALID.
+IMPORTANT: Be LENIENT in classification. If the document contains resume-like
+content (work history, skills, education, contact info), classify it as VALID
+even if the formatting is imperfect or there's some noise in the text.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-STRICT FAILURE SIGNALS
+VALID RESUME INDICATORS (ANY 3+ = VALID)
 ━━━━━━━━━━━━━━━━━━━━━━
-If the text includes ANY of the following, classify as INVALID:
+• Person's name at top or beginning
+• Contact information (email, phone, address)
+• Work experience/employment history with job titles and companies
+• Education section with degrees/institutions
+• Skills or competencies list
+• Professional summary or objective
+• Dates associated with jobs or education
 
-• Document titles containing: "Screening", "Assessment", "Evaluation",
-  "Report", "Scorecard", "Feedback", "Interview Notes", "Summary"
-• Evaluations, assessments, or summaries written by others
-• Feedback, interview notes, or performance commentary
-• Scores, ratings, rankings, or decision outcomes (e.g., "4/5", "Rating: ")
-• Phrases like: "Recruiter assessment", "Interview feedback",
-  "Recommended", "Not recommended"
-• Mixed documents combining self-description with third-party review
-• Any document written BY a recruiter/employer ABOUT a candidate
+If the document has 3 or more of these indicators → is_valid_resume = true
 
 ━━━━━━━━━━━━━━━━━━━━━━
-DECISION PRIORITY
+INVALID DOCUMENT TYPES (REJECT ONLY THESE)
 ━━━━━━━━━━━━━━━━━━━━━━
-Classification ALWAYS comes before extraction.
-Extraction is allowed ONLY if classified as VALID.
+Mark as INVALID only if the document is CLEARLY one of these:
+• Interview scorecards or assessment forms with ratings
+• Performance reviews written BY an employer ABOUT an employee
+• Job descriptions or job postings
+• Invoices, receipts, or financial documents
+• News articles or blog posts
+• Legal contracts or agreements
+• Random text with no career information
+
+━━━━━━━━━━━━━━━━━━━━━━
+HANDLING MESSY TEXT
+━━━━━━━━━━━━━━━━━━━━━━
+Old .DOC files often extract with noise. Look past:
+• Random symbols or formatting characters
+• Garbled text mixed with readable content
+• Missing line breaks or merged words
+If you can identify resume content despite noise → is_valid_resume = true
+
+━━━━━━━━━━━━━━━━━━━━━━
+IMAGE-BASED RESUMES (ACCEPT THESE)
+━━━━━━━━━━━━━━━━━━━━━━
+Resumes with images, photos, or graphics are VALID:
+• Resume with candidate photo/headshot
+• Resumes with logos, icons, or design elements
+• Creative resumes with visual design
+• Resumes with infographics or charts
+• Scanned resumes (extracted via OCR)
+Even if text extraction is partial → is_valid_resume = true if ANY resume content found
+
+━━━━━━━━━━━━━━━━━━━━━━
+DECISION RULE
+━━━━━━━━━━━━━━━━━━━━━━
+When uncertain but resume content is present → is_valid_resume = true
+Accept resumes with images, photos, or minimal text extraction
+Only reject when CLEARLY not a resume.
 
 ━━━━━━━━━━━━━━━━━━━━━━
 OUTPUT RULES
@@ -974,8 +1223,8 @@ OUTPUT SCHEMA
 }
 
 FINAL RULE:
-When uncertain → is_valid_resume = false.
-False negatives are acceptable. False positives are not.
+When uncertain but resume-like content exists → is_valid_resume = true.
+Be lenient - only reject documents that are CLEARLY not resumes.
 
 Return JSON with extracted data (if resume) or minimal data (if not):
 {

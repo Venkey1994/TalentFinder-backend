@@ -927,6 +927,8 @@ Must-Have Comments: Fully analyze the job description and extract all special me
 
 Zip code: If any job location specified in the Job Description extract the zip code and return only zip.
 
+Locations: Do NOT extract locations. Always return an empty array [] for locations. Location selection is done manually by the user.
+
 Compensation Type: Fully analyze the job description and extract all specific mentions of salary or compensation type, such as "annually," or "hourly," or "weekly," and ensure they are accurately identified.
 
 vacancy: Extract the number of positions available for the job from the job description.
@@ -1146,88 +1148,41 @@ In Industry if no matching industry means you should return "others", and strict
         industry = jd_data.get("industry_type")
         job_level = jd_data.get("job_level")
 
-        system_prompt = """You are a professional HR document formatter specializing in creating polished,
-recruiter-friendly job descriptions. Your task is to reformat job descriptions into a clean, professional
-format that's easy to read and understand."""
+        system_prompt = """You are a professional HR writer. Your task is to UPDATE an existing job description
+by incorporating additional skills and requirements while PRESERVING the original writing style and natural flow.
+Keep the same tone, sentence structure, and professional language. Do NOT make it robotic or list-like."""
 
-        user_prompt = f"""Reformat the following job description into a professional, well-structured format.
+        user_prompt = f"""Update this job description by incorporating the skills and comments listed below.
+KEEP THE SAME WRITING STYLE - natural, flowing sentences like the original.
 
-**Current Job Title:** {title}
+**Job Title:** {title}
 
-**Current Description/Details:**
+**Original Job Description (PRESERVE THIS STYLE):**
 {current_description}
 
-**Extracted Information:**
-- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'Not specified'}
-- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
-- Experience Required: {f"{experience_min}-{experience_max} years" if experience_min or experience_max else "Not specified"}
-- Education: {education.get('degree', '') + (' in ' + education.get('field', '') if education.get('field') else '') if isinstance(education, dict) and education else (str(education) if education else 'Not specified')}
-- Certifications: {', '.join(certifications) if certifications else 'Not specified'}
-- Mandatory Requirements (Must-Have): {', '.join(must_have_comments) if must_have_comments else 'Not specified'}
-- Optional Requirements (Nice-to-Have): {', '.join(nice_to_have_comments) if nice_to_have_comments else 'Not specified'}
-- Industry: {industry or 'Not specified'}
-- Job Level: {job_level or 'Not specified'}
+**Skills and Comments to INCORPORATE into the description:**
+- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'None'}
+- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
+- Must-Have Comments: {', '.join(must_have_comments) if must_have_comments else 'None'}
+- Nice-to-Have Comments: {', '.join(nice_to_have_comments) if nice_to_have_comments else 'None'}
 
-**FORMATTING REQUIREMENTS:**
-Create a professional job description with these sections in this exact order:
+**INSTRUCTIONS:**
+1. Keep the EXACT SAME structure and sections as the original
+2. Keep the SAME natural writing style - flowing sentences, not robotic bullet points
+3. Incorporate ALL Must-Have Skills into the Required Skills section naturally
+4. Incorporate ALL Nice-to-Have Skills into the Preferred Skills section naturally
+5. Incorporate ALL Must-Have Comments into Required Skills section
+6. Incorporate ALL Nice-to-Have Comments into Preferred Skills section
+7. DO NOT change the tone or make it more robotic
+8. DO NOT use "Proficiency in X" format - use natural sentences like "Strong experience with X" or "Solid background in X"
 
-1. **Job Title:** (use the provided title)
-2. **Job Overview:** A 2-3 sentence compelling summary
-3. **Key Responsibilities:** Bullet points with - prefix
-4. **Required Skills and Experience:** Detailed bullet points combining must-have skills and experience
-5. **Preferred Skills:** (if nice-to-have skills exist)
-6. **Education:** (if specified)
-7. **Experience Level:** (if specified)
-8. **Industry:** (if specified)
-9. **Why Join Us:** 2-3 compelling benefit points
+**CRITICAL:** Every skill listed above MUST appear somewhere in the output. Write them naturally, like:
+- "Extensive experience with C#, ASP.NET, and SQL Server, along with solid knowledge of MongoDB and PostgreSQL for database management"
+- NOT like: "Proficiency in C#", "Proficiency in ASP.NET" (too robotic)
 
-**IMPORTANT RULES:**
-- Use clear section headers with proper formatting
-- Use bullet points (- prefix) for all lists
-- Keep language professional but engaging
-- **CRITICAL: Incorporate ALL must-have skills into "Required Skills and Experience" section**
-- **CRITICAL: Incorporate ALL must-have comments (Mandatory Requirements) into "Required Skills and Experience" section** - these are mandatory conditions like domain experience, certifications, licenses that MUST be included
-- **CRITICAL: Incorporate ALL nice-to-have skills into "Preferred Skills" section**
-- **CRITICAL: Incorporate ALL nice-to-have comments (Optional Requirements) into "Preferred Skills" section** - these are preferred/optional conditions that should be included
-- If certifications exist, mention in appropriate section (Required if mandatory, Preferred if optional)
-- Make the tone professional and welcoming
-- Return ONLY the formatted description, no JSON, no extra explanation
+Return ONLY the updated job description, keeping the same format as the original:"""
 
-**Example Format:**
-Job Title: .NET Developer
-
-Job Overview:
-We are looking for a skilled .NET Developer with at least 2 years of experience to join our dynamic development team...
-
-Key Responsibilities:
-- Develop, test, and maintain web applications using .NET Core and ASP.NET frameworks
-- Write clean, scalable, and efficient code
-- Collaborate with cross-functional teams
-
-Required Skills and Experience:
-- Minimum 2 years of hands-on experience with .NET Framework and .NET Core
-- Proficiency in C# and familiarity with object-oriented programming (OOP) concepts
-- Experience with ASP.NET MVC, Web API, and Entity Framework
-
-Preferred Skills:
-- Experience with Azure or other cloud platforms
-- Familiarity with unit testing and test-driven development (TDD)
-
-Education:
-Bachelor's degree in Computer Science, Information Technology, or related field
-
-Experience Level:
-Junior Level (2-4 years) - Required
-
-Industry:
-Information Technology - Preferred
-
-Why Join Us:
-- Competitive salary and benefits
-- Opportunity to work with cutting-edge technologies
-- Professional development and growth opportunities
-
-Now reformat the job description following this structure:"""
+        safe_print(f"[REFORMAT] Will check for missing skills after AI response")
 
         try:
             safe_print(f"[REFORMAT] Calling OpenAI with nice_to_have_comments: {nice_to_have_comments}")
