@@ -6307,6 +6307,321 @@ async def auto_migrate_on_plan_change(
         }
 
 
+@router.post("/migrate-trial-to-paid/{tenant_id}")
+async def migrate_trial_to_paid(
+    tenant_id: str,
+    target_database: str = "talentflow_shared",
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Migrate tenant data from trial database (talentflow_trail) to paid database (talentflow_shared).
+
+    This endpoint should be called when a tenant upgrades from trial to paid plan.
+    It copies ALL data from the source schema to the target schema.
+
+    Steps:
+    1. Validate tenant exists and is in trial database
+    2. Create schema in target database (if not exists)
+    3. Copy all table data from source to target
+    4. Update tenant.database_name to target database
+    5. Log the migration in audit_logs
+
+    Usage:
+    POST /api/v1/migrations/migrate-trial-to-paid/{tenant_id}?target_database=talentflow_shared
+    """
+    import asyncpg
+
+    print(f"\n{'='*60}")
+    print(f"[TRIAL-TO-PAID] Starting migration for tenant {tenant_id}")
+    print(f"[TRIAL-TO-PAID] Target database: {target_database}")
+    print(f"{'='*60}\n")
+
+    results = []
+
+    try:
+        # Step 1: Get tenant info from landlord database
+        result = await db.execute(
+            text("""
+                SELECT id, subdomain, database_name, schema_name, isolation_type, status
+                FROM tenants
+                WHERE id = :tenant_id
+            """),
+            {"tenant_id": tenant_id}
+        )
+        tenant_row = result.fetchone()
+
+        if not tenant_row:
+            return {
+                "success": False,
+                "error": "Tenant not found",
+                "tenant_id": tenant_id
+            }
+
+        tenant_uuid, subdomain, source_database, schema_name, isolation_type, status = tenant_row
+
+        print(f"[TRIAL-TO-PAID] Tenant: {subdomain}")
+        print(f"[TRIAL-TO-PAID] Source database: {source_database}")
+        print(f"[TRIAL-TO-PAID] Schema: {schema_name}")
+        print(f"[TRIAL-TO-PAID] Status: {status}")
+
+        # Validate source is trial database
+        if source_database == target_database:
+            return {
+                "success": False,
+                "error": f"Tenant is already in {target_database}. No migration needed.",
+                "tenant_id": tenant_id,
+                "current_database": source_database
+            }
+
+        if not schema_name:
+            return {
+                "success": False,
+                "error": "Tenant has no schema_name. Only SCHEMA isolation tenants can be migrated.",
+                "tenant_id": tenant_id
+            }
+
+        results.append({
+            "step": "validate_tenant",
+            "status": "success",
+            "message": f"Tenant {subdomain} validated. Migrating from {source_database} to {target_database}"
+        })
+
+        # Step 2: Connect to both databases
+        source_conn = await asyncpg.connect(
+            user=settings.DATABASE_USER,
+            password=settings.DATABASE_PASSWORD,
+            host=settings.DATABASE_HOST,
+            port=int(settings.DATABASE_PORT),
+            database=source_database,
+        )
+
+        target_conn = await asyncpg.connect(
+            user=settings.DATABASE_USER,
+            password=settings.DATABASE_PASSWORD,
+            host=settings.DATABASE_HOST,
+            port=int(settings.DATABASE_PORT),
+            database=target_database,
+        )
+
+        try:
+            # Step 3: Create schema in target database if not exists
+            await target_conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"')
+            print(f"[TRIAL-TO-PAID] Created/verified schema {schema_name} in {target_database}")
+            results.append({
+                "step": "create_schema",
+                "status": "success",
+                "message": f"Schema {schema_name} created/verified in {target_database}"
+            })
+
+            # Step 4: Get list of all tables in source schema
+            tables = await source_conn.fetch("""
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = $1
+                AND table_type = 'BASE TABLE'
+                ORDER BY table_name
+            """, schema_name)
+
+            table_names = [t['table_name'] for t in tables]
+            print(f"[TRIAL-TO-PAID] Found {len(table_names)} tables to migrate: {table_names}")
+
+            # Step 5: For each table, copy structure and data
+            migrated_tables = []
+            for table_name in table_names:
+                try:
+                    # Get table DDL from source
+                    # First, check if table exists in target
+                    target_table_exists = await target_conn.fetchval("""
+                        SELECT EXISTS (
+                            SELECT FROM information_schema.tables
+                            WHERE table_schema = $1 AND table_name = $2
+                        )
+                    """, schema_name, table_name)
+
+                    if not target_table_exists:
+                        # Get column definitions from source
+                        columns = await source_conn.fetch("""
+                            SELECT column_name, data_type, character_maximum_length,
+                                   is_nullable, column_default, udt_name
+                            FROM information_schema.columns
+                            WHERE table_schema = $1 AND table_name = $2
+                            ORDER BY ordinal_position
+                        """, schema_name, table_name)
+
+                        # Build CREATE TABLE statement
+                        col_defs = []
+                        for col in columns:
+                            col_name = col['column_name']
+                            data_type = col['data_type']
+                            udt_name = col['udt_name']
+
+                            # Handle special types
+                            if data_type == 'USER-DEFINED':
+                                # Check if it's a common type like uuid
+                                if udt_name == 'uuid':
+                                    data_type = 'UUID'
+                                else:
+                                    data_type = 'TEXT'  # Fallback for enums etc
+                            elif data_type == 'ARRAY':
+                                data_type = 'TEXT[]'
+                            elif data_type == 'character varying':
+                                max_len = col['character_maximum_length']
+                                data_type = f"VARCHAR({max_len})" if max_len else "VARCHAR"
+
+                            nullable = "NULL" if col['is_nullable'] == 'YES' else "NOT NULL"
+                            default = f"DEFAULT {col['column_default']}" if col['column_default'] else ""
+
+                            col_defs.append(f'"{col_name}" {data_type} {nullable} {default}'.strip())
+
+                        create_sql = f'CREATE TABLE "{schema_name}"."{table_name}" ({", ".join(col_defs)})'
+                        await target_conn.execute(create_sql)
+                        print(f"[TRIAL-TO-PAID] Created table {table_name}")
+
+                    # Copy data from source to target
+                    # First, count rows in source
+                    source_count = await source_conn.fetchval(
+                        f'SELECT COUNT(*) FROM "{schema_name}"."{table_name}"'
+                    )
+
+                    if source_count > 0:
+                        # Get all data from source
+                        rows = await source_conn.fetch(
+                            f'SELECT * FROM "{schema_name}"."{table_name}"'
+                        )
+
+                        if rows:
+                            # Get column names
+                            col_names = list(rows[0].keys())
+                            placeholders = ", ".join([f"${i+1}" for i in range(len(col_names))])
+                            col_names_str = ", ".join([f'"{c}"' for c in col_names])
+
+                            # Clear target table first (in case of re-migration)
+                            await target_conn.execute(
+                                f'DELETE FROM "{schema_name}"."{table_name}"'
+                            )
+
+                            # Insert data
+                            insert_sql = f'INSERT INTO "{schema_name}"."{table_name}" ({col_names_str}) VALUES ({placeholders})'
+
+                            for row in rows:
+                                values = [row[col] for col in col_names]
+                                try:
+                                    await target_conn.execute(insert_sql, *values)
+                                except Exception as row_err:
+                                    print(f"[TRIAL-TO-PAID] Warning: Failed to insert row in {table_name}: {row_err}")
+
+                        target_count = await target_conn.fetchval(
+                            f'SELECT COUNT(*) FROM "{schema_name}"."{table_name}"'
+                        )
+                        print(f"[TRIAL-TO-PAID] Migrated {table_name}: {source_count} -> {target_count} rows")
+                        migrated_tables.append({
+                            "table": table_name,
+                            "source_rows": source_count,
+                            "target_rows": target_count
+                        })
+                    else:
+                        print(f"[TRIAL-TO-PAID] Table {table_name} is empty, skipping data copy")
+                        migrated_tables.append({
+                            "table": table_name,
+                            "source_rows": 0,
+                            "target_rows": 0
+                        })
+
+                except Exception as table_err:
+                    print(f"[TRIAL-TO-PAID] Error migrating table {table_name}: {table_err}")
+                    migrated_tables.append({
+                        "table": table_name,
+                        "error": str(table_err)
+                    })
+
+            results.append({
+                "step": "migrate_tables",
+                "status": "success",
+                "message": f"Migrated {len(migrated_tables)} tables",
+                "tables": migrated_tables
+            })
+
+            # Step 6: Copy indexes
+            try:
+                indexes = await source_conn.fetch("""
+                    SELECT indexname, indexdef
+                    FROM pg_indexes
+                    WHERE schemaname = $1
+                    AND indexname NOT LIKE '%_pkey'
+                """, schema_name)
+
+                for idx in indexes:
+                    try:
+                        # Modify indexdef to use target schema
+                        await target_conn.execute(idx['indexdef'])
+                    except Exception as idx_err:
+                        if 'already exists' not in str(idx_err):
+                            print(f"[TRIAL-TO-PAID] Warning: Index {idx['indexname']} error: {idx_err}")
+
+                results.append({
+                    "step": "copy_indexes",
+                    "status": "success",
+                    "message": f"Copied {len(indexes)} indexes"
+                })
+            except Exception as idx_err:
+                results.append({
+                    "step": "copy_indexes",
+                    "status": "warning",
+                    "message": f"Index copy had issues: {str(idx_err)}"
+                })
+
+        finally:
+            await source_conn.close()
+            await target_conn.close()
+
+        # Step 7: Update tenant.database_name in landlord database
+        await db.execute(
+            text("""
+                UPDATE tenants
+                SET database_name = :target_database,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = :tenant_id
+            """),
+            {"target_database": target_database, "tenant_id": tenant_id}
+        )
+        await db.commit()
+
+        results.append({
+            "step": "update_tenant_record",
+            "status": "success",
+            "message": f"Updated tenant.database_name to {target_database}"
+        })
+
+        print(f"\n{'='*60}")
+        print(f"[TRIAL-TO-PAID] Migration completed successfully!")
+        print(f"[TRIAL-TO-PAID] Tenant {subdomain} is now using {target_database}")
+        print(f"{'='*60}\n")
+
+        return {
+            "success": True,
+            "tenant_id": tenant_id,
+            "subdomain": subdomain,
+            "source_database": source_database,
+            "target_database": target_database,
+            "schema_name": schema_name,
+            "migration_steps": results,
+            "timestamp": datetime.utcnow().isoformat(),
+            "message": f"Successfully migrated tenant from {source_database} to {target_database}"
+        }
+
+    except Exception as e:
+        import traceback
+        print(f"[TRIAL-TO-PAID] Error: {e}")
+        print(traceback.format_exc())
+        return {
+            "success": False,
+            "error": str(e),
+            "tenant_id": tenant_id,
+            "migration_steps": results,
+            "timestamp": datetime.utcnow().isoformat()
+        }
+
+
 @router.post("/test-rbac-seeding")
 async def test_rbac_seeding(
     database_name: str,

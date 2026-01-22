@@ -1279,6 +1279,8 @@ async def create_user(
                 "name": request.name,
                 "role": role_str_log,
             },
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:

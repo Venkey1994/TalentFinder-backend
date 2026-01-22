@@ -698,6 +698,8 @@ async def upload_single_resume(
                 "candidate_name": resume_data.get('candidate_name', 'Unknown'),
                 "file_name": file.filename,
             },
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
