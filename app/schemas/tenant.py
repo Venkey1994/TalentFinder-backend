@@ -90,14 +90,17 @@ class TenantCreate(BaseModel):
 class TenantResponse(BaseModel):
     id: UUID
     name: str
-    email: str
-    phone: Optional[str] = None
+    subdomain: Optional[str] = None
+    custom_domain: Optional[str] = None
+    status: Optional[str] = None
+    admin_email: Optional[str] = None
+    phone_number: Optional[str] = None
     company_size: Optional[str] = None
-    industry: Optional[str] = None
-    logo_url: Optional[str] = None
-    is_active: bool
-    registration_date: datetime
-    subscription: Optional[SubscriptionResponse] = None
+    display_name: Optional[str] = None
+    created_at: Optional[datetime] = None
+    activated_at: Optional[datetime] = None
+    user_limit: Optional[int] = None
+    storage_limit_gb: Optional[int] = None
 
     class Config:
         from_attributes = True

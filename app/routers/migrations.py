@@ -799,6 +799,17 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "user_permissions": """
+        CREATE TABLE IF NOT EXISTS user_permissions (
+            user_id UUID NOT NULL,
+            permission_id INTEGER NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+            PRIMARY KEY (user_id, permission_id),
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY (permission_id) REFERENCES permissions(id) ON DELETE CASCADE
+        )
+    """,
+
     "rbac_audit_log": """
         CREATE TABLE IF NOT EXISTS rbac_audit_log (
             id SERIAL PRIMARY KEY,
@@ -1313,6 +1324,8 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_user_roles_user ON user_roles(user_id)",
     "CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role_id)",
     "CREATE INDEX IF NOT EXISTS idx_user_roles_active ON user_roles(user_id, is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_user_permissions_user_id ON user_permissions(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_user_permissions_permission_id ON user_permissions(permission_id)",
     "CREATE INDEX IF NOT EXISTS idx_rbac_audit_entity ON rbac_audit_log(entity_type, entity_id)",
     "CREATE INDEX IF NOT EXISTS idx_rbac_audit_user ON rbac_audit_log(performed_by)",
     "CREATE INDEX IF NOT EXISTS idx_rbac_audit_date ON rbac_audit_log(performed_at)",
@@ -2452,6 +2465,7 @@ async def copy_tenant_admin_to_users(
             # Insert or update admin user in tenant's users table
             # TenantUser model has: password (not password_hash), full_name, role, permissions as JSONB
             # NO tenant_id in tenant databases (they're already in a tenant schema)
+            admin_id = str(uuid4())
             await conn.execute(
                 text("""
                     INSERT INTO users (id, email, password, full_name, role, permissions, is_active, is_verified)
@@ -2464,7 +2478,7 @@ async def copy_tenant_admin_to_users(
                         updated_at = CURRENT_TIMESTAMP
                 """),
                 {
-                    "id": str(uuid4()),
+                    "id": admin_id,
                     "email": admin_email,
                     "password": password_hash,
                     "full_name": admin_name,
@@ -2472,6 +2486,49 @@ async def copy_tenant_admin_to_users(
                     "permissions": json.dumps(permissions),
                 }
             )
+
+            # Get the actual user_id (might be different if ON CONFLICT happened)
+            result = await conn.execute(
+                text("SELECT id FROM users WHERE email = :email"),
+                {"email": admin_email}
+            )
+            user_row = result.fetchone()
+            if user_row:
+                admin_id = str(user_row[0])
+
+            # RBAC: Populate user_permissions table for admin user
+            # Get all permissions for tenant_admin role
+            print(f"[MIGRATION] Populating user_permissions for admin user {admin_id}...")
+            try:
+                # Get tenant_admin role permissions
+                role_perms = await conn.execute(
+                    text("""
+                        SELECT p.id
+                        FROM roles r
+                        JOIN role_permissions rp ON r.id = rp.role_id
+                        JOIN permissions p ON rp.permission_id = p.id
+                        WHERE r.code = 'tenant_admin'
+                    """)
+                )
+                perm_ids = [row[0] for row in role_perms.fetchall()]
+
+                if perm_ids:
+                    # Insert into user_permissions
+                    for perm_id in perm_ids:
+                        await conn.execute(
+                            text("""
+                                INSERT INTO user_permissions (user_id, permission_id)
+                                VALUES (:user_id, :perm_id)
+                                ON CONFLICT DO NOTHING
+                            """),
+                            {"user_id": admin_id, "perm_id": perm_id}
+                        )
+                    print(f"[MIGRATION] ✓ Populated {len(perm_ids)} permissions for admin user")
+                else:
+                    print(f"[MIGRATION] ⚠️  No permissions found for tenant_admin role")
+            except Exception as perm_err:
+                print(f"[MIGRATION] ⚠️  Failed to populate user_permissions: {perm_err}")
+                # Continue anyway - admin can still use boolean permissions
 
         await engine.dispose()
         print(f"[MIGRATION] Copied admin user {admin_email} to {database_name}.{schema_name or 'public'}")
