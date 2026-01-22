@@ -835,9 +835,15 @@ async def reformat_jd_with_parameters(
 
     safe_print(f"[DEBUG] Reformatting JD {jd_id} with nice_to_have_comments: {jd_data['nice_to_have_comments']}")
     safe_print(f"[DEBUG] Full jd_data being passed to AI: must_have_skills={len(jd_data['must_have_skills'])}, nice_to_have_skills={len(jd_data['nice_to_have_skills'])}, must_have_comments={len(jd_data['must_have_comments'])}, nice_to_have_comments={len(jd_data['nice_to_have_comments'])}")
+    safe_print(f"[DEBUG] Must-have skills list: {jd_data['must_have_skills']}")
+    safe_print(f"[DEBUG] Nice-to-have skills list: {jd_data['nice_to_have_skills']}")
 
     # Reformat with AI
     new_description = await openai_service.reformat_jd_description(jd_data)
+
+    safe_print(f"[DEBUG] AI returned description length: {len(new_description) if new_description else 0}")
+    safe_print(f"[DEBUG] AI description contains 'mongo db': {'mongo db' in new_description.lower() if new_description else False}")
+    safe_print(f"[DEBUG] AI description contains 'neo4j': {'neo4j' in new_description.lower() if new_description else False}")
 
     # Update JD with new description AND all parameters from request
     from app.schemas.job_description import JDUpdate

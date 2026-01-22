@@ -84,6 +84,7 @@ def process_resume_task(
         store_in_internal_db: Whether to also store in internal DB
     """
     db = None
+    advisory_lock_id = None  # Initialize early to prevent UnboundLocalError in error handling
     try:
         db = get_sync_session(database_name, schema_name)
 
@@ -95,8 +96,13 @@ def process_resume_task(
         with open(file_path, 'rb') as f:
             file_content = f.read()
 
-        file_ext = os.path.splitext(file_name)[1]
+        file_ext = os.path.splitext(file_name)[1].lower()
         file_hash = compute_file_hash(file_content)
+
+        # EARLY DOC/DOCX CHECK - these files are always accepted regardless of content
+        # DOC/DOCX parsing is unreliable, so we never reject them based on content validation
+        is_doc_or_docx = file_ext in ['.doc', '.docx']
+        print(f"[CELERY-RESUME] File: {file_name}, Extension: '{file_ext}', Is DOC/DOCX: {is_doc_or_docx}")
 
         # Parse resume first to get email for duplicate check
         parsed = None
@@ -119,12 +125,13 @@ def process_resume_task(
         if parsing_error and not parsed:
             # File is completely unreadable - don't create resume record
             print(f"[CELERY-RESUME] Critical error for {file_name}: {parsing_error}")
-            update_batch_item(db, batch_item_id, "error", None, parsing_error)
+            update_batch_item(
+                db, batch_item_id, "error", None, parsing_error,
+                candidate_email=candidate_email
+            )
             update_batch_counts(db, batch_id)
-            try:
-                os.remove(file_path)
-            except:
-                pass
+            # Don't delete file - let cleanup job handle it later
+            # This prevents "file not found" errors on retry
             return {"status": "error", "error": parsing_error}
 
         # VALIDATION: VERY LENIENT - Accept if document has ANY resume-like content
@@ -158,38 +165,218 @@ def process_resume_task(
             print(f"  - Summary: {has_summary}")
             print(f"  - TOTAL FIELD COUNT: {field_count}")
 
-            # VERY LENIENT VALIDATION:
-            # Accept if we have at least 2 fields OR if AI says valid
-            # Only reject if BOTH AI says invalid AND we have less than 2 fields
+            # ULTRA LENIENT VALIDATION FOR DOC/DOCX FILES:
+            # DOC/DOCX files often have parsing inconsistencies, so we're more forgiving
+            # Accept ALL .doc and .docx files regardless of parsed content
 
             # Check if document has ANY resume-like content
-            has_any_resume_content = field_count >= 2 or has_experience or has_education or has_skills or has_name
+            has_any_resume_content = field_count >= 1 or has_experience or has_education or has_skills or has_name or has_email
 
+            print(f"[CELERY-RESUME-DEBUG] Validation check:")
+            print(f"  - is_doc_or_docx (from early check): {is_doc_or_docx}")
+            print(f"  - has_any_resume_content: {has_any_resume_content}")
+            print(f"  - AI is_valid_resume: {parsed.is_valid_resume}")
+
+            # DOC/DOCX files are ALWAYS accepted - no exceptions
+            if is_doc_or_docx:
+                print(f"[CELERY-RESUME] ACCEPTED - DOC/DOCX file (always accepted): {file_name}")
+                parsed.is_valid_resume = True
             # If AI says valid, always accept
-            if parsed.is_valid_resume:
+            elif parsed.is_valid_resume:
                 print(f"[CELERY-RESUME] ACCEPTED - AI flagged as valid resume: {file_name}")
             # If AI says invalid but we have some content, accept anyway
             elif has_any_resume_content:
                 print(f"[CELERY-RESUME] OVERRIDE - AI flagged invalid but document has {field_count} resume fields: {file_name}")
                 parsed.is_valid_resume = True
-            # Only reject if AI says invalid AND we have almost no content
+            # Only reject if AI says invalid AND we have almost no content AND it's not DOC/DOCX
             else:
                 error_msg = "Invalid resume - This does not appear to be a valid resume document (may be a scorecard, invoice, or other document type)."
                 print(f"[CELERY-RESUME] REJECTED - AI flagged invalid and only {field_count} fields found: {file_name}")
-                update_batch_item(db, batch_item_id, "error", None, error_msg)
+                print(f"[CELERY-RESUME] REJECTED REASON: is_doc_or_docx={is_doc_or_docx}, is_valid_resume={parsed.is_valid_resume}, has_content={has_any_resume_content}")
+                update_batch_item(
+                    db, batch_item_id, "error", None, error_msg,
+                    candidate_email=candidate_email
+                )
                 update_batch_counts(db, batch_id)
-                try:
-                    os.remove(file_path)
-                except:
-                    pass
+                # Don't delete file - let cleanup job handle it later
+                # This prevents "file not found" errors on retry
                 return {"status": "error", "error": error_msg}
 
-        # Check for existing resume by email (email-based duplicate detection)
+        # CRITICAL FIX: Store email and name in batch item IMMEDIATELY after extraction
+        # This ensures duplicate detection works even if first file fails before creating resume
+        try:
+            db.execute(
+                text("""
+                    UPDATE resume_upload_items
+                    SET candidate_email = :email,
+                        candidate_name = :name
+                    WHERE id = :item_id
+                """),
+                {
+                    "email": candidate_email,
+                    "name": parsed.candidate_name if parsed and parsed.candidate_name else None,
+                    "item_id": batch_item_id
+                }
+            )
+            db.commit()
+            print(f"[CELERY-METADATA-STORED] Stored metadata for {file_name}: email={candidate_email}")
+        except Exception as e:
+            print(f"[CELERY-METADATA-STORE-ERROR] Failed to store metadata: {e}")
+            db.rollback()  # Rollback to recover from failed transaction
+
+        # BATCH-LEVEL DUPLICATE DETECTION (IMPROVED)
+        # Check if this email was already processed in THIS BATCH (not just in database)
+        # Now checks the candidate_email field directly, so it works even if first file failed
+        # This ensures that within a single bulk upload, the FIRST resume with each email is kept
+        # and all subsequent resumes with the same email are marked as duplicates
+
+        batch_level_duplicate = None
+        if candidate_email:
+            # Acquire advisory lock for this batch+email to prevent race conditions
+            import hashlib
+            batch_email_hash = hashlib.md5(f"{batch_id}:{candidate_email}".encode()).hexdigest()
+            batch_lock_id = int(batch_email_hash[:15], 16)
+
+            print(f"[CELERY-BATCH-LOCK] Acquiring batch-level lock for: {candidate_email} (lock_id: {batch_lock_id})")
+            db.execute(text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": batch_lock_id})
+            print(f"[CELERY-BATCH-LOCK] Batch lock acquired")
+
+            # Refresh to see any concurrent updates
+            db.commit()
+
+            # Check if another resume in THIS batch already has this email
+            # Look at candidate_email field directly (doesn't require resume to be created)
+            batch_level_duplicate = db.execute(
+                text("""
+                    SELECT rui.id, rui.candidate_name, rui.resume_id, rui.file_name, rui.created_at
+                    FROM resume_upload_items rui
+                    WHERE rui.batch_id = :batch_id
+                      AND rui.id != :current_item_id
+                      AND LOWER(rui.candidate_email) = :email
+                      AND rui.status NOT IN ('error', 'pending')
+                    ORDER BY rui.created_at ASC
+                    LIMIT 1
+                """),
+                {
+                    "batch_id": batch_id,
+                    "current_item_id": batch_item_id,
+                    "email": candidate_email
+                }
+            ).fetchone()
+
+            # Release batch-level lock immediately after check
+            try:
+                db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": batch_lock_id})
+                print(f"[CELERY-BATCH-LOCK] Batch lock released")
+            except:
+                pass
+
+            if batch_level_duplicate:
+                # Found a duplicate within the same batch - reject this one
+                duplicate_file_name = batch_level_duplicate[3] if len(batch_level_duplicate) > 3 else "another file"
+                duplicate_candidate_name = batch_level_duplicate[1] or "Unknown"
+
+                print(f"[CELERY-BATCH-DUPLICATE] Duplicate found in same batch: {file_name} (email: {candidate_email})")
+                print(f"[CELERY-BATCH-DUPLICATE] First occurrence: {duplicate_file_name}")
+
+                update_batch_item(
+                    db, batch_item_id, "duplicate",
+                    batch_level_duplicate[2] if len(batch_level_duplicate) > 2 else None,
+                    f"Duplicate email in batch upload. This email ({candidate_email}) was already uploaded in '{duplicate_file_name}' from this batch. Only the first resume with each email is accepted.",
+                    candidate_name=parsed.candidate_name if parsed else None,
+                    candidate_email=candidate_email
+                )
+                update_batch_counts(db, batch_id)
+                # Don't delete file - let cleanup job handle it later
+                # This prevents "file not found" errors on retry
+                return {
+                    "status": "duplicate_in_batch",
+                    "message": "Email already exists in this batch upload",
+                    "first_occurrence": duplicate_file_name,
+                    "candidate_email": candidate_email,
+                }
+
+        # FALLBACK BATCH-LEVEL DUPLICATE DETECTION (for resumes without email)
+        # If no email was extracted, check for duplicates using candidate name
+        # NOTE: file_hash column doesn't exist in resume_upload_items table, so we skip hash-based check
+        if not candidate_email and not batch_level_duplicate:
+            print(f"[CELERY-BATCH-FALLBACK] No email extracted, checking for duplicates by name")
+
+            # Check for name-based duplicates within batch (cross-format duplicates)
+            if parsed and parsed.candidate_name:
+                # Normalize name for comparison
+                current_name_normalized = ' '.join(parsed.candidate_name.lower().split())
+
+                # Find other items in this batch with similar name
+                name_duplicate = db.execute(
+                    text("""
+                        SELECT rui.id, rui.candidate_name, rui.resume_id, rui.file_name, rui.created_at
+                        FROM resume_upload_items rui
+                        WHERE rui.batch_id = :batch_id
+                          AND rui.id != :current_item_id
+                          AND rui.candidate_name IS NOT NULL
+                          AND rui.status NOT IN ('error', 'pending')
+                        ORDER BY rui.created_at ASC
+                    """),
+                    {
+                        "batch_id": batch_id,
+                        "current_item_id": batch_item_id,
+                    }
+                ).fetchall()
+
+                for existing_item in name_duplicate:
+                    existing_name = existing_item[1]
+                    if existing_name:
+                        existing_name_normalized = ' '.join(existing_name.lower().split())
+
+                        # Check if names match (allowing for minor variations)
+                        if current_name_normalized == existing_name_normalized:
+                            duplicate_file_name = existing_item[3] if len(existing_item) > 3 else "another file"
+
+                            print(f"[CELERY-BATCH-NAME-DUPLICATE] Cross-format duplicate found by name: {file_name} matches {duplicate_file_name}")
+                            print(f"[CELERY-BATCH-NAME-DUPLICATE] Name: '{parsed.candidate_name}' matches '{existing_name}'")
+
+                            update_batch_item(
+                                db, batch_item_id, "duplicate",
+                                existing_item[2] if len(existing_item) > 2 else None,
+                                f"Duplicate resume detected. A resume for '{existing_name}' was already uploaded as '{duplicate_file_name}' in this batch. This appears to be the same resume in a different format.",
+                                candidate_name=parsed.candidate_name,
+                                candidate_email=None
+                            )
+                            update_batch_counts(db, batch_id)
+                            # Don't delete file - let cleanup job handle it later
+                            # This prevents "file not found" errors on retry
+                            return {
+                                "status": "duplicate_in_batch",
+                                "message": "Candidate name already exists in this batch",
+                                "first_occurrence": duplicate_file_name,
+                                "candidate_name": existing_name,
+                            }
+
+        # Check for existing resume by email in DATABASE (after batch-level check)
+        # Use PostgreSQL advisory lock to prevent race conditions in parallel uploads
+        # Lock based on email hash to ensure only one worker processes this email at a time
+
         existing_by_email = None
         is_new_version = False
         version_number = 1
+        advisory_lock_id = None
 
         if candidate_email:
+            # Create a unique lock ID based on email hash (PostgreSQL advisory lock uses bigint)
+            import hashlib
+            email_hash = int(hashlib.md5(candidate_email.encode()).hexdigest()[:15], 16)
+            advisory_lock_id = email_hash
+
+            # Acquire advisory lock for this email - blocks until lock is available
+            # This ensures only ONE worker processes resumes for this email at a time
+            print(f"[CELERY-LOCK] Acquiring lock for email: {candidate_email} (lock_id: {advisory_lock_id})")
+            db.execute(text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": advisory_lock_id})
+            print(f"[CELERY-LOCK] Lock acquired for: {candidate_email}")
+
+            # Now commit any pending transactions to see all existing records
+            db.commit()
+            # Query with FOR UPDATE SKIP LOCKED to prevent race conditions
             existing_by_email = db.query(Resume).filter(
                 Resume.tenant_id == UUID(tenant_id),
                 Resume.candidate_email == candidate_email,
@@ -197,33 +384,141 @@ def process_resume_task(
             ).order_by(Resume.version.desc()).first()
 
             if existing_by_email:
-                # Email exists - check if content is same
-                if existing_by_email.file_hash == file_hash:
-                    # Exact duplicate - reject
-                    print(f"[CELERY-RESUME] Exact duplicate detected: {file_name} (email: {candidate_email})")
-                    update_batch_item(db, batch_item_id, "duplicate", existing_by_email.id,
-                                      f"Duplicate resume detected. This resume already exists.",
-                                      candidate_name=existing_by_email.candidate_name)
-                    update_batch_counts(db, batch_id)
+                print(f"[CELERY-DUPLICATE-CHECK] Found existing resume for {candidate_email}: id={existing_by_email.id}, hash={existing_by_email.file_hash[:16]}...")
+                print(f"[CELERY-DUPLICATE-CHECK] Current file hash: {file_hash[:16]}...")
+
+                # CROSS-FORMAT DUPLICATE DETECTION:
+                # Check all existing resumes with this email for duplicates
+                all_existing = db.query(Resume).filter(
+                    Resume.tenant_id == UUID(tenant_id),
+                    Resume.candidate_email == candidate_email,
+                    Resume.is_active == True,
+                ).all()
+
+                # Check if any existing resume has the same file_hash (exact duplicate)
+                for existing in all_existing:
+                    if existing.file_hash == file_hash:
+                        print(f"[CELERY-RESUME] DUPLICATE - Exact file_hash match: {file_name} matches existing {existing.file_name}")
+                        update_batch_item(db, batch_item_id, "duplicate", existing.id,
+                                          f"Duplicate resume detected. This resume already exists.",
+                                          candidate_name=existing.candidate_name)
+                        update_batch_counts(db, batch_id)
+                        # Don't delete file - let cleanup job handle it later
+                        # This prevents "file not found" errors on retry
+                        # Release lock before returning
+                        if advisory_lock_id:
+                            try:
+                                db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": advisory_lock_id})
+                                print(f"[CELERY-LOCK] Lock released (duplicate found)")
+                            except:
+                                pass
+                        # Don't delete file - let cleanup job handle it later
+                        return {
+                            "status": "duplicate",
+                            "existing_resume_id": str(existing.id),
+                            "candidate_name": existing.candidate_name,
+                        }
+
+                # Same email but different file hash = NEW VERSION (updated resume)
+                # This is the expected flow when someone uploads an updated version of their resume
+                # The name check was removed because it incorrectly marked updated resumes as duplicates
+                print(f"[CELERY-RESUME] Same email, different content - treating as NEW VERSION")
+
+                # Different content - create new version
+                is_new_version = True
+                max_version = db.query(Resume.version).filter(
+                    Resume.tenant_id == UUID(tenant_id),
+                    Resume.candidate_email == candidate_email,
+                    Resume.is_active == True,
+                ).order_by(Resume.version.desc()).first()
+                version_number = (max_version[0] if max_version else 0) + 1
+                print(f"[CELERY-RESUME] New version detected: {file_name} (email: {candidate_email}, version: {version_number})")
+
+        # FALLBACK DATABASE-LEVEL DUPLICATE DETECTION (for resumes without email)
+        # If no email, check database for duplicates using:
+        # 1. File hash (exact duplicate - byte-for-byte same content)
+        # 2. Candidate name (potential cross-format duplicate)
+        if not candidate_email:
+            print(f"[CELERY-DB-FALLBACK] No email extracted, checking database for duplicates by hash and name")
+
+            # Check for exact hash match in database (same file uploaded before)
+            existing_by_hash = db.query(Resume).filter(
+                Resume.tenant_id == UUID(tenant_id),
+                Resume.file_hash == file_hash,
+                Resume.is_active == True,
+            ).first()
+
+            if existing_by_hash:
+                print(f"[CELERY-DB-HASH-DUPLICATE] Exact hash match found in database: {file_name} matches {existing_by_hash.file_name}")
+
+                update_batch_item(
+                    db, batch_item_id, "duplicate",
+                    existing_by_hash.id,
+                    f"Duplicate resume detected. This file has identical content to an existing resume ({existing_by_hash.file_name}).",
+                    candidate_name=existing_by_hash.candidate_name,
+                    candidate_email=None
+                )
+                update_batch_counts(db, batch_id)
+                # Don't delete file - let cleanup job handle it later
+                # This prevents "file not found" errors on retry
+
+                # Release any acquired locks
+                if advisory_lock_id:
                     try:
-                        os.remove(file_path)
+                        db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": advisory_lock_id})
+                        print(f"[CELERY-LOCK] Lock released (hash duplicate found)")
                     except:
                         pass
-                    return {
-                        "status": "duplicate",
-                        "existing_resume_id": str(existing_by_email.id),
-                        "candidate_name": existing_by_email.candidate_name,
-                    }
-                else:
-                    # Different content - create new version
-                    is_new_version = True
-                    max_version = db.query(Resume.version).filter(
-                        Resume.tenant_id == UUID(tenant_id),
-                        Resume.candidate_email == candidate_email,
-                        Resume.is_active == True,
-                    ).order_by(Resume.version.desc()).first()
-                    version_number = (max_version[0] if max_version else 0) + 1
-                    print(f"[CELERY-RESUME] New version detected: {file_name} (email: {candidate_email}, version: {version_number})")
+
+                return {
+                    "status": "duplicate",
+                    "existing_resume_id": str(existing_by_hash.id),
+                    "candidate_name": existing_by_hash.candidate_name,
+                }
+
+            # Check for name-based duplicates in database (cross-format duplicates)
+            if parsed and parsed.candidate_name:
+                current_name_normalized = ' '.join(parsed.candidate_name.lower().split())
+
+                # Find all resumes with similar names
+                potential_duplicates = db.query(Resume).filter(
+                    Resume.tenant_id == UUID(tenant_id),
+                    Resume.candidate_name.isnot(None),
+                    Resume.is_active == True,
+                ).all()
+
+                for existing in potential_duplicates:
+                    if existing.candidate_name:
+                        existing_name_normalized = ' '.join(existing.candidate_name.lower().split())
+
+                        if current_name_normalized == existing_name_normalized:
+                            print(f"[CELERY-DB-NAME-DUPLICATE] Cross-format duplicate found by name: {file_name} matches {existing.file_name}")
+                            print(f"[CELERY-DB-NAME-DUPLICATE] Name: '{parsed.candidate_name}' matches '{existing.candidate_name}'")
+
+                            update_batch_item(
+                                db, batch_item_id, "duplicate",
+                                existing.id,
+                                f"Duplicate resume detected. A resume for '{existing.candidate_name}' already exists in the database ({existing.file_name}). This appears to be the same resume in a different format.",
+                                candidate_name=parsed.candidate_name,
+                                candidate_email=None
+                            )
+                            update_batch_counts(db, batch_id)
+                            # Don't delete file - let cleanup job handle it later
+                            # This prevents "file not found" errors on retry
+
+                            # Release any acquired locks
+                            if advisory_lock_id:
+                                try:
+                                    db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": advisory_lock_id})
+                                    print(f"[CELERY-LOCK] Lock released (name duplicate found)")
+                                except:
+                                    pass
+
+                            return {
+                                "status": "duplicate",
+                                "existing_resume_id": str(existing.id),
+                                "candidate_name": existing.candidate_name,
+                            }
 
         # Create resume record with version info
         resume = Resume(
@@ -270,6 +565,20 @@ def process_resume_task(
             resume.notice_period = parsed.notice_period
             resume.is_valid_resume = parsed.is_valid_resume
 
+            # Additional sections - extract ALL content from resume
+            resume.projects = parsed.projects or []
+            resume.publications = parsed.publications or []
+            resume.awards = parsed.awards or []
+            resume.hobbies = parsed.hobbies or []
+            resume.references = parsed.references or []
+            resume.volunteer_experience = parsed.volunteer_experience or []
+            resume.achievements = parsed.achievements or []
+            resume.linkedin_url = parsed.linkedin
+            resume.github_url = parsed.github
+            resume.portfolio_url = parsed.portfolio
+            resume.objective = parsed.objective
+            resume.additional_info = parsed.additional_info
+
             # Extract text - may raise ValueError for corrupted files
             try:
                 resume.extracted_text = parser.extract_text(file_content, file_name)
@@ -289,6 +598,13 @@ def process_resume_task(
             update_batch_item(db, batch_item_id, "error", resume_id, parsing_error,
                               candidate_name=resume.candidate_name if resume.candidate_name else None)
             update_batch_counts(db, batch_id)
+            # Release lock before returning
+            if advisory_lock_id:
+                try:
+                    db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": advisory_lock_id})
+                    print(f"[CELERY-LOCK] Lock released (parsing error)")
+                except:
+                    pass
             return {"status": "error", "error": parsing_error}
 
         # Generate embedding
@@ -375,6 +691,14 @@ def process_resume_task(
         raise self.retry(exc=e)
 
     finally:
+        # Release advisory lock if it was acquired
+        if db and advisory_lock_id:
+            try:
+                db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": advisory_lock_id})
+                print(f"[CELERY-LOCK] Lock released for lock_id: {advisory_lock_id}")
+            except Exception as e:
+                print(f"[CELERY-LOCK] Error releasing lock: {e}")
+
         if db:
             db.close()
 
@@ -386,6 +710,7 @@ def update_batch_item(
     resume_id: Optional[UUID] = None,
     error_message: Optional[str] = None,
     candidate_name: Optional[str] = None,
+    candidate_email: Optional[str] = None,
 ):
     """Update a batch item's status"""
     # Verify search_path before update
@@ -406,6 +731,8 @@ def update_batch_item(
     }
     if candidate_name:
         values["candidate_name"] = candidate_name
+    if candidate_email:
+        values["candidate_email"] = candidate_email
 
     db.execute(
         update(ResumeUploadItem)

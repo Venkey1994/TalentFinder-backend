@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     ADMIN_API_URL: str = ""  # Required: Set in .env
 
     # File Storage
-    UPLOAD_DIR: str = "./uploads"
+    UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
     MAX_FILE_SIZE_MB: int = 3
     ALLOWED_FILE_TYPES: str = "pdf,doc,docx,rtf,txt"
 
