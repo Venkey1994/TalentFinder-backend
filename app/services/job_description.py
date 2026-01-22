@@ -1534,7 +1534,7 @@ class JDService:
         resume_scoring_count = 0
         try:
             result = await self.db.execute(
-                text("SELECT COUNT(*) FROM resume_scores WHERE jd_id = :jd_id"),
+                text("SELECT COUNT(*) FROM resume_scores WHERE job_description_id = :jd_id"),
                 {"jd_id": jd_id}
             )
             resume_scoring_count = result.scalar() or 0
@@ -1557,18 +1557,37 @@ class JDService:
 
         # Determine editability
         total_usage = resume_scoring_count + assessment_count + ai_match_count
-        can_edit = total_usage == 0
-        can_republish = jd.status in ['published', 'disabled']
+        is_used = total_usage > 0
+        can_edit = not is_used
+        status_str = jd.status.value if hasattr(jd.status, 'value') else str(jd.status)
+        can_republish = status_str in ['published', 'disabled']
+
+        # Build edit restriction reason if JD is in use
+        edit_restriction_reason = None
+        if is_used:
+            usage_parts = []
+            if resume_scoring_count > 0:
+                usage_parts.append(f"Resume Scoring ({resume_scoring_count})")
+            if assessment_count > 0:
+                usage_parts.append(f"Assessments ({assessment_count})")
+            if ai_match_count > 0:
+                usage_parts.append(f"AI Talent Match ({ai_match_count})")
+            edit_restriction_reason = f"This job description has been used in: {', '.join(usage_parts)}. It cannot be modified. Please create a new JD instead."
 
         return {
             "jd_id": str(jd_id),
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
-            "resume_scoring_count": resume_scoring_count,
-            "assessment_count": assessment_count,
-            "ai_match_count": ai_match_count,
-            "total_usage": total_usage,
+            "is_published": (jd.status.value if hasattr(jd.status, 'value') else str(jd.status)) == 'published',
+            "usage": {
+                "resume_scores_count": resume_scoring_count,
+                "assessments_count": assessment_count,
+                "ai_matches_count": ai_match_count,
+                "total_usage_count": total_usage,
+            },
+            "is_used": is_used,
             "can_edit": can_edit,
             "can_republish": can_republish,
+            "edit_restriction_reason": edit_restriction_reason,
         }
 """
 Job Description Service
@@ -3105,7 +3124,7 @@ class JDService:
         resume_scoring_count = 0
         try:
             result = await self.db.execute(
-                text("SELECT COUNT(*) FROM resume_scores WHERE jd_id = :jd_id"),
+                text("SELECT COUNT(*) FROM resume_scores WHERE job_description_id = :jd_id"),
                 {"jd_id": jd_id}
             )
             resume_scoring_count = result.scalar() or 0
@@ -3128,16 +3147,35 @@ class JDService:
 
         # Determine editability
         total_usage = resume_scoring_count + assessment_count + ai_match_count
-        can_edit = total_usage == 0
-        can_republish = jd.status in ['published', 'disabled']
+        is_used = total_usage > 0
+        can_edit = not is_used
+        status_str = jd.status.value if hasattr(jd.status, 'value') else str(jd.status)
+        can_republish = status_str in ['published', 'disabled']
+
+        # Build edit restriction reason if JD is in use
+        edit_restriction_reason = None
+        if is_used:
+            usage_parts = []
+            if resume_scoring_count > 0:
+                usage_parts.append(f"Resume Scoring ({resume_scoring_count})")
+            if assessment_count > 0:
+                usage_parts.append(f"Assessments ({assessment_count})")
+            if ai_match_count > 0:
+                usage_parts.append(f"AI Talent Match ({ai_match_count})")
+            edit_restriction_reason = f"This job description has been used in: {', '.join(usage_parts)}. It cannot be modified. Please create a new JD instead."
 
         return {
             "jd_id": str(jd_id),
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
-            "resume_scoring_count": resume_scoring_count,
-            "assessment_count": assessment_count,
-            "ai_match_count": ai_match_count,
-            "total_usage": total_usage,
+            "is_published": (jd.status.value if hasattr(jd.status, 'value') else str(jd.status)) == 'published',
+            "usage": {
+                "resume_scores_count": resume_scoring_count,
+                "assessments_count": assessment_count,
+                "ai_matches_count": ai_match_count,
+                "total_usage_count": total_usage,
+            },
+            "is_used": is_used,
             "can_edit": can_edit,
             "can_republish": can_republish,
+            "edit_restriction_reason": edit_restriction_reason,
         }
