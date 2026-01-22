@@ -137,9 +137,12 @@ class AuditService:
             tenant_schema = f"tenant_{str(tenant_id).replace('-', '_')}"
             print(f"[AUDIT-DEBUG] Derived tenant schema: {tenant_schema}")
 
-            # For SCHEMA-based multi-tenancy, use the main database (contains tenant schemas)
-            # The tenant schema contains the audit_logs table with VARCHAR action column
-            db_name = settings.DATABASE_NAME
+            # Get the database name from the session's connection URL
+            # This ensures we use the correct tenant database (could be talentflow_shared, talentflow_trail, etc.)
+            bind = self.db.get_bind()
+            db_url = str(bind.url)
+            # Parse database name from URL like postgresql+asyncpg://user:pass@host:port/dbname
+            db_name = db_url.split("/")[-1].split("?")[0] if "/" in db_url else settings.SHARED_DATABASE_NAME
             print(f"[AUDIT-DEBUG] Connecting to database: {db_name}, host: {settings.DATABASE_HOST}, port: {settings.DATABASE_PORT}")
 
             # Create independent connection for audit log (autocommit mode)
@@ -158,24 +161,20 @@ class AuditService:
                 print(f"[AUDIT-DEBUG] Set search_path to: {tenant_schema}, public")
 
                 # Insert audit log - this will auto-commit in asyncpg
-                # Get category from action
-                category = get_category_for_action(action.value)
-
                 await conn.execute(
                     """
                     INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action, category, entity_type, entity_id,
+                        id, tenant_id, user_id, action, entity_type, entity_id,
                         details, ip_address, user_agent, units_consumed, unit_type, created_at
                     ) VALUES (
-                        $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7::uuid,
-                        $8::jsonb, $9, $10, $11, $12, CURRENT_TIMESTAMP
+                        $1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid,
+                        $7::jsonb, $8, $9, $10, $11, CURRENT_TIMESTAMP
                     )
                     """,
                     str(audit_id),
                     str(tenant_id) if tenant_id else None,
                     str(user_id) if user_id else None,
                     action.value,
-                    category,
                     entity_type,
                     str(entity_id) if entity_id else None,
                     details_json,

@@ -2087,6 +2087,42 @@ async def upgrade_plan(
         except Exception as email_err:
             logger.error(f"[PS05] Failed to send upgrade email: {email_err}")
 
+        # Migrate trial data to paid database if tenant is upgrading from trial
+        # This copies all data (users, resumes, JDs, audit_logs, etc.) from talentflow_trail to talentflow_shared
+        try:
+            # Check if tenant is currently in trial database
+            db_check = await db.execute(
+                text("SELECT database_name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
+            )
+            db_row = db_check.fetchone()
+            if db_row and db_row[0] == "talentflow_trail":
+                print(f"[PS05] Tenant {tenant_id} is in trial database, migrating to talentflow_shared...")
+
+                # Import and call the migration function
+                import asyncpg
+                from app.routers.migrations import migrate_trial_to_paid
+
+                # Call migration endpoint logic directly
+                migration_result = await migrate_trial_to_paid(
+                    tenant_id=tenant_id,
+                    target_database="talentflow_shared",
+                    db=db
+                )
+
+                if migration_result.get("success"):
+                    print(f"[PS05] Successfully migrated tenant data from trial to paid database")
+                    logger.info(f"[PS05] Migrated tenant {tenant_id} from talentflow_trail to talentflow_shared")
+                else:
+                    print(f"[PS05] Warning: Migration had issues: {migration_result.get('error')}")
+                    logger.warning(f"[PS05] Migration issues for tenant {tenant_id}: {migration_result.get('error')}")
+            else:
+                print(f"[PS05] Tenant already in paid database ({db_row[0] if db_row else 'unknown'}), no migration needed")
+        except Exception as migration_err:
+            # Don't fail the upgrade if migration fails - log and continue
+            print(f"[PS05] Warning: Trial-to-paid migration error (upgrade still successful): {migration_err}")
+            logger.warning(f"[PS05] Migration error for tenant {tenant_id}: {migration_err}")
+
         # Sync to external admin API
         if ADMIN_API_URL:
             try:
