@@ -24,6 +24,10 @@ class TenantService:
         )
         return result.scalar_one_or_none()
 
+    async def get_tenant(self, tenant_id: UUID) -> Optional[Tenant]:
+        """Get tenant by ID (alias for get_tenant_by_id)"""
+        return await self.get_tenant_by_id(tenant_id)
+
     async def get_tenant_with_subscription(self, tenant_id: UUID) -> Optional[Tenant]:
         result = await self.db.execute(
             select(Tenant)

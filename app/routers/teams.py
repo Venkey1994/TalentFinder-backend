@@ -1,7 +1,7 @@
 """
 Team Management Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, text
 from typing import List, Optional, Dict
@@ -329,6 +329,7 @@ async def get_team(
 @router.post("", response_model=TeamResponse, status_code=status.HTTP_201_CREATED)
 async def create_team(
     request: CreateTeamRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     landlord_db: AsyncSession = Depends(get_db),
     tenant_db: AsyncSession = Depends(get_tenant_db),
@@ -386,9 +387,9 @@ async def create_team(
 
         await landlord_db.commit()
 
-        # Log audit
+        # Log audit - use tenant_db for audit logs (stored in tenant schema)
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_CREATED,
@@ -397,7 +398,9 @@ async def create_team(
             details={
                 "team_name": team.name,
                 "member_count": len(request.member_ids) if request.member_ids else 0,
-            }
+            },
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
         )
 
         # Return formatted team
@@ -420,6 +423,7 @@ async def create_team(
 async def update_team(
     team_id: UUID,
     request: UpdateTeamRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     landlord_db: AsyncSession = Depends(get_db),
     tenant_db: AsyncSession = Depends(get_tenant_db),
@@ -474,13 +478,15 @@ async def update_team(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_UPDATED,
             entity_type="team",
             entity_id=team.id,
-            details={"team_name": team.name}
+            details={"team_name": team.name},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
         )
 
         # Return formatted team
@@ -502,8 +508,10 @@ async def update_team(
 @router.delete("/{team_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_team(
     team_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     landlord_db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Soft delete a team
@@ -534,13 +542,15 @@ async def delete_team(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_DELETED,
             entity_type="team",
             entity_id=team.id,
-            details={"team_name": team.name}
+            details={"team_name": team.name},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
         )
 
         return None
@@ -561,6 +571,7 @@ async def delete_team(
 async def add_team_members(
     team_id: UUID,
     request: AddMembersRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     landlord_db: AsyncSession = Depends(get_db),
     tenant_db: AsyncSession = Depends(get_tenant_db),
@@ -610,7 +621,7 @@ async def add_team_members(
 
             # Team-Level Usage Visibility: Log membership history
             await log_team_membership_change(
-                db=landlord_db,
+                db=tenant_db,
                 tenant_id=current_user.tenant_id,
                 team_id=team.id,
                 team_name=team.name,
@@ -624,7 +635,7 @@ async def add_team_members(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_MEMBERS_ADDED,
@@ -633,7 +644,9 @@ async def add_team_members(
             details={
                 "team_name": team.name,
                 "members_added": len(request.member_ids)
-            }
+            },
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
         )
 
         # Return formatted team
@@ -656,8 +669,10 @@ async def add_team_members(
 async def remove_team_member(
     team_id: UUID,
     member_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     landlord_db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Remove a member from a team
@@ -692,7 +707,7 @@ async def remove_team_member(
         # Team-Level Usage Visibility: Log membership history
         from app.middleware.unit_visibility import log_team_membership_change
         await log_team_membership_change(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             team_id=team.id,
             team_name=team.name,
@@ -710,13 +725,15 @@ async def remove_team_member(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_MEMBER_REMOVED,
             entity_type="team",
             entity_id=team.id,
-            details={"team_name": team.name, "member_id": str(member_id)}
+            details={"team_name": team.name, "member_id": str(member_id)},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
         )
 
         return None

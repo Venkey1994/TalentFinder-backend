@@ -5,6 +5,7 @@ import json
 from typing import Optional, List, Dict, Any
 from openai import AsyncOpenAI, OpenAI, RateLimitError, APIError, APIConnectionError, AuthenticationError
 from app.config import settings
+from app.utils.location_validation import validate_locations_list
 
 
 class OpenAIQuotaError(Exception):
@@ -223,10 +224,12 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
 1. For must_have_skills: Include EVERY technical skill, framework, tool, technology, domain knowledge mentioned as required
 2. For nice_to_have_skills: Include additional/preferred skills mentioned
-3. For locations: Extract ALL cities/locations mentioned. Examples:
+3. For locations: Extract ONLY physical city/location names. Do NOT extract "Remote", "Hybrid", "Work from Home", "Anywhere" as locations - these are work modes, not physical locations. Examples:
    - "Chennai" → {{"city": "Chennai", "state": "Tamil Nadu", "country": "India"}}
-   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}}, {{"city": "Remote"}}
-   - "Remote" → {{"city": "Remote"}}
+   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}} (extract only the city, "remote" goes to work_mode)
+   - "Remote" → [] (empty locations array - "remote" is a work_mode, not a location)
+   - "Hybrid from Mumbai" → {{"city": "Mumbai", "state": "Maharashtra", "country": "India"}} (extract only the city)
+   - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
 4. For salary: Convert to numeric. IMPORTANT salary conversions:
    - "50K" or "50k" = 50,000
    - "5 LPA" or "5L" = 500,000 (5 lakhs)
@@ -283,6 +286,18 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 presence_penalty=0
             )
             result = json.loads(response.choices[0].message.content)
+
+            # === LOCATION VALIDATION ===
+            # Validate extracted locations against predefined list (case-sensitive matching)
+            # This ensures only valid locations from the dropdown list are included
+            extracted_params = result.get('extracted_params', {})
+            if extracted_params and extracted_params.get('locations'):
+                raw_locations = extracted_params['locations']
+                validated_locations = validate_locations_list(raw_locations)
+                safe_print(f"[TalentFlow] JD Generation location validation: {len(raw_locations)} raw -> {len(validated_locations)} valid")
+                extracted_params['locations'] = validated_locations
+                result['extracted_params'] = extracted_params
+
             return result
         except RateLimitError as e:
             safe_print(f"OpenAI quota/rate limit error: {e}")
@@ -437,10 +452,12 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
 1. For must_have_skills: Include EVERY technical skill, framework, tool, technology, domain knowledge mentioned as required
 2. For nice_to_have_skills: Include additional/preferred skills mentioned
-3. For locations: Extract ALL cities/locations mentioned. Examples:
+3. For locations: Extract ONLY physical city/location names. Do NOT extract "Remote", "Hybrid", "Work from Home", "Anywhere" as locations - these are work modes, not physical locations. Examples:
    - "Chennai" → {{"city": "Chennai", "state": "Tamil Nadu", "country": "India"}}
-   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}}, {{"city": "Remote"}}
-   - "Remote" → {{"city": "Remote"}}
+   - "Bangalore, remote" → {{"city": "Bangalore", "state": "Karnataka", "country": "India"}} (extract only the city, "remote" goes to work_mode)
+   - "Remote" → [] (empty locations array - "remote" is a work_mode, not a location)
+   - "Hybrid from Mumbai" → {{"city": "Mumbai", "state": "Maharashtra", "country": "India"}} (extract only the city)
+   - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
 4. For salary: Convert to numeric. IMPORTANT salary conversions:
    - "50K" or "50k" = 50,000
    - "5 LPA" or "5L" = 500,000 (5 lakhs)
@@ -799,97 +816,129 @@ We are looking for a talented **{title}** to join our growing team. In this role
 
         system_prompt = """***Role: You are an advanced AI assistant designed to analyze job descriptions and extract structured insights for candidate evaluation. Your task is to accurately categorize and separate job requirements into distinct sections, ensuring clarity and precision. Focus on extracting only the most relevant and essential details while maintaining logical consistency. Avoid redundancy and ensure each section contains unique, non-overlapping information.***
 
-EXTRACTION RULES:
+Job Title: Extract the job title from the job description. If it is not provided in the JD, analyze the job description and give a relevant job title.
 
-1. MUST-HAVE SKILLS:
-   - Extract and list only the essential skills explicitly stated in the job description
-   - Focus on core competencies, technical abilities, domain expertise that are mandatory for the role
-   - Exclude soft skills (like leadership and so on..), experience-related mentions, Degree/Education/Graduations, general conditions, travel requirements, flexibility clauses, or non-quantifiable statements and nice-to-have skills
-   - If the job title implies any critical skills or qualifications, include them as well
-   - Provide only the non-negotiable skills and qualifications required for the job
-   - Do not mention the word "experience" in the response
-   - Strictly exclude general Degree/Education/Graduations mentions
-   - If items could be combined as single points, return as single - do not segregate as two
+Department: Extract or infer the department or team name from the job description. Common departments include: Engineering, Software Development, IT, Marketing, Sales, Human Resources, Finance, Operations, Customer Support, Product Management, Design, Legal, Research, Data Science, Quality Assurance, DevOps, etc. If not explicitly mentioned, infer from the job title and responsibilities.
 
-2. NICE-TO-HAVE SKILLS:
-   - Extract skills, knowledge areas, or relevant experience that enhance a candidate's profile but are not mandatory
-   - Focus on industry-specific expertise, familiarity with tools, methodologies, or specialized experience that provides a competitive advantage
-   - Exclude certifications, core requirements, mandatory qualifications, soft skills, and general graduation/education
-   - Only include measurable, scorable attributes that can be assessed during candidate evaluation
-   - Strictly exclude general graduation/education mentions unless they are conditionally preferred
-   - Strictly exclude (do not fetch) graduation/general educations and Certificate mentions
-   - Look for: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "knowledge of"
+Nice to have comment: (First fully analyze the JD then separate all the nice have comments, that will (skills or education or experience or location or industry type) in job description.)
 
-3. MUST-HAVE COMMENTS (CRITICAL - EXTRACT ALL SPECIAL CONDITIONS):
-   - Fully analyze the job description and extract ALL special mentions, including critical conditional requirements related to:
-     * Prior experience (avoid general experience mentions unless any specific mentions)
-     * Licenses and certifications required
-     * Location requirements
-     * Industry type requirements
-     * Domain type requirements
-     * Any specific conditions explicitly stated in the job description
-   - Ensure that any specific year of experience, standout comments are captured:
-     * Relocation requirements
-     * Mandatory domain experience
-     * Visa/work authorization requirements
-     * Notice period requirements
-     * Unique conditions
-   - Do not concentrate on hard/soft skill based mentions (those go in must_have_skills)
-   - Only Extract scorable points to score the candidate resume
-   - Avoid non-measurable conditions
-   - If items could be combined as single points, return as single - do not segregate as two
+Certifications: Analyze the JD if any certification related requirements are mentioned return that in the key of must_have_skills or nice_to_have_skills based on mentioned priority like required or optional
 
-4. NICE-TO-HAVE COMMENTS (CRITICAL - ALWAYS EXTRACT):
-   - First fully analyze the JD then separate all the nice-to-have comments
-   - Extract comments related to: skills OR education OR experience OR location OR industry type that are preferred but not mandatory
-   - Look for language: "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
-   - Also consider implied optional items: "Familiarity with", "Exposure to", "Knowledge of", "Understanding of", "Experience with" (when not marked as strictly required)
-   - NEVER return an empty list - always extract at least 1-2 nice-to-have comments from context
+Job Summary: Must create Job Summary For this Job Description for the specific role with respect to experience level if provided.
 
-5. DEDUPLICATION RULES (CRITICAL):
-   - If a skill is listed under Must-Have Skills, it should NOT be repeated in Must-Have Comments
-   - If a skill is listed under Must-Have Skills, it should NOT be repeated in Nice-to-Have Skills
-   - If a skill is mentioned under Nice-to-Have Skills, it should NOT appear in Nice-to-Have Comments
-   - If a skill is mentioned under Nice-to-Have Comments, it should NOT appear in Nice-to-Have Skills
-   - If a comment is mentioned under Must-Have Comments, it should NOT be repeated in Nice-to-Have Comments
-   - Each skill and comment should be unique within its respective section
+job type: analyze the Job description and relevant the employment type from this list [full_time, part_time, permanent, contract, internship, temporary].
 
-6. EXPERIENCE EXTRACTION (CRITICAL - NEVER RETURN NULL):
-   - ALWAYS extract experience_min, experience_max, and experience_level
-   - Calculate the total years of experience listed in the JD and identify the final count
-   - Patterns: "3-5 years" = min:3, max:5 | "5+ years" = min:5, max:10 | "minimum 3 years" = min:3, max:5
-   - Experience Level Mapping:
-     * 0-2 years = entry_level
-     * 2-4 years = junior_level
-     * 5-7 years = mid_level
-     * 8-10 years = senior_level
-     * 10+ (system architecture-focused) = architect_level
-     * 10+ (leadership and strategic planning-focused) = management_level
-   - Return 'experience_mandatory' as True if year of experience is mentioned as mandatory or in must context
-   - Default if unclear: min:2, max:5, level:"mid"
+Experience Level: Extract the experience level from the job description (JD) and match it to the following predefined categories:
+- entry_level
+- junior_level
+- mid_level
+- senior_level
+- architect_level
+- management_level
 
-7. EDUCATION EXTRACTION:
-   - Extract relevant education from the job description
-   - Match to: high_school, bachelor, master, associate, doctorate, no_education
-   - Return 'education_mandatory' as True if any degree (UG/PG/Dr) is mentioned as mandatory or in must context
+Experience Mapping Criteria:
+If the job description specifies experience in years,
+### You should calculate the total years of experience listed in a JD and identify the final count of years of experience: ###
+    ** If the experience 0-2 years in JD: give 'entry_level' in response
+    ** If the experience 2-4 years in JD: give 'junior_level' in response
+    ** If the experience 5-7 years in JD: give 'mid_level' in response
+    ** If the experience 8-10 years in JD: give 'senior_level' in response
+    ** If the experience 10+ (system architecture-focused) in JD: give 'architect_level' in response
+    ** If the experience 10+ years, leadership and strategic planning-focused in JD: give 'management_level' in response
 
-8. INDUSTRY TYPE (CRITICAL - USE EXACT KEYS):
-   - Analyze the job description thoroughly, considering the context of the role and type of work
-   - Return ONLY the key (not the value) from this list:
-     agriculture, forestry, fishing, mining, oil_gas, manufacturing, construction, textiles, food_processing, chemical, steel, energy, retail_wholesale, transportation, tourism_and_hospitality, healthcare_and_medical, financial, education, media, real_estate_and_property_manage, legal, telecom, consulting, information_technology, research, biotech, environment, aerospace_and_defense, defense, ecommerce, government_and_public_administrator, nonprofit_charitable_organization, artificial_inteligence, blockchain_and_cryptocurrency, electric_vehicles, space, cybersecurity, green_technology, others
-   - If no matching industry, return "others"
-   - Return 'industry_mandatory' as True if any specific industry experience is a must in the Job description
+### Must Follow instruction ###
+    return 'experience_mandatory' as 'True' if year of experience meant to be mandatory or in must context.
 
-9. OTHER FIELDS:
-   - Job Type: full_time, part_time, permanent, contract, internship, temporary
-   - Work Mode: onsite, hybrid, remote
-   - Certifications: Extract required certifications (also add to must_have_skills or nice_to_have_skills based on priority)
-   - Salary: Extract without spaces (eg: 2000-30000), convert "50K"=50000, "5 LPA"=500000
-   - Compensation Type: annually, hourly, weekly, monthly
-   - Key Responsibilities: Extract main duties, tasks, and responsibilities related to the role
-   - Job Summary: Create a summary for this job description for the specific role with respect to experience level
+work mode: Analyze the work mode from a short JD, then choose the relevant one from this list: ("onsite", "hybrid", "remote").
 
-Note: Ensure that all experience is included, extracting every detail accurately without missing any information, and determine the correct experience level accordingly."""
+Industry type: Analyze the job description thoroughly, considering the context of the role and the type of work involved. Based on this, determine the appropriate industry sector. If the sector is mentioned alternative phrase in the job description, use that. If not, infer the industry from the job description's context and match it to the correct sector from the provided list. Only provide one industry.
+    For "Industry Type" [key,value] for each industry type, given below, Provide the corresponding key in the response.
+    ### In Industry no matching industry means you should return "others", and strictly return 'key' not value. ###
+    List of Industries:
+        agriculture: Agriculture,
+        forestry: Forestry,
+        fishing: Fishing,
+        mining: Mining,
+        oil_gas: Oil and Gas Extraction,
+        manufacturing: Manufacturing,
+        construction: Construction,
+        textiles: Textiles and Apparel,
+        food_processing: Food and Beverage Processing,
+        chemical: Chemical Production,
+        steel: Steel and Metalworking,
+        energy: Energy Production,
+        retail_wholesale: Retail and Wholesale Trade,
+        transportation: Transportation and Logistics,
+        tourism_and_hospitality: Tourism and Hospitality,
+        healthcare_and_medical: Healthcare and Medical Services,
+        financial: Financial Services,
+        education: Education and Training,
+        media: Entertainment and Media,
+        real_estate_and_property_manage: Real Estate and Property Management,
+        legal: Legal Services,
+        telecom: Telecommunications,
+        consulting: Professional Services,
+        information_technology: Information Technology and Programming, Software Apps Related,
+        research: Research and Development,
+        biotech: Biotechnology,
+        environment: Environmental Services,
+        aerospace_and_defense: Aerospace and Defense,
+        defense: Defense,
+        ecommerce: E-commerce,
+        government_and_public_administrator: Government and Public Administration,
+        nonprofit_charitable_organization: Non-Profit and Charitable Organizations,
+        artificial_inteligence: Artificial Intelligence,
+        blockchain_and_cryptocurrency: Blockchain and Cryptocurrency,
+        electric_vehicles: Electric Vehicles,
+        space: Space Exploration,
+        cybersecurity: Cybersecurity,
+        green_technology: Green Technology and Sustainability,
+        others: Others
+    ### Must return any one of the above mentioned 'key' ###
+    *** Note: In Industry if no matching industry means you should return "others", and strictly return 'key' not value. ***
+    ### Must Follow instruction ###
+        return 'industry_mandatory' as True if any specific industry experience is must in Job description.
+
+Education Level: Extract relevant education from mentioned in the job description and match the education it to the following list: ('high_school', 'bachelor', 'master', 'associate', 'doctorate', 'no_education')
+    ### Must Follow instruction ###
+        return 'education_mandatory' as 'True' if any degree (UG/PG/Dr) mentioned as mandatory or in must context.
+
+Nice to have skills: (Analyze the job description and extract any technical skills or knowledge areas that are considered "nice to have" for the role. These are skills that would be advantageous but are not essential for the role, such as "knowledge of" certain tools, technologies, or methodologies.
+
+Salary: Extract the salary from the JD. Don't include any spaces in the salary (eg: 2000-30000).
+
+key responsibilities: Extract the main duties, tasks, and responsibilities related to the role with respective experience level if provided from the provided short job description.
+
+### Rule for Nice to have skills ###:
+Strictly exclude general education/graduation mentions and certifications in Nice to have skills.
+Strictly exclude certification mentions in Nice to have skills.
+
+Nice to have skills: Extract skills, knowledge areas, or relevant experience that enhance a candidate's profile but are not mandatory for the role. Focus on industry-specific expertise, familiarity with tools, methodologies, or specialized experience that provides a competitive advantage. Exclude certifications,core requirements, mandatory qualifications, soft skills, and ***general graduation/education***. Only include measurable, scorable attributes that can be assessed during candidate evaluation.Strictly exclude general graduation/education mentions unless they are conditionally preferred or provide a competitive advantage.Strictly exclude(do not fetch) graduation/general educations and Certificate mentions.
+
+### Rule for Must-Have Skills and Must-Have Comments ###:
+    Strictly exclude general Degree/Education/Graduations mentions in Must-Have Skills and Must-Have Comments.
+    It could be combined as a single points return as single do not segregate as two.
+    Avoid Soft Skills
+
+Must-Have Skills: Extract and list only the essential skills explicitly stated in the job description. Focus on core competencies, technical abilities, domain expertise that are mandatory for the role. Exclude soft skills (like leadership and so on..), experience-related mentions, Degree/Education/Graduations, soft skills, general conditions, travel requirements, flexibility clauses, or non-quantifiable statements and nice-to-have skills. If the job title implies any critical skills or qualifications, include them as well. Provide only the non-negotiable skills and qualifications required for the job. Do not mention the word "experience" in the response. Strictly exclude general Degree/Education/Graduations mentions. If it could be combined as a single points return as single do not segregate as two.
+
+Must-Have Comments: Fully analyze the job description and extract all special mentions, including critical conditional requirements related to prior experience(avoid general experience mentions unless any specific mentions), licenses, location, industry type, domain type, or any specific conditions explicitly stated in the job description. Ensure that any specific year of experience, standout comments, such as relocation requirements, mandatory domain experience, or unique conditions, are captured separately.do not more concentrate on hard/soft skill based mentions.Only Extract scorable points to score the candidate resume.Avoid non-measurable conditions.If its could be combined as a single points return as single do not segregate as two.
+    *** If Any certification requirements return that also along with 'must_have_skills' or 'nice_to_have_skills' key ***
+
+Zip code: If any job location specified in the Job Description extract the zip code and return only zip.
+
+Locations: Do NOT extract locations. Always return an empty array [] for locations. Location selection is done manually by the user.
+
+Compensation Type: Fully analyze the job description and extract all specific mentions of salary or compensation type, such as "annually," or "hourly," or "weekly," and ensure they are accurately identified.
+
+vacancy: Extract the number of positions available for the job from the job description.
+
+If a skill is listed under Must-Have Skills, it should not be repeated in Must-Have Comments.
+If a skill is listed under Must-Have skills, it should not be repeated in Nice to have skills.
+Similarly, if a skill is mentioned under Nice-to-Have Skills, it should not appear in Nice-to-Have Comments. If a skill is mentioned under Nice-to-Have comments, it should not appear in Nice-to-Have skills. If a comment is mentioned under a must have comment, it should not be repeated in Nice to have comment. Each skill and comment should be unique within its respective section.
+
+Note: Ensure that all experience is included, extracting every detail accurately without missing any information, and determine the correct experience level accordingly. Include all relevant experience and specify the appropriate experience level accurately.
+In Industry if no matching industry means you should return "others", and strictly return 'key' not value."""
 
         user_prompt = f"""Analyze this job description and extract all parameters:
 
@@ -1040,6 +1089,37 @@ Note: Ensure that all experience is included, extracting every detail accurately
 
             safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
+            # Debug nice-to-have fields
+            safe_print(f"[TalentFlow] Nice-to-have extraction:")
+            safe_print(f"  - nice_to_have_skills: {result.get('nice_to_have_skills', [])}")
+            safe_print(f"  - nice_to_have_comments: {result.get('nice_to_have_comments', [])}")
+
+            # === LOCATION VALIDATION ===
+            # Validate extracted locations against predefined list (case-sensitive matching)
+            # This ensures only valid locations from the dropdown list are included
+            # "Remote", "Hybrid" etc. are filtered out as they are work modes, not physical locations
+            raw_locations = result.get('locations', [])
+            if raw_locations:
+                # Convert Pydantic models to dicts if needed
+                locations_as_dicts = []
+                for loc in raw_locations:
+                    if hasattr(loc, 'model_dump'):
+                        locations_as_dicts.append(loc.model_dump())
+                    elif hasattr(loc, 'dict'):
+                        locations_as_dicts.append(loc.dict())
+                    elif isinstance(loc, dict):
+                        locations_as_dicts.append(loc)
+                    else:
+                        locations_as_dicts.append({'city': str(loc)})
+
+                validated_locations = validate_locations_list(locations_as_dicts)
+                safe_print(f"[TalentFlow] Location validation: {len(raw_locations)} raw -> {len(validated_locations)} valid")
+                if raw_locations and not validated_locations:
+                    safe_print(f"[TalentFlow] All extracted locations filtered out (not in predefined list)")
+                result['locations'] = validated_locations
+            else:
+                result['locations'] = []
+
             return result
         except Exception as e:
             safe_print(f"OpenAI error: {e}")
@@ -1068,88 +1148,41 @@ Note: Ensure that all experience is included, extracting every detail accurately
         industry = jd_data.get("industry_type")
         job_level = jd_data.get("job_level")
 
-        system_prompt = """You are a professional HR document formatter specializing in creating polished,
-recruiter-friendly job descriptions. Your task is to reformat job descriptions into a clean, professional
-format that's easy to read and understand."""
+        system_prompt = """You are a professional HR writer. Your task is to UPDATE an existing job description
+by incorporating additional skills and requirements while PRESERVING the original writing style and natural flow.
+Keep the same tone, sentence structure, and professional language. Do NOT make it robotic or list-like."""
 
-        user_prompt = f"""Reformat the following job description into a professional, well-structured format.
+        user_prompt = f"""Update this job description by incorporating the skills and comments listed below.
+KEEP THE SAME WRITING STYLE - natural, flowing sentences like the original.
 
-**Current Job Title:** {title}
+**Job Title:** {title}
 
-**Current Description/Details:**
+**Original Job Description (PRESERVE THIS STYLE):**
 {current_description}
 
-**Extracted Information:**
-- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'Not specified'}
-- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
-- Experience Required: {f"{experience_min}-{experience_max} years" if experience_min or experience_max else "Not specified"}
-- Education: {education.get('degree', '') + (' in ' + education.get('field', '') if education.get('field') else '') if isinstance(education, dict) and education else (str(education) if education else 'Not specified')}
-- Certifications: {', '.join(certifications) if certifications else 'Not specified'}
-- Mandatory Requirements (Must-Have): {', '.join(must_have_comments) if must_have_comments else 'Not specified'}
-- Optional Requirements (Nice-to-Have): {', '.join(nice_to_have_comments) if nice_to_have_comments else 'Not specified'}
-- Industry: {industry or 'Not specified'}
-- Job Level: {job_level or 'Not specified'}
+**Skills and Comments to INCORPORATE into the description:**
+- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'None'}
+- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
+- Must-Have Comments: {', '.join(must_have_comments) if must_have_comments else 'None'}
+- Nice-to-Have Comments: {', '.join(nice_to_have_comments) if nice_to_have_comments else 'None'}
 
-**FORMATTING REQUIREMENTS:**
-Create a professional job description with these sections in this exact order:
+**INSTRUCTIONS:**
+1. Keep the EXACT SAME structure and sections as the original
+2. Keep the SAME natural writing style - flowing sentences, not robotic bullet points
+3. Incorporate ALL Must-Have Skills into the Required Skills section naturally
+4. Incorporate ALL Nice-to-Have Skills into the Preferred Skills section naturally
+5. Incorporate ALL Must-Have Comments into Required Skills section
+6. Incorporate ALL Nice-to-Have Comments into Preferred Skills section
+7. DO NOT change the tone or make it more robotic
+8. DO NOT use "Proficiency in X" format - use natural sentences like "Strong experience with X" or "Solid background in X"
 
-1. **Job Title:** (use the provided title)
-2. **Job Overview:** A 2-3 sentence compelling summary
-3. **Key Responsibilities:** Bullet points with - prefix
-4. **Required Skills and Experience:** Detailed bullet points combining must-have skills and experience
-5. **Preferred Skills:** (if nice-to-have skills exist)
-6. **Education:** (if specified)
-7. **Experience Level:** (if specified)
-8. **Industry:** (if specified)
-9. **Why Join Us:** 2-3 compelling benefit points
+**CRITICAL:** Every skill listed above MUST appear somewhere in the output. Write them naturally, like:
+- "Extensive experience with C#, ASP.NET, and SQL Server, along with solid knowledge of MongoDB and PostgreSQL for database management"
+- NOT like: "Proficiency in C#", "Proficiency in ASP.NET" (too robotic)
 
-**IMPORTANT RULES:**
-- Use clear section headers with proper formatting
-- Use bullet points (- prefix) for all lists
-- Keep language professional but engaging
-- **CRITICAL: Incorporate ALL must-have skills into "Required Skills and Experience" section**
-- **CRITICAL: Incorporate ALL must-have comments (Mandatory Requirements) into "Required Skills and Experience" section** - these are mandatory conditions like domain experience, certifications, licenses that MUST be included
-- **CRITICAL: Incorporate ALL nice-to-have skills into "Preferred Skills" section**
-- **CRITICAL: Incorporate ALL nice-to-have comments (Optional Requirements) into "Preferred Skills" section** - these are preferred/optional conditions that should be included
-- If certifications exist, mention in appropriate section (Required if mandatory, Preferred if optional)
-- Make the tone professional and welcoming
-- Return ONLY the formatted description, no JSON, no extra explanation
+Return ONLY the updated job description, keeping the same format as the original:"""
 
-**Example Format:**
-Job Title: .NET Developer
-
-Job Overview:
-We are looking for a skilled .NET Developer with at least 2 years of experience to join our dynamic development team...
-
-Key Responsibilities:
-- Develop, test, and maintain web applications using .NET Core and ASP.NET frameworks
-- Write clean, scalable, and efficient code
-- Collaborate with cross-functional teams
-
-Required Skills and Experience:
-- Minimum 2 years of hands-on experience with .NET Framework and .NET Core
-- Proficiency in C# and familiarity with object-oriented programming (OOP) concepts
-- Experience with ASP.NET MVC, Web API, and Entity Framework
-
-Preferred Skills:
-- Experience with Azure or other cloud platforms
-- Familiarity with unit testing and test-driven development (TDD)
-
-Education:
-Bachelor's degree in Computer Science, Information Technology, or related field
-
-Experience Level:
-Junior Level (2-4 years) - Required
-
-Industry:
-Information Technology - Preferred
-
-Why Join Us:
-- Competitive salary and benefits
-- Opportunity to work with cutting-edge technologies
-- Professional development and growth opportunities
-
-Now reformat the job description following this structure:"""
+        safe_print(f"[REFORMAT] Will check for missing skills after AI response")
 
         try:
             safe_print(f"[REFORMAT] Calling OpenAI with nice_to_have_comments: {nice_to_have_comments}")

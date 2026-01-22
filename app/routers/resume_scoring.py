@@ -1,7 +1,7 @@
 """
 Resume Scoring Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List, Dict, Any
@@ -173,6 +173,7 @@ async def check_existing_scores(
 @router.post("/score")
 async def score_resume(
     request: ScoringRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
@@ -418,6 +419,8 @@ async def score_resume(
                 "candidate_name": resume.candidate_name if resume else None,
                 "jd_title": jd.title if jd else None,
             },
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:

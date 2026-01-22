@@ -351,12 +351,39 @@ TalentFlow uses **SCHEMA-based multi-tenancy**:
 
 ```
 Landlord Database: talentflow_landlord (stores tenant metadata)
-Shared Database:   talentflow_shared (stores tenant data in schemas)
+Trial Database:    talentflow_trail   (stores TRIAL tenant data in schemas)
+Paid Database:     talentflow_shared  (stores PAID tenant data in schemas)
 ```
+
+**Important:** The database name is stored in `tenant.database_name` field:
+- Trial tenants → `database_name = "talentflow_trail"`
+- Paid tenants → `database_name = "talentflow_shared"`
+
+The audit service extracts the correct database from the session's connection URL.
+
+### Trial to Paid Migration
+
+When a tenant upgrades from trial to paid plan, **ALL data must be migrated** from `talentflow_trail` to `talentflow_shared`:
+
+**Endpoint:** `POST /api/v1/migrations/migrate-trial-to-paid/{tenant_id}`
+
+**What it does:**
+1. Validates tenant exists and is in trial database
+2. Creates schema in target database (`talentflow_shared`)
+3. Copies ALL table data (users, resumes, JDs, audit_logs, etc.)
+4. Copies indexes
+5. Updates `tenant.database_name` to `talentflow_shared`
+
+**Usage:**
+```bash
+curl -X POST "http://localhost:8001/api/v1/migrations/migrate-trial-to-paid/e7ebab9a-37e6-4191-bd59-a2496a20da37"
+```
+
+**Important:** This migration preserves all trial period data including audit logs, so the user's activity history is not lost.
 
 ### The audit_logs Table
 
-**Location:** Each tenant schema in `talentflow_shared`
+**Location:** Each tenant schema in tenant's database (`talentflow_trail` or `talentflow_shared`)
 
 ```sql
 CREATE TABLE audit_logs (
@@ -526,15 +553,20 @@ invalid input value for enum auditaction: "resume_upload"
 
 **Cause:** Audit service connecting to `talentflow_landlord` instead of `talentflow_shared`. The landlord database has audit_logs with enum column, but tenant schemas have VARCHAR.
 
-**Solution:** Always use `talentflow_shared` for audit inserts.
+**Solution:** Use `settings.SHARED_DATABASE_NAME` for audit inserts.
+
+**File: app/config.py** (add setting)
+```python
+SHARED_DATABASE_NAME: str = "talentflow_shared"  # Shared database for SCHEMA-based tenants
+```
 
 **File: app/services/audit.py**
 ```python
 # WRONG - might get landlord database from session
-db_name = db_url.split("/")[-1]
+db_name = settings.DATABASE_NAME  # This is the landlord database!
 
-# CORRECT - always use shared database
-db_name = 'talentflow_shared'
+# CORRECT - use the shared database setting
+db_name = settings.SHARED_DATABASE_NAME
 ```
 
 ---

@@ -263,34 +263,85 @@ class TenantUserService:
     async def get_user_by_id(self, user_id: UUID) -> Optional[Dict[str, Any]]:
         """Get user by ID"""
         try:
+            # DEBUG: Check what search_path is actually being used
+            check_path_result = await self.db.execute(text("SHOW search_path"))
+            current_search_path = check_path_result.scalar()
+            print(f"[GET_USER_BY_ID] Current search_path: {current_search_path}")
+            print(f"[GET_USER_BY_ID] Looking for user_id: {user_id}")
+
             pwd_col = await self._get_password_column()
-            sql = text(f"""
-                SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
-                       phone, role, permissions, is_active, last_login, created_at,
-                       can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
-                       can_access_internal_db, can_create_assessments, can_view_analytics,
-                       can_manage_settings, can_manage_users,
-                       can_view_billing, can_view_invoices, can_view_usage,
-                       can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
-                       can_create_resumes, can_update_resumes, can_delete_resumes,
-                       can_view_resumes_granular, can_view_assessments, can_update_assessments,
-                       can_delete_assessments, can_view_analytics_granular, can_export_analytics,
-                       can_view_settings, can_update_settings, can_delete_settings,
-                       can_view_users, can_create_users, can_update_users, can_delete_users,
-                       can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
-                       can_view_billing_granular, can_update_billing, can_manage_billing,
-                       can_view_invoices_granular, can_create_invoices, can_update_invoices,
-                       can_delete_invoices, can_view_usage_granular, can_manage_usage,
-                       can_view_internal_db, can_create_internal_db, can_update_internal_db,
-                       can_delete_internal_db
-                FROM users WHERE id = :id
-            """)
-            result = await self.db.execute(sql, {"id": user_id})
-            row = result.fetchone()
-            if row:
-                return self._row_to_dict(row)
-            return None
-        except Exception:
+
+            # Try with RBAC tables first
+            try:
+                sql = text(f"""
+                    SELECT u.id, u.email, u.{pwd_col} as password_hash, u.full_name, u.avatar_url,
+                           u.phone,
+                           COALESCE(r.name, u.role) as role,
+                           u.permissions, u.is_active, u.last_login, u.created_at,
+                           u.can_create_jd, u.can_manage_jd, u.can_upload_resumes, u.can_view_resumes,
+                           u.can_access_internal_db, u.can_create_assessments, u.can_view_analytics,
+                           u.can_manage_settings, u.can_manage_users,
+                           u.can_view_billing, u.can_view_invoices, u.can_view_usage,
+                           u.can_manage_roles, u.can_view_jd, u.can_update_jd, u.can_delete_jd,
+                           u.can_create_resumes, u.can_update_resumes, u.can_delete_resumes,
+                           u.can_view_resumes_granular, u.can_view_assessments, u.can_update_assessments,
+                           u.can_delete_assessments, u.can_view_analytics_granular, u.can_export_analytics,
+                           u.can_view_settings, u.can_update_settings, u.can_delete_settings,
+                           u.can_view_users, u.can_create_users, u.can_update_users, u.can_delete_users,
+                           u.can_view_roles, u.can_create_roles, u.can_update_roles, u.can_delete_roles,
+                           u.can_view_billing_granular, u.can_update_billing, u.can_manage_billing,
+                           u.can_view_invoices_granular, u.can_create_invoices, u.can_update_invoices,
+                           u.can_delete_invoices, u.can_view_usage_granular, u.can_manage_usage,
+                           u.can_view_internal_db, u.can_create_internal_db, u.can_update_internal_db,
+                           u.can_delete_internal_db,
+                           ur.role_id
+                    FROM users u
+                    LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
+                    LEFT JOIN roles r ON ur.role_id = r.id
+                    WHERE u.id = :id
+                """)
+                result = await self.db.execute(sql, {"id": user_id})
+                row = result.fetchone()
+                print(f"[GET_USER_BY_ID] Query with RBAC returned: {'User found' if row else 'User NOT found'}")
+                if row:
+                    return self._row_to_dict(row)
+                return None
+            except Exception as join_error:
+                # Fall back to simple query if RBAC tables don't exist
+                print(f"[GET_USER_BY_ID] RBAC join failed: {join_error}")
+                print(f"[GET_USER_BY_ID] Falling back to simple query...")
+
+                sql = text(f"""
+                    SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
+                           phone, role, permissions, is_active, last_login, created_at,
+                           can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
+                           can_access_internal_db, can_create_assessments, can_view_analytics,
+                           can_manage_settings, can_manage_users,
+                           can_view_billing, can_view_invoices, can_view_usage,
+                           can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
+                           can_create_resumes, can_update_resumes, can_delete_resumes,
+                           can_view_resumes_granular, can_view_assessments, can_update_assessments,
+                           can_delete_assessments, can_view_analytics_granular, can_export_analytics,
+                           can_view_settings, can_update_settings, can_delete_settings,
+                           can_view_users, can_create_users, can_update_users, can_delete_users,
+                           can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                           can_view_billing_granular, can_update_billing, can_manage_billing,
+                           can_view_invoices_granular, can_create_invoices, can_update_invoices,
+                           can_delete_invoices, can_view_usage_granular, can_manage_usage,
+                           can_view_internal_db, can_create_internal_db, can_update_internal_db,
+                           can_delete_internal_db
+                    FROM users WHERE id = :id
+                """)
+                result = await self.db.execute(sql, {"id": user_id})
+                row = result.fetchone()
+                print(f"[GET_USER_BY_ID] Fallback query returned: {'User found' if row else 'User NOT found'}")
+                if row:
+                    return self._row_to_dict(row)
+                return None
+        except Exception as e:
+            print(f"[ERROR] get_user_by_id failed for {user_id}: {e}")
+            import traceback
+            traceback.print_exc()
             return None
 
     async def get_user_by_email(self, email: str) -> Optional[Dict[str, Any]]:
@@ -436,52 +487,98 @@ class TenantUserService:
             params = {}
 
             if role:
-                conditions.append("role = :role")
+                conditions.append("u.role = :role")
                 params["role"] = role
 
             if is_active is not None:
-                conditions.append("is_active = :is_active")
+                conditions.append("u.is_active = :is_active")
                 params["is_active"] = is_active
 
             if search:
-                conditions.append("(full_name ILIKE :search OR email ILIKE :search)")
+                conditions.append("(u.full_name ILIKE :search OR u.email ILIKE :search)")
                 params["search"] = f"%{search}%"
 
             where_clause = " AND ".join(conditions) if conditions else "1=1"
             offset = (page - 1) * page_size
 
-            sql = text(f"""
-                SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
-                       phone, role, permissions, is_active, last_login, created_at,
-                       can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
-                       can_access_internal_db, can_create_assessments, can_view_analytics,
-                       can_manage_settings, can_manage_users,
-                       can_view_billing, can_view_invoices, can_view_usage,
-                       can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
-                       can_create_resumes, can_update_resumes, can_delete_resumes,
-                       can_view_resumes_granular, can_view_assessments, can_update_assessments,
-                       can_delete_assessments, can_view_analytics_granular, can_export_analytics,
-                       can_view_settings, can_update_settings, can_delete_settings,
-                       can_view_users, can_create_users, can_update_users, can_delete_users,
-                       can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
-                       can_view_billing_granular, can_update_billing, can_manage_billing,
-                       can_view_invoices_granular, can_create_invoices, can_update_invoices,
-                       can_delete_invoices, can_view_usage_granular, can_manage_usage,
-                       can_view_internal_db, can_create_internal_db, can_update_internal_db,
-                       can_delete_internal_db
-                FROM users
-                WHERE {where_clause}
-                ORDER BY created_at DESC
-                LIMIT :limit OFFSET :offset
-            """)
-            params["limit"] = page_size
-            params["offset"] = offset
+            # Try with RBAC tables first (if they exist)
+            try:
+                sql = text(f"""
+                    SELECT u.id, u.email, u.{pwd_col} as password_hash, u.full_name, u.avatar_url,
+                           u.phone,
+                           COALESCE(r.name, u.role) as role,
+                           u.permissions, u.is_active, u.last_login, u.created_at,
+                           u.can_create_jd, u.can_manage_jd, u.can_upload_resumes, u.can_view_resumes,
+                           u.can_access_internal_db, u.can_create_assessments, u.can_view_analytics,
+                           u.can_manage_settings, u.can_manage_users,
+                           u.can_view_billing, u.can_view_invoices, u.can_view_usage,
+                           u.can_manage_roles, u.can_view_jd, u.can_update_jd, u.can_delete_jd,
+                           u.can_create_resumes, u.can_update_resumes, u.can_delete_resumes,
+                           u.can_view_resumes_granular, u.can_view_assessments, u.can_update_assessments,
+                           u.can_delete_assessments, u.can_view_analytics_granular, u.can_export_analytics,
+                           u.can_view_settings, u.can_update_settings, u.can_delete_settings,
+                           u.can_view_users, u.can_create_users, u.can_update_users, u.can_delete_users,
+                           u.can_view_roles, u.can_create_roles, u.can_update_roles, u.can_delete_roles,
+                           u.can_view_billing_granular, u.can_update_billing, u.can_manage_billing,
+                           u.can_view_invoices_granular, u.can_create_invoices, u.can_update_invoices,
+                           u.can_delete_invoices, u.can_view_usage_granular, u.can_manage_usage,
+                           u.can_view_internal_db, u.can_create_internal_db, u.can_update_internal_db,
+                           u.can_delete_internal_db,
+                           ur.role_id
+                    FROM users u
+                    LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
+                    LEFT JOIN roles r ON ur.role_id = r.id
+                    WHERE {where_clause}
+                    ORDER BY u.created_at DESC
+                    LIMIT :limit OFFSET :offset
+                """)
+                params["limit"] = page_size
+                params["offset"] = offset
 
-            result = await self.db.execute(sql, params)
-            rows = result.fetchall()
-            return [self._row_to_dict(row) for row in rows]
+                result = await self.db.execute(sql, params)
+                rows = result.fetchall()
+                print(f"[LIST USERS] Found {len(rows)} users with RBAC join")
+                return [self._row_to_dict(row) for row in rows]
+            except Exception as join_error:
+                # If RBAC tables don't exist, fall back to simple query
+                print(f"[LIST USERS] RBAC join failed (tables might not exist): {join_error}")
+                print(f"[LIST USERS] Falling back to simple query without RBAC tables...")
+
+                sql = text(f"""
+                    SELECT id, email, {pwd_col} as password_hash, full_name, avatar_url,
+                           phone, role, permissions, is_active, last_login, created_at,
+                           can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
+                           can_access_internal_db, can_create_assessments, can_view_analytics,
+                           can_manage_settings, can_manage_users,
+                           can_view_billing, can_view_invoices, can_view_usage,
+                           can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
+                           can_create_resumes, can_update_resumes, can_delete_resumes,
+                           can_view_resumes_granular, can_view_assessments, can_update_assessments,
+                           can_delete_assessments, can_view_analytics_granular, can_export_analytics,
+                           can_view_settings, can_update_settings, can_delete_settings,
+                           can_view_users, can_create_users, can_update_users, can_delete_users,
+                           can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                           can_view_billing_granular, can_update_billing, can_manage_billing,
+                           can_view_invoices_granular, can_create_invoices, can_update_invoices,
+                           can_delete_invoices, can_view_usage_granular, can_manage_usage,
+                           can_view_internal_db, can_create_internal_db, can_update_internal_db,
+                           can_delete_internal_db
+                    FROM users
+                    WHERE {where_clause}
+                    ORDER BY created_at DESC
+                    LIMIT :limit OFFSET :offset
+                """)
+                params["limit"] = page_size
+                params["offset"] = offset
+
+                result = await self.db.execute(sql, params)
+                rows = result.fetchall()
+                print(f"[LIST USERS] Found {len(rows)} users with fallback query")
+                return [self._row_to_dict(row) for row in rows]
         except Exception as e:
-            print(f"Error listing users: {e}")
+            print(f"[ERROR] list_users failed completely: {e}")
+            import traceback
+            traceback.print_exc()
             return []
 
     def _map_role(self, role) -> str:
@@ -697,6 +794,16 @@ class TenantUserService:
 
         password_hashed = self._hash_password(data.password)
 
+        # Check if email exists in other tenants (OPTIONAL - uncomment to enforce unique emails globally)
+        # This prevents the same email from being used in multiple tenants
+        # WARNING: Enabling this will break multi-tenant scenarios where users need access to multiple organizations
+        # if await self._email_exists_in_other_tenants(data.email):
+        #     from fastapi import HTTPException, status
+        #     raise HTTPException(
+        #         status_code=status.HTTP_400_BAD_REQUEST,
+        #         detail=f"Email {data.email} is already registered in another organization. Users cannot belong to multiple organizations."
+        #     )
+
         # Debug logging
         print(f"[DEBUG] ========== CREATE USER ==========")
         print(f"[DEBUG] Email: {data.email}")
@@ -711,23 +818,45 @@ class TenantUserService:
 
         # Build SQL based on which columns exist
         if has_password_col and has_password_hash_col:
-            # Both columns exist - store plain in 'password', hash in 'password_hash'
+            # Both columns exist - store HASH in BOTH columns (NEVER store plain text!)
+            # This ensures authentication works regardless of which column is read
             sql_str = """
                 INSERT INTO users (id, email, password, password_hash, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
                                    can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
-                                   can_view_billing, can_view_invoices, can_view_usage)
-                VALUES (:id, :email, :password_plain, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
+                                   can_view_billing, can_view_invoices, can_view_usage, can_manage_roles,
+                                   can_view_jd, can_update_jd, can_delete_jd,
+                                   can_create_resumes, can_update_resumes, can_delete_resumes, can_view_resumes_granular,
+                                   can_view_assessments, can_update_assessments, can_delete_assessments,
+                                   can_view_analytics_granular, can_export_analytics,
+                                   can_view_settings, can_update_settings, can_delete_settings,
+                                   can_view_users, can_create_users, can_update_users, can_delete_users,
+                                   can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                                   can_view_billing_granular, can_update_billing, can_manage_billing,
+                                   can_view_invoices_granular, can_create_invoices, can_update_invoices, can_delete_invoices,
+                                   can_view_usage_granular, can_manage_usage,
+                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db)
+                VALUES (:id, :email, :password_hash, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
-                        :can_view_billing, :can_view_invoices, :can_view_usage)
+                        :can_view_billing, :can_view_invoices, :can_view_usage, :can_manage_roles,
+                        :can_view_jd, :can_update_jd, :can_delete_jd,
+                        :can_create_resumes, :can_update_resumes, :can_delete_resumes, :can_view_resumes_granular,
+                        :can_view_assessments, :can_update_assessments, :can_delete_assessments,
+                        :can_view_analytics_granular, :can_export_analytics,
+                        :can_view_settings, :can_update_settings, :can_delete_settings,
+                        :can_view_users, :can_create_users, :can_update_users, :can_delete_users,
+                        :can_view_roles, :can_create_roles, :can_update_roles, :can_delete_roles,
+                        :can_view_billing_granular, :can_update_billing, :can_manage_billing,
+                        :can_view_invoices_granular, :can_create_invoices, :can_update_invoices, :can_delete_invoices,
+                        :can_view_usage_granular, :can_manage_usage,
+                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
                 "id": user_id,
                 "email": data.email,
-                "password_plain": data.password,  # Original password
-                "password_hash": password_hashed,  # Hashed password
+                "password_hash": password_hashed,  # HASH stored in BOTH columns
                 "full_name": data.name,
                 "phone": data.phone,
                 "role": role_value,
@@ -735,7 +864,7 @@ class TenantUserService:
                 "is_active": True,
                 "created_at": now,
                 "updated_at": now,
-                # Add individual boolean permission columns
+                # Legacy permissions
                 "can_create_jd": permissions.get("can_create_jd", False),
                 "can_manage_jd": permissions.get("can_manage_jd", False),
                 "can_upload_resumes": permissions.get("can_upload_resumes", False),
@@ -745,12 +874,49 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
-                # RBAC03: Billing permissions
                 "can_view_billing": permissions.get("can_view_billing", False),
                 "can_view_invoices": permissions.get("can_view_invoices", False),
                 "can_view_usage": permissions.get("can_view_usage", False),
+                # Granular permissions
+                "can_manage_roles": permissions.get("can_manage_roles", False),
+                "can_view_jd": permissions.get("can_view_jd", False),
+                "can_update_jd": permissions.get("can_update_jd", False),
+                "can_delete_jd": permissions.get("can_delete_jd", False),
+                "can_create_resumes": permissions.get("can_create_resumes", False),
+                "can_update_resumes": permissions.get("can_update_resumes", False),
+                "can_delete_resumes": permissions.get("can_delete_resumes", False),
+                "can_view_resumes_granular": permissions.get("can_view_resumes_granular", False),
+                "can_view_assessments": permissions.get("can_view_assessments", False),
+                "can_update_assessments": permissions.get("can_update_assessments", False),
+                "can_delete_assessments": permissions.get("can_delete_assessments", False),
+                "can_view_analytics_granular": permissions.get("can_view_analytics_granular", False),
+                "can_export_analytics": permissions.get("can_export_analytics", False),
+                "can_view_settings": permissions.get("can_view_settings", False),
+                "can_update_settings": permissions.get("can_update_settings", False),
+                "can_delete_settings": permissions.get("can_delete_settings", False),
+                "can_view_users": permissions.get("can_view_users", False),
+                "can_create_users": permissions.get("can_create_users", False),
+                "can_update_users": permissions.get("can_update_users", False),
+                "can_delete_users": permissions.get("can_delete_users", False),
+                "can_view_roles": permissions.get("can_view_roles", False),
+                "can_create_roles": permissions.get("can_create_roles", False),
+                "can_update_roles": permissions.get("can_update_roles", False),
+                "can_delete_roles": permissions.get("can_delete_roles", False),
+                "can_view_billing_granular": permissions.get("can_view_billing_granular", False),
+                "can_update_billing": permissions.get("can_update_billing", False),
+                "can_manage_billing": permissions.get("can_manage_billing", False),
+                "can_view_invoices_granular": permissions.get("can_view_invoices_granular", False),
+                "can_create_invoices": permissions.get("can_create_invoices", False),
+                "can_update_invoices": permissions.get("can_update_invoices", False),
+                "can_delete_invoices": permissions.get("can_delete_invoices", False),
+                "can_view_usage_granular": permissions.get("can_view_usage_granular", False),
+                "can_manage_usage": permissions.get("can_manage_usage", False),
+                "can_view_internal_db": permissions.get("can_view_internal_db", False),
+                "can_create_internal_db": permissions.get("can_create_internal_db", False),
+                "can_update_internal_db": permissions.get("can_update_internal_db", False),
+                "can_delete_internal_db": permissions.get("can_delete_internal_db", False),
             }
-            print(f"[DEBUG] Storing BOTH: password (plain) and password_hash (bcrypt)")
+            print(f"[DEBUG] Storing HASH in BOTH columns: password and password_hash (for compatibility)")
         elif has_password_hash_col:
             # Only password_hash column - store hash
             pwd_col = 'password_hash' if 'password_hash' in cols else 'hashed_password'
@@ -758,11 +924,33 @@ class TenantUserService:
                 INSERT INTO users (id, email, {pwd_col}, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
                                    can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
-                                   can_view_billing, can_view_invoices, can_view_usage)
+                                   can_view_billing, can_view_invoices, can_view_usage, can_manage_roles,
+                                   can_view_jd, can_update_jd, can_delete_jd,
+                                   can_create_resumes, can_update_resumes, can_delete_resumes, can_view_resumes_granular,
+                                   can_view_assessments, can_update_assessments, can_delete_assessments,
+                                   can_view_analytics_granular, can_export_analytics,
+                                   can_view_settings, can_update_settings, can_delete_settings,
+                                   can_view_users, can_create_users, can_update_users, can_delete_users,
+                                   can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                                   can_view_billing_granular, can_update_billing, can_manage_billing,
+                                   can_view_invoices_granular, can_create_invoices, can_update_invoices, can_delete_invoices,
+                                   can_view_usage_granular, can_manage_usage,
+                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
-                        :can_view_billing, :can_view_invoices, :can_view_usage)
+                        :can_view_billing, :can_view_invoices, :can_view_usage, :can_manage_roles,
+                        :can_view_jd, :can_update_jd, :can_delete_jd,
+                        :can_create_resumes, :can_update_resumes, :can_delete_resumes, :can_view_resumes_granular,
+                        :can_view_assessments, :can_update_assessments, :can_delete_assessments,
+                        :can_view_analytics_granular, :can_export_analytics,
+                        :can_view_settings, :can_update_settings, :can_delete_settings,
+                        :can_view_users, :can_create_users, :can_update_users, :can_delete_users,
+                        :can_view_roles, :can_create_roles, :can_update_roles, :can_delete_roles,
+                        :can_view_billing_granular, :can_update_billing, :can_manage_billing,
+                        :can_view_invoices_granular, :can_create_invoices, :can_update_invoices, :can_delete_invoices,
+                        :can_view_usage_granular, :can_manage_usage,
+                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -776,7 +964,7 @@ class TenantUserService:
                 "is_active": True,
                 "created_at": now,
                 "updated_at": now,
-                # Add individual boolean permission columns
+                # Legacy permissions
                 "can_create_jd": permissions.get("can_create_jd", False),
                 "can_manage_jd": permissions.get("can_manage_jd", False),
                 "can_upload_resumes": permissions.get("can_upload_resumes", False),
@@ -786,10 +974,47 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
-                # RBAC03: Billing permissions
                 "can_view_billing": permissions.get("can_view_billing", False),
                 "can_view_invoices": permissions.get("can_view_invoices", False),
                 "can_view_usage": permissions.get("can_view_usage", False),
+                # Granular permissions
+                "can_manage_roles": permissions.get("can_manage_roles", False),
+                "can_view_jd": permissions.get("can_view_jd", False),
+                "can_update_jd": permissions.get("can_update_jd", False),
+                "can_delete_jd": permissions.get("can_delete_jd", False),
+                "can_create_resumes": permissions.get("can_create_resumes", False),
+                "can_update_resumes": permissions.get("can_update_resumes", False),
+                "can_delete_resumes": permissions.get("can_delete_resumes", False),
+                "can_view_resumes_granular": permissions.get("can_view_resumes_granular", False),
+                "can_view_assessments": permissions.get("can_view_assessments", False),
+                "can_update_assessments": permissions.get("can_update_assessments", False),
+                "can_delete_assessments": permissions.get("can_delete_assessments", False),
+                "can_view_analytics_granular": permissions.get("can_view_analytics_granular", False),
+                "can_export_analytics": permissions.get("can_export_analytics", False),
+                "can_view_settings": permissions.get("can_view_settings", False),
+                "can_update_settings": permissions.get("can_update_settings", False),
+                "can_delete_settings": permissions.get("can_delete_settings", False),
+                "can_view_users": permissions.get("can_view_users", False),
+                "can_create_users": permissions.get("can_create_users", False),
+                "can_update_users": permissions.get("can_update_users", False),
+                "can_delete_users": permissions.get("can_delete_users", False),
+                "can_view_roles": permissions.get("can_view_roles", False),
+                "can_create_roles": permissions.get("can_create_roles", False),
+                "can_update_roles": permissions.get("can_update_roles", False),
+                "can_delete_roles": permissions.get("can_delete_roles", False),
+                "can_view_billing_granular": permissions.get("can_view_billing_granular", False),
+                "can_update_billing": permissions.get("can_update_billing", False),
+                "can_manage_billing": permissions.get("can_manage_billing", False),
+                "can_view_invoices_granular": permissions.get("can_view_invoices_granular", False),
+                "can_create_invoices": permissions.get("can_create_invoices", False),
+                "can_update_invoices": permissions.get("can_update_invoices", False),
+                "can_delete_invoices": permissions.get("can_delete_invoices", False),
+                "can_view_usage_granular": permissions.get("can_view_usage_granular", False),
+                "can_manage_usage": permissions.get("can_manage_usage", False),
+                "can_view_internal_db": permissions.get("can_view_internal_db", False),
+                "can_create_internal_db": permissions.get("can_create_internal_db", False),
+                "can_update_internal_db": permissions.get("can_update_internal_db", False),
+                "can_delete_internal_db": permissions.get("can_delete_internal_db", False),
             }
             print(f"[DEBUG] Storing hash in {pwd_col}")
         else:
@@ -798,11 +1023,33 @@ class TenantUserService:
                 INSERT INTO users (id, email, password, full_name, phone, role, permissions, is_active, created_at, updated_at,
                                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes, can_access_internal_db,
                                    can_create_assessments, can_view_analytics, can_manage_settings, can_manage_users,
-                                   can_view_billing, can_view_invoices, can_view_usage)
+                                   can_view_billing, can_view_invoices, can_view_usage, can_manage_roles,
+                                   can_view_jd, can_update_jd, can_delete_jd,
+                                   can_create_resumes, can_update_resumes, can_delete_resumes, can_view_resumes_granular,
+                                   can_view_assessments, can_update_assessments, can_delete_assessments,
+                                   can_view_analytics_granular, can_export_analytics,
+                                   can_view_settings, can_update_settings, can_delete_settings,
+                                   can_view_users, can_create_users, can_update_users, can_delete_users,
+                                   can_view_roles, can_create_roles, can_update_roles, can_delete_roles,
+                                   can_view_billing_granular, can_update_billing, can_manage_billing,
+                                   can_view_invoices_granular, can_create_invoices, can_update_invoices, can_delete_invoices,
+                                   can_view_usage_granular, can_manage_usage,
+                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
-                        :can_view_billing, :can_view_invoices, :can_view_usage)
+                        :can_view_billing, :can_view_invoices, :can_view_usage, :can_manage_roles,
+                        :can_view_jd, :can_update_jd, :can_delete_jd,
+                        :can_create_resumes, :can_update_resumes, :can_delete_resumes, :can_view_resumes_granular,
+                        :can_view_assessments, :can_update_assessments, :can_delete_assessments,
+                        :can_view_analytics_granular, :can_export_analytics,
+                        :can_view_settings, :can_update_settings, :can_delete_settings,
+                        :can_view_users, :can_create_users, :can_update_users, :can_delete_users,
+                        :can_view_roles, :can_create_roles, :can_update_roles, :can_delete_roles,
+                        :can_view_billing_granular, :can_update_billing, :can_manage_billing,
+                        :can_view_invoices_granular, :can_create_invoices, :can_update_invoices, :can_delete_invoices,
+                        :can_view_usage_granular, :can_manage_usage,
+                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -816,7 +1063,7 @@ class TenantUserService:
                 "is_active": True,
                 "created_at": now,
                 "updated_at": now,
-                # Add individual boolean permission columns
+                # Legacy permissions
                 "can_create_jd": permissions.get("can_create_jd", False),
                 "can_manage_jd": permissions.get("can_manage_jd", False),
                 "can_upload_resumes": permissions.get("can_upload_resumes", False),
@@ -826,10 +1073,47 @@ class TenantUserService:
                 "can_view_analytics": permissions.get("can_view_analytics", False),
                 "can_manage_settings": permissions.get("can_manage_settings", False),
                 "can_manage_users": permissions.get("can_manage_users", False),
-                # RBAC03: Billing permissions
                 "can_view_billing": permissions.get("can_view_billing", False),
                 "can_view_invoices": permissions.get("can_view_invoices", False),
                 "can_view_usage": permissions.get("can_view_usage", False),
+                # Granular permissions
+                "can_manage_roles": permissions.get("can_manage_roles", False),
+                "can_view_jd": permissions.get("can_view_jd", False),
+                "can_update_jd": permissions.get("can_update_jd", False),
+                "can_delete_jd": permissions.get("can_delete_jd", False),
+                "can_create_resumes": permissions.get("can_create_resumes", False),
+                "can_update_resumes": permissions.get("can_update_resumes", False),
+                "can_delete_resumes": permissions.get("can_delete_resumes", False),
+                "can_view_resumes_granular": permissions.get("can_view_resumes_granular", False),
+                "can_view_assessments": permissions.get("can_view_assessments", False),
+                "can_update_assessments": permissions.get("can_update_assessments", False),
+                "can_delete_assessments": permissions.get("can_delete_assessments", False),
+                "can_view_analytics_granular": permissions.get("can_view_analytics_granular", False),
+                "can_export_analytics": permissions.get("can_export_analytics", False),
+                "can_view_settings": permissions.get("can_view_settings", False),
+                "can_update_settings": permissions.get("can_update_settings", False),
+                "can_delete_settings": permissions.get("can_delete_settings", False),
+                "can_view_users": permissions.get("can_view_users", False),
+                "can_create_users": permissions.get("can_create_users", False),
+                "can_update_users": permissions.get("can_update_users", False),
+                "can_delete_users": permissions.get("can_delete_users", False),
+                "can_view_roles": permissions.get("can_view_roles", False),
+                "can_create_roles": permissions.get("can_create_roles", False),
+                "can_update_roles": permissions.get("can_update_roles", False),
+                "can_delete_roles": permissions.get("can_delete_roles", False),
+                "can_view_billing_granular": permissions.get("can_view_billing_granular", False),
+                "can_update_billing": permissions.get("can_update_billing", False),
+                "can_manage_billing": permissions.get("can_manage_billing", False),
+                "can_view_invoices_granular": permissions.get("can_view_invoices_granular", False),
+                "can_create_invoices": permissions.get("can_create_invoices", False),
+                "can_update_invoices": permissions.get("can_update_invoices", False),
+                "can_delete_invoices": permissions.get("can_delete_invoices", False),
+                "can_view_usage_granular": permissions.get("can_view_usage_granular", False),
+                "can_manage_usage": permissions.get("can_manage_usage", False),
+                "can_view_internal_db": permissions.get("can_view_internal_db", False),
+                "can_create_internal_db": permissions.get("can_create_internal_db", False),
+                "can_update_internal_db": permissions.get("can_update_internal_db", False),
+                "can_delete_internal_db": permissions.get("can_delete_internal_db", False),
             }
             print(f"[DEBUG] Storing hash in password column")
 
@@ -851,8 +1135,8 @@ class TenantUserService:
                     )
                     verify_row = verify_result.fetchone()
                     if verify_row:
-                        print(f"[DEBUG] VERIFICATION - password column: {verify_row[2][:20] if verify_row[2] else 'NULL'}...")
-                        print(f"[DEBUG] VERIFICATION - password_hash column: {verify_row[3][:20] if verify_row[3] else 'NULL'}...")
+                        print(f"[DEBUG] VERIFICATION - password column (should be HASH): {verify_row[2][:30] if verify_row[2] else 'NULL'}...")
+                        print(f"[DEBUG] VERIFICATION - password_hash column (should be HASH): {verify_row[3][:30] if verify_row[3] else 'NULL'}...")
                 else:
                     verify_result = await self.db.execute(
                         text("SELECT id, email, password FROM users WHERE id = :id"),
@@ -860,7 +1144,7 @@ class TenantUserService:
                     )
                     verify_row = verify_result.fetchone()
                     if verify_row:
-                        print(f"[DEBUG] VERIFICATION - password: {verify_row[2][:30] if verify_row[2] else 'NULL'}...")
+                        print(f"[DEBUG] VERIFICATION - password column (should be HASH): {verify_row[2][:30] if verify_row[2] else 'NULL'}...")
             except Exception as ve:
                 print(f"[DEBUG] VERIFICATION ERROR: {ve}")
 
@@ -896,9 +1180,12 @@ class TenantUserService:
 
     async def update_user(self, user_id: UUID, data: UserUpdate) -> Optional[Dict[str, Any]]:
         """Update a user in tenant database"""
+        print(f"[UPDATE_USER_SERVICE] Starting update for user_id: {user_id}")
         existing = await self.get_user_by_id(user_id)
         if not existing:
+            print(f"[UPDATE_USER_SERVICE] User {user_id} not found in second check")
             return None
+        print(f"[UPDATE_USER_SERVICE] User {user_id} found, proceeding with update")
 
         update_data = data.model_dump(exclude_unset=True)
         set_clauses = []

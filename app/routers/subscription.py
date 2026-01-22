@@ -800,7 +800,12 @@ async def select_plan(
                                     "payment_currency": plan_data.get("currency", "INR"),
                                     "billing_interval": request.billing_interval,
                                     "invoice_number": invoice_number,
+                                    # Isolation type details
+                                    "isolation_type": "DATABASE" if request.database_per_tenant else "SCHEMA",
+                                    "database_per_tenant": request.database_per_tenant,
+                                    "schema_per_tenant": request.schema_per_tenant,
                                 }
+                                print(f"[SELECT-PLAN] Sending queue_payload to admin API: {queue_payload}")
                                 queue_response = await client.post(
                                     f"{ADMIN_API_URL}/plan-queue/upgrade",
                                     json=queue_payload,
@@ -1094,6 +1099,7 @@ async def select_plan(
                         "billing_period": plan_data.get("billing_period", request.billing_interval),
                         "schema_per_tenant": request.schema_per_tenant,
                         "database_per_tenant": request.database_per_tenant,
+                        "isolation_type": "DATABASE" if request.database_per_tenant else "SCHEMA",
                         "external_transaction_id": stripe_payment_intent,
                         "total_amount": total_amount,
                         "currency": plan_data["currency"],
@@ -1103,6 +1109,7 @@ async def select_plan(
                         # Include quotas from the control plane API
                         "quotas": plan_data.get("quotas", {}),
                     }
+                    print(f"[SELECT-PLAN] Sending to admin API /subscriptions/{tenant_id}/select-plan: isolation_type={'DATABASE' if request.database_per_tenant else 'SCHEMA'}")
                     response = await client.post(
                         f"{ADMIN_API_URL}/subscriptions/{tenant_id}/select-plan",
                         json=external_payload,
@@ -1539,6 +1546,10 @@ async def apply_queued_upgrade(
     new_plan_id = pending_upgrade.get("to_plan_id")
     new_plan_name = pending_upgrade.get("to_plan_name", "Unknown Plan")
     from_plan_id = pending_upgrade.get("from_plan_id")
+    # Get isolation_type from queued upgrade (DATABASE or SCHEMA)
+    isolation_type = pending_upgrade.get("isolation_type") or pending_upgrade.get("extra_data", {}).get("isolation_type") or "SCHEMA"
+    database_per_tenant = isolation_type.upper() == "DATABASE"
+    print(f"[APPLY-UPGRADE] Upgrade details: plan_id={new_plan_id}, plan_name={new_plan_name}, isolation_type={isolation_type}")
 
     # STEP 2: Get plan quotas from plans API
     plan_quotas = {}
@@ -1688,14 +1699,25 @@ async def apply_queued_upgrade(
 
     # STEP 4: Now tell admin API to mark the upgrade as COMPLETED
     # We send skip_activation=true since we already activated locally
+    # Also send isolation_type and database details for admin to update tenant record
+    admin_api_error = None
+    admin_api_synced = False
     try:
         async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
             apply_payload = {
                 "tenant_id": tenant_id,
                 "applied_by": current_user.email if hasattr(current_user, 'email') else "system",
                 "notes": "Applied immediately via data-plane UI",
-                "skip_activation": True  # We already handled activation locally
+                "skip_activation": True,  # We already handled activation locally
+                # Include isolation type for admin API to update tenant record
+                "isolation_type": isolation_type,
+                "database_per_tenant": database_per_tenant,
+                "schema_per_tenant": not database_per_tenant,
+                "new_plan_id": new_plan_id,
+                "new_plan_name": new_plan_name,
+                "billing_interval": billing_interval,
             }
+            print(f"[APPLY-UPGRADE] Sending to admin API: {apply_payload}")
             apply_response = await client.post(
                 f"{ADMIN_API_URL}/plan-queue/{upgrade_id}/apply",
                 json=apply_payload,
@@ -1704,6 +1726,7 @@ async def apply_queued_upgrade(
             if apply_response.status_code == 404:
                 # Upgrade not found in admin API - but we already updated locally
                 print(f"[APPLY-UPGRADE] Warning: Upgrade {upgrade_id} not found in admin API (may have been applied already)")
+                admin_api_error = "Upgrade record not found in admin system (may have been applied already)"
             elif apply_response.status_code >= 400:
                 error_detail = "Admin API sync failed"
                 try:
@@ -1712,13 +1735,32 @@ async def apply_queued_upgrade(
                 except:
                     error_detail = apply_response.text or "Admin API error"
                 print(f"[APPLY-UPGRADE] Warning: Admin API returned error: {error_detail}")
-                # Don't fail - local update succeeded
+                admin_api_error = error_detail
             else:
                 print(f"[APPLY-UPGRADE] Admin API marked upgrade as COMPLETED")
+                admin_api_synced = True
 
     except Exception as e:
         print(f"[APPLY-UPGRADE] Warning: Could not sync to admin API: {e}")
-        # Don't fail - local update succeeded
+        admin_api_error = f"Could not connect to admin system: {str(e)}"
+
+    # Return appropriate status based on admin API sync result
+    if admin_api_error:
+        # Local update succeeded but admin API sync failed
+        return {
+            "status": "partial",
+            "data": {
+                "applied": True,
+                "upgrade_id": upgrade_id,
+                "new_plan_id": new_plan_id,
+                "new_plan_name": new_plan_name,
+                "plan_start_date": now.isoformat() + "Z",
+                "plan_end_date": plan_end.isoformat() + "Z",
+                "admin_synced": False,
+                "admin_error": admin_api_error,
+                "message": f"Plan upgraded locally to {new_plan_name}, but admin system sync failed. Please contact support if issues persist.",
+            }
+        }
 
     return {
         "status": "success",
@@ -1729,6 +1771,7 @@ async def apply_queued_upgrade(
             "new_plan_name": new_plan_name,
             "plan_start_date": now.isoformat() + "Z",
             "plan_end_date": plan_end.isoformat() + "Z",
+            "admin_synced": True,
             "message": f"Successfully upgraded to {new_plan_name}. Your new plan is now active.",
         }
     }
@@ -2086,6 +2129,42 @@ async def upgrade_plan(
                 logger.info(f"[PS05] Sent upgrade confirmation to {admin_email}")
         except Exception as email_err:
             logger.error(f"[PS05] Failed to send upgrade email: {email_err}")
+
+        # Migrate trial data to paid database if tenant is upgrading from trial
+        # This copies all data (users, resumes, JDs, audit_logs, etc.) from talentflow_trail to talentflow_shared
+        try:
+            # Check if tenant is currently in trial database
+            db_check = await db.execute(
+                text("SELECT database_name FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
+            )
+            db_row = db_check.fetchone()
+            if db_row and db_row[0] == "talentflow_trail":
+                print(f"[PS05] Tenant {tenant_id} is in trial database, migrating to talentflow_shared...")
+
+                # Import and call the migration function
+                import asyncpg
+                from app.routers.migrations import migrate_trial_to_paid
+
+                # Call migration endpoint logic directly
+                migration_result = await migrate_trial_to_paid(
+                    tenant_id=tenant_id,
+                    target_database="talentflow_shared",
+                    db=db
+                )
+
+                if migration_result.get("success"):
+                    print(f"[PS05] Successfully migrated tenant data from trial to paid database")
+                    logger.info(f"[PS05] Migrated tenant {tenant_id} from talentflow_trail to talentflow_shared")
+                else:
+                    print(f"[PS05] Warning: Migration had issues: {migration_result.get('error')}")
+                    logger.warning(f"[PS05] Migration issues for tenant {tenant_id}: {migration_result.get('error')}")
+            else:
+                print(f"[PS05] Tenant already in paid database ({db_row[0] if db_row else 'unknown'}), no migration needed")
+        except Exception as migration_err:
+            # Don't fail the upgrade if migration fails - log and continue
+            print(f"[PS05] Warning: Trial-to-paid migration error (upgrade still successful): {migration_err}")
+            logger.warning(f"[PS05] Migration error for tenant {tenant_id}: {migration_err}")
 
         # Sync to external admin API
         if ADMIN_API_URL:

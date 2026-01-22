@@ -13,7 +13,7 @@ from app.schemas.rbac import (
     PermissionResponse, PermissionListResponse,
     RoleCreate, RoleUpdate, RoleResponse, RoleListItem, RoleListResponse,
     UserRoleAssignment, UserRolesResponse, UserRoleResponse,
-    AuditLogResponse, AuditLogEntry,
+    AuditLogResponse,
     PermissionCheckRequest, PermissionCheckResponse
 )
 from app.models.rbac import PERMISSION_MODULES
@@ -122,32 +122,36 @@ async def get_role(
 @router.post("/roles", response_model=RoleResponse, status_code=status.HTTP_201_CREATED)
 async def create_role(
     role_data: RoleCreate,
+    request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("roles:create")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Create a new role (tenant admin only)"""
     try:
-        role = await RBACService.create_role(
+        role_dict = await RBACService.create_role(
             db,
             role_data,
             current_user.id,
-            current_user.name
+            current_user.name,
+            tenant_id=current_user.tenant_id,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
         )
 
         return RoleResponse(
-            id=role.id,
+            id=role_dict["id"],
             tenant_id=None,
-            code=role.code,
-            name=role.name,
-            description=role.description,
-            is_system=role.is_system,
-            is_default=role.is_default,
-            priority=role.priority,
-            parent_role_id=role.parent_role_id,
+            code=role_dict["code"],
+            name=role_dict["name"],
+            description=role_dict["description"],
+            is_system=role_dict["is_system"],
+            is_default=role_dict["is_default"],
+            priority=role_dict["priority"],
+            parent_role_id=role_dict["parent_role_id"],
             permissions=[],
             user_count=0,
-            created_at=role.created_at,
-            updated_at=role.updated_at,
+            created_at=role_dict["created_at"],
+            updated_at=role_dict["updated_at"],
         )
     except ValueError as e:
         raise HTTPException(
@@ -160,58 +164,67 @@ async def create_role(
 async def update_role(
     role_id: int,
     role_data: RoleUpdate,
+    request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("roles:update")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Update an existing role (tenant admin only)"""
-    role = await RBACService.update_role(
+    role_dict = await RBACService.update_role(
         db,
         role_id,
         role_data,
         current_user.id,
-        current_user.name
+        current_user.name,
+        tenant_id=current_user.tenant_id,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
     )
 
-    if not role:
+    if not role_dict:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Role not found"
         )
 
-    # Reload role with permissions
+    # Reload role with permissions for full response
     role = await RBACService.get_role_by_id(db, role_id)
 
-    permissions = [
-        {
-            "id": rp.permission.id,
-            "code": rp.permission.code,
-            "name": rp.permission.name,
-            "module": rp.permission.module,
-            "action": rp.permission.action,
-        }
-        for rp in role.role_permissions
-    ]
+    permissions = []
+    user_count = 0
+    if role:
+        permissions = [
+            {
+                "id": rp.permission.id,
+                "code": rp.permission.code,
+                "name": rp.permission.name,
+                "module": rp.permission.module,
+                "action": rp.permission.action,
+            }
+            for rp in role.role_permissions
+        ]
+        user_count = len([ur for ur in role.user_roles if ur.is_active])
 
     return RoleResponse(
-        id=role.id,
+        id=role_dict["id"],
         tenant_id=None,
-        code=role.code,
-        name=role.name,
-        description=role.description,
-        is_system=role.is_system,
-        is_default=role.is_default,
-        priority=role.priority,
-        parent_role_id=role.parent_role_id,
+        code=role_dict["code"],
+        name=role_dict["name"],
+        description=role_dict["description"],
+        is_system=role_dict["is_system"],
+        is_default=role_dict["is_default"],
+        priority=role_dict["priority"],
+        parent_role_id=role_dict["parent_role_id"],
         permissions=permissions,
-        user_count=len([ur for ur in role.user_roles if ur.is_active]),
-        created_at=role.created_at,
-        updated_at=role.updated_at,
+        user_count=user_count,
+        created_at=role_dict["created_at"],
+        updated_at=role_dict["updated_at"],
     )
 
 
 @router.delete("/roles/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_role(
     role_id: int,
+    request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("roles:delete")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
@@ -221,7 +234,10 @@ async def delete_role(
             db,
             role_id,
             current_user.id,
-            current_user.name
+            current_user.name,
+            tenant_id=current_user.tenant_id,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
         )
 
         if not deleted:
@@ -274,6 +290,7 @@ async def get_user_roles(
 async def assign_user_roles(
     user_id: UUID,
     assignment: UserRoleAssignment,
+    request: Request,
     current_user: CurrentUser = Depends(require_tenant_admin),
     db: AsyncSession = Depends(get_tenant_db)
 ):
@@ -284,8 +301,32 @@ async def assign_user_roles(
         assignment.role_ids,
         current_user.id,
         current_user.name,
-        assignment.expires_at
+        assignment.expires_at,
+        tenant_id=current_user.tenant_id,
+        ip_address=request.client.host if request.client else None,
+        user_agent=request.headers.get("user-agent"),
     )
+
+    # ⚠️ DISABLED: Don't auto-sync permissions from role
+    # The role is just a label/tag, permissions are managed separately
+    # Admins manually select which permissions to enable for each user
+    print(f"\n[ROLE ASSIGNMENT] Role assigned but NOT auto-syncing permissions (manual control)")
+    print(f"[ROLE ASSIGNMENT] Permissions must be set manually through Edit User page\n")
+
+    # ✅ UPDATE users.role column immediately for role tag display
+    if assignment.role_ids and len(assignment.role_ids) > 0:
+        from sqlalchemy import text
+        # Get the role code (not name)
+        role = await RBACService.get_role_by_id(db, assignment.role_ids[0])
+        if role:
+            role_code = role.code  # Use code, not lowercased name
+            print(f"[ROLE ASSIGNMENT] Updating users.role column to: {role_code}")
+            await db.execute(
+                text("UPDATE users SET role = :role WHERE id = :user_id"),
+                {"role": role_code, "user_id": user_id}
+            )
+            await db.commit()
+            print(f"[ROLE ASSIGNMENT] ✅ Role column updated successfully")
 
     # Reload to get full role data
     user_roles = await RBACService.get_user_roles(db, user_id)
@@ -411,9 +452,10 @@ async def get_audit_logs(
     current_user: CurrentUser = Depends(require_tenant_admin),
     db: AsyncSession = Depends(get_tenant_db)
 ):
-    """Get RBAC audit logs (tenant admin only)"""
+    """Get RBAC audit logs (tenant admin only) - filtered from main audit_logs table"""
     logs, total = await RBACService.get_audit_logs(
         db,
+        tenant_id=current_user.tenant_id,
         page=page,
         page_size=page_size,
         entity_type=entity_type,
@@ -421,9 +463,76 @@ async def get_audit_logs(
         action=action
     )
 
+    # logs is now a list of dicts, return directly
     return AuditLogResponse(
-        logs=[AuditLogEntry.model_validate(log) for log in logs],
+        logs=logs,
         total=total,
         page=page,
         page_size=page_size
     )
+
+
+# ============================================
+# Admin Utility Endpoints
+# ============================================
+
+@router.post("/admin/sync-all-user-permissions")
+async def sync_all_user_permissions(
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """
+    Admin endpoint to sync all users' role-based permissions to boolean columns.
+    This is needed when:
+    1. Upgrading from old system to new RBAC system
+    2. Roles were assigned before the auto-sync feature was deployed
+    3. Manual fix needed for any permission sync issues
+    """
+    from sqlalchemy import select
+
+    print("\n" + "=" * 80)
+    print("ADMIN: SYNCING ALL USER PERMISSIONS")
+    print("=" * 80)
+
+    # Get all users with active role assignments
+    result = await db.execute(
+        select(UserRole.user_id)
+        .where(UserRole.is_active == True)
+        .distinct()
+    )
+    user_ids = [row[0] for row in result.fetchall()]
+
+    print(f"\n Found {len(user_ids)} users with active role assignments")
+
+    if not user_ids:
+        return {
+            "success": True,
+            "message": "No users with role assignments to sync",
+            "users_synced": 0
+        }
+
+    # Sync each user
+    synced_count = 0
+    errors = []
+
+    for user_id in user_ids:
+        try:
+            print(f"\n Syncing user {user_id}...")
+            await RBACService.sync_user_permissions_to_columns(db, user_id)
+            synced_count += 1
+        except Exception as e:
+            error_msg = f"Failed to sync user {user_id}: {str(e)}"
+            print(f"   ❌ {error_msg}")
+            errors.append(error_msg)
+
+    print("\n" + "=" * 80)
+    print(f"SYNC COMPLETE: {synced_count}/{len(user_ids)} users synced")
+    print("=" * 80 + "\n")
+
+    return {
+        "success": True,
+        "message": f"Successfully synced {synced_count} users",
+        "users_synced": synced_count,
+        "total_users": len(user_ids),
+        "errors": errors if errors else None
+    }

@@ -36,6 +36,77 @@ ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 # ============================================
+# Email Validation for Multi-Tenant Users
+# ============================================
+
+@router.get("/check-email/{email}", status_code=status.HTTP_200_OK)
+async def check_email_availability(
+    email: str,
+    current_user: CurrentUser = Depends(get_current_user),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """
+    Validate email domain matches tenant's registered subdomain/domain.
+    Only allows users to create accounts with email addresses that match
+    their organization's domain.
+
+    Example:
+    - Tenant subdomain: "acme"
+    - Custom domain: "acme.com"
+    - Allowed emails: user@acme.com, admin@acme.com
+    - Blocked emails: user@gmail.com, user@other.com
+    """
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+
+    # Get current tenant info
+    result = await main_db.execute(
+        select(Tenant).where(Tenant.id == current_user.tenant_id)
+    )
+    tenant = result.scalar_one_or_none()
+
+    if not tenant:
+        return {
+            "available": False,
+            "error": "Tenant not found"
+        }
+
+    # Extract email domain (everything after @)
+    if "@" not in email:
+        return {
+            "available": False,
+            "error": "Invalid email format"
+        }
+
+    email_domain = email.split("@")[1].lower()
+
+    # Determine allowed domains for this tenant
+    allowed_domains = []
+
+    # 1. If tenant has custom_domain, use that
+    if tenant.custom_domain:
+        allowed_domains.append(tenant.custom_domain.lower())
+
+    # 2. Also allow subdomain + .com (e.g., acme.com from subdomain "acme")
+    if tenant.subdomain:
+        allowed_domains.append(f"{tenant.subdomain.lower()}.com")
+
+    # Check if email domain matches any allowed domain
+    if email_domain not in allowed_domains:
+        allowed_domains_str = " or ".join(f"@{d}" for d in allowed_domains)
+        return {
+            "available": False,
+            "error": f"Email domain must match your organization's domain ({allowed_domains_str})"
+        }
+
+    # Email domain is valid
+    return {
+        "available": True,
+        "error": None
+    }
+
+
+# ============================================
 # Admin API User Sync (Control Plane Integration)
 # ============================================
 
@@ -358,10 +429,7 @@ async def check_user_limit(
 
 
 def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
-    """Convert user dict to UserResponse-compatible dict"""
-    perms = user.get("permissions", {})
-    if not perms:
-        perms = {}
+    """Convert user dict to UserResponse-compatible dict - reads from boolean columns"""
 
     # Map tenant role back to main role format (handle uppercase)
     # Keep custom roles as-is, only normalize known roles
@@ -369,6 +437,11 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
     if role_str == "admin":
         role_str = "tenant_admin"
     # Don't default unknown roles to recruiter - keep custom role names
+
+    # Helper function to safely get boolean value
+    def get_bool(key: str) -> bool:
+        val = user.get(key)
+        return bool(val) if val is not None else False
 
     return {
         "id": user.get("id"),
@@ -380,86 +453,93 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
         "avatar_url": user.get("avatar_url"),
         "is_active": user.get("is_active", True),
         "permissions": {
-            # Legacy permissions (backward compatibility)
-            "can_create_jd": perms.get('can_create_jd', False),
-            "can_manage_jd": perms.get('can_manage_jd', False),
-            "can_upload_resumes": perms.get('can_upload_resumes', False),
-            "can_view_resumes": perms.get('can_view_resumes', False),
-            "can_access_internal_db": perms.get('can_access_internal_db', False),
-            "can_create_assessments": perms.get('can_create_assessments', False),
-            "can_view_analytics": perms.get('can_view_analytics', False),
-            "can_manage_settings": perms.get('can_manage_settings', False),
-            "can_manage_users": perms.get('can_manage_users', False),
-            "can_manage_roles": perms.get('can_manage_roles', False),
-            "can_view_billing": perms.get('can_view_billing', False),
-            "can_view_invoices": perms.get('can_view_invoices', False),
-            "can_view_usage": perms.get('can_view_usage', False),
+            # JD permissions - from boolean columns
+            "can_create_jd": get_bool('can_create_jd'),
+            "can_view_jd": get_bool('can_view_jd'),
+            "can_update_jd": get_bool('can_update_jd'),
+            "can_delete_jd": get_bool('can_delete_jd'),
+            # Legacy fields for backward compatibility
+            "can_manage_jd": get_bool('can_update_jd') or get_bool('can_delete_jd'),
 
-            # Granular permissions - Job Descriptions
-            "can_view_jd": perms.get('can_view_jd', False),
-            "can_update_jd": perms.get('can_update_jd', False),
-            "can_delete_jd": perms.get('can_delete_jd', False),
+            # Resumes permissions - from boolean columns
+            "can_create_resumes": get_bool('can_create_resumes'),
+            "can_view_resumes": get_bool('can_view_resumes'),
+            "can_view_resumes_granular": get_bool('can_view_resumes'),
+            "can_update_resumes": get_bool('can_update_resumes'),
+            "can_delete_resumes": get_bool('can_delete_resumes'),
+            # Legacy field for backward compatibility
+            "can_upload_resumes": get_bool('can_create_resumes'),
 
-            # Granular permissions - Resumes
-            "can_view_resumes_granular": perms.get('can_view_resumes_granular', False),
-            "can_create_resumes": perms.get('can_create_resumes', False),
-            "can_update_resumes": perms.get('can_update_resumes', False),
-            "can_delete_resumes": perms.get('can_delete_resumes', False),
+            # Users permissions - from boolean columns
+            "can_create_users": get_bool('can_create_users'),
+            "can_view_users": get_bool('can_view_users'),
+            "can_update_users": get_bool('can_update_users'),
+            "can_delete_users": get_bool('can_delete_users'),
+            # Legacy field for backward compatibility
+            "can_manage_users": get_bool('can_create_users') or get_bool('can_update_users') or get_bool('can_delete_users'),
 
-            # Granular permissions - Internal Database
-            "can_view_internal_db": perms.get('can_view_internal_db', False),
-            "can_create_internal_db": perms.get('can_create_internal_db', False),
-            "can_update_internal_db": perms.get('can_update_internal_db', False),
-            "can_delete_internal_db": perms.get('can_delete_internal_db', False),
+            # Assessments permissions - from boolean columns
+            "can_create_assessments": get_bool('can_create_assessments'),
+            "can_view_assessments": get_bool('can_view_assessments'),
+            "can_update_assessments": get_bool('can_update_assessments'),
+            "can_delete_assessments": get_bool('can_delete_assessments'),
 
-            # Granular permissions - Assessments
-            "can_view_assessments": perms.get('can_view_assessments', False),
-            "can_update_assessments": perms.get('can_update_assessments', False),
-            "can_delete_assessments": perms.get('can_delete_assessments', False),
+            # Roles permissions - from boolean columns
+            "can_create_roles": get_bool('can_create_roles'),
+            "can_view_roles": get_bool('can_view_roles'),
+            "can_update_roles": get_bool('can_update_roles'),
+            "can_delete_roles": get_bool('can_delete_roles'),
+            # Legacy field for backward compatibility
+            "can_manage_roles": get_bool('can_create_roles') or get_bool('can_update_roles') or get_bool('can_delete_roles'),
 
-            # Granular permissions - Analytics
-            "can_view_analytics_granular": perms.get('can_view_analytics_granular', False),
-            "can_export_analytics": perms.get('can_export_analytics', False),
+            # Settings permissions - from boolean columns
+            "can_view_settings": get_bool('can_view_settings'),
+            "can_update_settings": get_bool('can_update_settings'),
+            "can_delete_settings": False,  # No delete for settings
+            # Legacy field for backward compatibility
+            "can_manage_settings": get_bool('can_update_settings'),
 
-            # Granular permissions - Settings
-            "can_view_settings": perms.get('can_view_settings', False),
-            "can_update_settings": perms.get('can_update_settings', False),
-            "can_delete_settings": perms.get('can_delete_settings', False),
+            # Analytics permissions - from boolean columns
+            "can_view_analytics_granular": get_bool('can_view_analytics_granular'),
+            "can_export_analytics": False,  # Not in boolean columns yet
+            # Legacy field for backward compatibility
+            "can_view_analytics": get_bool('can_view_analytics_granular'),
 
-            # Granular permissions - Users
-            "can_view_users": perms.get('can_view_users', False),
-            "can_create_users": perms.get('can_create_users', False),
-            "can_update_users": perms.get('can_update_users', False),
-            "can_delete_users": perms.get('can_delete_users', False),
+            # Billing permissions - from boolean columns
+            "can_view_billing_granular": get_bool('can_view_billing_granular'),
+            "can_update_billing": get_bool('can_update_billing'),
+            # Legacy fields for backward compatibility
+            "can_view_billing": get_bool('can_view_billing_granular'),
+            "can_manage_billing": get_bool('can_update_billing'),
 
-            # Granular permissions - Roles
-            "can_view_roles": perms.get('can_view_roles', False),
-            "can_create_roles": perms.get('can_create_roles', False),
-            "can_update_roles": perms.get('can_update_roles', False),
-            "can_delete_roles": perms.get('can_delete_roles', False),
+            # Invoices permissions - from boolean columns
+            "can_create_invoices": get_bool('can_create_invoices'),
+            "can_view_invoices_granular": get_bool('can_view_invoices_granular'),
+            "can_update_invoices": get_bool('can_update_invoices'),
+            "can_delete_invoices": False,  # Not in boolean columns yet
+            # Legacy field for backward compatibility
+            "can_view_invoices": get_bool('can_view_invoices_granular'),
 
-            # Granular permissions - Billing
-            "can_view_billing_granular": perms.get('can_view_billing_granular', False),
-            "can_manage_billing": perms.get('can_manage_billing', False),
-            "can_update_billing": perms.get('can_update_billing', False),
+            # Usage permissions - from boolean columns
+            "can_view_usage_granular": get_bool('can_view_usage_granular'),
+            "can_manage_usage": get_bool('can_manage_usage'),
+            # Legacy field for backward compatibility
+            "can_view_usage": get_bool('can_view_usage_granular'),
 
-            # Granular permissions - Invoices
-            "can_view_invoices_granular": perms.get('can_view_invoices_granular', False),
-            "can_create_invoices": perms.get('can_create_invoices', False),
-            "can_update_invoices": perms.get('can_update_invoices', False),
-            "can_delete_invoices": perms.get('can_delete_invoices', False),
+            # Internal DB permissions - from boolean columns
+            "can_view_internal_db": get_bool('can_view_internal_db'),
+            "can_create_internal_db": False,  # Not in boolean columns yet
+            "can_update_internal_db": False,  # Not in boolean columns yet
+            "can_delete_internal_db": False,  # Not in boolean columns yet
+            # Legacy field for backward compatibility
+            "can_access_internal_db": get_bool('can_view_internal_db'),
 
-            # Granular permissions - Usage
-            "can_view_usage_granular": perms.get('can_view_usage_granular', False),
-            "can_manage_usage": perms.get('can_manage_usage', False),
-
-            # Feature Flags
-            "can_run_scoring": perms.get('can_run_scoring', False),
-            "can_run_ai_interviews": perms.get('can_run_ai_interviews', False),
-            "can_run_ai_match": perms.get('can_run_ai_match', False),
-            "can_bulk_operations": perms.get('can_bulk_operations', False),
-            "can_export": perms.get('can_export', False),
-            "can_api_access": perms.get('can_api_access', False),
+            # Feature Flags - these should be role-based or separate
+            "can_run_scoring": False,
+            "can_run_ai_interviews": False,
+            "can_run_ai_match": False,
+            "can_bulk_operations": False,
+            "can_export": False,
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -794,7 +874,10 @@ async def list_users(
     """
     List all users for the tenant.
     Only accessible by users with user management permission.
+    Includes permission_ids for each user.
     """
+    from sqlalchemy import text
+
     # Use TenantUserService for tenant databases
     user_service = TenantUserService(db)
     users = await user_service.list_users(
@@ -804,8 +887,158 @@ async def list_users(
         page=page,
         page_size=page_size,
     )
-    # Convert user dicts to UserResponse format
-    return [dict_to_response(u, current_user.tenant_id) for u in users]
+
+    # Convert user dicts to UserResponse format and add permission_ids
+    result = []
+    for user in users:
+        user_response = dict_to_response(user, current_user.tenant_id)
+
+        # Fetch permission_ids for this user from BOTH sources:
+        # 1. Direct permissions (user_permissions table)
+        # 2. Role-based permissions (user_roles -> role_permissions)
+        try:
+            # First check if tables exist
+            print(f"\n[DEBUG LIST USERS] Checking permissions for user: {user.get('email')} (id: {user['id']})")
+
+            # Check user_permissions
+            direct_perms = await db.execute(
+                text("SELECT permission_id FROM user_permissions WHERE user_id = :user_id"),
+                {"user_id": str(user['id'])}
+            )
+            direct_perm_ids = [row[0] for row in direct_perms.fetchall()]
+            print(f"[DEBUG] Direct permissions: {direct_perm_ids}")
+
+            # Check user_roles
+            user_role = await db.execute(
+                text("SELECT role_id FROM user_roles WHERE user_id = :user_id AND is_active = true"),
+                {"user_id": str(user['id'])}
+            )
+            role_ids = [row[0] for row in user_role.fetchall()]
+            print(f"[DEBUG] User's role_ids: {role_ids}")
+
+            # ⚠️ DISABLED: Auto-sync removed - permissions managed manually
+            # Roles are just labels, admins control permissions through Edit User page
+            if role_ids:
+                # Just update the role name in users table for display
+                role_code_result = await db.execute(
+                    text("SELECT code FROM roles WHERE id = :role_id"),
+                    {"role_id": role_ids[0]}
+                )
+                role_code_row = role_code_result.fetchone()
+                rbac_role_code = role_code_row[0] if role_code_row else None
+
+                # Only update role column, don't touch permissions
+                current_role = user.get('role', '').lower()
+                if rbac_role_code and current_role != rbac_role_code.lower():
+                    print(f"[UPDATE ROLE] Updating role column for {user.get('email')}: {current_role} → {rbac_role_code}")
+                    try:
+                        await db.execute(
+                            text("UPDATE users SET role = :role WHERE id = :user_id"),
+                            {"role": rbac_role_code, "user_id": user['id']}
+                        )
+                        await db.commit()
+
+                        # Reload user to get updated role
+                        updated_user = await user_service.get_user_by_id(user['id'])
+                        if updated_user:
+                            user = updated_user
+                            user_response = dict_to_response(user, current_user.tenant_id)
+                    except Exception as e:
+                        print(f"[UPDATE ROLE] ⚠️  Failed: {e}")
+
+            # Check role_permissions
+            if role_ids:
+                role_perms = await db.execute(
+                    text("SELECT permission_id FROM role_permissions WHERE role_id = ANY(:role_ids)"),
+                    {"role_ids": role_ids}
+                )
+                role_perm_ids = [row[0] for row in role_perms.fetchall()]
+                print(f"[DEBUG] Role-based permissions: {role_perm_ids}")
+            else:
+                role_perm_ids = []
+                print(f"[DEBUG] No roles assigned, no role-based permissions")
+
+            # Combine and deduplicate
+            permission_ids = list(set(direct_perm_ids + role_perm_ids))
+            print(f"[DEBUG] Combined permission_ids: {permission_ids}")
+
+            user_response["permission_ids"] = permission_ids
+            print(f"[LIST USERS] User {user.get('email')} has {len(permission_ids)} permissions\n")
+        except Exception as e:
+            print(f"[LIST USERS] ❌ Error fetching permission_ids for user {user['id']}: {e}")
+            import traceback
+            traceback.print_exc()
+            user_response["permission_ids"] = []
+
+        # Add role_id if user has a role assigned (from user_roles table)
+        user_response["role_id"] = user.get("role_id")
+
+        # ✅ CRITICAL FIX: Build permissions object from permission_ids (not boolean columns)
+        # This ensures API response matches actual permissions from RBAC system
+        if user_response.get("permission_ids"):
+            # Get permission codes for these IDs
+            perm_codes_result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": user_response["permission_ids"]}
+            )
+            perm_codes = {row[0]: row[1] for row in perm_codes_result.fetchall()}
+
+            # Map permission codes to boolean fields and update permissions object
+            permission_mapping = {
+                "jd:create": "can_create_jd",
+                "jd:read": "can_view_jd",
+                "jd:update": "can_update_jd",
+                "jd:delete": "can_delete_jd",
+                "resumes:create": "can_create_resumes",
+                "resumes:read": "can_view_resumes_granular",
+                "resumes:update": "can_update_resumes",
+                "resumes:delete": "can_delete_resumes",
+                "internal_db:create": "can_create_internal_db",
+                "internal_db:read": "can_view_internal_db",
+                "internal_db:update": "can_update_internal_db",
+                "internal_db:delete": "can_delete_internal_db",
+                "assessments:create": "can_create_assessments",
+                "assessments:read": "can_view_assessments",
+                "assessments:update": "can_update_assessments",
+                "assessments:delete": "can_delete_assessments",
+                "analytics:read": "can_view_analytics_granular",
+                "analytics:export": "can_export_analytics",
+                "settings:read": "can_view_settings",
+                "settings:update": "can_update_settings",
+                "settings:delete": "can_delete_settings",
+                "users:create": "can_create_users",
+                "users:read": "can_view_users",
+                "users:update": "can_update_users",
+                "users:delete": "can_delete_users",
+                "roles:create": "can_create_roles",
+                "roles:read": "can_view_roles",
+                "roles:update": "can_update_roles",
+                "roles:delete": "can_delete_roles",
+            }
+
+            # Update permissions object based on actual permission_ids
+            for perm_id, perm_code in perm_codes.items():
+                if perm_code in permission_mapping:
+                    field_name = permission_mapping[perm_code]
+                    user_response["permissions"][field_name] = True
+
+                    # Also set legacy fields
+                    if perm_code == "jd:update" or perm_code == "jd:delete":
+                        user_response["permissions"]["can_manage_jd"] = True
+                    if perm_code == "resumes:create":
+                        user_response["permissions"]["can_upload_resumes"] = True
+                        user_response["permissions"]["can_view_resumes"] = True
+                    if perm_code == "resumes:read":
+                        user_response["permissions"]["can_view_resumes"] = True
+                    if perm_code in ["users:create", "users:update", "users:delete"]:
+                        user_response["permissions"]["can_manage_users"] = True
+
+        # Debug: Log what we're returning for this user
+        print(f"[LIST USERS RESPONSE] {user.get('email')}: role='{user_response.get('role')}', permission_ids={user_response.get('permission_ids')}, role_id={user_response.get('role_id')}")
+
+        result.append(user_response)
+
+    return result
 
 
 @router.get("/{user_id}", response_model=UserResponse)
@@ -816,7 +1049,10 @@ async def get_user(
 ):
     """
     Get a specific user by ID.
+    Includes permission_ids array for editing user permissions.
     """
+    from sqlalchemy import text
+
     user_service = TenantUserService(db)
     user = await user_service.get_user_by_id(user_id=user_id)
 
@@ -826,7 +1062,139 @@ async def get_user(
             detail="User not found",
         )
 
-    return dict_to_response(user, current_user.tenant_id)
+    # ⚠️ DISABLED: Auto-sync removed - permissions managed manually
+    # Just update role column if needed
+    try:
+        role_check = await db.execute(
+            text("SELECT role_id FROM user_roles WHERE user_id = :user_id AND is_active = true"),
+            {"user_id": str(user_id)}
+        )
+        role_ids = [row[0] for row in role_check.fetchall()]
+
+        if role_ids:
+            role_code_result = await db.execute(
+                text("SELECT code FROM roles WHERE id = :role_id"),
+                {"role_id": role_ids[0]}
+            )
+            role_code_row = role_code_result.fetchone()
+            rbac_role_code = role_code_row[0] if role_code_row else None
+
+            current_role = user.get('role', '').lower()
+            if rbac_role_code and current_role != rbac_role_code.lower():
+                print(f"[GET USER] Updating role column: {current_role} → {rbac_role_code}")
+                await db.execute(
+                    text("UPDATE users SET role = :role WHERE id = :user_id"),
+                    {"role": rbac_role_code, "user_id": user_id}
+                )
+                await db.commit()
+                user = await user_service.get_user_by_id(user_id=user_id)
+    except Exception as role_check_error:
+        print(f"[GET USER] ⚠️  Failed to update role: {role_check_error}")
+
+    # Fetch user's assigned permission IDs from user_permissions table
+    print(f"[GET USER] Fetching permission_ids for user: {user_id}")
+    try:
+        # Check search_path first
+        path_result = await db.execute(text("SHOW search_path"))
+        current_path = path_result.scalar()
+        print(f"[GET USER] Current search_path: {current_path}")
+
+        perm_result = await db.execute(
+            text("""
+                SELECT DISTINCT permission_id FROM (
+                    -- Direct user permissions
+                    SELECT permission_id FROM user_permissions
+                    WHERE user_id = :user_id
+                    UNION
+                    -- Role-based permissions
+                    SELECT rp.permission_id
+                    FROM user_roles ur
+                    JOIN role_permissions rp ON ur.role_id = rp.role_id
+                    WHERE ur.user_id = :user_id AND ur.is_active = true
+                ) AS combined_permissions
+            """),
+            {"user_id": str(user_id)}
+        )
+        permission_ids = [row[0] for row in perm_result.fetchall()]
+        print(f"[GET USER] ✓ Found {len(permission_ids)} permission IDs (direct + role-based): {permission_ids}")
+    except Exception as e:
+        print(f"[GET USER] ❌ Error fetching user permission IDs: {e}")
+        import traceback
+        traceback.print_exc()
+        permission_ids = []
+
+    # Convert to response and add permission_ids and role_id
+    response = dict_to_response(user, current_user.tenant_id)
+    response["permission_ids"] = permission_ids
+
+    # Add role_id if user has a role assigned (from user_roles table)
+    response["role_id"] = user.get("role_id")
+
+    # ✅ CRITICAL FIX: Build permissions object from permission_ids (not boolean columns)
+    if permission_ids:
+        try:
+            # Get permission codes for these IDs
+            perm_codes_result = await db.execute(
+                text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+                {"perm_ids": permission_ids}
+            )
+            perm_codes = {row[0]: row[1] for row in perm_codes_result.fetchall()}
+
+            # Map permission codes to boolean fields
+            permission_mapping = {
+                "jd:create": "can_create_jd",
+                "jd:read": "can_view_jd",
+                "jd:update": "can_update_jd",
+                "jd:delete": "can_delete_jd",
+                "resumes:create": "can_create_resumes",
+                "resumes:read": "can_view_resumes_granular",
+                "resumes:update": "can_update_resumes",
+                "resumes:delete": "can_delete_resumes",
+                "internal_db:create": "can_create_internal_db",
+                "internal_db:read": "can_view_internal_db",
+                "internal_db:update": "can_update_internal_db",
+                "internal_db:delete": "can_delete_internal_db",
+                "assessments:create": "can_create_assessments",
+                "assessments:read": "can_view_assessments",
+                "assessments:update": "can_update_assessments",
+                "assessments:delete": "can_delete_assessments",
+                "analytics:read": "can_view_analytics_granular",
+                "analytics:export": "can_export_analytics",
+                "settings:read": "can_view_settings",
+                "settings:update": "can_update_settings",
+                "settings:delete": "can_delete_settings",
+                "users:create": "can_create_users",
+                "users:read": "can_view_users",
+                "users:update": "can_update_users",
+                "users:delete": "can_delete_users",
+                "roles:create": "can_create_roles",
+                "roles:read": "can_view_roles",
+                "roles:update": "can_update_roles",
+                "roles:delete": "can_delete_roles",
+            }
+
+            # Update permissions object based on actual permission_ids
+            for perm_id, perm_code in perm_codes.items():
+                if perm_code in permission_mapping:
+                    field_name = permission_mapping[perm_code]
+                    response["permissions"][field_name] = True
+
+                    # Also set legacy fields
+                    if perm_code == "jd:update" or perm_code == "jd:delete":
+                        response["permissions"]["can_manage_jd"] = True
+                    if perm_code == "resumes:create":
+                        response["permissions"]["can_upload_resumes"] = True
+                        response["permissions"]["can_view_resumes"] = True
+                    if perm_code == "resumes:read":
+                        response["permissions"]["can_view_resumes"] = True
+                    if perm_code in ["users:create", "users:update", "users:delete"]:
+                        response["permissions"]["can_manage_users"] = True
+        except Exception as e:
+            print(f"[GET USER] ⚠️  Failed to build permissions from IDs: {e}")
+
+    print(f"[GET USER] Response - permission_ids: {response.get('permission_ids')}, role_id: {response.get('role_id')}")
+
+    return response
 
 
 @router.post("", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
@@ -842,6 +1210,37 @@ async def create_user(
     Enforces user limit based on subscription plan (RBAC01).
     Supports RBAC permission system - converts permission_ids to legacy booleans.
     """
+    # Clean email if it has duplicate domain (e.g., user@domain.com@domain.com)
+    # This happens when frontend appends domain to a username that already includes it
+    if request.email and request.email.count('@') > 1:
+        # Get tenant's domain to identify duplicate
+        from app.models.tenant import Tenant
+        tenant_result = await main_db.execute(
+            select(Tenant).where(Tenant.id == current_user.tenant_id)
+        )
+        tenant = tenant_result.scalar_one_or_none()
+
+        if tenant:
+            # Determine tenant's email domain
+            tenant_domain = tenant.custom_domain if tenant.custom_domain else f"{tenant.subdomain}.com" if tenant.subdomain else None
+
+            if tenant_domain:
+                # Check if email ends with @domain@domain pattern
+                duplicate_pattern = f"@{tenant_domain}@{tenant_domain}"
+                if request.email.endswith(duplicate_pattern):
+                    # Remove the duplicate domain suffix
+                    request.email = request.email.replace(duplicate_pattern, f"@{tenant_domain}")
+                    print(f"[DEBUG] Cleaned duplicate domain from email: {request.email}")
+
+                # Also handle case where user typed full email as username
+                # e.g., "user@domain.com" becomes "user@domain.com@domain.com"
+                # Split by @ and take first two parts
+                parts = request.email.split('@')
+                if len(parts) > 2:
+                    # Reconstruct as username@domain
+                    request.email = f"{parts[0]}@{tenant_domain}"
+                    print(f"[DEBUG] Reconstructed email from multiple @ symbols: {request.email}")
+
     # RBAC01: Check user limit before creating
     await check_user_limit(
         tenant_db=db,
@@ -908,12 +1307,13 @@ async def create_user(
                 role_permission_ids = [row[0] for row in perm_result.fetchall()]
                 print(f"[DEBUG] Auto-fetched {len(role_permission_ids)} permissions for role '{request.role}'")
 
-                # MERGE LOGIC: Combine role defaults with manually selected extra permissions
+                # GRANULAR PERMISSIONS LOGIC:
+                # If permission_ids is provided, use ONLY those (custom granular selection)
+                # Do NOT merge with role defaults - this allows selecting only specific permissions
                 if request.permission_ids:
-                    # Merge: start with role defaults, add extra permissions
-                    merged_permission_ids = list(set(role_permission_ids + request.permission_ids))
-                    request.permission_ids = merged_permission_ids
-                    print(f"[DEBUG] Merged {len(role_permission_ids)} role permissions + {len(request.permission_ids) - len(role_permission_ids)} extra = {len(merged_permission_ids)} total")
+                    # Use ONLY the manually selected permissions (custom granular selection)
+                    # This allows users to select ONLY JD permissions without getting role defaults
+                    print(f"[DEBUG] Using {len(request.permission_ids)} custom granular permissions (no merge with role defaults)")
                 else:
                     # No manual selection, use role's default permissions
                     request.permission_ids = role_permission_ids
@@ -1234,6 +1634,26 @@ async def create_user(
             # Rollback to clear failed transaction state for existing tenants
             await db.rollback()
 
+    # RBAC Integration: Create user_permissions entries if permission_ids is provided
+    if request.permission_ids:
+        from sqlalchemy import text
+        try:
+            for perm_id in request.permission_ids:
+                await db.execute(
+                    text("""
+                        INSERT INTO user_permissions (user_id, permission_id)
+                        VALUES (:user_id, :permission_id)
+                        ON CONFLICT DO NOTHING
+                    """),
+                    {"user_id": str(user.get("id")), "permission_id": perm_id}
+                )
+            await db.commit()
+            print(f"[DEBUG] Created user_permissions: user={user.get('email')}, {len(request.permission_ids)} permissions assigned")
+        except Exception as e:
+            print(f"[DEBUG] Failed to create user_permissions: {e}")
+            # Rollback to clear failed transaction state
+            await db.rollback()
+
     # Log audit
     try:
         await log_audit(
@@ -1279,6 +1699,8 @@ async def create_user(
                 "name": request.name,
                 "role": role_str_log,
             },
+            ip_address=req.client.host if req.client else None,
+            user_agent=req.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -1309,7 +1731,43 @@ async def update_user(
     """
     Update a user's information and permissions.
     RBAC02: Validates role changes to ensure at least one Tenant Admin remains.
+
+    PERMISSION LOGIC:
+    - If permission_ids is explicitly provided → use those permissions
+    - If permission_ids is NOT provided AND role is being changed → use new role's default permissions
+    - If permission_ids is NOT provided AND role is NOT being changed → preserve existing permissions
     """
+    # DEBUG: Log tenant context for debugging "User not found" issue
+    print(f"[UPDATE USER] Attempting to update user_id: {user_id}")
+    print(f"[UPDATE USER] Tenant context - tenant_id: {current_user.tenant_id}")
+    print(f"[UPDATE USER] Tenant context - database_name: {current_user.database_name}")
+    print(f"[UPDATE USER] Tenant context - schema_name: {current_user.schema_name}")
+    print(f"[UPDATE USER] Tenant context - isolation_type: {current_user.isolation_type}")
+
+    # Fetch existing user to check if role is being changed
+    user_service = TenantUserService(db)
+    existing_user = await user_service.get_user_by_id(user_id=user_id)
+
+    if not existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+
+    # Determine if role is being changed
+    is_role_changing = False
+    if request.role or request.role_id:
+        new_role = None
+        if request.role:
+            new_role = request.role.value if hasattr(request.role, 'value') else str(request.role)
+        # Compare with existing role
+        existing_role = existing_user.get("role", "").lower()
+        if new_role and new_role.lower() != existing_role:
+            is_role_changing = True
+            print(f"[DEBUG] Role is changing from '{existing_role}' to '{new_role}'")
+        else:
+            print(f"[DEBUG] Role is NOT changing (current: '{existing_role}')")
+
     # RBAC Integration: If role_id OR role is provided, fetch permissions
     # Case 1: role_id is provided - fetch role code and permissions
     # Case 2: role is provided but role_id is not - lookup role_id from role code, then fetch permissions
@@ -1358,16 +1816,22 @@ async def update_user(
                 role_permission_ids = [row[0] for row in perm_result.fetchall()]
                 print(f"[DEBUG] Auto-fetched {len(role_permission_ids)} permissions for role '{request.role}'")
 
-                # MERGE LOGIC: Combine role defaults with manually selected extra permissions
-                if request.permission_ids:
-                    # Merge: start with role defaults, add extra permissions
-                    merged_permission_ids = list(set(role_permission_ids + request.permission_ids))
-                    request.permission_ids = merged_permission_ids
-                    print(f"[DEBUG] Merged {len(role_permission_ids)} role permissions + {len(request.permission_ids) - len(role_permission_ids)} extra = {len(merged_permission_ids)} total")
-                else:
-                    # No manual selection, use role's default permissions
+                # GRANULAR PERMISSIONS LOGIC FOR UPDATE:
+                # If permission_ids is explicitly provided, use ONLY those (custom granular selection)
+                # If role is changing and no permission_ids → use new role defaults
+                # If role is NOT changing and no permission_ids → preserve existing permissions
+                if request.permission_ids is not None:
+                    # Use ONLY the manually selected permissions (custom granular selection)
+                    # This allows users to select ONLY JD permissions without getting role defaults
+                    print(f"[DEBUG] Using {len(request.permission_ids)} explicitly provided permissions (no merge with role defaults)")
+                elif is_role_changing:
+                    # Role is changing and no custom permissions provided → use new role's defaults
                     request.permission_ids = role_permission_ids
-                    print(f"[DEBUG] Using role's default {len(role_permission_ids)} permissions")
+                    print(f"[DEBUG] Role changing: Using new role's default {len(role_permission_ids)} permissions")
+                else:
+                    # Role NOT changing and no custom permissions provided → preserve existing permissions
+                    # Don't set permission_ids, let update logic skip permission update
+                    print(f"[DEBUG] Role NOT changing and no permission_ids provided: Preserving existing user permissions")
         except Exception as e:
             print(f"[DEBUG] Error fetching role/permissions: {e}")
             # Rollback to clear failed transaction state for existing tenants
@@ -1394,8 +1858,9 @@ async def update_user(
                 }
             )
 
-    # RBAC Integration: Convert permission_ids to legacy booleans if provided
-    if request.permission_ids:
+    # RBAC Integration: Convert permission_ids to legacy booleans if explicitly provided
+    # If permission_ids is None, skip this block to preserve existing permissions
+    if request.permission_ids is not None:
         from sqlalchemy import text
 
         # FIX: Don't reset ALL permissions to False - instead, initialize with role defaults
@@ -1683,7 +2148,7 @@ async def update_user(
             request.can_access_internal_db = True
         # Otherwise keep whatever was set by role defaults
 
-    user_service = TenantUserService(db)
+    # user_service already declared at the beginning of function
     user = await user_service.update_user(
         user_id=user_id,
         data=request,
@@ -1719,6 +2184,133 @@ async def update_user(
             # Rollback to clear failed transaction state for existing tenants
             await db.rollback()
 
+    # RBAC Integration: Update user_permissions table if permission_ids is provided
+    if request.permission_ids is not None:
+        from sqlalchemy import text
+        try:
+            # Delete old permission assignments
+            await db.execute(
+                text("DELETE FROM user_permissions WHERE user_id = :user_id"),
+                {"user_id": str(user_id)}
+            )
+
+            # Insert new permission assignments
+            if request.permission_ids:  # Only insert if there are permissions to assign
+                for perm_id in request.permission_ids:
+                    await db.execute(
+                        text("""
+                            INSERT INTO user_permissions (user_id, permission_id)
+                            VALUES (:user_id, :permission_id)
+                        """),
+                        {"user_id": str(user_id), "permission_id": perm_id}
+                    )
+
+            await db.commit()
+            print(f"[DEBUG] Updated user_permissions: user_id={user_id}, {len(request.permission_ids)} permissions assigned")
+
+            # SYNC: Also update boolean permission columns in users table to keep them in sync
+            # This ensures the boolean columns always reflect the permission_ids
+            print(f"[SYNC] Syncing boolean permission columns for user {user_id}...")
+            try:
+                # Fetch permission codes for the assigned permission IDs
+                if request.permission_ids:
+                    perm_codes_result = await db.execute(
+                        text("""
+                            SELECT code FROM permissions
+                            WHERE id = ANY(:perm_ids)
+                        """),
+                        {"perm_ids": request.permission_ids}
+                    )
+                    assigned_perm_codes = {row[0] for row in perm_codes_result.fetchall()}
+                else:
+                    assigned_perm_codes = set()
+
+                # Complete map of permission codes to boolean columns (from database)
+                perm_to_column = {
+                    # JD permissions
+                    'jd:create': 'can_create_jd',
+                    'jd:read': 'can_view_jd',
+                    'jd:update': 'can_update_jd',
+                    'jd:delete': 'can_delete_jd',
+                    # Resumes permissions
+                    'resumes:create': 'can_create_resumes',
+                    'resumes:read': 'can_view_resumes',
+                    'resumes:update': 'can_update_resumes',
+                    'resumes:delete': 'can_delete_resumes',
+                    # Users permissions
+                    'users:create': 'can_create_users',
+                    'users:read': 'can_view_users',
+                    'users:update': 'can_update_users',
+                    'users:delete': 'can_delete_users',
+                    # Assessments permissions
+                    'assessments:create': 'can_create_assessments',
+                    'assessments:read': 'can_view_assessments',
+                    'assessments:update': 'can_update_assessments',
+                    'assessments:delete': 'can_delete_assessments',
+                    # Roles permissions
+                    'roles:create': 'can_create_roles',
+                    'roles:read': 'can_view_roles',
+                    'roles:update': 'can_update_roles',
+                    'roles:delete': 'can_delete_roles',
+                    # Settings permissions
+                    'settings:read': 'can_view_settings',
+                    'settings:update': 'can_update_settings',
+                    # Analytics permissions
+                    'analytics:read': 'can_view_analytics_granular',
+                    # Billing permissions
+                    'billing:read': 'can_view_billing_granular',
+                    'billing:update': 'can_update_billing',
+                    # Invoices permissions
+                    'invoices:create': 'can_create_invoices',
+                    'invoices:read': 'can_view_invoices_granular',
+                    'invoices:update': 'can_update_invoices',
+                    # Usage permissions
+                    'usage:read': 'can_view_usage_granular',
+                    'usage:update': 'can_manage_usage',
+                    # Internal DB permissions
+                    'internal_db:read': 'can_view_internal_db',
+                }
+
+                # Build UPDATE query for boolean columns
+                print(f"[SYNC] Permission codes from database: {sorted(assigned_perm_codes)}")
+
+                set_clauses = []
+                params = {"user_id": str(user_id)}
+                true_columns = []
+                false_columns = []
+
+                for perm_code, col_name in perm_to_column.items():
+                    has_perm = perm_code in assigned_perm_codes
+                    set_clauses.append(f"{col_name} = :{col_name}")
+                    params[col_name] = has_perm
+
+                    if has_perm:
+                        true_columns.append(col_name)
+                    else:
+                        false_columns.append(col_name)
+
+                if set_clauses:
+                    print(f"[SYNC] Setting {len(true_columns)} columns to TRUE:")
+                    for col in true_columns:
+                        print(f"[SYNC]   ✓ {col} = true")
+                    print(f"[SYNC] Setting {len(false_columns)} columns to FALSE")
+
+                    update_sql = text(f"""
+                        UPDATE users
+                        SET {', '.join(set_clauses)}
+                        WHERE id = :user_id
+                    """)
+                    await db.execute(update_sql, params)
+                    await db.commit()
+                    print(f"[SYNC] ✓ Synced {len(set_clauses)} boolean columns ({len(true_columns)} true, {len(false_columns)} false)")
+            except Exception as sync_err:
+                print(f"[SYNC] ⚠️  Failed to sync boolean columns: {sync_err}")
+                # Don't fail the whole update if sync fails
+        except Exception as e:
+            print(f"[DEBUG] Failed to update user_permissions: {e}")
+            # Rollback to clear failed transaction state
+            await db.rollback()
+
     # Log to local audit trail (tenant database)
     try:
         update_data = request.model_dump(exclude_unset=True)
@@ -1749,7 +2341,25 @@ async def update_user(
         changes=list(update_data.keys()),
     )
 
-    return dict_to_response(user, current_user.tenant_id)
+    # Fetch updated permission_ids to include in response (like GET endpoint does)
+    print(f"[UPDATE USER] Fetching updated permission_ids for response...")
+    try:
+        perm_result = await db.execute(
+            text("""
+                SELECT permission_id FROM user_permissions
+                WHERE user_id = :user_id
+            """),
+            {"user_id": str(user_id)}
+        )
+        updated_permission_ids = [row[0] for row in perm_result.fetchall()]
+        print(f"[UPDATE USER] ✓ Returning {len(updated_permission_ids)} permission IDs in response")
+    except Exception as e:
+        print(f"[UPDATE USER] ❌ Error fetching permission IDs for response: {e}")
+        updated_permission_ids = []
+
+    response = dict_to_response(user, current_user.tenant_id)
+    response["permission_ids"] = updated_permission_ids
+    return response
 
 
 @router.post("/{user_id}/deactivate", status_code=status.HTTP_200_OK)

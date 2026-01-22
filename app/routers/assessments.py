@@ -752,6 +752,7 @@ async def get_assessment(
 @router.post("", response_model=AssessmentResponse, status_code=status.HTTP_201_CREATED)
 async def create_assessment(
     request: AssessmentCreate,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -805,6 +806,8 @@ async def create_assessment(
                 "jd_id": str(assessment.jd_id),
                 "jd_title": jd_title,
             },
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:

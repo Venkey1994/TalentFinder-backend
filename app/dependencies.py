@@ -46,7 +46,7 @@ class CurrentUser:
     name: str
     role: str
     is_tenant_admin: bool  # True if logged in via tenants table
-    # Permissions
+    # Legacy Permissions (backward compatibility)
     can_create_jd: bool = True
     can_manage_jd: bool = True
     can_upload_resumes: bool = True
@@ -56,6 +56,65 @@ class CurrentUser:
     can_view_analytics: bool = True
     can_manage_settings: bool = True
     can_manage_users: bool = True
+    can_manage_roles: bool = False
+    # Billing permissions
+    can_view_billing: bool = False
+    can_view_invoices: bool = False
+    can_view_usage: bool = False
+    # Granular permissions - Job Descriptions
+    can_view_jd: bool = False
+    can_update_jd: bool = False
+    can_delete_jd: bool = False
+    # Granular permissions - Resumes
+    can_view_resumes_granular: bool = False
+    can_create_resumes: bool = False
+    can_update_resumes: bool = False
+    can_delete_resumes: bool = False
+    # Granular permissions - Internal Database
+    can_view_internal_db: bool = False
+    can_create_internal_db: bool = False
+    can_update_internal_db: bool = False
+    can_delete_internal_db: bool = False
+    # Granular permissions - Assessments
+    can_view_assessments: bool = False
+    can_update_assessments: bool = False
+    can_delete_assessments: bool = False
+    # Granular permissions - Analytics
+    can_view_analytics_granular: bool = False
+    can_export_analytics: bool = False
+    # Granular permissions - Settings
+    can_view_settings: bool = False
+    can_update_settings: bool = False
+    can_delete_settings: bool = False
+    # Granular permissions - Users
+    can_view_users: bool = False
+    can_create_users: bool = False
+    can_update_users: bool = False
+    can_delete_users: bool = False
+    # Granular permissions - Roles
+    can_view_roles: bool = False
+    can_create_roles: bool = False
+    can_update_roles: bool = False
+    can_delete_roles: bool = False
+    # Granular permissions - Billing
+    can_view_billing_granular: bool = False
+    can_manage_billing: bool = False
+    can_update_billing: bool = False
+    # Granular permissions - Invoices
+    can_view_invoices_granular: bool = False
+    can_create_invoices: bool = False
+    can_update_invoices: bool = False
+    can_delete_invoices: bool = False
+    # Granular permissions - Usage
+    can_view_usage_granular: bool = False
+    can_manage_usage: bool = False
+    # Feature flags permissions
+    can_run_scoring: bool = False
+    can_run_ai_interviews: bool = False
+    can_run_ai_match: bool = False
+    can_bulk_operations: bool = False
+    can_export: bool = False
+    can_api_access: bool = False
     # Tenant database info
     database_name: Optional[str] = None
     database_host: Optional[str] = None
@@ -140,6 +199,28 @@ class TenantInactiveException(HTTPException):
             status_code=status.HTTP_403_FORBIDDEN,
             detail=detail,
             headers={"X-Tenant-Status": tenant_status}
+        )
+
+
+class TenantPendingPaymentException(HTTPException):
+    """Exception raised when tenant has pending payment (allows redirect to payment page)"""
+    def __init__(self, tenant_id: str = None, plan_id: int = None, plan_name: str = None):
+        # Special error format that tells frontend to redirect to payment completion
+        detail = {
+            "error_code": "PAYMENT_PENDING",
+            "message": "Please complete your payment to activate your account.",
+            "status": "PENDING_PAYMENT",
+            "action_required": "complete_payment",
+            "redirect_to": "/complete-payment",
+            "tenant_id": tenant_id,
+            "plan_id": plan_id,
+            "plan_name": plan_name,
+            "support_email": settings.SUPPORT_EMAIL if hasattr(settings, 'SUPPORT_EMAIL') else "support@talentflow.com"
+        }
+        super().__init__(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,  # 402 Payment Required
+            detail=detail,
+            headers={"X-Tenant-Status": "PENDING_PAYMENT", "X-Payment-Required": "true"}
         )
 
 
@@ -350,6 +431,89 @@ async def get_current_user(
         print(f"[PS04] Warning extracting tenant attributes: {e}")
 
     if tenant_status != TenantStatus.ACTIVE.value and tenant_status != "ACTIVE":
+        # Check if this is a pending payment situation
+        # For PENDING status, check if user selected a paid plan but payment is incomplete
+        print(f"[AUTH] Tenant status is {tenant_status}, checking for pending payment...")
+        if tenant_status in ["PENDING", "PENDING_ACTIVATION", "PROVISIONING"]:
+            try:
+                # Check company_settings for pending payment using direct asyncpg connection
+                # (avoids triggering auto-migrations which can cause timeouts)
+                if tenant.database_name:
+                    print(f"[AUTH] Checking company_settings in {tenant.database_name}.{tenant.schema_name}")
+                    import asyncpg
+
+                    db_host = tenant.database_host or settings.DATABASE_HOST
+                    db_port = tenant.database_port or settings.DATABASE_PORT
+
+                    try:
+                        conn = await asyncpg.connect(
+                            host=db_host,
+                            port=db_port,
+                            user=settings.DATABASE_USER,
+                            password=settings.DATABASE_PASSWORD,
+                            database=tenant.database_name,
+                            timeout=5,  # Short timeout
+                        )
+                        try:
+                            # Set search_path for schema isolation
+                            if tenant.schema_name:
+                                await conn.execute(f'SET search_path TO "{tenant.schema_name}", public')
+
+                            # Check if company_settings table exists and query it
+                            payment_row = await conn.fetchrow("""
+                                SELECT selected_plan_id, selected_plan_name, payment_status
+                                FROM company_settings LIMIT 1
+                            """)
+                            print(f"[AUTH] company_settings row: {payment_row}")
+
+                            if payment_row:
+                                selected_plan_id = payment_row['selected_plan_id']
+                                selected_plan_name = payment_row['selected_plan_name']
+                                payment_status = payment_row['payment_status']
+                                print(f"[AUTH] Payment check: plan_id={selected_plan_id}, plan_name={selected_plan_name}, payment_status={payment_status}")
+
+                                if payment_status == 'pending' and selected_plan_id:
+                                    # User has a pending payment - allow them to complete it
+                                    print(f"[AUTH] Tenant {tenant.id} has pending payment for plan {selected_plan_id}")
+                                    raise TenantPendingPaymentException(
+                                        tenant_id=str(tenant.id),
+                                        plan_id=selected_plan_id,
+                                        plan_name=selected_plan_name,
+                                    )
+                            else:
+                                print(f"[AUTH] No company_settings row found")
+                                # Fallback: Check tenant's plan_id from tenants table
+                                # If plan_id > 1 and status is PENDING, assume pending payment
+                                tenant_plan_id = tenant.plan_id if hasattr(tenant, 'plan_id') else None
+                                print(f"[AUTH] Fallback check - tenant.plan_id: {tenant_plan_id}")
+                                if tenant_plan_id and tenant_plan_id > 1:
+                                    # Paid plan selected but status is PENDING = pending payment
+                                    print(f"[AUTH] Tenant {tenant.id} has paid plan {tenant_plan_id} but status PENDING - treating as pending payment")
+                                    raise TenantPendingPaymentException(
+                                        tenant_id=str(tenant.id),
+                                        plan_id=tenant_plan_id,
+                                        plan_name=None,  # Unknown
+                                    )
+                        finally:
+                            await conn.close()
+                    except TenantPendingPaymentException:
+                        raise  # Re-raise pending payment exception
+                    except asyncpg.exceptions.UndefinedTableError:
+                        print(f"[AUTH] company_settings table doesn't exist yet")
+                    except asyncpg.exceptions.UndefinedColumnError as col_err:
+                        print(f"[AUTH] company_settings missing column: {col_err}")
+                    except Exception as conn_err:
+                        print(f"[AUTH] Database connection error: {conn_err}")
+                else:
+                    print(f"[AUTH] Tenant has no database_name configured")
+            except TenantPendingPaymentException:
+                raise  # Re-raise the pending payment exception
+            except Exception as e:
+                print(f"[AUTH] Error checking pending payment: {e}")
+                import traceback
+                traceback.print_exc()
+                # Continue with normal status check if payment check fails
+
         # Log blocked access attempt
         await log_blocked_access_audit(
             db=db,
@@ -432,6 +596,7 @@ async def get_current_user(
             name=tenant.admin_name or tenant.name,
             role="tenant_admin",
             is_tenant_admin=True,
+            # Legacy permissions - tenant admin has all
             can_create_jd=True,
             can_manage_jd=True,
             can_upload_resumes=True,
@@ -441,6 +606,65 @@ async def get_current_user(
             can_view_analytics=True,
             can_manage_settings=True,
             can_manage_users=True,
+            can_manage_roles=True,
+            # Billing permissions
+            can_view_billing=True,
+            can_view_invoices=True,
+            can_view_usage=True,
+            # Granular permissions - Job Descriptions
+            can_view_jd=True,
+            can_update_jd=True,
+            can_delete_jd=True,
+            # Granular permissions - Resumes
+            can_view_resumes_granular=True,
+            can_create_resumes=True,
+            can_update_resumes=True,
+            can_delete_resumes=True,
+            # Granular permissions - Internal Database
+            can_view_internal_db=True,
+            can_create_internal_db=True,
+            can_update_internal_db=True,
+            can_delete_internal_db=True,
+            # Granular permissions - Assessments
+            can_view_assessments=True,
+            can_update_assessments=True,
+            can_delete_assessments=True,
+            # Granular permissions - Analytics
+            can_view_analytics_granular=True,
+            can_export_analytics=True,
+            # Granular permissions - Settings
+            can_view_settings=True,
+            can_update_settings=True,
+            can_delete_settings=True,
+            # Granular permissions - Users
+            can_view_users=True,
+            can_create_users=True,
+            can_update_users=True,
+            can_delete_users=True,
+            # Granular permissions - Roles
+            can_view_roles=True,
+            can_create_roles=True,
+            can_update_roles=True,
+            can_delete_roles=True,
+            # Granular permissions - Billing
+            can_view_billing_granular=True,
+            can_manage_billing=True,
+            can_update_billing=True,
+            # Granular permissions - Invoices
+            can_view_invoices_granular=True,
+            can_create_invoices=True,
+            can_update_invoices=True,
+            can_delete_invoices=True,
+            # Granular permissions - Usage
+            can_view_usage_granular=True,
+            can_manage_usage=True,
+            # Feature flags
+            can_run_scoring=True,
+            can_run_ai_interviews=True,
+            can_run_ai_match=True,
+            can_bulk_operations=True,
+            can_export=True,
+            can_api_access=True,
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -463,23 +687,42 @@ async def get_current_user(
         ) as tenant_db:
             try:
                 print(f"[AUTH] Looking up user {user_id} in {db_name}.{schema_name or 'public'}")
+                # Use raw SQL to ensure we get ALL columns including granular permissions
+                # IMPORTANT: Use schema-qualified table name for SCHEMA isolation
+                table_name = f'"{schema_name}".users' if schema_name else "users"
+                query = f"""
+                    SELECT * FROM {table_name}
+                    WHERE id = :user_id AND is_active = true
+                """
+                print(f"[AUTH] Executing query: {query}")
                 result = await tenant_db.execute(
-                    select(TenantUser).where(TenantUser.id == UUID(user_id), TenantUser.is_active == True)
+                    text(query),
+                    {"user_id": user_id}
                 )
-                tenant_user = result.scalar_one_or_none()
-                if tenant_user:
-                    print(f"[AUTH] Found user: {tenant_user.email}")
+                row = result.fetchone()
+                if row:
+                    # Convert row to TenantUser object manually to ensure ALL columns are loaded
+                    from app.models.tenant_user import TenantUser
+                    tenant_user = TenantUser()
+                    # Map all columns from row to object
+                    # Skip properties that don't have setters (like 'name' which is a @property)
+                    for key in row._mapping.keys():
+                        try:
+                            setattr(tenant_user, key, row._mapping[key])
+                        except AttributeError as e:
+                            # Skip read-only properties
+                            if 'has no setter' in str(e):
+                                print(f"[AUTH] Skipping read-only property: {key}")
+                            else:
+                                raise
+
+                    # Debug: Show which permission columns were loaded
+                    perm_columns = [k for k in row._mapping.keys() if k.startswith('can_')]
+                    print(f"[AUTH] Found user: {tenant_user.email} with {len(row._mapping.keys())} total columns")
+                    print(f"[AUTH] Loaded {len(perm_columns)} permission columns: {', '.join(perm_columns[:10])}...")
                 else:
-                    # Try to find user without is_active check to diagnose
-                    check_result = await tenant_db.execute(
-                        text("SELECT id, email, is_active FROM users WHERE id = :user_id"),
-                        {"user_id": user_id}
-                    )
-                    check_row = check_result.fetchone()
-                    if check_row:
-                        print(f"[AUTH] User exists but is_active={check_row[2]}: {check_row[1]}")
-                    else:
-                        print(f"[AUTH] User {user_id} NOT found in users table")
+                    tenant_user = None
+                    print(f"[AUTH] User {user_id} NOT found or inactive in users table")
             except Exception as e:
                 print(f"[AUTH] Error looking up user: {e}")
                 raise HTTPException(
@@ -493,12 +736,6 @@ async def get_current_user(
                 detail="User not found or inactive",
             )
 
-        # Get permissions from JSON merged with defaults
-        # Start with defaults, then override with user's explicit permissions
-        default_perms = tenant_user.get_default_permissions()
-        user_perms = tenant_user.permissions or {}
-        perms = {**default_perms, **user_perms}  # User perms override defaults
-
         # Map tenant role to main role format (normalize to lowercase)
         role_str = tenant_user.role if isinstance(tenant_user.role, str) else tenant_user.role.value
         role_str = role_str.lower() if role_str else "recruiter"
@@ -507,6 +744,22 @@ async def get_current_user(
         elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
             role_str = "recruiter"
 
+        # DEBUG: Log what we're reading from database
+        print(f"\n{'='*80}")
+        print(f"[DEBUG AUTH] User: {tenant_user.email}, Role: {role_str}")
+        print(f"[DEBUG AUTH] Reading granular permissions from DB columns:")
+        can_view_jd_val = getattr(tenant_user, 'can_view_jd', None)
+        can_update_jd_val = getattr(tenant_user, 'can_update_jd', None)
+        can_delete_jd_val = getattr(tenant_user, 'can_delete_jd', None)
+        can_create_jd_val = getattr(tenant_user, 'can_create_jd', None)
+        print(f"[DEBUG AUTH]   can_view_jd = {can_view_jd_val} (type: {type(can_view_jd_val)})")
+        print(f"[DEBUG AUTH]   can_update_jd = {can_update_jd_val} (type: {type(can_update_jd_val)})")
+        print(f"[DEBUG AUTH]   can_delete_jd = {can_delete_jd_val} (type: {type(can_delete_jd_val)})")
+        print(f"[DEBUG AUTH]   can_create_jd = {can_create_jd_val} (type: {type(can_create_jd_val)})")
+        print(f"{'='*80}\n")
+
+        # Read permissions directly from database columns (not from JSON)
+        # Use getattr with default False for safety
         current_user = CurrentUser(
             id=tenant_user.id,
             tenant_id=UUID(tenant_id),  # Use tenant_id from token
@@ -514,15 +767,75 @@ async def get_current_user(
             name=tenant_user.full_name,
             role=role_str,
             is_tenant_admin=(role_str == "tenant_admin"),
-            can_create_jd=perms.get('can_create_jd', False),
-            can_manage_jd=perms.get('can_manage_jd', False),
-            can_upload_resumes=perms.get('can_upload_resumes', False),
-            can_view_resumes=perms.get('can_view_resumes', True),
-            can_access_internal_db=perms.get('can_access_internal_db', False),
-            can_create_assessments=perms.get('can_create_assessments', False),
-            can_view_analytics=perms.get('can_view_analytics', False),
-            can_manage_settings=perms.get('can_manage_settings', False),
-            can_manage_users=perms.get('can_manage_users', False),
+            # Legacy permissions - read directly from database columns
+            can_create_jd=getattr(tenant_user, 'can_create_jd', False),
+            can_manage_jd=getattr(tenant_user, 'can_manage_jd', False),
+            can_upload_resumes=getattr(tenant_user, 'can_upload_resumes', False),
+            can_view_resumes=getattr(tenant_user, 'can_view_resumes', True),
+            can_access_internal_db=getattr(tenant_user, 'can_access_internal_db', False),
+            can_create_assessments=getattr(tenant_user, 'can_create_assessments', False),
+            can_view_analytics=getattr(tenant_user, 'can_view_analytics', False),
+            can_manage_settings=getattr(tenant_user, 'can_manage_settings', False),
+            can_manage_users=getattr(tenant_user, 'can_manage_users', False),
+            can_manage_roles=getattr(tenant_user, 'can_manage_roles', False),
+            # Billing permissions - read directly from database columns
+            can_view_billing=getattr(tenant_user, 'can_view_billing', False),
+            can_view_invoices=getattr(tenant_user, 'can_view_invoices', False),
+            can_view_usage=getattr(tenant_user, 'can_view_usage', False),
+            # Granular permissions - Job Descriptions (read from DB columns)
+            can_view_jd=getattr(tenant_user, 'can_view_jd', False),
+            can_update_jd=getattr(tenant_user, 'can_update_jd', False),
+            can_delete_jd=getattr(tenant_user, 'can_delete_jd', False),
+            # Granular permissions - Resumes (read from DB columns)
+            can_view_resumes_granular=getattr(tenant_user, 'can_view_resumes_granular', False),
+            can_create_resumes=getattr(tenant_user, 'can_create_resumes', False),
+            can_update_resumes=getattr(tenant_user, 'can_update_resumes', False),
+            can_delete_resumes=getattr(tenant_user, 'can_delete_resumes', False),
+            # Granular permissions - Internal Database (read from DB columns)
+            can_view_internal_db=getattr(tenant_user, 'can_view_internal_db', False),
+            can_create_internal_db=getattr(tenant_user, 'can_create_internal_db', False),
+            can_update_internal_db=getattr(tenant_user, 'can_update_internal_db', False),
+            can_delete_internal_db=getattr(tenant_user, 'can_delete_internal_db', False),
+            # Granular permissions - Assessments (read from DB columns)
+            can_view_assessments=getattr(tenant_user, 'can_view_assessments', False),
+            can_update_assessments=getattr(tenant_user, 'can_update_assessments', False),
+            can_delete_assessments=getattr(tenant_user, 'can_delete_assessments', False),
+            # Granular permissions - Analytics (read from DB columns)
+            can_view_analytics_granular=getattr(tenant_user, 'can_view_analytics_granular', False),
+            can_export_analytics=getattr(tenant_user, 'can_export_analytics', False),
+            # Granular permissions - Settings (read from DB columns)
+            can_view_settings=getattr(tenant_user, 'can_view_settings', False),
+            can_update_settings=getattr(tenant_user, 'can_update_settings', False),
+            can_delete_settings=getattr(tenant_user, 'can_delete_settings', False),
+            # Granular permissions - Users (read from DB columns)
+            can_view_users=getattr(tenant_user, 'can_view_users', False),
+            can_create_users=getattr(tenant_user, 'can_create_users', False),
+            can_update_users=getattr(tenant_user, 'can_update_users', False),
+            can_delete_users=getattr(tenant_user, 'can_delete_users', False),
+            # Granular permissions - Roles (read from DB columns)
+            can_view_roles=getattr(tenant_user, 'can_view_roles', False),
+            can_create_roles=getattr(tenant_user, 'can_create_roles', False),
+            can_update_roles=getattr(tenant_user, 'can_update_roles', False),
+            can_delete_roles=getattr(tenant_user, 'can_delete_roles', False),
+            # Granular permissions - Billing (read from DB columns)
+            can_view_billing_granular=getattr(tenant_user, 'can_view_billing_granular', False),
+            can_manage_billing=getattr(tenant_user, 'can_manage_billing', False),
+            can_update_billing=getattr(tenant_user, 'can_update_billing', False),
+            # Granular permissions - Invoices (read from DB columns)
+            can_view_invoices_granular=getattr(tenant_user, 'can_view_invoices_granular', False),
+            can_create_invoices=getattr(tenant_user, 'can_create_invoices', False),
+            can_update_invoices=getattr(tenant_user, 'can_update_invoices', False),
+            can_delete_invoices=getattr(tenant_user, 'can_delete_invoices', False),
+            # Granular permissions - Usage (read from DB columns)
+            can_view_usage_granular=getattr(tenant_user, 'can_view_usage_granular', False),
+            can_manage_usage=getattr(tenant_user, 'can_manage_usage', False),
+            # Feature flags permissions (read from DB columns)
+            can_run_scoring=getattr(tenant_user, 'can_run_scoring', False),
+            can_run_ai_interviews=getattr(tenant_user, 'can_run_ai_interviews', False),
+            can_run_ai_match=getattr(tenant_user, 'can_run_ai_match', False),
+            can_bulk_operations=getattr(tenant_user, 'can_bulk_operations', False),
+            can_export=getattr(tenant_user, 'can_export', False),
+            can_api_access=getattr(tenant_user, 'can_api_access', False),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,
@@ -1077,8 +1390,35 @@ def require_rbac_permission(permission_code: str) -> Callable:
                         )
 
             # Fall back to legacy permission check if no RBAC roles or no tenant database
+            # ✅ IMPORTANT: Query database for latest permission value, don't use JWT token
             legacy_permission = _map_rbac_to_legacy_permission(permission_code)
-            if legacy_permission and getattr(current_user, legacy_permission, False):
+
+            if legacy_permission and current_user.database_name:
+                # Query database for current permission value (not cached in JWT)
+                async with TenantDatabaseManager.get_tenant_session(
+                    current_user.database_name,
+                    current_user.database_host,
+                    current_user.database_port
+                ) as tenant_db:
+                    from sqlalchemy import text
+                    result = await tenant_db.execute(
+                        text(f"SELECT {legacy_permission} FROM users WHERE id = :user_id"),
+                        {"user_id": current_user.id}
+                    )
+                    row = result.fetchone()
+                    permission_value = row[0] if row else False
+            else:
+                # Fallback to JWT token value if no database connection
+                permission_value = getattr(current_user, legacy_permission, False) if legacy_permission else False
+
+            print(f"\n[DEBUG PERMISSION CHECK]")
+            print(f"  Permission code: {permission_code}")
+            print(f"  Mapped to: {legacy_permission}")
+            print(f"  User: {current_user.email}")
+            print(f"  Value from database: {permission_value}")
+            print(f"  Has permission: {bool(permission_value)}\n")
+
+            if legacy_permission and permission_value:
                 return current_user
 
             raise HTTPException(
@@ -1101,40 +1441,57 @@ def require_rbac_permission(permission_code: str) -> Callable:
 
 
 def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[str]:
-    """Map RBAC permission code to legacy boolean permission field"""
+    """Map RBAC permission code to granular boolean permission field"""
     mapping = {
-        # Job Descriptions
+        # Job Descriptions - map to GRANULAR permissions
         "jd:create": "can_create_jd",
-        "jd:read": "can_manage_jd",
-        "jd:update": "can_manage_jd",
-        "jd:delete": "can_manage_jd",
-        # Resumes
-        "resumes:create": "can_upload_resumes",
-        "resumes:read": "can_view_resumes",
-        "resumes:update": "can_upload_resumes",
-        "resumes:delete": "can_upload_resumes",
-        # Internal Database
-        "internal_db:read": "can_access_internal_db",
-        # Assessments
+        "jd:read": "can_view_jd",  # Changed from can_manage_jd to can_view_jd
+        "jd:update": "can_update_jd",  # Changed from can_manage_jd to can_update_jd
+        "jd:delete": "can_delete_jd",  # Changed from can_manage_jd to can_delete_jd
+        # Resumes - map to GRANULAR permissions
+        "resumes:create": "can_create_resumes",  # Changed from can_upload_resumes
+        "resumes:read": "can_view_resumes_granular",  # Changed to granular version
+        "resumes:update": "can_update_resumes",  # Changed from can_upload_resumes
+        "resumes:delete": "can_delete_resumes",  # Changed from can_upload_resumes
+        # Internal Database - map to GRANULAR permissions
+        "internal_db:create": "can_create_internal_db",
+        "internal_db:read": "can_view_internal_db",  # Changed from can_access_internal_db
+        "internal_db:update": "can_update_internal_db",
+        "internal_db:delete": "can_delete_internal_db",
+        # Assessments - map to GRANULAR permissions
         "assessments:create": "can_create_assessments",
-        "assessments:read": "can_create_assessments",
-        "assessments:update": "can_create_assessments",
-        "assessments:delete": "can_create_assessments",
-        # Analytics
-        "analytics:read": "can_view_analytics",
-        # Settings
-        "settings:read": "can_manage_settings",
-        "settings:update": "can_manage_settings",
-        # Users
-        "users:create": "can_manage_users",
-        "users:read": "can_manage_users",
-        "users:update": "can_manage_users",
-        "users:delete": "can_manage_users",
-        # Roles - requires user management permission
-        "roles:create": "can_manage_users",
-        "roles:read": "can_manage_users",
-        "roles:update": "can_manage_users",
-        "roles:delete": "can_manage_users",
+        "assessments:read": "can_view_assessments",  # Changed from can_create_assessments
+        "assessments:update": "can_update_assessments",  # Changed from can_create_assessments
+        "assessments:delete": "can_delete_assessments",  # Changed from can_create_assessments
+        # Analytics - map to GRANULAR permissions
+        "analytics:read": "can_view_analytics_granular",  # Changed to granular version
+        "analytics:export": "can_export_analytics",
+        # Settings - map to GRANULAR permissions
+        "settings:read": "can_view_settings",  # Changed from can_manage_settings
+        "settings:update": "can_update_settings",  # Changed from can_manage_settings
+        "settings:delete": "can_delete_settings",
+        # Users - map to GRANULAR permissions
+        "users:create": "can_create_users",  # Changed from can_manage_users
+        "users:read": "can_view_users",  # Changed from can_manage_users
+        "users:update": "can_update_users",  # Changed from can_manage_users
+        "users:delete": "can_delete_users",  # Changed from can_manage_users
+        # Roles - map to GRANULAR permissions
+        "roles:create": "can_create_roles",  # Changed from can_manage_users
+        "roles:read": "can_view_roles",  # Changed from can_manage_users
+        "roles:update": "can_update_roles",  # Changed from can_manage_users
+        "roles:delete": "can_delete_roles",  # Changed from can_manage_users
+        # Billing - GRANULAR permissions
+        "billing:read": "can_view_billing_granular",
+        "billing:update": "can_update_billing",
+        "billing:manage": "can_manage_billing",
+        # Invoices - GRANULAR permissions
+        "invoices:create": "can_create_invoices",
+        "invoices:read": "can_view_invoices_granular",
+        "invoices:update": "can_update_invoices",
+        "invoices:delete": "can_delete_invoices",
+        # Usage - GRANULAR permissions
+        "usage:read": "can_view_usage_granular",
+        "usage:manage": "can_manage_usage",
     }
     return mapping.get(permission_code)
 
@@ -1665,7 +2022,7 @@ class CurrentUser:
     name: str
     role: str
     is_tenant_admin: bool  # True if logged in via tenants table
-    # Permissions
+    # Legacy Permissions (backward compatibility)
     can_create_jd: bool = True
     can_manage_jd: bool = True
     can_upload_resumes: bool = True
@@ -1675,6 +2032,65 @@ class CurrentUser:
     can_view_analytics: bool = True
     can_manage_settings: bool = True
     can_manage_users: bool = True
+    can_manage_roles: bool = False
+    # Billing permissions
+    can_view_billing: bool = False
+    can_view_invoices: bool = False
+    can_view_usage: bool = False
+    # Granular permissions - Job Descriptions
+    can_view_jd: bool = False
+    can_update_jd: bool = False
+    can_delete_jd: bool = False
+    # Granular permissions - Resumes
+    can_view_resumes_granular: bool = False
+    can_create_resumes: bool = False
+    can_update_resumes: bool = False
+    can_delete_resumes: bool = False
+    # Granular permissions - Internal Database
+    can_view_internal_db: bool = False
+    can_create_internal_db: bool = False
+    can_update_internal_db: bool = False
+    can_delete_internal_db: bool = False
+    # Granular permissions - Assessments
+    can_view_assessments: bool = False
+    can_update_assessments: bool = False
+    can_delete_assessments: bool = False
+    # Granular permissions - Analytics
+    can_view_analytics_granular: bool = False
+    can_export_analytics: bool = False
+    # Granular permissions - Settings
+    can_view_settings: bool = False
+    can_update_settings: bool = False
+    can_delete_settings: bool = False
+    # Granular permissions - Users
+    can_view_users: bool = False
+    can_create_users: bool = False
+    can_update_users: bool = False
+    can_delete_users: bool = False
+    # Granular permissions - Roles
+    can_view_roles: bool = False
+    can_create_roles: bool = False
+    can_update_roles: bool = False
+    can_delete_roles: bool = False
+    # Granular permissions - Billing
+    can_view_billing_granular: bool = False
+    can_manage_billing: bool = False
+    can_update_billing: bool = False
+    # Granular permissions - Invoices
+    can_view_invoices_granular: bool = False
+    can_create_invoices: bool = False
+    can_update_invoices: bool = False
+    can_delete_invoices: bool = False
+    # Granular permissions - Usage
+    can_view_usage_granular: bool = False
+    can_manage_usage: bool = False
+    # Feature flags permissions
+    can_run_scoring: bool = False
+    can_run_ai_interviews: bool = False
+    can_run_ai_match: bool = False
+    can_bulk_operations: bool = False
+    can_export: bool = False
+    can_api_access: bool = False
     # Tenant database info
     database_name: Optional[str] = None
     database_host: Optional[str] = None

@@ -10,14 +10,15 @@ from uuid import UUID
 from datetime import datetime
 
 from app.models.rbac import (
-    Permission, Role, RolePermission, UserRole, RBACAuditLog,
+    Permission, Role, RolePermission, UserRole,
     PermissionCodes
 )
 from app.schemas.rbac import (
     RoleCreate, RoleUpdate, RoleResponse, RoleListItem,
     PermissionResponse, UserRoleAssignment, UserRoleResponse,
-    AuditLogEntry
 )
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 
 class RBACService:
@@ -119,9 +120,12 @@ class RBACService:
         db: AsyncSession,
         role_data: RoleCreate,
         created_by: UUID,
-        created_by_name: str = None
-    ) -> Role:
-        """Create a new role"""
+        created_by_name: str = None,
+        tenant_id: UUID = None,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> dict:
+        """Create a new role. Returns dict with role data since ORM object is detached after commit."""
         # Check if role code already exists
         existing = await RBACService.get_role_by_code(db, role_data.code)
         if existing:
@@ -150,21 +154,43 @@ class RBACService:
                 )
                 db.add(role_perm)
 
-        # Create audit log
-        audit = RBACAuditLog(
-            action="role_created",
-            entity_type="role",
-            entity_id=str(role.id),
-            entity_name=role.name,
-            changes={"name": role.name, "code": role.code, "permissions": role_data.permission_ids},
-            performed_by=created_by,
-            performed_by_name=created_by_name,
-        )
-        db.add(audit)
+        # Store role info before commit (object becomes detached after commit)
+        role_dict = {
+            "id": role.id,
+            "code": role.code,
+            "name": role.name,
+            "description": role.description,
+            "is_system": role.is_system,
+            "is_default": role.is_default,
+            "priority": role.priority,
+            "parent_role_id": role.parent_role_id,
+            "created_at": role.created_at,
+            "updated_at": role.updated_at,
+        }
 
         await db.commit()
-        await db.refresh(role)
-        return role
+
+        # Create audit log using existing audit system
+        if tenant_id:
+            await log_audit(
+                db=db,
+                tenant_id=tenant_id,
+                user_id=created_by,
+                action=AuditAction.ROLE_CREATE,
+                entity_type="role",
+                entity_id=role_dict["id"],
+                details={
+                    "role_name": role_dict["name"],
+                    "role_code": role_dict["code"],
+                    "permissions": role_data.permission_ids or [],
+                    "created_by_name": created_by_name,
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+                auto_commit=True,
+            )
+
+        return role_dict
 
     @staticmethod
     async def update_role(
@@ -172,9 +198,12 @@ class RBACService:
         role_id: int,
         role_data: RoleUpdate,
         updated_by: UUID,
-        updated_by_name: str = None
-    ) -> Optional[Role]:
-        """Update an existing role"""
+        updated_by_name: str = None,
+        tenant_id: UUID = None,
+        ip_address: str = None,
+        user_agent: str = None,
+    ) -> Optional[dict]:
+        """Update an existing role. Returns dict with role data since ORM object is detached after commit."""
         role = await RBACService.get_role_by_id(db, role_id)
         if not role:
             return None
@@ -196,9 +225,11 @@ class RBACService:
             role.parent_role_id = role_data.parent_role_id
 
         # Update permissions if provided
+        new_permission_ids = []
         if role_data.permission_ids is not None:
             old_perm_ids = [rp.permission_id for rp in role.role_permissions]
             changes["permissions"] = {"from": old_perm_ids, "to": role_data.permission_ids}
+            new_permission_ids = role_data.permission_ids
 
             # Remove existing permissions
             await db.execute(
@@ -216,28 +247,54 @@ class RBACService:
 
         role.updated_at = datetime.utcnow()
 
-        # Create audit log
-        audit = RBACAuditLog(
-            action="role_updated",
-            entity_type="role",
-            entity_id=str(role.id),
-            entity_name=role.name,
-            changes=changes,
-            performed_by=updated_by,
-            performed_by_name=updated_by_name,
-        )
-        db.add(audit)
+        # Store role info before commit (object becomes detached after commit)
+        role_dict = {
+            "id": role.id,
+            "code": role.code,
+            "name": role.name,
+            "description": role.description,
+            "is_system": role.is_system,
+            "is_default": role.is_default,
+            "priority": role.priority,
+            "parent_role_id": role.parent_role_id,
+            "created_at": role.created_at,
+            "updated_at": role.updated_at,
+            "permission_ids": new_permission_ids,
+        }
 
         await db.commit()
-        await db.refresh(role)
-        return role
+
+        # Create audit log using existing audit system
+        if tenant_id:
+            await log_audit(
+                db=db,
+                tenant_id=tenant_id,
+                user_id=updated_by,
+                action=AuditAction.ROLE_UPDATE,
+                entity_type="role",
+                entity_id=role_dict["id"],
+                details={
+                    "role_name": role_dict["name"],
+                    "role_code": role_dict["code"],
+                    "changes": changes,
+                    "updated_by_name": updated_by_name,
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+                auto_commit=True,
+            )
+
+        return role_dict
 
     @staticmethod
     async def delete_role(
         db: AsyncSession,
         role_id: int,
         deleted_by: UUID,
-        deleted_by_name: str = None
+        deleted_by_name: str = None,
+        tenant_id: UUID = None,
+        ip_address: str = None,
+        user_agent: str = None,
     ) -> bool:
         """Delete a role (only non-system roles)"""
         role = await RBACService.get_role_by_id(db, role_id)
@@ -247,20 +304,33 @@ class RBACService:
         if role.is_system:
             raise ValueError("Cannot delete system roles")
 
-        # Create audit log before deletion
-        audit = RBACAuditLog(
-            action="role_deleted",
-            entity_type="role",
-            entity_id=str(role.id),
-            entity_name=role.name,
-            changes={"deleted": True},
-            performed_by=deleted_by,
-            performed_by_name=deleted_by_name,
-        )
-        db.add(audit)
+        # Store role info for audit log before deletion
+        role_name = role.name
+        role_code = role.code
 
         await db.delete(role)
         await db.commit()
+
+        # Create audit log using existing audit system
+        if tenant_id:
+            await log_audit(
+                db=db,
+                tenant_id=tenant_id,
+                user_id=deleted_by,
+                action=AuditAction.ROLE_DELETE,
+                entity_type="role",
+                entity_id=None,  # Role is deleted, no ID to reference
+                details={
+                    "role_id": role_id,
+                    "role_name": role_name,
+                    "role_code": role_code,
+                    "deleted_by_name": deleted_by_name,
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+                auto_commit=True,
+            )
+
         return True
 
     # ============================================
@@ -290,12 +360,16 @@ class RBACService:
         role_ids: List[int],
         assigned_by: UUID,
         assigned_by_name: str = None,
-        expires_at: datetime = None
+        expires_at: datetime = None,
+        tenant_id: UUID = None,
+        ip_address: str = None,
+        user_agent: str = None,
     ) -> List[UserRole]:
         """Assign roles to a user (replaces existing roles)"""
         # Get current roles for audit log
         current_roles = await RBACService.get_user_roles(db, user_id)
         old_role_ids = [ur.role_id for ur in current_roles]
+        old_role_names = [ur.role.name for ur in current_roles if ur.role]
 
         # Deactivate existing role assignments
         existing_result = await db.execute(
@@ -306,6 +380,7 @@ class RBACService:
 
         # Create new role assignments
         new_user_roles = []
+        new_role_names = []
         for role_id in role_ids:
             # Verify role exists
             role = await RBACService.get_role_by_id(db, role_id)
@@ -321,20 +396,150 @@ class RBACService:
             )
             db.add(user_role)
             new_user_roles.append(user_role)
-
-        # Create audit log
-        audit = RBACAuditLog(
-            action="user_roles_updated",
-            entity_type="user_role",
-            entity_id=str(user_id),
-            changes={"from": old_role_ids, "to": role_ids},
-            performed_by=assigned_by,
-            performed_by_name=assigned_by_name,
-        )
-        db.add(audit)
+            new_role_names.append(role.name)
 
         await db.commit()
+
+        # Create audit log using existing audit system
+        if tenant_id:
+            await log_audit(
+                db=db,
+                tenant_id=tenant_id,
+                user_id=assigned_by,
+                action=AuditAction.USER_ROLE_CHANGE,
+                entity_type="user_role",
+                entity_id=user_id,
+                details={
+                    "target_user_id": str(user_id),
+                    "old_roles": old_role_names,
+                    "new_roles": new_role_names,
+                    "old_role_ids": old_role_ids,
+                    "new_role_ids": role_ids,
+                    "assigned_by_name": assigned_by_name,
+                },
+                ip_address=ip_address,
+                user_agent=user_agent,
+                auto_commit=True,
+            )
+
         return new_user_roles
+
+    @staticmethod
+    async def sync_user_permissions_to_columns(
+        db: AsyncSession,
+        user_id: UUID
+    ) -> None:
+        """
+        Sync user's role-based permissions to boolean columns in users table.
+        This ensures legacy permission checks work with RBAC system.
+        Called automatically after role assignment.
+        """
+        from sqlalchemy import text
+
+        # Get user's roles
+        user_roles = await RBACService.get_user_roles(db, user_id)
+
+        # Update users.role column with primary role name
+        if user_roles and len(user_roles) > 0:
+            primary_role_name = user_roles[0].role.name
+            print(f"\n[SYNC PERMISSIONS] Updating role column to: {primary_role_name}")
+            await db.execute(
+                text("UPDATE users SET role = :role WHERE id = :user_id"),
+                {"role": primary_role_name.lower(), "user_id": user_id}
+            )
+            await db.commit()
+
+        # Get all effective permissions for the user
+        permissions = await RBACService.get_user_permissions(db, user_id)
+
+        print(f"[SYNC PERMISSIONS] Syncing {len(permissions)} permissions to boolean columns for user {user_id}")
+        print(f"[SYNC PERMISSIONS] Permission codes: {sorted(permissions)}")
+
+        # Map permission codes to boolean column names
+        permission_mapping = {
+            # Job Descriptions
+            "jd:create": "can_create_jd",
+            "jd:read": "can_view_jd",
+            "jd:update": "can_update_jd",
+            "jd:delete": "can_delete_jd",
+            # Resumes
+            "resumes:create": "can_create_resumes",
+            "resumes:read": "can_view_resumes_granular",
+            "resumes:update": "can_update_resumes",
+            "resumes:delete": "can_delete_resumes",
+            # Internal Database
+            "internal_db:create": "can_create_internal_db",
+            "internal_db:read": "can_view_internal_db",
+            "internal_db:update": "can_update_internal_db",
+            "internal_db:delete": "can_delete_internal_db",
+            # Assessments
+            "assessments:create": "can_create_assessments",
+            "assessments:read": "can_view_assessments",
+            "assessments:update": "can_update_assessments",
+            "assessments:delete": "can_delete_assessments",
+            # Analytics
+            "analytics:read": "can_view_analytics_granular",
+            "analytics:export": "can_export_analytics",
+            # Settings
+            "settings:read": "can_view_settings",
+            "settings:update": "can_update_settings",
+            "settings:delete": "can_delete_settings",
+            # Users
+            "users:create": "can_create_users",
+            "users:read": "can_view_users",
+            "users:update": "can_update_users",
+            "users:delete": "can_delete_users",
+            # Roles
+            "roles:create": "can_create_roles",
+            "roles:read": "can_view_roles",
+            "roles:update": "can_update_roles",
+            "roles:delete": "can_delete_roles",
+            # Billing
+            "billing:read": "can_view_billing_granular",
+            "billing:update": "can_update_billing",
+            "billing:manage": "can_manage_billing",
+            # Invoices
+            "invoices:create": "can_create_invoices",
+            "invoices:read": "can_view_invoices_granular",
+            "invoices:update": "can_update_invoices",
+            "invoices:delete": "can_delete_invoices",
+            # Usage
+            "usage:read": "can_view_usage_granular",
+            "usage:manage": "can_manage_usage",
+        }
+
+        # Build SET clause to update all boolean columns
+        columns_to_set_true = []
+        columns_to_set_false = []
+
+        # Get all possible columns
+        all_columns = set(permission_mapping.values())
+
+        for permission_code, column_name in permission_mapping.items():
+            if permission_code in permissions:
+                columns_to_set_true.append(column_name)
+            elif column_name in all_columns:
+                columns_to_set_false.append(column_name)
+
+        print(f"[SYNC] Setting {len(columns_to_set_true)} columns to TRUE")
+        print(f"[SYNC] Setting {len(columns_to_set_false)} columns to FALSE")
+
+        # Build and execute UPDATE query
+        set_clauses = []
+        set_clauses.extend([f"{col} = true" for col in columns_to_set_true])
+        set_clauses.extend([f"{col} = false" for col in columns_to_set_false])
+
+        if set_clauses:
+            update_sql = f"""
+                UPDATE users
+                SET {', '.join(set_clauses)}
+                WHERE id = :user_id
+            """
+            await db.execute(text(update_sql), {"user_id": user_id})
+            await db.commit()
+            print(f"[SYNC] ✅ Successfully synced permissions to boolean columns")
+        else:
+            print(f"[SYNC] ⚠️  No columns to update")
 
     @staticmethod
     async def get_user_permissions(
@@ -390,40 +595,107 @@ class RBACService:
         return permission_code in permissions
 
     # ============================================
-    # Audit Log Operations
+    # Audit Log Operations (uses existing audit_logs table)
     # ============================================
+
+    # RBAC-related actions to filter from general audit logs
+    RBAC_ACTIONS = [
+        "role_create",
+        "role_update",
+        "role_delete",
+        "user_role_change",
+        "permission_update",
+    ]
 
     @staticmethod
     async def get_audit_logs(
         db: AsyncSession,
+        tenant_id: UUID,
         page: int = 1,
         page_size: int = 50,
         entity_type: str = None,
         entity_id: str = None,
         action: str = None
-    ) -> tuple[List[RBACAuditLog], int]:
-        """Get audit logs with optional filtering"""
-        query = select(RBACAuditLog)
+    ) -> tuple[List[dict], int]:
+        """Get RBAC-related audit logs from the existing audit_logs table"""
+        from sqlalchemy import text
+
+        # Build WHERE conditions - filter for RBAC actions only
+        rbac_actions_str = "', '".join(RBACService.RBAC_ACTIONS)
+        conditions = [f"action IN ('{rbac_actions_str}')"]
+        params = {"tenant_id": str(tenant_id)}
+
+        # Add tenant filter
+        conditions.append("(tenant_id = CAST(:tenant_id AS uuid) OR tenant_id IS NULL)")
 
         if entity_type:
-            query = query.where(RBACAuditLog.entity_type == entity_type)
+            conditions.append("entity_type = :entity_type")
+            params["entity_type"] = entity_type
         if entity_id:
-            query = query.where(RBACAuditLog.entity_id == entity_id)
+            conditions.append("CAST(entity_id AS text) = :entity_id")
+            params["entity_id"] = str(entity_id)
         if action:
-            query = query.where(RBACAuditLog.action == action)
+            conditions.append("action = :action")
+            params["action"] = action
 
-        # Get total count
-        count_result = await db.execute(
-            select(func.count()).select_from(query.subquery())
-        )
-        total = count_result.scalar()
+        where_clause = " AND ".join(conditions)
+
+        # Count total
+        count_sql = f"SELECT COUNT(*) FROM audit_logs WHERE {where_clause}"
+        count_result = await db.execute(text(count_sql), params)
+        total = count_result.scalar() or 0
 
         # Get paginated results
-        query = query.order_by(RBACAuditLog.performed_at.desc())
-        query = query.offset((page - 1) * page_size).limit(page_size)
+        offset = (page - 1) * page_size
+        params["limit"] = page_size
+        params["offset"] = offset
 
-        result = await db.execute(query)
-        logs = result.scalars().all()
+        query_sql = f"""
+            SELECT id, tenant_id, user_id, action, entity_type, entity_id,
+                   details, ip_address, user_agent, created_at
+            FROM audit_logs
+            WHERE {where_clause}
+            ORDER BY created_at DESC
+            LIMIT :limit OFFSET :offset
+        """
+
+        result = await db.execute(text(query_sql), params)
+        rows = result.fetchall()
+
+        # Fetch user names for the logs
+        user_ids = [row.user_id for row in rows if row.user_id]
+        users_dict = {}
+
+        if user_ids:
+            user_ids_str = [str(uid) for uid in user_ids]
+            users_result = await db.execute(
+                text("SELECT id, full_name, email FROM users WHERE id = ANY(:user_ids)"),
+                {"user_ids": user_ids_str}
+            )
+            for user_row in users_result.fetchall():
+                users_dict[str(user_row.id)] = {"name": user_row.full_name, "email": user_row.email}
+
+        # Build response
+        logs = []
+        for row in rows:
+            user = users_dict.get(str(row.user_id)) if row.user_id else None
+
+            # Extract entity_name from details if available
+            details = row.details or {}
+            entity_name = details.get("role_name") or details.get("target_user_id") or None
+
+            logs.append({
+                "id": row.id if isinstance(row.id, int) else str(row.id),
+                "action": row.action,
+                "entity_type": row.entity_type,
+                "entity_id": str(row.entity_id) if row.entity_id else None,
+                "entity_name": entity_name,
+                "changes": details.get("changes") or details,
+                "performed_by": str(row.user_id) if row.user_id else None,
+                "performed_by_name": user.get("name") if user else "System",
+                "performed_at": row.created_at.isoformat() if row.created_at else None,
+                "ip_address": row.ip_address,
+            })
 
         return logs, total
 

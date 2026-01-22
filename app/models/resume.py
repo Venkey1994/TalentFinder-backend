@@ -74,6 +74,24 @@ class Resume(Base):
     languages = Column(JSONB, default=[])  # [{name: "English", proficiency: "Fluent"}, ...]
     experience_years = Column(DECIMAL(4, 1))
 
+    # Additional Sections (JSONB for flexibility)
+    projects = Column(JSONB, default=[])  # [{name, description, technologies, url, duration}]
+    publications = Column(JSONB, default=[])  # [{title, journal, date, url, description}]
+    awards = Column(JSONB, default=[])  # [{name, issuer, date, description}]
+    hobbies = Column(JSONB, default=[])  # List of hobbies/interests
+    references = Column(JSONB, default=[])  # [{name, title, company, contact}]
+    volunteer_experience = Column(JSONB, default=[])  # [{role, organization, duration, description}]
+    achievements = Column(JSONB, default=[])  # Standalone achievements section
+
+    # Social/Portfolio Links
+    linkedin_url = Column(String(500))
+    github_url = Column(String(500))
+    portfolio_url = Column(String(500))
+
+    # Additional Content
+    objective = Column(Text)  # Career objective if different from summary
+    additional_info = Column(Text)  # Any other content not categorized
+
     # File Info
     file_name = Column(String(255), nullable=False)
     file_path = Column(Text, nullable=False)
@@ -138,6 +156,7 @@ class ResumeUploadItem(Base):
     status = Column(String(20), default="pending")
     error_message = Column(Text)
     candidate_name = Column(String(255))
+    candidate_email = Column(String(255))  # Track email for batch-level duplicate detection
     existing_location = Column(Text)
     version_info = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)

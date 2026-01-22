@@ -1,7 +1,7 @@
 """
 Job Description Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
@@ -542,6 +542,10 @@ async def generate_job_description_stream(
 
             safe_print(f"[DEBUG] Markdown streaming complete, accumulated {len(accumulated_markdown)} characters")
 
+            # Send text_complete event to tell frontend streaming is done
+            # This allows frontend to hide "Generating..." while we extract params
+            yield f"data: {json.dumps({'type': 'text_complete'})}\n\n"
+
             # Now extract parameters using the non-streaming method
             # This runs the full prompt to get extracted_params
             safe_print("[DEBUG] Extracting parameters from generated JD...")
@@ -613,6 +617,7 @@ async def get_job_description(
 
 @router.post("", response_model=JDResponse, status_code=status.HTTP_201_CREATED)
 async def create_job_description(
+    http_request: Request,
     request: JDCreate,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
@@ -648,6 +653,8 @@ async def create_job_description(
             entity_type="job_description",
             entity_id=jd_id_val,
             details={"title": jd_title_str},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -828,9 +835,15 @@ async def reformat_jd_with_parameters(
 
     safe_print(f"[DEBUG] Reformatting JD {jd_id} with nice_to_have_comments: {jd_data['nice_to_have_comments']}")
     safe_print(f"[DEBUG] Full jd_data being passed to AI: must_have_skills={len(jd_data['must_have_skills'])}, nice_to_have_skills={len(jd_data['nice_to_have_skills'])}, must_have_comments={len(jd_data['must_have_comments'])}, nice_to_have_comments={len(jd_data['nice_to_have_comments'])}")
+    safe_print(f"[DEBUG] Must-have skills list: {jd_data['must_have_skills']}")
+    safe_print(f"[DEBUG] Nice-to-have skills list: {jd_data['nice_to_have_skills']}")
 
     # Reformat with AI
     new_description = await openai_service.reformat_jd_description(jd_data)
+
+    safe_print(f"[DEBUG] AI returned description length: {len(new_description) if new_description else 0}")
+    safe_print(f"[DEBUG] AI description contains 'mongo db': {'mongo db' in new_description.lower() if new_description else False}")
+    safe_print(f"[DEBUG] AI description contains 'neo4j': {'neo4j' in new_description.lower() if new_description else False}")
 
     # Update JD with new description AND all parameters from request
     from app.schemas.job_description import JDUpdate
@@ -900,44 +913,20 @@ async def update_job_description(
 @router.post("/{jd_id}/publish", response_model=JDResponse)
 async def publish_job_description(
     jd_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Publish a job description, making it available for scoring and assessments.
     Creates a version snapshot for audit trail.
-    Records usage to external admin API.
-    **Requires available max_jobs quota**
 
     Note: JD description is reformatted by AI in the frontend BEFORE reaching this endpoint,
     so we publish the JD as-is without additional formatting.
+
+    Note: Quota check and unit deduction removed - JD creation is now blocked at entry
+    only when RS=0, RU=0, and AS=0 (all units exhausted).
     """
-    # Check quota before publishing
-    from app.services.usage_tracking import check_quota_external
-
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="max_jobs",
-    )
-
-    if not quota_check.get("allowed"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "error": "QUOTA_EXHAUSTED",
-                "quota_type": "max_jobs",
-                "quota_name": "Job Creation",
-                "message": f"Job creation quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available job slots.",
-                "used": quota_check.get('used', 0),
-                "limit": quota_check.get('limit', 0),
-                "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to publish more job descriptions.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
-            }
-        )
-
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.publish_jd(jd_id, current_user.tenant_id, current_user.id)
 
@@ -984,6 +973,8 @@ async def publish_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -1004,6 +995,7 @@ async def publish_job_description(
 @router.post("/{jd_id}/archive", response_model=JDResponse)
 async def archive_job_description(
     jd_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -1030,6 +1022,8 @@ async def archive_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -1147,6 +1141,7 @@ async def check_jd_usage(
 @router.delete("/{jd_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_job_description(
     jd_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:delete")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -1172,6 +1167,8 @@ async def delete_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:
@@ -1193,7 +1190,7 @@ async def get_jd_scored_resumes(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1215,7 +1212,7 @@ async def get_jd_scored_resumes(
 @router.get("/{jd_id}/assessments")
 async def get_jd_assessments(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1238,7 +1235,7 @@ async def get_jd_assessment_results(
     search: Optional[str] = Query(None, description="Search by candidate name or email"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1415,7 +1412,7 @@ async def get_jd_assessment_results(
 async def get_published_jds_for_modules(
     page: int = Query(1, ge=1),
     page_size: int = Query(100, ge=1, le=500),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1478,7 +1475,7 @@ async def get_published_jds_for_modules(
 @router.get("/{jd_id}/versions")
 async def get_jd_version_history(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1508,7 +1505,7 @@ async def get_jd_version_history(
 async def get_jd_version(
     jd_id: UUID,
     version_number: int,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1539,7 +1536,7 @@ async def get_jd_version(
 @router.get("/{jd_id}/current-version")
 async def get_jd_current_version(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1600,7 +1597,7 @@ async def list_published_jds_for_downstream(
     search: Optional[str] = Query(None, description="Search in title and department"),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1648,7 +1645,7 @@ async def list_published_jds_for_downstream(
 @router.get("/published/{jd_id}")
 async def get_published_jd_for_downstream(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:read")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """

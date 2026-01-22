@@ -28,7 +28,8 @@ class Settings(BaseSettings):
     # Database - ALL values MUST come from environment
     DATABASE_HOST: str = ""  # Required: Set in .env
     DATABASE_PORT: int = 5432
-    DATABASE_NAME: str = "landlord_stg"
+    DATABASE_NAME: str = "landlord_stg"  # Landlord database
+    SHARED_DATABASE_NAME: str = "talentflow_shared"  # Shared database for SCHEMA-based tenants
     DATABASE_USER: str = ""  # Required: Set in .env
     DATABASE_PASSWORD: str = ""  # Required: Set in .env
 
@@ -70,7 +71,7 @@ class Settings(BaseSettings):
     ADMIN_API_URL: str = ""  # Required: Set in .env
 
     # File Storage
-    UPLOAD_DIR: str = "./uploads"
+    UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
     MAX_FILE_SIZE_MB: int = 3
     ALLOWED_FILE_TYPES: str = "pdf,doc,docx,rtf,txt"
 

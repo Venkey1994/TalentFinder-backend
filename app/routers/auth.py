@@ -47,9 +47,10 @@ async def login(
     """
     Login with email and password.
     Returns user info, tenant info, and JWT tokens.
+    Optional subdomain parameter to specify which tenant to login to (required if user exists in multiple tenants).
     """
     auth_service = AuthService(db)
-    result = await auth_service.login(request.email, request.password)
+    result = await auth_service.login(request.email, request.password, subdomain=request.subdomain)
 
     # Check if result is a LoginError
     if isinstance(result, LoginError):
@@ -214,6 +215,10 @@ async def get_current_user_info(
     except Exception as e:
         print(f"[AUTH] Error fetching plan_id: {e}")
 
+    # Only tenant admins can upgrade plan and manage billing
+    can_upgrade_plan = current_user.is_tenant_admin or current_user.role.lower() == "admin"
+    can_manage_billing_flag = current_user.is_tenant_admin or current_user.role.lower() == "admin"
+
     return UserResponse(
         id=current_user.id,
         tenant_id=current_user.tenant_id,
@@ -238,6 +243,8 @@ async def get_current_user_info(
         created_at=datetime.utcnow(),  # Placeholder
         plan_id=plan_id,
         is_trial=is_trial,
+        can_upgrade_plan=can_upgrade_plan,
+        can_manage_billing=can_manage_billing_flag,
     )
 
 
