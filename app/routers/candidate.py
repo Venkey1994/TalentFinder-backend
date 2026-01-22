@@ -513,20 +513,40 @@ async def run_background_scoring_legacy(scoring_info: dict):
             overall_score = scoring_result.get("overall_score", 0)
             print(f"[SCORING] Scoring complete! Overall score: {overall_score}%")
 
-            # Store results
-            result_record = AssessmentResult(
-                attempt_id=attempt.id,
-                overall_score=overall_score,
-                pass_status=scoring_result.get("pass_status", "failed"),
-                passing_threshold=scoring_result.get("passing_threshold", 60),
-                round_scores=scoring_result.get("round_scores", []),
-                candidate_insights=scoring_result.get("candidate_insights"),
-                hiring_recommendation=scoring_result.get("hiring_recommendation"),
-                recommendation_reason=scoring_result.get("recommendation_reason"),
-                summary=scoring_result.get("candidate_insights", {}).get("summary"),
-                total_time_taken_seconds=attempt.time_spent_seconds,
+            # Check if result already exists for this attempt
+            existing_result = await db.execute(
+                select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
             )
-            db.add(result_record)
+            existing_result = existing_result.scalar_one_or_none()
+
+            if existing_result:
+                # Update existing result
+                print(f"[SCORING] Updating existing result for attempt {attempt.id}")
+                existing_result.overall_score = overall_score
+                existing_result.pass_status = scoring_result.get("pass_status", "failed")
+                existing_result.passing_threshold = scoring_result.get("passing_threshold", 60)
+                existing_result.round_scores = scoring_result.get("round_scores", [])
+                existing_result.candidate_insights = scoring_result.get("candidate_insights")
+                existing_result.hiring_recommendation = scoring_result.get("hiring_recommendation")
+                existing_result.recommendation_reason = scoring_result.get("recommendation_reason")
+                existing_result.summary = scoring_result.get("candidate_insights", {}).get("summary")
+                existing_result.total_time_taken_seconds = attempt.time_spent_seconds
+            else:
+                # Store new results
+                print(f"[SCORING] Creating new result for attempt {attempt.id}")
+                result_record = AssessmentResult(
+                    attempt_id=attempt.id,
+                    overall_score=overall_score,
+                    pass_status=scoring_result.get("pass_status", "failed"),
+                    passing_threshold=scoring_result.get("passing_threshold", 60),
+                    round_scores=scoring_result.get("round_scores", []),
+                    candidate_insights=scoring_result.get("candidate_insights"),
+                    hiring_recommendation=scoring_result.get("hiring_recommendation"),
+                    recommendation_reason=scoring_result.get("recommendation_reason"),
+                    summary=scoring_result.get("candidate_insights", {}).get("summary"),
+                    total_time_taken_seconds=attempt.time_spent_seconds,
+                )
+                db.add(result_record)
 
             # Update attempt with score
             attempt.overall_score = overall_score
@@ -549,12 +569,22 @@ async def run_background_scoring_legacy(scoring_info: dict):
                         strengths = q_eval.get("strengths", [])
                         improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
 
+                    # Calculate points_earned from score percentage and question points
+                    score_percent = q_eval.get("score", 0) or 0
+                    # Fetch question to get its points value
+                    q_result = await db.execute(
+                        select(AssessmentQuizAns).where(AssessmentQuizAns.id == q_id)
+                    )
+                    question = q_result.scalar_one_or_none()
+                    q_points = question.points if question else 10
+                    points_earned = (score_percent / 100) * q_points
+
                     await db.execute(
                         update(AssessmentQuizAns)
                         .where(AssessmentQuizAns.id == q_id)
                         .values(
-                            score=q_eval.get("score", 0),
-                            points_earned=q_eval.get("points_earned", 0),
+                            score=score_percent,
+                            points_earned=points_earned,
                             is_correct=q_eval.get("is_correct", False),
                             feedback=feedback_text,
                             strengths=strengths,
@@ -2738,41 +2768,97 @@ async def run_background_scoring(
 
             print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
 
-            # Store results in database
-            result_record = AssessmentResult(
-                attempt_id=attempt.id,
-                overall_score=scoring_result.get("overall_score", 0),
-                pass_status=scoring_result.get("pass_status", "failed"),
-                passing_threshold=scoring_result.get("passing_threshold", 60),
-                round_scores=scoring_result.get("round_scores", []),
-                candidate_insights=scoring_result.get("candidate_insights"),
-                skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
-                hiring_recommendation=scoring_result.get("hiring_recommendation"),
-                recommendation_reason=scoring_result.get("recommendation_reason"),
-                summary=scoring_result.get("candidate_insights", {}).get("summary"),
-                total_time_taken_seconds=scoring_result.get("time_analysis", {}).get("total_time_taken_seconds"),
-                average_time_per_question=scoring_result.get("time_analysis", {}).get("average_time_per_question"),
-                time_management_rating=scoring_result.get("time_analysis", {}).get("time_management_rating"),
+            # Check if result already exists for this attempt
+            existing_result = await db.execute(
+                select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
             )
+            existing_result = existing_result.scalar_one_or_none()
 
-            # Extract round scores
+            # Prepare round scores data
+            hr_score = None
+            hr_weightage = None
+            hr_questions_total = None
+            hr_questions_correct = None
+            technical_score = None
+            technical_weightage = None
+            technical_questions_total = None
+            technical_questions_correct = None
+            coding_score = None
+            coding_weightage = None
+            coding_questions_total = None
+
             for round_score in scoring_result.get("round_scores", []):
                 if round_score.get("round_type") == "hr":
-                    result_record.hr_score = round_score.get("raw_score")
-                    result_record.hr_weightage = round_score.get("weightage_percent")
-                    result_record.hr_questions_total = round_score.get("questions_total")
-                    result_record.hr_questions_correct = round_score.get("questions_correct")
+                    hr_score = round_score.get("raw_score")
+                    hr_weightage = round_score.get("weightage_percent")
+                    hr_questions_total = round_score.get("questions_total")
+                    hr_questions_correct = round_score.get("questions_correct")
                 elif round_score.get("round_type") == "technical":
-                    result_record.technical_score = round_score.get("raw_score")
-                    result_record.technical_weightage = round_score.get("weightage_percent")
-                    result_record.technical_questions_total = round_score.get("questions_total")
-                    result_record.technical_questions_correct = round_score.get("questions_correct")
+                    technical_score = round_score.get("raw_score")
+                    technical_weightage = round_score.get("weightage_percent")
+                    technical_questions_total = round_score.get("questions_total")
+                    technical_questions_correct = round_score.get("questions_correct")
                 elif round_score.get("round_type") == "coding":
-                    result_record.coding_score = round_score.get("raw_score")
-                    result_record.coding_weightage = round_score.get("weightage_percent")
-                    result_record.coding_questions_total = round_score.get("questions_total")
+                    coding_score = round_score.get("raw_score")
+                    coding_weightage = round_score.get("weightage_percent")
+                    coding_questions_total = round_score.get("questions_total")
 
-            db.add(result_record)
+            if existing_result:
+                # Update existing result
+                print(f"[BACKGROUND_SCORING] Updating existing result for attempt {attempt.id}")
+                existing_result.overall_score = scoring_result.get("overall_score", 0)
+                existing_result.pass_status = scoring_result.get("pass_status", "failed")
+                existing_result.passing_threshold = scoring_result.get("passing_threshold", 60)
+                existing_result.round_scores = scoring_result.get("round_scores", [])
+                existing_result.candidate_insights = scoring_result.get("candidate_insights")
+                existing_result.skill_assessment = scoring_result.get("candidate_insights", {}).get("skill_assessment")
+                existing_result.hiring_recommendation = scoring_result.get("hiring_recommendation")
+                existing_result.recommendation_reason = scoring_result.get("recommendation_reason")
+                existing_result.summary = scoring_result.get("candidate_insights", {}).get("summary")
+                existing_result.total_time_taken_seconds = scoring_result.get("time_analysis", {}).get("total_time_taken_seconds")
+                existing_result.average_time_per_question = scoring_result.get("time_analysis", {}).get("average_time_per_question")
+                existing_result.time_management_rating = scoring_result.get("time_analysis", {}).get("time_management_rating")
+                existing_result.hr_score = hr_score
+                existing_result.hr_weightage = hr_weightage
+                existing_result.hr_questions_total = hr_questions_total
+                existing_result.hr_questions_correct = hr_questions_correct
+                existing_result.technical_score = technical_score
+                existing_result.technical_weightage = technical_weightage
+                existing_result.technical_questions_total = technical_questions_total
+                existing_result.technical_questions_correct = technical_questions_correct
+                existing_result.coding_score = coding_score
+                existing_result.coding_weightage = coding_weightage
+                existing_result.coding_questions_total = coding_questions_total
+            else:
+                # Create new result
+                print(f"[BACKGROUND_SCORING] Creating new result for attempt {attempt.id}")
+                result_record = AssessmentResult(
+                    attempt_id=attempt.id,
+                    overall_score=scoring_result.get("overall_score", 0),
+                    pass_status=scoring_result.get("pass_status", "failed"),
+                    passing_threshold=scoring_result.get("passing_threshold", 60),
+                    round_scores=scoring_result.get("round_scores", []),
+                    candidate_insights=scoring_result.get("candidate_insights"),
+                    skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
+                    hiring_recommendation=scoring_result.get("hiring_recommendation"),
+                    recommendation_reason=scoring_result.get("recommendation_reason"),
+                    summary=scoring_result.get("candidate_insights", {}).get("summary"),
+                    total_time_taken_seconds=scoring_result.get("time_analysis", {}).get("total_time_taken_seconds"),
+                    average_time_per_question=scoring_result.get("time_analysis", {}).get("average_time_per_question"),
+                    time_management_rating=scoring_result.get("time_analysis", {}).get("time_management_rating"),
+                    hr_score=hr_score,
+                    hr_weightage=hr_weightage,
+                    hr_questions_total=hr_questions_total,
+                    hr_questions_correct=hr_questions_correct,
+                    technical_score=technical_score,
+                    technical_weightage=technical_weightage,
+                    technical_questions_total=technical_questions_total,
+                    technical_questions_correct=technical_questions_correct,
+                    coding_score=coding_score,
+                    coding_weightage=coding_weightage,
+                    coding_questions_total=coding_questions_total,
+                )
+                db.add(result_record)
 
             # Update individual question scores
             for q_eval in scoring_result.get("question_evaluations", []):
@@ -3348,28 +3434,29 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                 round_questions = [q for q in questions if q.round_type == round_type]
                 if round_questions:
                     total_points = sum(q.points or 10 for q in round_questions)
-                    earned_points = sum(q.score or 0 for q in round_questions)
+                    # Use points_earned (actual points) instead of score (percentage)
+                    earned_points = sum(q.points_earned or 0 for q in round_questions)
                     raw_score = (earned_points / total_points * 100) if total_points > 0 else 0
                     # Count correct answers based on question type
                     # MCQ: must be 100% correct (exact match)
                     # Behavioral/Text: must score >= 70% to be considered "correct"
                     # Coding: must score >= 60% (pass most test cases)
+                    # Note: q.score is a percentage (0-100)
                     def is_correct(q):
-                        score = q.score or 0
-                        points = q.points or 10
+                        score = q.score or 0  # This is percentage 0-100
                         q_type = (q.question_type or "").lower()
                         if q_type in ("single_choice", "multiple_choice"):
-                            # MCQ must be exactly correct
-                            return score >= points * 0.99  # Allow tiny float errors
+                            # MCQ must be ~100% (allow tiny float errors)
+                            return score >= 99
                         elif q_type in ("behavioral", "situational", "text"):
                             # Text questions need >= 70% to be "correct"
-                            return score >= points * 0.7
+                            return score >= 70
                         elif q_type == "coding":
                             # Coding needs >= 60%
-                            return score >= points * 0.6
+                            return score >= 60
                         else:
                             # Default: 70% threshold
-                            return score >= points * 0.7
+                            return score >= 70
                     correct_count = sum(1 for q in round_questions if is_correct(q))
 
                     # Get weightage from assessment
