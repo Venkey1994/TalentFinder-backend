@@ -481,7 +481,8 @@ async def upload_single_resume(
             }
         )
 
-    # VALIDATION: VERY LENIENT - Accept if document has ANY resume-like content
+    # VALIDATION: ULTRA LENIENT - Accept resumes with images and minimal text
+    # Resumes with images may have lower field extraction rates
     # Check individual field availability with quality checks
     has_name = bool(parsed_resume.candidate_name and parsed_resume.candidate_name.strip() and parsed_resume.candidate_name.lower() != 'n/a')
     has_email = bool(parsed_resume.email and parsed_resume.email.strip() and '@' in parsed_resume.email)
@@ -499,6 +500,17 @@ async def upload_single_resume(
     # Count how many key fields we have
     field_count = sum([has_name, has_email, has_phone, has_skills, has_experience, has_education, has_summary])
 
+    # Check if document has any text content at all (for resumes with images)
+    has_any_text = bool(
+        parsed_resume.candidate_name or
+        parsed_resume.email or
+        parsed_resume.phone or
+        parsed_resume.professional_summary or
+        (parsed_resume.skills and len(parsed_resume.skills) > 0) or
+        (parsed_resume.experience and len(parsed_resume.experience) > 0) or
+        (parsed_resume.education and len(parsed_resume.education) > 0)
+    )
+
     # Debug logging
     import re
     print(f"[RESUME-VALIDATION] File: {file.filename}")
@@ -510,38 +522,52 @@ async def upload_single_resume(
     print(f"  - Experience: {has_experience} ({len(parsed_resume.experience) if parsed_resume.experience else 0} items)")
     print(f"  - Education: {has_education} ({len(parsed_resume.education) if parsed_resume.education else 0} items)")
     print(f"  - Summary: {has_summary}")
+    print(f"  - Has any text: {has_any_text}")
     print(f"  - TOTAL FIELD COUNT: {field_count}")
 
-    # VERY LENIENT VALIDATION:
-    # Accept if we have at least 2 fields OR if AI says valid
-    # Only reject if BOTH AI says invalid AND we have less than 2 fields
+    # ULTRA LENIENT VALIDATION - Support resumes with images
+    # Accept if ANY of these conditions are true:
+    # 1. AI parser says it's a valid resume
+    # 2. Has at least 1 field (name, email, phone, skills, experience, education)
+    # 3. Has any text content at all (even if not structured)
+    # Only reject if document is completely empty or clearly not a resume
 
-    # Check if document has ANY resume-like content
-    has_any_resume_content = field_count >= 2 or has_experience or has_education or has_skills or has_name
+    # Check if document has ANY resume-like content (lowered threshold to 1 field)
+    has_any_resume_content = (
+        field_count >= 1 or  # Changed from 2 to 1 - accept if ANY field is found
+        has_name or
+        has_email or
+        has_phone or
+        has_experience or
+        has_education or
+        has_skills or
+        has_any_text  # Accept if document has any text at all (supports image-heavy resumes)
+    )
 
     # If AI says valid, always accept
     if parsed_resume.is_valid_resume:
         print(f"[RESUME-VALIDATION] ACCEPTED - AI flagged as valid resume")
-    # If AI says invalid but we have some content, accept anyway
+    # If we have ANY resume content, accept (very lenient for image-based resumes)
     elif has_any_resume_content:
-        print(f"[RESUME-VALIDATION] OVERRIDE - AI flagged invalid but document has {field_count} resume fields")
-    # Only reject if AI says invalid AND we have almost no content
+        print(f"[RESUME-VALIDATION] ACCEPTED - Document has {field_count} resume fields or text content (supports resumes with images)")
+    # Only reject if document is completely empty or has absolutely no resume content
     else:
-        print(f"[RESUME-VALIDATION] REJECTED - AI flagged invalid and only {field_count} fields found")
+        print(f"[RESUME-VALIDATION] REJECTED - No resume content found: AI invalid, 0 fields, no text")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "error": "INVALID_RESUME",
-                "message": "Invalid resume - This does not appear to be a valid resume document. It may be a scorecard, invoice, performance review, or other document type.",
+                "message": "Invalid resume - This file appears to be empty or does not contain any resume information. It may be a corrupted file, blank document, or non-resume content.",
                 "file_name": file.filename,
-                "suggestion": "Please upload a valid resume file containing candidate information, work history, skills, and education."
+                "suggestion": "Please upload a valid resume file containing candidate information. Resumes with images are supported."
             }
         )
 
     # Compute file hash for exact duplicate detection
     file_hash = hashlib.sha256(file_content).hexdigest()
 
-    # Check for duplicate based on email
+    # Check for duplicate based on email (REGARDLESS OF FILE FORMAT)
+    # This detects duplicates even if format changes (e.g., PDF → DOC, DOC → DOCX, etc.)
     if candidate_email:
         existing = await resume_service.check_duplicate_by_email(
             tenant_id=current_user.tenant_id,
@@ -552,27 +578,72 @@ async def upload_single_resume(
             # Check if it's an exact duplicate (same content) or updated version (different content)
             is_exact_duplicate = existing.file_hash == file_hash
 
+            # Get file extensions for comparison
+            import os
+            new_file_ext = os.path.splitext(file.filename)[1].lower()
+            existing_file_ext = os.path.splitext(existing.file_name)[1].lower() if existing.file_name else ""
+
+            # Check if file format is different
+            is_format_different = new_file_ext != existing_file_ext
+
+            # Build detailed message based on duplicate type
+            if is_exact_duplicate:
+                duplicate_type = "exact_duplicate"
+                message = f"A resume with email '{candidate_email}' already exists. This is an exact duplicate (same content and format)."
+            elif is_format_different and not is_exact_duplicate:
+                duplicate_type = "format_changed"
+                message = f"A resume with email '{candidate_email}' already exists. You are uploading a different format ({existing_file_ext} → {new_file_ext}). You can save it as a new version."
+            else:
+                duplicate_type = "content_changed"
+                message = f"A resume with email '{candidate_email}' already exists. The content has changed. You can save it as a new version."
+
+            # Build differences list
+            differences = []
+            if is_format_different:
+                differences.append(f"File format changed: {existing_file_ext.upper()} → {new_file_ext.upper()}")
+            if not is_exact_duplicate:
+                differences.append("File content has been modified")
+
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
                     "error": "DUPLICATE_EMAIL",
-                    "message": f"A resume with email '{candidate_email}' already exists" + (
-                        ". This is an exact duplicate." if is_exact_duplicate
-                        else ". The content has changed - you can save it as a new version."
-                    ),
+                    "message": message,
+                    "duplicate_type": duplicate_type,
                     "is_exact_duplicate": is_exact_duplicate,
+                    "is_format_different": is_format_different,
+                    "new_file_format": new_file_ext,
+                    "existing_file_format": existing_file_ext,
                     "existing_resume": {
                         "id": str(existing.id),
                         "candidate_name": existing.candidate_name,
                         "email": existing.candidate_email,
                         "file_name": existing.file_name,
+                        "file_format": existing_file_ext,
                         "folder_name": None,  # Could be fetched if needed
                         "folder_path": "My Resumes",
                         "upload_date": existing.created_at.isoformat() if existing.created_at else None,
                         "file_size": existing.file_size or 0,
                         "version": existing.version or 1,
                     },
-                    "content_differences": [] if is_exact_duplicate else ["Content has been modified"],
+                    "content_differences": differences,
+                    "actions_available": [
+                        {
+                            "action": "discard",
+                            "label": "Cancel Upload",
+                            "description": "Keep existing resume and discard this upload"
+                        },
+                        {
+                            "action": "overwrite",
+                            "label": "Replace Existing",
+                            "description": "Delete existing resume and save this one (consumes 1 RU)"
+                        },
+                        {
+                            "action": "version",
+                            "label": "Save as Version",
+                            "description": "Keep both - save this as a new version (consumes 1 RU)"
+                        }
+                    ]
                 }
             )
 

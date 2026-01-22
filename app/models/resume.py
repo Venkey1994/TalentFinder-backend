@@ -138,6 +138,7 @@ class ResumeUploadItem(Base):
     status = Column(String(20), default="pending")
     error_message = Column(Text)
     candidate_name = Column(String(255))
+    candidate_email = Column(String(255))  # Track email for batch-level duplicate detection
     existing_location = Column(Text)
     version_info = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow)

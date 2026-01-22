@@ -689,7 +689,8 @@ class ResumeParserService:
                 if result.returncode == 0:
                     text = result.stdout.decode('utf-8', errors='ignore')
                     print(f"[DOC] antiword success, extracted {len(text)} chars")
-                    if len(text.strip()) >= 10:
+                    # Changed from >= 10 to >= 1 for ultra-lenient parsing
+                    if len(text.strip()) >= 1:
                         return text.strip()
                 else:
                     stderr = result.stderr.decode('utf-8', errors='ignore')
@@ -731,7 +732,8 @@ class ResumeParserService:
                                 text = f.read()
                             os.remove(txt_path)
                             print(f"[DOC] LibreOffice success, extracted {len(text)} chars")
-                            if len(text.strip()) >= 10:
+                            # Changed from >= 10 to >= 1 for ultra-lenient parsing
+                            if len(text.strip()) >= 1:
                                 return text.strip()
                         else:
                             print(f"[DOC] LibreOffice ran but no output file at {txt_path}")
@@ -884,9 +886,14 @@ class ResumeParserService:
         # Sanitize to remove null bytes and invalid characters
         sanitized = self._sanitize_text(text)
 
-        # Final check - ensure we have some actual content
-        if not sanitized or len(sanitized.strip()) < 10:
-            raise ValueError("File contains insufficient text content (less than 10 characters). The file may be empty, image-only, or corrupted.")
+        # Ultra lenient check - allow even minimal text (supports image-heavy resumes)
+        # Changed from 10 to 1 character - let the AI validation handle quality
+        if not sanitized or len(sanitized.strip()) < 1:
+            raise ValueError("File contains no text content. The file may be completely empty or corrupted.")
+
+        # Warning for very short content (but still allow it)
+        if len(sanitized.strip()) < 10:
+            print(f"[WARNING] Very short text content ({len(sanitized.strip())} chars) - may be image-heavy resume or parsing issue")
 
         return sanitized
 
@@ -950,9 +957,21 @@ Old .DOC files often extract with noise. Look past:
 If you can identify resume content despite noise → is_valid_resume = true
 
 ━━━━━━━━━━━━━━━━━━━━━━
+IMAGE-BASED RESUMES (ACCEPT THESE)
+━━━━━━━━━━━━━━━━━━━━━━
+Resumes with images, photos, or graphics are VALID:
+• Resume with candidate photo/headshot
+• Resumes with logos, icons, or design elements
+• Creative resumes with visual design
+• Resumes with infographics or charts
+• Scanned resumes (extracted via OCR)
+Even if text extraction is partial → is_valid_resume = true if ANY resume content found
+
+━━━━━━━━━━━━━━━━━━━━━━
 DECISION RULE
 ━━━━━━━━━━━━━━━━━━━━━━
 When uncertain but resume content is present → is_valid_resume = true
+Accept resumes with images, photos, or minimal text extraction
 Only reject when CLEARLY not a resume.
 
 ━━━━━━━━━━━━━━━━━━━━━━
@@ -1154,9 +1173,21 @@ Old .DOC files often extract with noise. Look past:
 If you can identify resume content despite noise → is_valid_resume = true
 
 ━━━━━━━━━━━━━━━━━━━━━━
+IMAGE-BASED RESUMES (ACCEPT THESE)
+━━━━━━━━━━━━━━━━━━━━━━
+Resumes with images, photos, or graphics are VALID:
+• Resume with candidate photo/headshot
+• Resumes with logos, icons, or design elements
+• Creative resumes with visual design
+• Resumes with infographics or charts
+• Scanned resumes (extracted via OCR)
+Even if text extraction is partial → is_valid_resume = true if ANY resume content found
+
+━━━━━━━━━━━━━━━━━━━━━━
 DECISION RULE
 ━━━━━━━━━━━━━━━━━━━━━━
 When uncertain but resume content is present → is_valid_resume = true
+Accept resumes with images, photos, or minimal text extraction
 Only reject when CLEARLY not a resume.
 
 ━━━━━━━━━━━━━━━━━━━━━━

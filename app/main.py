@@ -102,6 +102,14 @@ async def lifespan(app: FastAPI):
     # Startup
     await init_db()
 
+    # Create upload directory if it doesn't exist
+    import os
+    try:
+        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+        print(f"[STARTUP] Upload directory ready: {settings.UPLOAD_DIR}")
+    except Exception as e:
+        print(f"[STARTUP] Warning: Could not create upload directory: {e}")
+
     # Run Alembic migrations on landlord database first
     try:
         from app.alembic_runner import run_landlord_migrations
