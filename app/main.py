@@ -100,7 +100,14 @@ async def run_auto_migrations_for_all_tenants():
 async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
     # Startup
-    await init_db()
+    print("[STARTUP] Starting lifespan - before init_db()")
+    try:
+        await init_db()
+        print("[STARTUP] init_db() completed successfully")
+    except Exception as e:
+        print(f"[STARTUP] ERROR in init_db(): {e}")
+        traceback.print_exc()
+        raise
 
     # Create upload directory if it doesn't exist
     import os
@@ -119,12 +126,22 @@ async def lifespan(app: FastAPI):
         print("[STARTUP] Landlord Alembic migrations complete")
     except Exception as e:
         print(f"[STARTUP] Alembic landlord migration warning: {e}")
+        traceback.print_exc()
 
     # Run auto-migrations for all tenants BEFORE serving requests
     # This prevents deadlocks from concurrent migrations with user requests
-    await run_auto_migrations_for_all_tenants()
+    try:
+        print("[STARTUP] Starting auto-migrations for all tenants...")
+        await run_auto_migrations_for_all_tenants()
+        print("[STARTUP] Auto-migrations completed, about to yield...")
+    except Exception as e:
+        print(f"[STARTUP] ERROR in run_auto_migrations_for_all_tenants(): {e}")
+        traceback.print_exc()
+        raise
 
+    print("[STARTUP] About to yield - app should now be ready to serve requests")
     yield
+    print("[STARTUP] Shutting down...")
     # Shutdown logic (if needed)
     pass
 
