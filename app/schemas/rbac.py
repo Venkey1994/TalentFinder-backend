@@ -142,23 +142,24 @@ class UserRolesResponse(BaseModel):
 # ============================================
 
 class AuditLogEntry(BaseModel):
-    id: int
+    """Audit log entry for RBAC operations - uses main audit_logs table"""
+    id: str  # Can be UUID string or int
     action: str
-    entity_type: str
-    entity_id: str
-    entity_name: Optional[str]
-    changes: Optional[dict]
-    performed_by: UUID
-    performed_by_name: Optional[str]
-    performed_at: datetime
-    ip_address: Optional[str]
+    entity_type: Optional[str] = None
+    entity_id: Optional[str] = None
+    entity_name: Optional[str] = None
+    changes: Optional[dict] = None
+    performed_by: Optional[str] = None  # UUID string
+    performed_by_name: Optional[str] = None
+    performed_at: Optional[str] = None  # ISO datetime string
+    ip_address: Optional[str] = None
 
     class Config:
         from_attributes = True
 
 
 class AuditLogResponse(BaseModel):
-    logs: List[AuditLogEntry]
+    logs: List[dict]  # Accept list of dicts for flexibility
     total: int
     page: int
     page_size: int

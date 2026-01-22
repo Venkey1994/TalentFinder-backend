@@ -309,6 +309,19 @@ class ParsedResume(BaseModel):
     languages: Optional[List[Dict[str, Any]]] = None  # [{name: "English", proficiency: "Fluent"}, ...]
     total_experience_years: Optional[float] = None
     notice_period: Optional[str] = None
+    # Additional sections - extract ALL content from resume
+    projects: Optional[List[Dict[str, Any]]] = None  # [{name, description, technologies, url, duration}]
+    publications: Optional[List[Dict[str, Any]]] = None  # [{title, journal, date, url, description}]
+    awards: Optional[List[Dict[str, Any]]] = None  # [{name, issuer, date, description}]
+    hobbies: Optional[List[str]] = None  # List of hobbies/interests
+    references: Optional[List[Dict[str, Any]]] = None  # [{name, title, company, contact}]
+    linkedin: Optional[str] = None
+    github: Optional[str] = None
+    portfolio: Optional[str] = None
+    objective: Optional[str] = None  # Career objective if different from summary
+    achievements: Optional[List[str]] = None  # Standalone achievements section
+    volunteer_experience: Optional[List[Dict[str, Any]]] = None
+    additional_info: Optional[str] = None  # Any other content not categorized
     is_valid_resume: bool = False
 
 
@@ -361,17 +374,41 @@ class ResumeParserService:
                                     text += row_text + "\n"
         except Exception as e:
             error_msg = str(e).lower()
-            print(f"[PDF-PARSER] Error extracting PDF: {e}")
+            print(f"[PDF-PARSER] Error extracting PDF with pdfplumber: {e}")
 
-            # Detect specific error types
+            # For password-protected PDFs, raise immediately
             if any(keyword in error_msg for keyword in ['password', 'encrypted', 'decrypt', 'locked']):
                 raise ValueError("PDF is password-protected. Please upload an unlocked version.")
-            elif any(keyword in error_msg for keyword in ['corrupt', 'damaged', 'invalid', 'malformed', 'eof marker', 'bad pdf']):
-                raise ValueError("PDF file is corrupted or damaged. Please check the file and re-upload.")
-            elif 'not a pdf' in error_msg or 'invalid pdf' in error_msg:
-                raise ValueError("File is not a valid PDF or has incorrect extension.")
+
+            # For corrupted/invalid PDFs, try OCR first before giving up
+            # Many "corrupted" PDFs are actually scanned images that can be OCR'd
+            if any(keyword in error_msg for keyword in ['corrupt', 'damaged', 'invalid', 'malformed', 'eof marker', 'bad pdf', 'root object', 'not a pdf', 'is this really']):
+                print(f"[PDF-PARSER] PDF may be corrupted or image-only, trying OCR fallback...")
+                try:
+                    ocr_text = self.extract_text_from_pdf_ocr(file_content)
+                    if ocr_text and len(ocr_text.strip()) > 10:
+                        print(f"[PDF-PARSER] OCR succeeded for corrupted PDF, extracted {len(ocr_text)} chars")
+                        text = ocr_text
+                    else:
+                        raise ValueError("PDF file appears corrupted and OCR could not extract text. Please check the file.")
+                except ValueError:
+                    raise
+                except Exception as ocr_error:
+                    print(f"[PDF-PARSER] OCR also failed: {ocr_error}")
+                    raise ValueError(f"PDF file is corrupted or damaged. Please check the file and re-upload.")
             else:
-                raise ValueError(f"Unable to read PDF file: {str(e)[:100]}")
+                # Unknown error - try OCR as last resort
+                print(f"[PDF-PARSER] Unknown PDF error, trying OCR as fallback...")
+                try:
+                    ocr_text = self.extract_text_from_pdf_ocr(file_content)
+                    if ocr_text and len(ocr_text.strip()) > 10:
+                        text = ocr_text
+                    else:
+                        raise ValueError(f"Unable to read PDF file: {str(e)[:100]}")
+                except ValueError:
+                    raise
+                except Exception:
+                    raise ValueError(f"Unable to read PDF file: {str(e)[:100]}")
 
         # Check if we extracted any text - if not, try OCR
         if not text.strip():
@@ -564,6 +601,60 @@ class ResumeParserService:
 
         return text.strip()
 
+    def extract_images_from_rtf_ocr(self, file_content: bytes) -> str:
+        """
+        Extract text from embedded images in RTF files using OCR.
+        RTF files can contain embedded images in hex format within \\pict commands.
+        """
+        if not OCR_SUPPORT:
+            print("[RTF-OCR] OCR not available - cannot extract text from images")
+            return ""
+
+        text_parts = []
+        try:
+            import re
+
+            rtf_content = file_content.decode('utf-8', errors='ignore')
+
+            # Find all picture data in RTF (hex encoded images after \pict)
+            # RTF format: {\pict...  <hex data> }
+            pict_pattern = r'\\pict[^}]*?([0-9a-fA-F\s]{100,})'
+            matches = re.findall(pict_pattern, rtf_content)
+
+            print(f"[RTF-OCR] Found {len(matches)} potential embedded images")
+
+            image_count = 0
+            for match in matches[:10]:  # Limit to 10 images
+                try:
+                    # Clean hex data (remove whitespace)
+                    hex_data = re.sub(r'\s', '', match)
+
+                    # Convert hex to bytes
+                    if len(hex_data) > 200:  # Skip very small images
+                        img_bytes = bytes.fromhex(hex_data)
+
+                        # Try to open as image
+                        image = Image.open(BytesIO(img_bytes))
+                        if image.mode in ('RGBA', 'P'):
+                            image = image.convert('RGB')
+
+                        image_count += 1
+                        print(f"[RTF-OCR] Processing embedded image {image_count}")
+
+                        img_text = pytesseract.image_to_string(image, lang='eng')
+                        if img_text.strip():
+                            text_parts.append(img_text.strip())
+                            print(f"[RTF-OCR] Extracted {len(img_text)} chars from image {image_count}")
+                except Exception as e:
+                    continue
+
+            print(f"[RTF-OCR] Processed {image_count} images total")
+
+        except Exception as e:
+            print(f"[RTF-OCR] Error extracting images: {e}")
+
+        return "\n".join(text_parts)
+
     def extract_images_from_doc_ocr(self, file_content: bytes) -> str:
         """
         Extract text from embedded images in DOC files using OCR.
@@ -663,13 +754,15 @@ class ResumeParserService:
 
     def extract_text_from_doc(self, file_content: bytes, filename: str) -> str:
         """
-        Extract text from DOC file using multiple methods:
-        1. antiword (fastest and most reliable for .doc)
-        2. LibreOffice conversion
-        3. OLE file parsing (Python fallback)
+        Extract text from DOC file using the most reliable method:
+        1. Convert DOC to DOCX using LibreOffice (best quality)
+        2. Parse DOCX using python-docx (extracts headers, footers, paragraphs, tables)
+        3. Fallback to antiword if conversion fails
+        4. OCR for any embedded images
         """
         text = ""
         tmp_path = None
+        docx_path = None
 
         try:
             # Save to temp file
@@ -679,30 +772,8 @@ class ResumeParserService:
 
             print(f"[DOC] Extracting text from: {filename}, temp path: {tmp_path}")
 
-            # Method 1: Try antiword first (fastest and most reliable for .doc)
-            try:
-                result = subprocess.run(
-                    ['antiword', '-w', '0', tmp_path],  # -w 0 means no line wrapping
-                    capture_output=True,
-                    timeout=30
-                )
-                if result.returncode == 0:
-                    text = result.stdout.decode('utf-8', errors='ignore')
-                    print(f"[DOC] antiword success, extracted {len(text)} chars")
-                    # Changed from >= 10 to >= 1 for ultra-lenient parsing
-                    if len(text.strip()) >= 1:
-                        return text.strip()
-                else:
-                    stderr = result.stderr.decode('utf-8', errors='ignore')
-                    print(f"[DOC] antiword failed with code {result.returncode}: {stderr}")
-            except FileNotFoundError:
-                print("[DOC] antiword not found")
-            except subprocess.TimeoutExpired:
-                print("[DOC] antiword timed out")
-            except Exception as e:
-                print(f"[DOC] antiword error: {e}")
-
-            # Method 2: Try LibreOffice conversion
+            # Method 1: Convert DOC to DOCX using LibreOffice (BEST APPROACH)
+            # This preserves formatting and allows proper parsing with python-docx
             output_dir = tempfile.gettempdir()
             libreoffice_paths = [
                 '/usr/bin/soffice',
@@ -711,11 +782,12 @@ class ResumeParserService:
                 'libreoffice',
             ]
 
+            docx_converted = False
             for lo_path in libreoffice_paths:
                 try:
-                    print(f"[DOC] Trying LibreOffice: {lo_path}")
+                    print(f"[DOC] Converting to DOCX using: {lo_path}")
                     result = subprocess.run(
-                        [lo_path, '--headless', '--convert-to', 'txt:Text',
+                        [lo_path, '--headless', '--convert-to', 'docx',
                          '--outdir', output_dir, tmp_path],
                         capture_output=True,
                         timeout=60
@@ -724,71 +796,101 @@ class ResumeParserService:
                     if result.returncode == 0:
                         # Check for output file
                         base_name = os.path.basename(tmp_path)
-                        txt_name = os.path.splitext(base_name)[0] + '.txt'
-                        txt_path = os.path.join(output_dir, txt_name)
+                        docx_name = os.path.splitext(base_name)[0] + '.docx'
+                        docx_path = os.path.join(output_dir, docx_name)
 
-                        if os.path.exists(txt_path):
-                            with open(txt_path, 'r', encoding='utf-8', errors='ignore') as f:
-                                text = f.read()
-                            os.remove(txt_path)
-                            print(f"[DOC] LibreOffice success, extracted {len(text)} chars")
-                            # Changed from >= 10 to >= 1 for ultra-lenient parsing
-                            if len(text.strip()) >= 1:
-                                return text.strip()
+                        if os.path.exists(docx_path):
+                            print(f"[DOC] Successfully converted to DOCX: {docx_path}")
+                            # Read the DOCX file and parse it properly
+                            with open(docx_path, 'rb') as f:
+                                docx_content = f.read()
+                            # Use DOCX parser which extracts headers, footers, paragraphs, tables
+                            text = self.extract_text_from_docx(docx_content)
+                            print(f"[DOC] DOCX parsing extracted {len(text)} chars")
+                            docx_converted = True
+                            break
                         else:
-                            print(f"[DOC] LibreOffice ran but no output file at {txt_path}")
+                            print(f"[DOC] LibreOffice ran but no DOCX output at {docx_path}")
                     else:
                         stderr = result.stderr.decode('utf-8', errors='ignore')
-                        print(f"[DOC] LibreOffice failed: {stderr[:200]}")
+                        print(f"[DOC] LibreOffice DOCX conversion failed: {stderr[:200]}")
 
                 except FileNotFoundError:
                     continue
-                except subprocess.TimeoutExpired:
-                    print(f"[DOC] LibreOffice timed out with {lo_path}")
                 except Exception as e:
-                    print(f"[DOC] LibreOffice error with {lo_path}: {e}")
+                    print(f"[DOC] LibreOffice error: {e}")
+                    continue
 
-            # Method 3: Try OLE file parsing (Python fallback)
-            try:
-                import olefile
-                print("[DOC] Trying OLE file parsing")
+            # Method 2: Fallback to antiword if DOCX conversion failed or got little text
+            if not docx_converted or len(text.strip()) < 50:
+                try:
+                    print("[DOC] Trying antiword as fallback...")
+                    result = subprocess.run(
+                        ['antiword', '-w', '0', tmp_path],
+                        capture_output=True,
+                        timeout=30
+                    )
+                    if result.returncode == 0:
+                        antiword_text = result.stdout.decode('utf-8', errors='ignore')
+                        print(f"[DOC] antiword extracted {len(antiword_text)} chars")
+                        # Use antiword text if it's better than what we have
+                        if len(antiword_text.strip()) > len(text.strip()):
+                            text = antiword_text
+                except Exception as e:
+                    print(f"[DOC] antiword fallback failed: {e}")
 
-                ole = olefile.OleFileIO(file_content)
+            # Method 3: Try OLE file parsing ONLY if we have very little text
+            # Skip this if DOCX conversion already got good content (prevents garbage overwrite)
+            if len(text.strip()) < 100:
+                try:
+                    import olefile
+                    print("[DOC] Trying OLE file parsing (low text extracted so far)")
 
-                # Try to read WordDocument stream
-                if ole.exists('WordDocument'):
-                    # For complex .doc files, the text is in various streams
-                    # Try to get text from different possible locations
-                    extracted_parts = []
+                    ole = olefile.OleFileIO(file_content)
 
-                    # Check for text in different streams
-                    for stream_path in ole.listdir():
-                        stream_name = '/'.join(stream_path)
-                        try:
-                            if any(x in stream_name.lower() for x in ['word', 'text', 'content', 'data']):
-                                data = ole.openstream(stream_path).read()
-                                # Try to decode as text
-                                try:
-                                    decoded = data.decode('utf-16-le', errors='ignore')
-                                    # Filter printable characters
-                                    clean = ''.join(c for c in decoded if c.isprintable() or c in '\n\t\r ')
-                                    if len(clean) > 20:
-                                        extracted_parts.append(clean)
-                                except:
-                                    pass
-                        except:
-                            continue
+                    # Try to read WordDocument stream
+                    if ole.exists('WordDocument'):
+                        # For complex .doc files, the text is in various streams
+                        # Try to get text from different possible locations
+                        extracted_parts = []
 
-                    if extracted_parts:
-                        text = '\n'.join(extracted_parts)
-                        print(f"[DOC] OLE parsing extracted {len(text)} chars")
+                        # Check for text in different streams
+                        for stream_path in ole.listdir():
+                            stream_name = '/'.join(stream_path)
+                            try:
+                                if any(x in stream_name.lower() for x in ['word', 'text', 'content', 'data']):
+                                    data = ole.openstream(stream_path).read()
+                                    # Try to decode as text
+                                    try:
+                                        decoded = data.decode('utf-16-le', errors='ignore')
+                                        # Filter printable characters
+                                        clean = ''.join(c for c in decoded if c.isprintable() or c in '\n\t\r ')
+                                        if len(clean) > 20:
+                                            extracted_parts.append(clean)
+                                    except:
+                                        pass
+                            except:
+                                continue
 
-                ole.close()
+                        if extracted_parts:
+                            ole_text = '\n'.join(extracted_parts)
+                            print(f"[DOC] OLE parsing extracted {len(ole_text)} chars")
+                            # Only use OLE text if it's better than what we have AND not too large (garbage)
+                            # If OLE text is > 100K chars, it's likely binary garbage
+                            if len(ole_text.strip()) > len(text.strip()) and len(ole_text.strip()) < 100000:
+                                text = ole_text
+                                print(f"[DOC] Using OLE text (better quality)")
+                            else:
+                                print(f"[DOC] Skipping OLE text (current text is better or OLE is garbage)")
 
-            except ImportError:
-                print("[DOC] olefile not installed, skipping OLE parsing")
-            except Exception as e:
-                print(f"[DOC] OLE parsing error: {e}")
+                    ole.close()
+
+                except ImportError:
+                    print("[DOC] olefile not installed, skipping OLE parsing")
+                except Exception as e:
+                    print(f"[DOC] OLE parsing error: {e}")
+            else:
+                print(f"[DOC] Skipping OLE parsing - already have {len(text.strip())} chars from DOCX conversion")
 
             # Method 4: Last resort - try to read as binary and extract text
             if len(text.strip()) < 10:
@@ -798,9 +900,10 @@ class ResumeParserService:
                     try:
                         decoded = file_content.decode('utf-16-le', errors='ignore')
                         # Filter to printable ASCII and common characters
-                        text = ''.join(c for c in decoded if c.isprintable() or c in '\n\t\r ')
-                        text = ' '.join(text.split())  # Normalize whitespace
-                        if len(text) > 50:
+                        binary_text = ''.join(c for c in decoded if c.isprintable() or c in '\n\t\r ')
+                        binary_text = ' '.join(binary_text.split())  # Normalize whitespace
+                        if len(binary_text) > 50 and len(binary_text) < 100000:  # Skip if garbage
+                            text = binary_text
                             print(f"[DOC] Binary extraction got {len(text)} chars")
                     except:
                         pass
@@ -813,26 +916,28 @@ class ResumeParserService:
             traceback.print_exc()
 
         finally:
-            # Cleanup temp file
+            # Cleanup temp files
             if tmp_path and os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
                 except:
                     pass
+            if docx_path and os.path.exists(docx_path):
+                try:
+                    os.remove(docx_path)
+                except:
+                    pass
 
-        # Method 5: If we still have insufficient text OR text looks like binary garbage, try OCR
-        # Check text quality - if less than 30% alphabetic, it's likely binary garbage
-        alpha_count = sum(1 for c in text if c.isalpha())
-        alpha_ratio = alpha_count / len(text) if text else 0
-        needs_ocr = len(text.strip()) < 50 or (len(text) > 100 and alpha_ratio < 0.3)
+        # ALWAYS try OCR for DOC files to capture ALL content including images
+        # This ensures we don't miss any content in image-based resumes
+        print(f"[DOC] Text extracted so far: {len(text.strip())} chars - attempting OCR to capture all content...")
+        ocr_text = self.extract_images_from_doc_ocr(file_content)
+        if ocr_text:
+            text = text + "\n" + ocr_text if text.strip() else ocr_text
+            print(f"[DOC] OCR added {len(ocr_text)} chars from embedded images")
 
-        if needs_ocr:
-            print(f"[DOC] Text quality check: {len(text.strip())} chars, {alpha_ratio:.1%} alphabetic - attempting OCR...")
-            ocr_text = self.extract_images_from_doc_ocr(file_content)
-            if ocr_text:
-                text = text + "\n" + ocr_text if text.strip() else ocr_text
-                print(f"[DOC] OCR added {len(ocr_text)} chars from embedded images")
-
+        total_chars = len(text.strip())
+        print(f"[DOC] Total extracted content: {total_chars} chars")
         return text.strip()
 
     def _sanitize_text(self, text: str) -> str:
@@ -878,6 +983,14 @@ class ResumeParserService:
                     import re
                     text = re.sub(r'\\[a-z]+\d*\s?', '', rtf_content)
                     text = re.sub(r'[{}]', '', text)
+
+                # RTF can contain embedded images - try to extract them
+                if len(text.strip()) < 100:
+                    print(f"[RTF-PARSER] Low text content ({len(text.strip())} chars), trying OCR...")
+                    ocr_text = self.extract_images_from_rtf_ocr(file_content)
+                    if ocr_text:
+                        text = text + "\n" + ocr_text if text.strip() else ocr_text
+                        print(f"[RTF-PARSER] OCR added {len(ocr_text)} chars")
             except Exception as e:
                 raise ValueError(f"Unable to read RTF file: {str(e)[:100]}")
         else:
@@ -911,6 +1024,32 @@ class ResumeParserService:
 
 You will receive text extracted from a document file (PDF, DOC, DOCX).
 The text may have formatting issues, noise, or special characters due to file conversion.
+
+━━━━━━━━━━━━━━━━━━━━━━
+CRITICAL: EXTRACT ALL CONTENT - EVERY SECTION
+━━━━━━━━━━━━━━━━━━━━━━
+You MUST extract ALL information from the resume completely. Extract EVERY section:
+
+REQUIRED - Extract with FULL details:
+- Professional Summary / Objective (COMPLETE text, no truncation)
+- Work Experience (EVERY job with FULL description and ALL achievements)
+- Education (ALL degrees with complete details)
+- Skills (ALL technical AND soft skills mentioned)
+- Certifications (ALL with issuer and dates)
+- Languages (ALL with proficiency levels from resume, not assumed)
+
+ALSO EXTRACT THESE IF PRESENT:
+- Projects (ALL projects with name, description, technologies used, URLs)
+- Publications (ALL papers, articles, books with full details)
+- Awards & Honors (ALL awards with issuer and description)
+- Hobbies & Interests (ALL mentioned)
+- Volunteer Experience (ALL with details)
+- References (if listed)
+- LinkedIn, GitHub, Portfolio URLs
+- Any other sections in the resume
+
+DO NOT summarize or truncate ANY content. Extract EXACTLY as written in the resume.
+If a section exists in the resume, it MUST appear in your output.
 
 ━━━━━━━━━━━━━━━━━━━━━━
 PRIMARY OBJECTIVE
@@ -983,62 +1122,131 @@ OUTPUT RULES
 • Use nulls or empty arrays where data is absent.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-OUTPUT SCHEMA
+OUTPUT SCHEMA - EXTRACT ALL SECTIONS
 ━━━━━━━━━━━━━━━━━━━━━━
+Return JSON with ALL sections found in the resume:
 {
-  "candidate_name": string or null,
-  "email": string or null,
-  "phone": string or null,
-  "location": string or null,
-  "current_title": string or null,
-  "current_company": string or null,
-  "previous_company": string or null,
-  "professional_summary": string or null,
-  "skills": [],
-  "technical_skills": [],
-  "soft_skills": [],
-  "total_experience_years": number or null,
-  "experience": [],
-  "education": [],
-  "certifications": [],
-  "languages": [],
-  "notice_period": string or null,
-  "is_valid_resume": true or false
+  "candidate_name": "Full name",
+  "email": "email@example.com",
+  "phone": "+1234567890",
+  "location": "City, Country",
+  "linkedin": "linkedin.com/in/username",
+  "github": "github.com/username",
+  "portfolio": "portfolio-url.com",
+  "current_title": "Current job title",
+  "current_company": "Current company",
+  "previous_company": "Previous company",
+  "professional_summary": "COMPLETE professional summary - ALL sentences, no truncation",
+  "objective": "Career objective if separate from summary",
+  "skills": ["ALL", "skills", "mentioned"],
+  "technical_skills": ["ALL", "technical", "skills"],
+  "soft_skills": ["ALL", "soft", "skills"],
+  "total_experience_years": 5.0,
+  "experience": [
+    {
+      "title": "Job Title",
+      "company": "Company Name",
+      "start_date": "Jan 2020",
+      "end_date": "Present",
+      "location": "City, Country",
+      "description": "COMPLETE job description - ALL bullet points, ALL responsibilities",
+      "achievements": ["Achievement 1 - FULL text", "Achievement 2 - FULL text", "ALL achievements listed"]
+    }
+  ],
+  "education": [
+    {
+      "degree": "Degree Name",
+      "institution": "University Name",
+      "year": "2020",
+      "field": "Field of Study",
+      "gpa": "3.8",
+      "honors": "Any honors or distinctions"
+    }
+  ],
+  "projects": [
+    {
+      "name": "Project Name",
+      "description": "FULL project description",
+      "technologies": ["Tech1", "Tech2"],
+      "url": "project-url.com",
+      "duration": "Jan 2020 - Mar 2020"
+    }
+  ],
+  "publications": [
+    {
+      "title": "Publication Title",
+      "journal": "Journal/Conference Name",
+      "date": "2020",
+      "url": "publication-url",
+      "description": "Brief description"
+    }
+  ],
+  "awards": [
+    {
+      "name": "Award Name",
+      "issuer": "Issuing Organization",
+      "date": "2020",
+      "description": "Award description"
+    }
+  ],
+  "certifications": [
+    {
+      "name": "Certification Name",
+      "issuer": "Issuing Organization",
+      "date": "2023",
+      "credential_id": "ID if available"
+    }
+  ],
+  "languages": [
+    {
+      "name": "Language Name",
+      "proficiency": "Proficiency level AS WRITTEN in resume"
+    }
+  ],
+  "hobbies": ["Hobby 1", "Hobby 2", "Interest 1"],
+  "volunteer_experience": [
+    {
+      "role": "Volunteer Role",
+      "organization": "Organization Name",
+      "duration": "Duration",
+      "description": "Description"
+    }
+  ],
+  "references": [
+    {
+      "name": "Reference Name",
+      "title": "Title",
+      "company": "Company",
+      "contact": "Contact info"
+    }
+  ],
+  "achievements": ["Standalone achievement 1", "Standalone achievement 2"],
+  "additional_info": "Any other content not fitting above categories",
+  "notice_period": "30 days",
+  "is_valid_resume": true
 }
 
-FINAL RULE:
-When uncertain but resume-like content exists → is_valid_resume = true.
-Be lenient - only reject documents that are CLEARLY not resumes.
+CRITICAL RULES:
+1. Extract EVERY section that exists in the resume
+2. DO NOT truncate or summarize - include COMPLETE text
+3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
+4. If a section exists in resume but not in schema, put it in additional_info
+5. Be lenient - if resume content exists → is_valid_resume = true"""
 
-Return JSON with extracted data (if resume) or minimal data (if not):
-{
-  "candidate_name": "Full name or null",
-  "email": "email@example.com or null",
-  "phone": "+1234567890 or null",
-  "location": "City, Country or null",
-  "current_title": "Current job title or null",
-  "current_company": "Current company or null",
-  "previous_company": "Previous company or null",
-  "professional_summary": "Summary or null",
-  "skills": ["skill1", "skill2"] or [],
-  "technical_skills": ["Python"] or [],
-  "soft_skills": ["Leadership"] or [],
-  "total_experience_years": 5.0 or null,
-  "experience": [{"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}] or [],
-  "education": [{"degree": "Degree", "institution": "University", "year": "2020"}] or [],
-  "certifications": ["Certification"] or [],
-  "languages": [{"name": "English", "proficiency": "Native"}] or [],
-  "notice_period": "30 days or null",
-  "is_valid_resume": true or false
-}
-
-CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just match against examples. Think about PURPOSE, AUTHOR, PERSPECTIVE, and INTENT."""
+            # Send resume text with safety limit to avoid token overflow
+            # GPT-4o-mini supports 128K tokens (~512K chars), but we limit to 300K to be safe
+            # (accounts for system prompt and response tokens)
+            MAX_CHARS = 300000
+            if len(text) > MAX_CHARS:
+                print(f"[RESUME-PARSER] WARNING: Text too large ({len(text)} chars), truncating to {MAX_CHARS} chars")
+                text = text[:MAX_CHARS]
+            print(f"[RESUME-PARSER] Sending resume text: {len(text)} chars")
 
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"Parse this resume:\n\n{text[:8000]}"}
+                    {"role": "user", "content": f"Parse this resume:\n\n{text}"}
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.1
@@ -1129,6 +1337,32 @@ You will receive text extracted from a document file (PDF, DOC, DOCX).
 The text may have formatting issues, noise, or special characters due to file conversion.
 
 ━━━━━━━━━━━━━━━━━━━━━━
+CRITICAL: EXTRACT ALL CONTENT - EVERY SECTION
+━━━━━━━━━━━━━━━━━━━━━━
+You MUST extract ALL information from the resume completely. Extract EVERY section:
+
+REQUIRED - Extract with FULL details:
+- Professional Summary / Objective (COMPLETE text, no truncation)
+- Work Experience (EVERY job with FULL description and ALL achievements)
+- Education (ALL degrees with complete details)
+- Skills (ALL technical AND soft skills mentioned)
+- Certifications (ALL with issuer and dates)
+- Languages (ALL with proficiency levels from resume, not assumed)
+
+ALSO EXTRACT THESE IF PRESENT:
+- Projects (ALL projects with name, description, technologies used, URLs)
+- Publications (ALL papers, articles, books with full details)
+- Awards & Honors (ALL awards with issuer and description)
+- Hobbies & Interests (ALL mentioned)
+- Volunteer Experience (ALL with details)
+- References (if listed)
+- LinkedIn, GitHub, Portfolio URLs
+- Any other sections in the resume
+
+DO NOT summarize or truncate ANY content. Extract EXACTLY as written in the resume.
+If a section exists in the resume, it MUST appear in your output.
+
+━━━━━━━━━━━━━━━━━━━━━━
 PRIMARY OBJECTIVE
 ━━━━━━━━━━━━━━━━━━━━━━
 Determine if the document is a RESUME/CV - a document created by an individual
@@ -1199,62 +1433,131 @@ OUTPUT RULES
 • Use nulls or empty arrays where data is absent.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-OUTPUT SCHEMA
+OUTPUT SCHEMA - EXTRACT ALL SECTIONS
 ━━━━━━━━━━━━━━━━━━━━━━
+Return JSON with ALL sections found in the resume:
 {
-  "candidate_name": string or null,
-  "email": string or null,
-  "phone": string or null,
-  "location": string or null,
-  "current_title": string or null,
-  "current_company": string or null,
-  "previous_company": string or null,
-  "professional_summary": string or null,
-  "skills": [],
-  "technical_skills": [],
-  "soft_skills": [],
-  "total_experience_years": number or null,
-  "experience": [],
-  "education": [],
-  "certifications": [],
-  "languages": [],
-  "notice_period": string or null,
-  "is_valid_resume": true or false
+  "candidate_name": "Full name",
+  "email": "email@example.com",
+  "phone": "+1234567890",
+  "location": "City, Country",
+  "linkedin": "linkedin.com/in/username",
+  "github": "github.com/username",
+  "portfolio": "portfolio-url.com",
+  "current_title": "Current job title",
+  "current_company": "Current company",
+  "previous_company": "Previous company",
+  "professional_summary": "COMPLETE professional summary - ALL sentences, no truncation",
+  "objective": "Career objective if separate from summary",
+  "skills": ["ALL", "skills", "mentioned"],
+  "technical_skills": ["ALL", "technical", "skills"],
+  "soft_skills": ["ALL", "soft", "skills"],
+  "total_experience_years": 5.0,
+  "experience": [
+    {
+      "title": "Job Title",
+      "company": "Company Name",
+      "start_date": "Jan 2020",
+      "end_date": "Present",
+      "location": "City, Country",
+      "description": "COMPLETE job description - ALL bullet points, ALL responsibilities",
+      "achievements": ["Achievement 1 - FULL text", "Achievement 2 - FULL text", "ALL achievements listed"]
+    }
+  ],
+  "education": [
+    {
+      "degree": "Degree Name",
+      "institution": "University Name",
+      "year": "2020",
+      "field": "Field of Study",
+      "gpa": "3.8",
+      "honors": "Any honors or distinctions"
+    }
+  ],
+  "projects": [
+    {
+      "name": "Project Name",
+      "description": "FULL project description",
+      "technologies": ["Tech1", "Tech2"],
+      "url": "project-url.com",
+      "duration": "Jan 2020 - Mar 2020"
+    }
+  ],
+  "publications": [
+    {
+      "title": "Publication Title",
+      "journal": "Journal/Conference Name",
+      "date": "2020",
+      "url": "publication-url",
+      "description": "Brief description"
+    }
+  ],
+  "awards": [
+    {
+      "name": "Award Name",
+      "issuer": "Issuing Organization",
+      "date": "2020",
+      "description": "Award description"
+    }
+  ],
+  "certifications": [
+    {
+      "name": "Certification Name",
+      "issuer": "Issuing Organization",
+      "date": "2023",
+      "credential_id": "ID if available"
+    }
+  ],
+  "languages": [
+    {
+      "name": "Language Name",
+      "proficiency": "Proficiency level AS WRITTEN in resume"
+    }
+  ],
+  "hobbies": ["Hobby 1", "Hobby 2", "Interest 1"],
+  "volunteer_experience": [
+    {
+      "role": "Volunteer Role",
+      "organization": "Organization Name",
+      "duration": "Duration",
+      "description": "Description"
+    }
+  ],
+  "references": [
+    {
+      "name": "Reference Name",
+      "title": "Title",
+      "company": "Company",
+      "contact": "Contact info"
+    }
+  ],
+  "achievements": ["Standalone achievement 1", "Standalone achievement 2"],
+  "additional_info": "Any other content not fitting above categories",
+  "notice_period": "30 days",
+  "is_valid_resume": true
 }
 
-FINAL RULE:
-When uncertain but resume-like content exists → is_valid_resume = true.
-Be lenient - only reject documents that are CLEARLY not resumes.
+CRITICAL RULES:
+1. Extract EVERY section that exists in the resume
+2. DO NOT truncate or summarize - include COMPLETE text
+3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
+4. If a section exists in resume but not in schema, put it in additional_info
+5. Be lenient - if resume content exists → is_valid_resume = true"""
 
-Return JSON with extracted data (if resume) or minimal data (if not):
-{
-  "candidate_name": "Full name or null",
-  "email": "email@example.com or null",
-  "phone": "+1234567890 or null",
-  "location": "City, Country or null",
-  "current_title": "Current job title or null",
-  "current_company": "Current company or null",
-  "previous_company": "Previous company or null",
-  "professional_summary": "Summary or null",
-  "skills": ["skill1", "skill2"] or [],
-  "technical_skills": ["Python"] or [],
-  "soft_skills": ["Leadership"] or [],
-  "total_experience_years": 5.0 or null,
-  "experience": [{"title": "Job Title", "company": "Company Name", "start_date": "Jan 2020", "end_date": "Present", "description": "..."}] or [],
-  "education": [{"degree": "Degree", "institution": "University", "year": "2020"}] or [],
-  "certifications": ["Certification"] or [],
-  "languages": [{"name": "English", "proficiency": "Native"}] or [],
-  "notice_period": "30 days or null",
-  "is_valid_resume": true or false
-}
-
-CRITICAL: Use the PRINCIPLES above to classify ANY document type. Don't just match against examples. Think about PURPOSE, AUTHOR, PERSPECTIVE, and INTENT."""
+            # Send resume text with safety limit to avoid token overflow
+            # GPT-4o-mini supports 128K tokens (~512K chars), but we limit to 300K to be safe
+            # (accounts for system prompt and response tokens)
+            MAX_CHARS = 300000
+            if len(text) > MAX_CHARS:
+                print(f"[RESUME-PARSER-SYNC] WARNING: Text too large ({len(text)} chars), truncating to {MAX_CHARS} chars")
+                text = text[:MAX_CHARS]
+            print(f"[RESUME-PARSER-SYNC] Sending resume text: {len(text)} chars")
 
             response = self.sync_client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": f"Parse this resume:\n\n{text[:8000]}"}
+                    {"role": "user", "content": f"Parse this resume:\n\n{text}"}
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.1

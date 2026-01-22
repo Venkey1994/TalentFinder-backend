@@ -387,9 +387,9 @@ async def create_team(
 
         await landlord_db.commit()
 
-        # Log audit
+        # Log audit - use tenant_db for audit logs (stored in tenant schema)
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_CREATED,
@@ -478,7 +478,7 @@ async def update_team(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_UPDATED,
@@ -511,6 +511,7 @@ async def delete_team(
     http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     landlord_db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Soft delete a team
@@ -541,7 +542,7 @@ async def delete_team(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_DELETED,
@@ -620,7 +621,7 @@ async def add_team_members(
 
             # Team-Level Usage Visibility: Log membership history
             await log_team_membership_change(
-                db=landlord_db,
+                db=tenant_db,
                 tenant_id=current_user.tenant_id,
                 team_id=team.id,
                 team_name=team.name,
@@ -634,7 +635,7 @@ async def add_team_members(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_MEMBERS_ADDED,
@@ -671,6 +672,7 @@ async def remove_team_member(
     http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
     landlord_db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Remove a member from a team
@@ -705,7 +707,7 @@ async def remove_team_member(
         # Team-Level Usage Visibility: Log membership history
         from app.middleware.unit_visibility import log_team_membership_change
         await log_team_membership_change(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             team_id=team.id,
             team_name=team.name,
@@ -723,7 +725,7 @@ async def remove_team_member(
 
         # Log audit
         await log_audit(
-            db=landlord_db,
+            db=tenant_db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_MEMBER_REMOVED,

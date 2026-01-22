@@ -1,6 +1,7 @@
 """
 Billing Router
 Provides endpoints for billing history and transaction management.
+Includes proxy endpoints to Admin API for invoices.
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,6 +11,7 @@ from uuid import UUID
 from pydantic import BaseModel
 from datetime import datetime
 import uuid
+import httpx
 
 from app.dependencies import get_current_user, CurrentUser
 from app.database import get_db
@@ -17,6 +19,9 @@ from app.tenant_db import TenantDatabaseManager
 from app.config import settings
 
 router = APIRouter()
+
+# Admin API URL for invoice proxying
+ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 class BillingTransactionResponse(BaseModel):
@@ -396,3 +401,106 @@ async def store_billing_transaction(
 
     print(f"[BILLING] Stored transaction: {invoice_number} ({transaction_type}) = {currency} {total_amount}")
     return txn_id
+
+
+# ============================================================
+# PROXY ENDPOINTS - Forward to Admin API
+# ============================================================
+
+@router.get("/invoices/billing")
+async def get_billing_invoices(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Proxy to Admin API: Get billing invoices for current tenant.
+    Replaces direct calls to: https://talentflowapi.mo.vc/api/v1/external/invoices/billing
+    """
+    if not ADMIN_API_URL:
+        raise HTTPException(status_code=503, detail="Admin API URL not configured")
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+            url = f"{ADMIN_API_URL}/external/invoices/billing?tenant_id={current_user.tenant_id}&skip={skip}&limit={limit}"
+            print(f"[BILLING-PROXY] Fetching billing invoices: {url}")
+            response = await client.get(url)
+
+            if response.status_code == 200:
+                return response.json()
+            else:
+                print(f"[BILLING-PROXY] Admin API error: {response.status_code} - {response.text}")
+                return {"status": "success", "data": {"invoices": [], "total": 0}}
+
+    except httpx.TimeoutException:
+        print("[BILLING-PROXY] Admin API timeout")
+        return {"status": "success", "data": {"invoices": [], "total": 0}}
+    except Exception as e:
+        print(f"[BILLING-PROXY] Error: {e}")
+        return {"status": "success", "data": {"invoices": [], "total": 0}}
+
+
+@router.get("/invoices/refunds")
+async def get_refund_invoices(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Proxy to Admin API: Get refund invoices for current tenant.
+    Replaces direct calls to: https://talentflowapi.mo.vc/api/v1/external/invoices/refunds
+    """
+    if not ADMIN_API_URL:
+        raise HTTPException(status_code=503, detail="Admin API URL not configured")
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+            url = f"{ADMIN_API_URL}/external/invoices/refunds?tenant_id={current_user.tenant_id}&skip={skip}&limit={limit}"
+            print(f"[BILLING-PROXY] Fetching refund invoices: {url}")
+            response = await client.get(url)
+
+            if response.status_code == 200:
+                return response.json()
+            else:
+                print(f"[BILLING-PROXY] Admin API error: {response.status_code} - {response.text}")
+                return {"status": "success", "data": {"invoices": [], "total": 0}}
+
+    except httpx.TimeoutException:
+        print("[BILLING-PROXY] Admin API timeout")
+        return {"status": "success", "data": {"invoices": [], "total": 0}}
+    except Exception as e:
+        print(f"[BILLING-PROXY] Error: {e}")
+        return {"status": "success", "data": {"invoices": [], "total": 0}}
+
+
+@router.get("/invoices/disputes")
+async def get_dispute_invoices(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(100, ge=1, le=500),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Proxy to Admin API: Get dispute invoices for current tenant.
+    Replaces direct calls to: https://talentflowapi.mo.vc/api/v1/external/invoices/disputes
+    """
+    if not ADMIN_API_URL:
+        raise HTTPException(status_code=503, detail="Admin API URL not configured")
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+            url = f"{ADMIN_API_URL}/external/invoices/disputes?tenant_id={current_user.tenant_id}&skip={skip}&limit={limit}"
+            print(f"[BILLING-PROXY] Fetching dispute invoices: {url}")
+            response = await client.get(url)
+
+            if response.status_code == 200:
+                return response.json()
+            else:
+                print(f"[BILLING-PROXY] Admin API error: {response.status_code} - {response.text}")
+                return {"status": "success", "data": {"invoices": [], "total": 0}}
+
+    except httpx.TimeoutException:
+        print("[BILLING-PROXY] Admin API timeout")
+        return {"status": "success", "data": {"invoices": [], "total": 0}}
+    except Exception as e:
+        print(f"[BILLING-PROXY] Error: {e}")
+        return {"status": "success", "data": {"invoices": [], "total": 0}}
