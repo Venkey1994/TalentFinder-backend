@@ -80,21 +80,32 @@ class OdooScoringService:
             "industry", "location"
         ]
 
-        # Required criteria (Must Have only)
+        # ============================================================
+        # SIMPLE SCORING FORMULA
+        # ============================================================
+        # Required %  = (sum of required scores) / (num_required × 10) × 100
+        # Preferred % = (sum of preferred scores) / (num_preferred × 10) × 100
+        # Final Score = (Required % + Preferred %) / 2
+        # ============================================================
+
+        # Required criteria (2 criteria)
         essential_criteria = ["must_have_skills", "must_have_comments"]
 
-        # Preferred criteria (everything else)
+        # Preferred criteria (8 criteria)
         non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
                                    "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
 
-        essential_scores = []
-        non_essential_scores = []
+        num_essential = len(essential_criteria)
+        num_non_essential = len(non_essential_criteria)
+
+        # Track raw scores
+        essential_raw_total = 0
+        non_essential_raw_total = 0
 
         for i, result in enumerate(results):
             criterion_key = criterion_names[i]
 
             if isinstance(result, Exception) or result is None:
-                # Handle failed evaluation
                 score_val = 0
                 reasoning = f"Evaluation failed: {str(result) if isinstance(result, Exception) else 'No result'}"
             elif isinstance(result, tuple) and len(result) == 3:
@@ -105,7 +116,12 @@ class OdooScoringService:
                 reasoning = "Invalid result format"
 
             is_essential = criterion_key in essential_criteria
-            eligible = score_val >= 7
+            eligible = score_val >= 7  # Just for display, not for calculation
+
+            if is_essential:
+                essential_raw_total += score_val
+            else:
+                non_essential_raw_total += score_val
 
             criteria_scores[criterion_key] = {
                 "score": score_val,
@@ -116,52 +132,41 @@ class OdooScoringService:
 
             score_records.append({
                 "category": criterion_key.replace("_", " ").title(),
-                "score": int(score_val * 10),  # Convert 0-10 to 0-100
-                "rating": int(score_val),
+                "key": criterion_key,
+                "score": int(score_val * 10),  # Convert 0-10 to 0-100 for display
+                "rating": score_val,  # Original 0-10 scale
+                "max_rating": 10,
                 "reasoning": reasoning,
-                "is_essential": is_essential
+                "is_essential": is_essential,
+                "requirement": "Required" if is_essential else "Preferred"
             })
 
-            # Include ALL scores (including 0) in the calculation
-            if is_essential:
-                essential_scores.append(score_val)
-            else:
-                non_essential_scores.append(score_val)
+        # ============================================================
+        # CALCULATE FINAL SCORES - SIMPLE FORMULA
+        # ============================================================
+        # Required % = sum / (num × 10) × 100
+        # Preferred % = sum / (num × 10) × 100
+        # Final = (Required % + Preferred %) / 2
 
-        # Calculate scores:
-        # Each criterion has max marks of 10
-        #
-        # REQUIRED CRITERIA (2 criteria, max 20 total):
-        # - Must Have Skills (max 10)
-        # - Must Have Comments (max 10)
-        # Required Score % = (sum of required scores) / 20 × 100
-        #
-        # PREFERRED CRITERIA (8 criteria, max 80 total):
-        # - Job Title, Experience, Education, Job Hopping, Nice to Have Skills,
-        #   Nice to Have Comments, Industry, Location (max 10 each)
-        # Preferred Score % = (sum of preferred scores) / 80 × 100
-        #
-        # FINAL SCORE = (Required % + Preferred %) / 2
+        # Required (Essential) Score %
+        required_max = num_essential * 10  # 2 × 10 = 20
+        essential_score_pct = round(
+            (essential_raw_total / required_max) * 100, 2
+        ) if required_max > 0 else 0
 
-        required_sum = sum(essential_scores)
-        required_max = len(essential_criteria) * 10  # 2 × 10 = 20
-        essential_score = (required_sum / required_max * 100) if required_max > 0 else 0
-
-        preferred_sum = sum(non_essential_scores)
-        preferred_max = len(non_essential_criteria) * 10  # 8 × 10 = 80
-        non_essential_score = (preferred_sum / preferred_max * 100) if preferred_max > 0 else 0
+        # Preferred (Non-Essential) Score %
+        preferred_max = num_non_essential * 10  # 8 × 10 = 80
+        non_essential_score_pct = round(
+            (non_essential_raw_total / preferred_max) * 100, 2
+        ) if preferred_max > 0 else 0
 
         # Final Score = (Required % + Preferred %) / 2
-        overall_score = (essential_score + non_essential_score) / 2
+        overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
 
-        # Determine match status based on overall score
-        # All essential criteria must be eligible (score >= 7) for exact match
-        essential_eligible = all(
-            criteria_scores.get(k, {}).get("eligible", False)
-            for k in essential_criteria
-        )
-
-        if overall_score >= 70 and essential_eligible:
+        # ============================================================
+        # CLASSIFICATION based on overall score
+        # ============================================================
+        if overall_score >= 70:
             match_status = "exact_match"
         elif overall_score >= 50:
             match_status = "partial_match"
@@ -184,24 +189,35 @@ class OdooScoringService:
             {"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10},
         ]
 
+        # Build evaluation reasoning string
+        eval_reasoning = (
+            f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% | "
+            f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% | "
+            f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
+        )
+
         return {
             "criteria_scores": criteria_scores,
             "score_breakdown": score_records,
-            "essential_score": round(essential_score, 2),
-            "non_essential_score": round(non_essential_score, 2),
+            # Score percentages
+            "essential_score": round(essential_score_pct, 2),
+            "non_essential_score": round(non_essential_score_pct, 2),
+            # Overall score
             "overall_score": round(overall_score, 2),
+            # Classification
             "match_status": match_status,
             # Detailed breakdown for UI
             "required_criteria": required_breakdown,
             "preferred_criteria": preferred_breakdown,
-            "required_sum": required_sum,
+            # Raw sums for debugging
+            "required_sum": essential_raw_total,
             "required_max": required_max,
-            "preferred_sum": preferred_sum,
+            "preferred_sum": non_essential_raw_total,
             "preferred_max": preferred_max,
-            "evaluation_reasoning": f"Required: ({required_sum:.0f}/{required_max}) = {essential_score:.0f}%, Preferred: ({preferred_sum:.0f}/{preferred_max}) = {non_essential_score:.0f}%, Total Score = ({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall_score:.0f}%",
+            "evaluation_reasoning": eval_reasoning,
             "strengths": [],
             "gaps": [],
-            "ai_summary": f"Candidate Total Score: {overall_score:.0f}% | Required: {essential_score:.0f}%, Preferred: {non_essential_score:.0f}%"
+            "ai_summary": f"Required: {essential_score_pct:.0f}% | Preferred: {non_essential_score_pct:.0f}% | Final: {overall_score:.0f}%"
         }
 
     async def evaluate_job_title(self, resume_text: str, job_title: str) -> Tuple[str, float, str]:

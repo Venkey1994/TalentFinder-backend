@@ -344,19 +344,20 @@ class ScoringService:
             else:
                 match_status_val = "no_match"
 
-            # Build breakdown array with ALL 9 standard evaluation criteria
-            # Standard criteria that are ALWAYS returned
+            # Build breakdown array with ALL 10 standard evaluation criteria
+            # Odoo-style scoring: ONLY must_have_skills and must_have_comments are REQUIRED (essential)
+            # All other 8 criteria are PREFERRED (non-essential)
             STANDARD_CRITERIA = [
-                {"key": "job_title", "name": "Job Title", "is_essential": True},
-                {"key": "experience", "name": "Experience", "is_essential": True},
-                {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},
-                {"key": "education", "name": "Education", "is_essential": True},
-                {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},
-                {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
-                {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
-                {"key": "industry", "name": "Industry", "is_essential": False},
-                {"key": "location", "name": "Location", "is_essential": False},
-                {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
+                {"key": "job_title", "name": "Job Title", "is_essential": False},  # Preferred
+                {"key": "experience", "name": "Experience", "is_essential": False},  # Preferred
+                {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},  # REQUIRED
+                {"key": "education", "name": "Education", "is_essential": False},  # Preferred
+                {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},  # REQUIRED
+                {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},  # Preferred
+                {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},  # Preferred
+                {"key": "industry", "name": "Industry", "is_essential": False},  # Preferred
+                {"key": "location", "name": "Location", "is_essential": False},  # Preferred
+                {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},  # Preferred
             ]
 
             breakdown = []
@@ -390,13 +391,33 @@ class ScoringService:
                     "is_essential": is_essential
                 })
 
-            # Calculate essential/non-essential from component scores
-            essential_score = 0
-            non_essential_score = 0
-            if score.skills_score and score.experience_score and score.education_score:
-                essential_score = float((score.skills_score + score.experience_score + score.education_score) / 3)
-            if score.cultural_fit_score:
-                non_essential_score = float(score.cultural_fit_score)
+            # ============================================================
+            # SIMPLE SCORING FORMULA
+            # Required %  = (sum of required scores) / (num × 10) × 100
+            # Preferred % = (sum of preferred scores) / (num × 10) × 100
+            # Final Score = (Required % + Preferred %) / 2
+            # ============================================================
+            essential_criteria_keys = ["must_have_skills", "must_have_comments"]
+            non_essential_criteria_keys = ["job_title", "experience", "education", "job_hopping",
+                                           "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+
+            num_essential = len(essential_criteria_keys)
+            num_non_essential = len(non_essential_criteria_keys)
+
+            essential_raw_total = sum(
+                float(criteria_scores.get(key, {}).get("score", 0) or 0)
+                for key in essential_criteria_keys
+            )
+
+            non_essential_raw_total = sum(
+                float(criteria_scores.get(key, {}).get("score", 0) or 0)
+                for key in non_essential_criteria_keys
+            )
+
+            # Required % = sum / (num × 10) × 100
+            essential_score = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+            # Preferred % = sum / (num × 10) × 100
+            non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
             items.append({
                 "id": str(score.id),
@@ -421,10 +442,10 @@ class ScoringService:
                 "experience_details": resume.experience or [],
                 "certifications": resume.certifications or [],
                 "languages": resume.languages or [],
-                # Scoring results
-                "overall_score": overall,
-                "essential_score": essential_score,
-                "non_essential_score": non_essential_score,
+                # Scoring results (simple formula: (Required% + Preferred%) / 2)
+                "overall_score": round((essential_score + non_essential_score) / 2, 2),  # Final score
+                "essential_score": essential_score,  # Required score percentage
+                "non_essential_score": non_essential_score,  # Preferred score percentage
                 "match_status": match_status_val,
                 "ai_summary": score.ai_summary,
                 "strengths": score.strengths or [],

@@ -22,6 +22,29 @@ from app.models.tenant import TenantStatus
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login/form")
 
 
+def get_client_ip(request: Request) -> str:
+    """
+    Get the real client IP address, considering proxy headers.
+    Use this consistently across all audit/activity logging.
+    """
+    # Check for X-Forwarded-For header (common when behind proxy/load balancer)
+    forwarded_for = request.headers.get("x-forwarded-for")
+    if forwarded_for:
+        # X-Forwarded-For can contain multiple IPs, first one is the client
+        return forwarded_for.split(",")[0].strip()
+
+    # Check for X-Real-IP header
+    real_ip = request.headers.get("x-real-ip")
+    if real_ip:
+        return real_ip.strip()
+
+    # Fall back to direct client IP
+    if request.client:
+        return request.client.host
+
+    return "unknown"
+
+
 @dataclass
 class TenantContext:
     """
@@ -1974,142 +1997,3 @@ async def validate_feature_dependencies(
     except Exception as e:
         print(f"[RBAC07] Error validating dependencies: {e}")
         return (True, "Validation skipped", [])
-"""
-FastAPI Dependencies
-Multi-tenant database support with PS04 Status Enforcement
-"""
-from fastapi import Depends, HTTPException, status, Request
-from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text
-from typing import Callable, Optional
-from uuid import UUID
-from dataclasses import dataclass
-from datetime import datetime
-
-from app.database import get_db
-from app.config import settings
-from app.models.user import User, UserRole
-from app.models.tenant_user import TenantUser
-from app.tenant_db import TenantDatabaseManager
-from app.models.tenant import TenantStatus
-
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login/form")
-
-
-@dataclass
-class TenantContext:
-    """
-    Holds tenant database info for current request.
-    Used for routing to correct tenant database/schema.
-    """
-    tenant_id: UUID
-    tenant_subdomain: Optional[str] = None
-    database_name: Optional[str] = None
-    schema_name: Optional[str] = None
-    database_host: Optional[str] = None
-    database_port: Optional[int] = None
-    isolation_type: Optional[str] = None  # 'DATABASE' or 'SCHEMA'
-
-
-@dataclass
-class CurrentUser:
-    """Represents current authenticated user (tenant admin or regular user)"""
-    id: UUID
-    tenant_id: UUID
-    email: str
-    name: str
-    role: str
-    is_tenant_admin: bool  # True if logged in via tenants table
-    # Legacy Permissions (backward compatibility)
-    can_create_jd: bool = True
-    can_manage_jd: bool = True
-    can_upload_resumes: bool = True
-    can_view_resumes: bool = True
-    can_access_internal_db: bool = True
-    can_create_assessments: bool = True
-    can_view_analytics: bool = True
-    can_manage_settings: bool = True
-    can_manage_users: bool = True
-    can_manage_roles: bool = False
-    # Billing permissions
-    can_view_billing: bool = False
-    can_view_invoices: bool = False
-    can_view_usage: bool = False
-    # Granular permissions - Job Descriptions
-    can_view_jd: bool = False
-    can_update_jd: bool = False
-    can_delete_jd: bool = False
-    # Granular permissions - Resumes
-    can_view_resumes_granular: bool = False
-    can_create_resumes: bool = False
-    can_update_resumes: bool = False
-    can_delete_resumes: bool = False
-    # Granular permissions - Internal Database
-    can_view_internal_db: bool = False
-    can_create_internal_db: bool = False
-    can_update_internal_db: bool = False
-    can_delete_internal_db: bool = False
-    # Granular permissions - Assessments
-    can_view_assessments: bool = False
-    can_update_assessments: bool = False
-    can_delete_assessments: bool = False
-    # Granular permissions - Analytics
-    can_view_analytics_granular: bool = False
-    can_export_analytics: bool = False
-    # Granular permissions - Settings
-    can_view_settings: bool = False
-    can_update_settings: bool = False
-    can_delete_settings: bool = False
-    # Granular permissions - Users
-    can_view_users: bool = False
-    can_create_users: bool = False
-    can_update_users: bool = False
-    can_delete_users: bool = False
-    # Granular permissions - Roles
-    can_view_roles: bool = False
-    can_create_roles: bool = False
-    can_update_roles: bool = False
-    can_delete_roles: bool = False
-    # Granular permissions - Billing
-    can_view_billing_granular: bool = False
-    can_manage_billing: bool = False
-    can_update_billing: bool = False
-    # Granular permissions - Invoices
-    can_view_invoices_granular: bool = False
-    can_create_invoices: bool = False
-    can_update_invoices: bool = False
-    can_delete_invoices: bool = False
-    # Granular permissions - Usage
-    can_view_usage_granular: bool = False
-    can_manage_usage: bool = False
-    # Feature flags permissions
-    can_run_scoring: bool = False
-    can_run_ai_interviews: bool = False
-    can_run_ai_match: bool = False
-    can_bulk_operations: bool = False
-    can_export: bool = False
-    can_api_access: bool = False
-    # Tenant database info
-    database_name: Optional[str] = None
-    database_host: Optional[str] = None
-    database_port: Optional[int] = None
-    schema_name: Optional[str] = None
-    isolation_type: Optional[str] = None
-    tenant_subdomain: Optional[str] = None
-    # Usage tracking API key
-    api_key: Optional[str] = None
-
-    def to_tenant_context(self) -> TenantContext:
-        """Convert to TenantContext for database routing"""
-        return TenantContext(
-            tenant_id=self.tenant_id,
-            tenant_subdomain=self.tenant_subdomain,
-            database_name=self.database_name,
-            schema_name=self.schema_name,
-            database_host=self.database_host,
-            database_port=self.database_port,
-            isolation_type=self.isolation_type,
-        )
-

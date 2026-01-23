@@ -323,6 +323,8 @@ class ParsedResume(BaseModel):
     volunteer_experience: Optional[List[Dict[str, Any]]] = None
     additional_info: Optional[str] = None  # Any other content not categorized
     is_valid_resume: bool = False
+    detected_document_type: Optional[str] = None  # Type of document if not a resume
+    rejection_reason: Optional[str] = None  # Detailed reason for rejection
 
 
 class ResumeParserService:
@@ -1101,16 +1103,35 @@ VALID RESUME INDICATORS (ANY 3+ = VALID)
 If the document has 3 or more of these indicators → is_valid_resume = true
 
 ━━━━━━━━━━━━━━━━━━━━━━
-INVALID DOCUMENT TYPES (REJECT ONLY THESE)
+INVALID DOCUMENT TYPES (MUST REJECT - STRICT)
 ━━━━━━━━━━━━━━━━━━━━━━
-Mark as INVALID only if the document is CLEARLY one of these:
+Mark as INVALID if the document is ANY of these:
+• Job descriptions or job postings (hiring notice, job requirements, "We are looking for", "Responsibilities:", "Requirements:")
+• Job advertisements (company hiring, position available)
 • Interview scorecards or assessment forms with ratings
 • Performance reviews written BY an employer ABOUT an employee
-• Job descriptions or job postings
 • Invoices, receipts, or financial documents
 • News articles or blog posts
 • Legal contracts or agreements
 • Random text with no career information
+• Documents describing what a COMPANY wants, not what a CANDIDATE offers
+
+JOB DESCRIPTION vs RESUME KEY DIFFERENCES:
+❌ JOB DESCRIPTION indicators (REJECT):
+  - "We are seeking/looking for..."
+  - "Required qualifications/skills"
+  - "Job responsibilities include..."
+  - "About the company/role"
+  - "Benefits we offer"
+  - "How to apply"
+  - Describes what employer WANTS from candidates
+
+✅ RESUME indicators (ACCEPT):
+  - First-person perspective ("I developed...", "My experience...")
+  - Personal contact information of ONE individual
+  - Work history showing what candidate HAS DONE
+  - Personal achievements and contributions
+  - Describes what candidate OFFERS to employers
 
 ━━━━━━━━━━━━━━━━━━━━━━
 HANDLING MESSY TEXT
@@ -1120,6 +1141,7 @@ Old .DOC files often extract with noise. Look past:
 • Garbled text mixed with readable content
 • Missing line breaks or merged words
 If you can identify resume content despite noise → is_valid_resume = true
+BUT if it's a job description with noise → is_valid_resume = false
 
 ━━━━━━━━━━━━━━━━━━━━━━
 IMAGE-BASED RESUMES (ACCEPT THESE)
@@ -1133,11 +1155,13 @@ Resumes with images, photos, or graphics are VALID:
 Even if text extraction is partial → is_valid_resume = true if ANY resume content found
 
 ━━━━━━━━━━━━━━━━━━━━━━
-DECISION RULE
+DECISION RULE (STRICT)
 ━━━━━━━━━━━━━━━━━━━━━━
-When uncertain but resume content is present → is_valid_resume = true
-Accept resumes with images, photos, or minimal text extraction
-Only reject when CLEARLY not a resume.
+1. If document describes what COMPANY WANTS (job posting) → is_valid_resume = false
+2. If document describes what CANDIDATE OFFERS (resume) → is_valid_resume = true
+3. When uncertain → check for personal contact info of ONE person → if yes, is_valid_resume = true
+4. Accept resumes with images, photos, or minimal text extraction
+5. ALWAYS reject job descriptions, even if they mention skills/requirements
 
 ━━━━━━━━━━━━━━━━━━━━━━
 OUTPUT RULES
@@ -1249,7 +1273,9 @@ Return JSON with ALL sections found in the resume:
   "achievements": ["Standalone achievement 1", "Standalone achievement 2"],
   "additional_info": "Any other content not fitting above categories",
   "notice_period": "30 days",
-  "is_valid_resume": true
+  "is_valid_resume": true,
+  "detected_document_type": "resume|job_description|scorecard|invoice|empty|other",
+  "rejection_reason": "Specific reason if is_valid_resume is false"
 }
 
 CRITICAL RULES:
@@ -1257,7 +1283,14 @@ CRITICAL RULES:
 2. DO NOT truncate or summarize - include COMPLETE text
 3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
 4. If a section exists in resume but not in schema, put it in additional_info
-5. Be lenient - if resume content exists → is_valid_resume = true"""
+5. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
+   - If JOB DESCRIPTION/POSTING → is_valid_resume = false, detected_document_type = "job_description", rejection_reason = "This appears to be a job posting or job description, not a personal resume"
+   - If SCORECARD → is_valid_resume = false, detected_document_type = "scorecard", rejection_reason = "This appears to be an interview scorecard or assessment form"
+   - If INVOICE/FINANCIAL → is_valid_resume = false, detected_document_type = "invoice", rejection_reason = "This appears to be an invoice or financial document"
+   - If EMPTY/NO CONTENT → is_valid_resume = false, detected_document_type = "empty", rejection_reason = "This document is empty or contains no readable content"
+   - If OTHER NON-RESUME → is_valid_resume = false, detected_document_type = "other", rejection_reason = "Describe what this document actually is (e.g., 'legal contract', 'news article')"
+   - If RESUME → is_valid_resume = true, detected_document_type = "resume", rejection_reason = null
+   - Key question: Does this describe what a COMPANY wants (reject) or what a CANDIDATE offers (accept)?"""
 
             # Send resume text with safety limit to avoid token overflow
             # GPT-4o-mini supports 128K tokens (~512K chars), but we limit to 300K to be safe
@@ -1342,12 +1375,18 @@ CRITICAL RULES:
                 achievements=data.get('achievements', []),
                 volunteer_experience=data.get('volunteer_experience', []),
                 additional_info=data.get('additional_info'),
-                is_valid_resume=data.get('is_valid_resume', False)
+                is_valid_resume=data.get('is_valid_resume', False),
+                detected_document_type=data.get('detected_document_type'),
+                rejection_reason=data.get('rejection_reason')
             )
 
         except Exception as e:
             print(f"Error parsing resume with AI: {e}")
-            return ParsedResume(is_valid_resume=False)
+            return ParsedResume(
+                is_valid_resume=False,
+                detected_document_type='other',
+                rejection_reason=f'Failed to parse document: {str(e)}'
+            )
 
     async def parse_resume(self, file_content: bytes, filename: str) -> ParsedResume:
         """Main method to extract text and parse resume"""
@@ -1425,16 +1464,35 @@ VALID RESUME INDICATORS (ANY 3+ = VALID)
 If the document has 3 or more of these indicators → is_valid_resume = true
 
 ━━━━━━━━━━━━━━━━━━━━━━
-INVALID DOCUMENT TYPES (REJECT ONLY THESE)
+INVALID DOCUMENT TYPES (MUST REJECT - STRICT)
 ━━━━━━━━━━━━━━━━━━━━━━
-Mark as INVALID only if the document is CLEARLY one of these:
+Mark as INVALID if the document is ANY of these:
+• Job descriptions or job postings (hiring notice, job requirements, "We are looking for", "Responsibilities:", "Requirements:")
+• Job advertisements (company hiring, position available)
 • Interview scorecards or assessment forms with ratings
 • Performance reviews written BY an employer ABOUT an employee
-• Job descriptions or job postings
 • Invoices, receipts, or financial documents
 • News articles or blog posts
 • Legal contracts or agreements
 • Random text with no career information
+• Documents describing what a COMPANY wants, not what a CANDIDATE offers
+
+JOB DESCRIPTION vs RESUME KEY DIFFERENCES:
+❌ JOB DESCRIPTION indicators (REJECT):
+  - "We are seeking/looking for..."
+  - "Required qualifications/skills"
+  - "Job responsibilities include..."
+  - "About the company/role"
+  - "Benefits we offer"
+  - "How to apply"
+  - Describes what employer WANTS from candidates
+
+✅ RESUME indicators (ACCEPT):
+  - First-person perspective ("I developed...", "My experience...")
+  - Personal contact information of ONE individual
+  - Work history showing what candidate HAS DONE
+  - Personal achievements and contributions
+  - Describes what candidate OFFERS to employers
 
 ━━━━━━━━━━━━━━━━━━━━━━
 HANDLING MESSY TEXT
@@ -1444,6 +1502,7 @@ Old .DOC files often extract with noise. Look past:
 • Garbled text mixed with readable content
 • Missing line breaks or merged words
 If you can identify resume content despite noise → is_valid_resume = true
+BUT if it's a job description with noise → is_valid_resume = false
 
 ━━━━━━━━━━━━━━━━━━━━━━
 IMAGE-BASED RESUMES (ACCEPT THESE)
@@ -1457,11 +1516,13 @@ Resumes with images, photos, or graphics are VALID:
 Even if text extraction is partial → is_valid_resume = true if ANY resume content found
 
 ━━━━━━━━━━━━━━━━━━━━━━
-DECISION RULE
+DECISION RULE (STRICT)
 ━━━━━━━━━━━━━━━━━━━━━━
-When uncertain but resume content is present → is_valid_resume = true
-Accept resumes with images, photos, or minimal text extraction
-Only reject when CLEARLY not a resume.
+1. If document describes what COMPANY WANTS (job posting) → is_valid_resume = false
+2. If document describes what CANDIDATE OFFERS (resume) → is_valid_resume = true
+3. When uncertain → check for personal contact info of ONE person → if yes, is_valid_resume = true
+4. Accept resumes with images, photos, or minimal text extraction
+5. ALWAYS reject job descriptions, even if they mention skills/requirements
 
 ━━━━━━━━━━━━━━━━━━━━━━
 OUTPUT RULES
@@ -1573,7 +1634,9 @@ Return JSON with ALL sections found in the resume:
   "achievements": ["Standalone achievement 1", "Standalone achievement 2"],
   "additional_info": "Any other content not fitting above categories",
   "notice_period": "30 days",
-  "is_valid_resume": true
+  "is_valid_resume": true,
+  "detected_document_type": "resume|job_description|scorecard|invoice|empty|other",
+  "rejection_reason": "Specific reason if is_valid_resume is false"
 }
 
 CRITICAL RULES:
@@ -1581,7 +1644,14 @@ CRITICAL RULES:
 2. DO NOT truncate or summarize - include COMPLETE text
 3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
 4. If a section exists in resume but not in schema, put it in additional_info
-5. Be lenient - if resume content exists → is_valid_resume = true"""
+5. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
+   - If JOB DESCRIPTION/POSTING → is_valid_resume = false, detected_document_type = "job_description", rejection_reason = "This appears to be a job posting or job description, not a personal resume"
+   - If SCORECARD → is_valid_resume = false, detected_document_type = "scorecard", rejection_reason = "This appears to be an interview scorecard or assessment form"
+   - If INVOICE/FINANCIAL → is_valid_resume = false, detected_document_type = "invoice", rejection_reason = "This appears to be an invoice or financial document"
+   - If EMPTY/NO CONTENT → is_valid_resume = false, detected_document_type = "empty", rejection_reason = "This document is empty or contains no readable content"
+   - If OTHER NON-RESUME → is_valid_resume = false, detected_document_type = "other", rejection_reason = "Describe what this document actually is (e.g., 'legal contract', 'news article')"
+   - If RESUME → is_valid_resume = true, detected_document_type = "resume", rejection_reason = null
+   - Key question: Does this describe what a COMPANY wants (reject) or what a CANDIDATE offers (accept)?"""
 
             # Send resume text with safety limit to avoid token overflow
             # GPT-4o-mini supports 128K tokens (~512K chars), but we limit to 300K to be safe
@@ -1652,12 +1722,18 @@ CRITICAL RULES:
                 achievements=data.get('achievements', []),
                 volunteer_experience=data.get('volunteer_experience', []),
                 additional_info=data.get('additional_info'),
-                is_valid_resume=data.get('is_valid_resume', False)
+                is_valid_resume=data.get('is_valid_resume', False),
+                detected_document_type=data.get('detected_document_type'),
+                rejection_reason=data.get('rejection_reason')
             )
 
         except Exception as e:
             print(f"Error parsing resume with AI (sync): {e}")
-            return ParsedResume(is_valid_resume=False)
+            return ParsedResume(
+                is_valid_resume=False,
+                detected_document_type='other',
+                rejection_reason=f'Failed to parse document: {str(e)}'
+            )
 
     def parse_resume_sync(self, file_content: bytes, filename: str) -> ParsedResume:
         """Synchronous version for Celery tasks"""

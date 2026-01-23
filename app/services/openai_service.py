@@ -1039,6 +1039,8 @@ Must-Have Skills: Extract and list only the essential skills explicitly stated i
 Must-Have Comments: Fully analyze the job description and extract all special mentions, including critical conditional requirements related to prior experience(avoid general experience mentions unless any specific mentions), licenses, location, industry type, domain type, or any specific conditions explicitly stated in the job description. Ensure that any specific year of experience, standout comments, such as relocation requirements, mandatory domain experience, or unique conditions, are captured separately.do not more concentrate on hard/soft skill based mentions.Only Extract scorable points to score the candidate resume.Avoid non-measurable conditions.If its could be combined as a single points return as single do not segregate as two.
     *** If Any certification requirements return that also along with 'must_have_skills' or 'nice_to_have_skills' key ***
 
+Nice-to-Have Comments: Extract all optional preferences, recommendations, or "good to have" conditions from the job description that are NOT strict requirements. These include preferred industry experience, optional domain knowledge, flexible location preferences, bonus qualifications, or any conditions mentioned with words like "preferred", "ideally", "bonus", "plus", "advantageous", "desirable". Exclude skills (those go in nice_to_have_skills). Focus on conditional requirements that enhance candidacy but are not mandatory. If it could be combined as single points return as single do not segregate as two.
+
 Zip code: If any job location specified in the Job Description extract the zip code and return only zip.
 
 Locations: Do NOT extract locations. Always return an empty array [] for locations. Location selection is done manually by the user.
@@ -1097,12 +1099,14 @@ In Industry if no matching industry means you should return "others", and strict
             }
 
             # === SET DEFAULTS FOR OPTIONAL FIELDS ===
-            # NOTE: industry_type has NO default - must come from extraction or user must select
-            # This ensures validation works correctly in frontend
             if not result.get('work_mode'):
                 result['work_mode'] = 'onsite'
             if not result.get('job_type'):
                 result['job_type'] = 'full_time'
+            # Default industry_type to 'others' if empty or not extracted
+            if not result.get('industry_type'):
+                result['industry_type'] = 'others'
+                safe_print(f"[TalentFlow] No industry extracted, defaulting to 'others'")
 
             # === EXPERIENCE VALIDATION & CAPPING ===
             # Cap experience_max to prevent "7+ years" from becoming 7-15
