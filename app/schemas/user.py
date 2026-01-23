@@ -79,6 +79,32 @@ class UserCreate(BaseModel):
     can_update_internal_db: bool = False
     can_delete_internal_db: bool = False
 
+    @field_validator('email', mode='before')
+    @classmethod
+    def clean_duplicate_domain(cls, v):
+        """
+        Clean email if it has duplicate domain (e.g., user@domain.com@domain.com).
+        This happens when frontend appends domain to username that already includes @domain.
+        Runs BEFORE EmailStr validation to prevent validation errors.
+        """
+        if not v or not isinstance(v, str):
+            return v
+
+        # Count @ symbols
+        at_count = v.count('@')
+
+        # If multiple @ symbols, clean it
+        if at_count > 1:
+            # Split by @ and take first two parts (username@domain)
+            parts = v.split('@')
+            if len(parts) >= 2:
+                # Reconstruct as username@domain (taking first and last valid part)
+                cleaned = f"{parts[0]}@{parts[-1]}"
+                print(f"[VALIDATOR] Cleaned duplicate domain: {v} -> {cleaned}")
+                return cleaned
+
+        return v
+
     @field_validator('role', mode='before')
     @classmethod
     def normalize_role(cls, v):

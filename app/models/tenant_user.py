@@ -40,8 +40,91 @@ class TenantUser(TenantBase):
     # Role as plain string (not enum)
     role = Column(String(50), nullable=False, default='recruiter')
 
-    # Permissions as JSON
+    # Permissions as JSON (legacy, for backward compatibility)
     permissions = Column(JSONB, default={})
+
+    # Legacy Permissions (boolean columns - backward compatibility)
+    can_create_jd = Column(Boolean, default=False)
+    can_manage_jd = Column(Boolean, default=False)
+    can_upload_resumes = Column(Boolean, default=False)
+    can_view_resumes = Column(Boolean, default=False)
+    can_access_internal_db = Column(Boolean, default=False)
+    can_create_assessments = Column(Boolean, default=False)
+    can_view_analytics = Column(Boolean, default=False)
+    can_manage_settings = Column(Boolean, default=False)
+    can_manage_users = Column(Boolean, default=False)
+    can_manage_roles = Column(Boolean, default=False)
+
+    # RBAC03: Billing permissions
+    can_view_billing = Column(Boolean, default=False)
+    can_view_invoices = Column(Boolean, default=False)
+    can_view_usage = Column(Boolean, default=False)
+
+    # Granular permissions - Job Descriptions
+    can_view_jd = Column(Boolean, default=False)
+    can_update_jd = Column(Boolean, default=False)
+    can_delete_jd = Column(Boolean, default=False)
+
+    # Granular permissions - Resumes
+    can_view_resumes_granular = Column(Boolean, default=False)
+    can_create_resumes = Column(Boolean, default=False)
+    can_update_resumes = Column(Boolean, default=False)
+    can_delete_resumes = Column(Boolean, default=False)
+
+    # Granular permissions - Internal Database
+    can_view_internal_db = Column(Boolean, default=False)
+    can_create_internal_db = Column(Boolean, default=False)
+    can_update_internal_db = Column(Boolean, default=False)
+    can_delete_internal_db = Column(Boolean, default=False)
+
+    # Granular permissions - Assessments
+    can_view_assessments = Column(Boolean, default=False)
+    can_update_assessments = Column(Boolean, default=False)
+    can_delete_assessments = Column(Boolean, default=False)
+
+    # Granular permissions - Analytics
+    can_view_analytics_granular = Column(Boolean, default=False)
+    can_export_analytics = Column(Boolean, default=False)
+
+    # Granular permissions - Settings
+    can_view_settings = Column(Boolean, default=False)
+    can_update_settings = Column(Boolean, default=False)
+    can_delete_settings = Column(Boolean, default=False)
+
+    # Granular permissions - Users
+    can_view_users = Column(Boolean, default=False)
+    can_create_users = Column(Boolean, default=False)
+    can_update_users = Column(Boolean, default=False)
+    can_delete_users = Column(Boolean, default=False)
+
+    # Granular permissions - Roles
+    can_view_roles = Column(Boolean, default=False)
+    can_create_roles = Column(Boolean, default=False)
+    can_update_roles = Column(Boolean, default=False)
+    can_delete_roles = Column(Boolean, default=False)
+
+    # Granular permissions - Billing
+    can_view_billing_granular = Column(Boolean, default=False)
+    can_manage_billing = Column(Boolean, default=False)
+    can_update_billing = Column(Boolean, default=False)
+
+    # Granular permissions - Invoices
+    can_view_invoices_granular = Column(Boolean, default=False)
+    can_create_invoices = Column(Boolean, default=False)
+    can_update_invoices = Column(Boolean, default=False)
+    can_delete_invoices = Column(Boolean, default=False)
+
+    # Granular permissions - Usage
+    can_view_usage_granular = Column(Boolean, default=False)
+    can_manage_usage = Column(Boolean, default=False)
+
+    # RBAC06: Feature flags permissions
+    can_run_scoring = Column(Boolean, default=False)
+    can_run_ai_interviews = Column(Boolean, default=False)
+    can_run_ai_match = Column(Boolean, default=False)
+    can_bulk_operations = Column(Boolean, default=False)
+    can_export = Column(Boolean, default=False)
+    can_api_access = Column(Boolean, default=False)
 
     # Status
     is_active = Column(Boolean, default=True)

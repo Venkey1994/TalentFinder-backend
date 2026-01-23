@@ -30,6 +30,9 @@ class DashboardStats(BaseModel):
     active_users: int
     total_scorings: int
     total_assessments: int
+    # Assessment stats from actual data
+    assessment_completed_count: int = 0
+    assessment_average_score: Optional[float] = None  # Overall average score
 
 
 class RecentActivity(BaseModel):
@@ -223,16 +226,25 @@ async def get_dashboard(
     )
     total_scorings = scoring_result.scalar() or 0
 
-    # Get assessment count (from audit logs) - using raw SQL for schema isolation compatibility
-    assessment_result = await db.execute(
+    # Get actual assessment stats from assessments and assessment_attempts tables
+    assessment_stats_result = await db.execute(
         text("""
-            SELECT COUNT(*) FROM audit_logs
-            WHERE (tenant_id = CAST(:tenant_id AS uuid) OR tenant_id IS NULL)
-            AND action IN ('assessment_create', 'assessment_complete')
+            SELECT
+                (SELECT COUNT(*) FROM assessments WHERE tenant_id = CAST(:tenant_id AS uuid)) as total_assessments,
+                COUNT(*) as completed_count,
+                AVG(overall_score) as avg_score
+            FROM assessment_attempts aa
+            JOIN assessment_invitations ai ON aa.invitation_id = ai.id
+            JOIN assessments a ON ai.assessment_id = a.id
+            WHERE a.tenant_id = CAST(:tenant_id AS uuid)
+            AND aa.completed_at IS NOT NULL
         """),
         {"tenant_id": str(tenant_id)}
     )
-    total_assessments = assessment_result.scalar() or 0
+    assessment_stats_row = assessment_stats_result.fetchone()
+    total_assessments = assessment_stats_row.total_assessments if assessment_stats_row else 0
+    assessment_completed_count = assessment_stats_row.completed_count if assessment_stats_row else 0
+    assessment_average_score = round(float(assessment_stats_row.avg_score), 1) if assessment_stats_row and assessment_stats_row.avg_score else None
 
     # Get recent activity (last 10) - using raw SQL for schema isolation compatibility
     activity_result = await db.execute(
@@ -400,6 +412,8 @@ async def get_dashboard(
         active_users=active_users,
         total_scorings=total_scorings,
         total_assessments=total_assessments,
+        assessment_completed_count=assessment_completed_count,
+        assessment_average_score=assessment_average_score,
     )
 
     return DashboardResponse(

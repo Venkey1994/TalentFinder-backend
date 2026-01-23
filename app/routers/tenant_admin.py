@@ -1231,8 +1231,9 @@ async def get_user_feature_flags(
     main_db: AsyncSession = Depends(get_db),
 ):
     """
-    Get detailed feature permissions for a user (RBAC06).
-    Shows which features are available in the plan and enabled for the user.
+    Get feature flags for a user (RBAC06).
+    Returns list of enabled feature codes for the user.
+    Frontend expects: { enabled_features: string[] }
     """
     from app.services.feature_permissions import FeaturePermissionService
 
@@ -1255,7 +1256,17 @@ async def get_user_feature_flags(
     except Exception:
         pass
 
-    return result
+    # Transform response to match frontend expectations
+    # Frontend expects: { enabled_features: string[] }
+    enabled_features = [
+        feature["feature_code"]
+        for feature in result.get("features", [])
+        if feature.get("enabled_for_user", False)
+    ]
+
+    return {
+        "enabled_features": enabled_features
+    }
 
 
 @router.post("/users/{user_id}/feature-flags")
@@ -1494,7 +1505,9 @@ async def get_available_feature_flags(
     return {
         "plan_id": plan_id,
         "plan_name": plan_info.get("name", "Unknown"),
-        "features": features,
+        "all_features": features,  # All features with availability info (frontend expects this)
+        "available_features": [f["code"] for f in features if f["available_in_plan"]],  # Feature codes available in plan
+        "feature_details": [f for f in features if f["available_in_plan"]],  # Details of features in plan
         "features_by_category": categories,
         "total_features": len(features),
         "available_in_plan": len([f for f in features if f["available_in_plan"]]),

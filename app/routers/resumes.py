@@ -203,17 +203,44 @@ async def list_resumes(
                 "phone": item.phone,
                 "current_title": item.current_title,
                 "current_company": item.current_company,
+                "previous_company": item.previous_company,
                 "location": item.location,
                 "experience_years": item.experience_years,
                 "skills": item.skills or [],
+                "technical_skills": item.technical_skills or [],
+                "soft_skills": item.soft_skills or [],
                 "education": item.education or [],
+                "experience": item.experience or [],
                 "certifications": item.certifications or [],
+                "languages": item.languages or [],
+                "professional_summary": item.professional_summary,
+                "notice_period": item.notice_period,
+                # Additional sections
+                "projects": item.projects or [],
+                "publications": item.publications or [],
+                "awards": item.awards or [],
+                "hobbies": item.hobbies or [],
+                "references": item.references or [],
+                "volunteer_experience": item.volunteer_experience or [],
+                "achievements": item.achievements or [],
+                # Social/portfolio links
+                "linkedin_url": item.linkedin_url,
+                "github_url": item.github_url,
+                "portfolio_url": item.portfolio_url,
+                # Additional content
+                "objective": item.objective,
+                "additional_info": item.additional_info,
+                "extracted_text": item.extracted_text,
+                # File info
                 "file_name": item.file_name,
                 "file_path": item.file_path,
                 "file_size": item.file_size,
+                "file_type": item.file_type,
                 "file_hash": item.file_hash,
                 "status": item.status,
                 "source": item.source,
+                "version": item.version,
+                "is_duplicate": item.is_duplicate,
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
             }
@@ -530,7 +557,13 @@ async def upload_single_resume(
     # 1. AI parser says it's a valid resume
     # 2. Has at least 1 field (name, email, phone, skills, experience, education)
     # 3. Has any text content at all (even if not structured)
+    # 4. File is DOC/DOCX (parsing is unreliable for these formats)
     # Only reject if document is completely empty or clearly not a resume
+
+    # Check if file is DOC/DOCX - always accept these (parsing can be unreliable)
+    import os
+    file_ext = os.path.splitext(file.filename)[1].lower()
+    is_doc_or_docx = file_ext in ['.doc', '.docx']
 
     # Check if document has ANY resume-like content (lowered threshold to 1 field)
     has_any_resume_content = (
@@ -544,8 +577,11 @@ async def upload_single_resume(
         has_any_text  # Accept if document has any text at all (supports image-heavy resumes)
     )
 
+    # DOC/DOCX files are ALWAYS accepted - parsing is unreliable for these formats
+    if is_doc_or_docx:
+        print(f"[RESUME-VALIDATION] ACCEPTED - DOC/DOCX file (always accepted, parsing can be unreliable): {file.filename}")
     # If AI says valid, always accept
-    if parsed_resume.is_valid_resume:
+    elif parsed_resume.is_valid_resume:
         print(f"[RESUME-VALIDATION] ACCEPTED - AI flagged as valid resume")
     # If we have ANY resume content, accept (very lenient for image-based resumes)
     elif has_any_resume_content:
@@ -759,6 +795,8 @@ async def upload_single_resume(
                 "candidate_name": resume_data.get('candidate_name', 'Unknown'),
                 "file_name": file.filename,
             },
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
             auto_commit=True,
         )
     except Exception as e:

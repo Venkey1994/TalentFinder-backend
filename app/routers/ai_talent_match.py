@@ -2,7 +2,7 @@
 AI Talent Match Router
 With RAG pipeline endpoints
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
@@ -78,6 +78,7 @@ class UpdateResultStatusRequest(BaseModel):
 @router.post("/run", response_model=AIMatchSessionResponse)
 async def run_ai_talent_match(
     request: AIMatchRunRequest,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -126,6 +127,8 @@ async def run_ai_talent_match(
                     "search_query": request.search_query,
                     "total_matches": session.total_matches or 0,
                 },
+                ip_address=http_request.client.host if http_request.client else None,
+                user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
             )
         except Exception as e:

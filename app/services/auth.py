@@ -130,6 +130,7 @@ class AuthService:
         """
         Search all tenants to find one that has a user with the given email.
         Used for non-admin user login.
+        Returns the first matching tenant found.
         """
         # Get all active tenants with databases
         # Use raw SQL to handle PostgreSQL enum type properly
@@ -180,6 +181,60 @@ class AuthService:
 
         return None
 
+    async def _find_all_tenants_by_user_email(self, email: str) -> list[Tenant]:
+        """
+        Search all tenants to find ALL tenants that have a user with the given email.
+        Used to detect multi-tenant users and return all tenant options.
+        """
+        # Get all active tenants with databases
+        result = await self.db.execute(
+            text("""
+                SELECT * FROM tenants
+                WHERE database_name IS NOT NULL
+                AND status::text IN ('ACTIVE', 'PROVISIONING')
+            """)
+        )
+        rows = result.fetchall()
+
+        # Convert rows to Tenant objects
+        all_tenants = []
+        for row in rows:
+            tenant = Tenant()
+            tenant.id = row[0]
+            tenant.name = row[1]
+            tenant.subdomain = row[2]
+            tenant.status = row[3]
+            tenant.isolation_type = row[4]
+            tenant.database_name = row[5]
+            tenant.schema_name = row[6]
+            tenant.database_host = row[7]
+            tenant.database_port = row[8]
+            all_tenants.append(tenant)
+
+        matching_tenants = []
+        for tenant in all_tenants:
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    tenant.database_name,
+                    tenant.database_host,
+                    tenant.database_port,
+                ) as tenant_db:
+                    # Set search_path if schema_name is configured
+                    if tenant.schema_name:
+                        await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+
+                    # Check if user exists in this tenant's users table
+                    sql = text("SELECT 1 FROM users WHERE email = :email AND is_active = true LIMIT 1")
+                    check_result = await tenant_db.execute(sql, {"email": email})
+                    if check_result.fetchone():
+                        print(f"[DEBUG] Found user {email} in tenant: {tenant.name}")
+                        matching_tenants.append(tenant)
+            except Exception as e:
+                print(f"[DEBUG] Error checking tenant {tenant.name}: {e}")
+                continue
+
+        return matching_tenants
+
     async def _detect_password_column(self, tenant_db: AsyncSession, schema_name: str = None) -> str:
         """Detect which password column exists in the users table"""
         table_schema = schema_name if schema_name else 'public'
@@ -206,25 +261,43 @@ class AuthService:
 
         return 'password'  # Default fallback
 
-    async def login(self, email: str, password: str) -> LoginResult:
+    async def login(self, email: str, password: str, subdomain: Optional[str] = None) -> LoginResult:
         """
         Login with email + password.
         1. Find tenant by admin_email - check tenant password first
-        2. If not found, search all tenants for user with this email
-        3. Authenticate against tenant DB users table
+        2. If subdomain provided, find tenant by subdomain
+        3. If not found, search all tenants for user with this email
+        4. Authenticate against tenant DB users table
+
+        Args:
+            email: User email
+            password: User password
+            subdomain: Optional tenant subdomain (required if user exists in multiple tenants)
 
         Returns LoginResponse on success, LoginError on failure with specific error code.
         """
         import json
 
-        print(f"[DEBUG] Login - Looking up tenant for email: {email}")
+        print(f"[DEBUG] Login - Looking up tenant for email: {email}, subdomain: {subdomain}")
 
-        # Step 1: Find tenant by admin_email (for tenant admins)
-        tenant = await self.get_tenant_by_admin_email(email)
+        # Step 1: If subdomain provided, find tenant by subdomain first
+        if subdomain:
+            tenant = await self.get_tenant_by_subdomain(subdomain)
+            if not tenant:
+                print(f"[DEBUG] Login - Tenant not found for subdomain: {subdomain}")
+                return LoginError(
+                    code=LoginErrorCode.TENANT_NOT_FOUND,
+                    message=f"No tenant found with subdomain '{subdomain}'"
+                )
+            print(f"[DEBUG] Login - Found tenant by subdomain: {tenant.name}")
+        else:
+            # Step 2: Find tenant by admin_email (for tenant admins)
+            tenant = await self.get_tenant_by_admin_email(email)
+
         is_tenant_admin_login = False
 
         # If found as tenant admin AND has password set, authenticate as tenant admin
-        if tenant and tenant.password:
+        if tenant and tenant.password and not subdomain:
             print(f"[DEBUG] Login - Found tenant admin with password: {email}")
             print(f"[DEBUG] Login - Authenticating against tenants.password")
 
@@ -241,8 +314,33 @@ class AuthService:
 
         if not tenant:
             print(f"[DEBUG] Login - No tenant admin found for email: {email}, searching all tenants...")
-            # Step 2: Search all tenants for a user with this email
-            tenant = await self._find_tenant_by_user_email(email)
+            # Step 3: Search all tenants for a user with this email
+            # First check if user exists in multiple tenants
+            all_matching_tenants = await self._find_all_tenants_by_user_email(email)
+
+            if len(all_matching_tenants) > 1:
+                # User exists in multiple tenants - return list and ask them to choose
+                print(f"[DEBUG] Login - User {email} exists in {len(all_matching_tenants)} tenants")
+                from app.schemas.auth import TenantOption
+                tenant_options = [
+                    TenantOption(
+                        tenant_id=str(t.id),
+                        tenant_name=t.name,
+                        subdomain=t.subdomain
+                    )
+                    for t in all_matching_tenants
+                ]
+                return LoginError(
+                    code=LoginErrorCode.MULTIPLE_TENANTS,
+                    message=f"Your email exists in {len(all_matching_tenants)} organizations. Please select one or login with subdomain.",
+                    tenants=tenant_options
+                )
+            elif len(all_matching_tenants) == 1:
+                # User exists in only one tenant - use it
+                tenant = all_matching_tenants[0]
+            else:
+                # User doesn't exist in any tenant
+                tenant = None
 
         if not tenant:
             print(f"[DEBUG] Login - No tenant found for email: {email}")
@@ -282,10 +380,21 @@ class AuthService:
                     # For tenant admins, we just need user info (already authenticated)
                     # For regular users, we need password to verify
                     if is_tenant_admin_login:
-                        # Tenant admin - just get user info
+                        # Tenant admin - just get user info + boolean permission columns
                         sql = text(f"""
                             SELECT id, email, full_name, avatar_url, phone,
-                                   role, permissions, is_active, last_login, created_at
+                                   role, is_active, last_login, created_at,
+                                   can_create_jd, can_view_jd, can_update_jd, can_delete_jd,
+                                   can_create_resumes, can_view_resumes, can_update_resumes, can_delete_resumes,
+                                   can_create_users, can_view_users, can_update_users, can_delete_users,
+                                   can_create_assessments, can_view_assessments, can_update_assessments, can_delete_assessments,
+                                   can_create_roles, can_view_roles, can_update_roles, can_delete_roles,
+                                   can_view_settings, can_update_settings,
+                                   can_view_analytics_granular,
+                                   can_view_billing_granular, can_update_billing,
+                                   can_create_invoices, can_view_invoices_granular, can_update_invoices,
+                                   can_view_usage_granular, can_manage_usage,
+                                   can_view_internal_db
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -295,13 +404,24 @@ class AuthService:
                         if user_row:
                             print(f"[DEBUG] Login - Found tenant admin user record in {tenant.database_name}.{tenant.schema_name or 'public'}")
                     else:
-                        # Regular user - need to verify password
+                        # Regular user - need to verify password + get boolean permission columns
                         pwd_column = await self._detect_password_column(tenant_db, tenant.schema_name)
                         print(f"[DEBUG] Login - Using password column: {pwd_column}")
 
                         sql = text(f"""
                             SELECT id, email, {pwd_column} as password_hash, full_name, avatar_url, phone,
-                                   role, permissions, is_active, last_login, created_at
+                                   role, is_active, last_login, created_at,
+                                   can_create_jd, can_view_jd, can_update_jd, can_delete_jd,
+                                   can_create_resumes, can_view_resumes, can_update_resumes, can_delete_resumes,
+                                   can_create_users, can_view_users, can_update_users, can_delete_users,
+                                   can_create_assessments, can_view_assessments, can_update_assessments, can_delete_assessments,
+                                   can_create_roles, can_view_roles, can_update_roles, can_delete_roles,
+                                   can_view_settings, can_update_settings,
+                                   can_view_analytics_granular,
+                                   can_view_billing_granular, can_update_billing,
+                                   can_create_invoices, can_view_invoices_granular, can_update_invoices,
+                                   can_view_usage_granular, can_manage_usage,
+                                   can_view_internal_db
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -342,29 +462,92 @@ class AuthService:
 
                 # Parse user data based on login type (indices differ due to password column)
                 if is_tenant_admin_login:
-                    # Tenant admin: id, email, full_name, avatar_url, phone, role, permissions, is_active, last_login, created_at
+                    # Tenant admin: id, email, full_name, avatar_url, phone, role, is_active, last_login, created_at, + 31 permission columns
                     user_id = user_row[0]
                     user_email = user_row[1]
                     user_full_name = user_row[2]
                     user_avatar_url = user_row[3]
                     user_phone = user_row[4]
                     user_role = user_row[5]
-                    user_permissions = user_row[6]
-                    user_is_active = user_row[7]
-                    user_last_login = user_row[8]
-                    user_created_at = user_row[9]
+                    user_is_active = user_row[6]
+                    user_last_login = user_row[7]
+                    user_created_at = user_row[8]
+                    # Permission boolean columns (31 total)
+                    can_create_jd = user_row[9]
+                    can_view_jd = user_row[10]
+                    can_update_jd = user_row[11]
+                    can_delete_jd = user_row[12]
+                    can_create_resumes = user_row[13]
+                    can_view_resumes = user_row[14]
+                    can_update_resumes = user_row[15]
+                    can_delete_resumes = user_row[16]
+                    can_create_users = user_row[17]
+                    can_view_users = user_row[18]
+                    can_update_users = user_row[19]
+                    can_delete_users = user_row[20]
+                    can_create_assessments = user_row[21]
+                    can_view_assessments = user_row[22]
+                    can_update_assessments = user_row[23]
+                    can_delete_assessments = user_row[24]
+                    can_create_roles = user_row[25]
+                    can_view_roles = user_row[26]
+                    can_update_roles = user_row[27]
+                    can_delete_roles = user_row[28]
+                    can_view_settings = user_row[29]
+                    can_update_settings = user_row[30]
+                    can_view_analytics_granular = user_row[31]
+                    can_view_billing_granular = user_row[32]
+                    can_update_billing = user_row[33]
+                    can_create_invoices = user_row[34]
+                    can_view_invoices_granular = user_row[35]
+                    can_update_invoices = user_row[36]
+                    can_view_usage_granular = user_row[37]
+                    can_manage_usage = user_row[38]
+                    can_view_internal_db = user_row[39]
                 else:
-                    # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, permissions, is_active, last_login, created_at
+                    # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, is_active, last_login, created_at, + 31 permission columns
                     user_id = user_row[0]
                     user_email = user_row[1]
+                    # user_row[2] is password_hash
                     user_full_name = user_row[3]
                     user_avatar_url = user_row[4]
                     user_phone = user_row[5]
                     user_role = user_row[6]
-                    user_permissions = user_row[7]
-                    user_is_active = user_row[8]
-                    user_last_login = user_row[9]
-                    user_created_at = user_row[10]
+                    user_is_active = user_row[7]
+                    user_last_login = user_row[8]
+                    user_created_at = user_row[9]
+                    # Permission boolean columns (31 total)
+                    can_create_jd = user_row[10]
+                    can_view_jd = user_row[11]
+                    can_update_jd = user_row[12]
+                    can_delete_jd = user_row[13]
+                    can_create_resumes = user_row[14]
+                    can_view_resumes = user_row[15]
+                    can_update_resumes = user_row[16]
+                    can_delete_resumes = user_row[17]
+                    can_create_users = user_row[18]
+                    can_view_users = user_row[19]
+                    can_update_users = user_row[20]
+                    can_delete_users = user_row[21]
+                    can_create_assessments = user_row[22]
+                    can_view_assessments = user_row[23]
+                    can_update_assessments = user_row[24]
+                    can_delete_assessments = user_row[25]
+                    can_create_roles = user_row[26]
+                    can_view_roles = user_row[27]
+                    can_update_roles = user_row[28]
+                    can_delete_roles = user_row[29]
+                    can_view_settings = user_row[30]
+                    can_update_settings = user_row[31]
+                    can_view_analytics_granular = user_row[32]
+                    can_view_billing_granular = user_row[33]
+                    can_update_billing = user_row[34]
+                    can_create_invoices = user_row[35]
+                    can_view_invoices_granular = user_row[36]
+                    can_update_invoices = user_row[37]
+                    can_view_usage_granular = user_row[38]
+                    can_manage_usage = user_row[39]
+                    can_view_internal_db = user_row[40]
 
                 # Create tokens with schema info for proper isolation
                 access_token = self.create_access_token(
@@ -396,17 +579,15 @@ class AuthService:
                 except Exception:
                     pass
 
-                # Parse permissions
-                perms = user_permissions if user_permissions else {}
-                if isinstance(perms, str):
-                    perms = json.loads(perms)
-
                 # Map role
                 role_str = (user_role or 'recruiter').lower()
                 if role_str == "admin":
                     role_str = "tenant_admin"
                 elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
                     role_str = "recruiter"
+
+                print(f"[LOGIN] Reading permissions from boolean columns (NOT from permissions JSONB)")
+                print(f"[LOGIN] can_view_jd={can_view_jd}, can_create_jd={can_create_jd}")
 
                 return LoginResponse(
                     user=UserResponse(
@@ -419,26 +600,87 @@ class AuthService:
                         avatar_url=user_avatar_url,
                         is_active=user_is_active,
                         permissions=PermissionsResponse(
-                            can_create_jd=perms.get('can_create_jd', False),
-                            can_manage_jd=perms.get('can_manage_jd', False),
-                            can_upload_resumes=perms.get('can_upload_resumes', False),
-                            can_view_resumes=perms.get('can_view_resumes', True),
-                            can_access_internal_db=perms.get('can_access_internal_db', False),
-                            can_create_assessments=perms.get('can_create_assessments', False),
-                            can_view_analytics=perms.get('can_view_analytics', False),
-                            can_manage_settings=perms.get('can_manage_settings', False),
-                            can_manage_users=perms.get('can_manage_users', False),
-                            # RBAC03: Billing permissions
-                            can_view_billing=perms.get('can_view_billing', False),
-                            can_view_invoices=perms.get('can_view_invoices', False),
-                            can_view_usage=perms.get('can_view_usage', False),
-                            # RBAC06: Feature flags permissions
-                            can_run_scoring=perms.get('can_run_scoring', False),
-                            can_run_ai_interviews=perms.get('can_run_ai_interviews', False),
-                            can_run_ai_match=perms.get('can_run_ai_match', False),
-                            can_bulk_operations=perms.get('can_bulk_operations', False),
-                            can_export=perms.get('can_export', False),
-                            can_api_access=perms.get('can_api_access', False),
+                            # JD permissions - from boolean columns
+                            can_create_jd=can_create_jd or False,
+                            can_view_jd=can_view_jd or False,
+                            can_update_jd=can_update_jd or False,
+                            can_delete_jd=can_delete_jd or False,
+                            # Legacy field for backward compatibility
+                            can_manage_jd=(can_update_jd or can_delete_jd) or False,
+
+                            # Resumes permissions - from boolean columns
+                            can_create_resumes=can_create_resumes or False,
+                            can_view_resumes=can_view_resumes or False,
+                            can_view_resumes_granular=can_view_resumes or False,
+                            can_update_resumes=can_update_resumes or False,
+                            can_delete_resumes=can_delete_resumes or False,
+                            # Legacy field for backward compatibility
+                            can_upload_resumes=can_create_resumes or False,
+
+                            # Users permissions - from boolean columns
+                            can_create_users=can_create_users or False,
+                            can_view_users=can_view_users or False,
+                            can_update_users=can_update_users or False,
+                            can_delete_users=can_delete_users or False,
+                            # Legacy field for backward compatibility
+                            can_manage_users=(can_create_users or can_update_users or can_delete_users) or False,
+
+                            # Assessments permissions - from boolean columns
+                            can_create_assessments=can_create_assessments or False,
+                            can_view_assessments=can_view_assessments or False,
+                            can_update_assessments=can_update_assessments or False,
+                            can_delete_assessments=can_delete_assessments or False,
+
+                            # Roles permissions - from boolean columns
+                            can_create_roles=can_create_roles or False,
+                            can_view_roles=can_view_roles or False,
+                            can_update_roles=can_update_roles or False,
+                            can_delete_roles=can_delete_roles or False,
+                            # Legacy field for backward compatibility
+                            can_manage_roles=(can_create_roles or can_update_roles or can_delete_roles) or False,
+
+                            # Settings permissions - from boolean columns
+                            can_view_settings=can_view_settings or False,
+                            can_update_settings=can_update_settings or False,
+                            # Legacy field for backward compatibility
+                            can_manage_settings=(can_update_settings) or False,
+
+                            # Analytics permissions - from boolean columns
+                            can_view_analytics_granular=can_view_analytics_granular or False,
+                            # Legacy field for backward compatibility
+                            can_view_analytics=can_view_analytics_granular or False,
+
+                            # Billing permissions - from boolean columns
+                            can_view_billing_granular=can_view_billing_granular or False,
+                            can_update_billing=can_update_billing or False,
+                            # Legacy field for backward compatibility
+                            can_view_billing=can_view_billing_granular or False,
+                            can_manage_billing=can_update_billing or False,
+
+                            # Invoices permissions - from boolean columns
+                            can_create_invoices=can_create_invoices or False,
+                            can_view_invoices_granular=can_view_invoices_granular or False,
+                            can_update_invoices=can_update_invoices or False,
+                            # Legacy field for backward compatibility
+                            can_view_invoices=can_view_invoices_granular or False,
+
+                            # Usage permissions - from boolean columns
+                            can_view_usage_granular=can_view_usage_granular or False,
+                            can_manage_usage=can_manage_usage or False,
+                            # Legacy field for backward compatibility
+                            can_view_usage=can_view_usage_granular or False,
+
+                            # Internal DB permissions - from boolean columns
+                            can_view_internal_db=can_view_internal_db or False,
+                            # Legacy field for backward compatibility
+                            can_access_internal_db=can_view_internal_db or False,
+
+                            # Feature flags - default to False (these should be role-based or separate)
+                            can_run_scoring=False,
+                            can_run_ai_interviews=False,
+                            can_run_ai_match=False,
+                            can_bulk_operations=False,
+                            can_export=False,
                         ),
                         last_login=user_last_login,
                         created_at=user_created_at,

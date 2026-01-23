@@ -301,7 +301,7 @@ const scoreData = await response.json();
 
 ```bash
 # Login to get token
-TOKEN=$(curl -s -X POST http://localhost:8001/api/v1/auth/login \
+TOKEN=$(curl -s -X POST http://localhost:8000/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{
     "email": "admin@example.com",
@@ -309,7 +309,7 @@ TOKEN=$(curl -s -X POST http://localhost:8001/api/v1/auth/login \
   }' | jq -r '.access_token')
 
 # Score a resume using enhanced method
-SCORE_RESPONSE=$(curl -s -X POST http://localhost:8001/api/v1/scoring/score-enhanced \
+SCORE_RESPONSE=$(curl -s -X POST http://localhost:8000/api/v1/scoring/score-enhanced \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
@@ -322,7 +322,7 @@ echo $SCORE_RESPONSE | jq .
 
 # Get detailed breakdown
 SCORE_ID=$(echo $SCORE_RESPONSE | jq -r '.id')
-curl -s -X GET "http://localhost:8001/api/v1/scoring/score-details/$SCORE_ID" \
+curl -s -X GET "http://localhost:8000/api/v1/scoring/score-details/$SCORE_ID" \
   -H "Authorization: Bearer $TOKEN" | jq .
 ```
 
