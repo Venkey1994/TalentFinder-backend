@@ -279,7 +279,30 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    **IMPORTANT: Always return lowercase code (e.g., "technology" not "Technology")**
 11. For certifications: Include ALL certifications mentioned by user
 12. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
-13. If a field is not mentioned in the brief, use null or empty array"""
+13. If a field is not mentioned in the brief, use null or empty array
+14. For coding_required: Set to true if the job requires programming/coding skills. **IMPORTANT: Look for these indicators:**
+   - **Programming languages in skills:** Java, Core Java, Python, JavaScript, TypeScript, C#, C++, Go, Ruby, PHP, Kotlin, Swift, Rust, Scala, etc.
+   - **Development-related job titles:** Developer, Engineer, Programmer, Architect, SDET
+   - **Technical testing with code:** Selenium, Automation Testing, Test Automation, Playwright, Cypress (these require coding)
+   - **Backend/Frontend/Full-stack development**
+   - Set to **false** for: Manual Testing, QA without automation, HR, Marketing, Sales, Project Management, Business Analyst (unless coding is explicitly required)
+   - **When in doubt and programming languages are mentioned in must_have_skills, set to true**
+15. For suggested_languages: Extract ALL programming languages mentioned. **IMPORTANT: Match these common patterns:**
+   - "Core Java", "Java", "J2EE", "Spring" → "Java"
+   - "Python", "Django", "Flask" → "Python"
+   - "JavaScript", "Node.js", "React", "Angular", "Vue" → "JavaScript"
+   - "TypeScript" → "TypeScript"
+   - "C#", ".NET", "ASP.NET" → "C#"
+   - "C++", "C" → "C++" or "C"
+   - "Go", "Golang" → "Go"
+   - "Ruby", "Rails" → "Ruby"
+   - "PHP", "Laravel" → "PHP"
+   - "Kotlin" → "Kotlin"
+   - "Swift" → "Swift"
+   - "Rust" → "Rust"
+   - "Scala" → "Scala"
+   - "SQL" (only if programming with SQL is required, not just querying)
+   - **If coding_required is true but no languages detected, return empty array - don't guess**"""
 
         try:
             response = await self.async_client.chat.completions.create(
@@ -565,7 +588,30 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    **IMPORTANT: Always return lowercase code (e.g., "technology" not "Technology")**
 11. For certifications: Include ALL certifications mentioned by user
 12. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
-13. If a field is not mentioned in the brief, use null or empty array"""
+13. If a field is not mentioned in the brief, use null or empty array
+14. For coding_required: Set to true if the job requires programming/coding skills. **IMPORTANT: Look for these indicators:**
+   - **Programming languages in skills:** Java, Core Java, Python, JavaScript, TypeScript, C#, C++, Go, Ruby, PHP, Kotlin, Swift, Rust, Scala, etc.
+   - **Development-related job titles:** Developer, Engineer, Programmer, Architect, SDET
+   - **Technical testing with code:** Selenium, Automation Testing, Test Automation, Playwright, Cypress (these require coding)
+   - **Backend/Frontend/Full-stack development**
+   - Set to **false** for: Manual Testing, QA without automation, HR, Marketing, Sales, Project Management, Business Analyst (unless coding is explicitly required)
+   - **When in doubt and programming languages are mentioned in must_have_skills, set to true**
+15. For suggested_languages: Extract ALL programming languages mentioned. **IMPORTANT: Match these common patterns:**
+   - "Core Java", "Java", "J2EE", "Spring" → "Java"
+   - "Python", "Django", "Flask" → "Python"
+   - "JavaScript", "Node.js", "React", "Angular", "Vue" → "JavaScript"
+   - "TypeScript" → "TypeScript"
+   - "C#", ".NET", "ASP.NET" → "C#"
+   - "C++", "C" → "C++" or "C"
+   - "Go", "Golang" → "Go"
+   - "Ruby", "Rails" → "Ruby"
+   - "PHP", "Laravel" → "PHP"
+   - "Kotlin" → "Kotlin"
+   - "Swift" → "Swift"
+   - "Rust" → "Rust"
+   - "Scala" → "Scala"
+   - "SQL" (only if programming with SQL is required, not just querying)
+   - **If coding_required is true but no languages detected, return empty array - don't guess**"""
 
         try:
             # Enable streaming with stream=True parameter
