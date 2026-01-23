@@ -280,29 +280,30 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 11. For certifications: Include ALL certifications mentioned by user
 12. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
 13. If a field is not mentioned in the brief, use null or empty array
-14. For coding_required: Set to true if the job requires programming/coding skills. **IMPORTANT: Look for these indicators:**
-   - **Programming languages in skills:** Java, Core Java, Python, JavaScript, TypeScript, C#, C++, Go, Ruby, PHP, Kotlin, Swift, Rust, Scala, etc.
-   - **Development-related job titles:** Developer, Engineer, Programmer, Architect, SDET
-   - **Technical testing with code:** Selenium, Automation Testing, Test Automation, Playwright, Cypress (these require coding)
-   - **Backend/Frontend/Full-stack development**
-   - Set to **false** for: Manual Testing, QA without automation, HR, Marketing, Sales, Project Management, Business Analyst (unless coding is explicitly required)
-   - **When in doubt and programming languages are mentioned in must_have_skills, set to true**
-15. For suggested_languages: Extract ALL programming languages mentioned. **IMPORTANT: Match these common patterns:**
-   - "Core Java", "Java", "J2EE", "Spring" → "Java"
-   - "Python", "Django", "Flask" → "Python"
-   - "JavaScript", "Node.js", "React", "Angular", "Vue" → "JavaScript"
-   - "TypeScript" → "TypeScript"
-   - "C#", ".NET", "ASP.NET" → "C#"
-   - "C++", "C" → "C++" or "C"
-   - "Go", "Golang" → "Go"
-   - "Ruby", "Rails" → "Ruby"
-   - "PHP", "Laravel" → "PHP"
-   - "Kotlin" → "Kotlin"
-   - "Swift" → "Swift"
-   - "Rust" → "Rust"
-   - "Scala" → "Scala"
-   - "SQL" (only if programming with SQL is required, not just querying)
-   - **If coding_required is true but no languages detected, return empty array - don't guess**"""
+14. For coding_required: Set to true ONLY if actual programming languages are mentioned. **CRITICAL RULES:**
+   - **Set to TRUE for programming languages:** Java, Core Java, Python, JavaScript, TypeScript, C#, C++, Go, Ruby, PHP, Kotlin, Swift, Rust, Scala, Dart, R, Perl, SQL (when programming)
+   - **Set to TRUE for development frameworks:** Spring, Django, Flask, React, Angular, Vue, Node.js, .NET, Rails, Laravel, Flutter (these imply coding)
+   - **Set to TRUE for job titles:** Developer, Software Engineer, Programmer, Architect, DevOps Engineer, Full-Stack, Frontend, Backend
+   - **Set to TRUE for Data Science/ML:** If Python, R, TensorFlow, PyTorch, Pandas, NumPy are mentioned
+   - **Set to FALSE for automation testing tools ALONE:** Selenium, Cypress, Playwright, Appium, TestNG, JUnit, PyTest, Robot Framework - these are assessed in Technical round, NOT coding round
+   - **EXCEPTION:** If automation tool is mentioned WITH a programming language (e.g., "Java with Selenium", "Python Selenium"), set to TRUE because of the language
+   - **Set to FALSE for:** Manual Testing, QA (without programming language), HR, Marketing, Sales, Content Writing, Project Management, Business Analyst
+   - **IMPORTANT: Only actual programming languages trigger coding_required, NOT testing tools/frameworks alone**
+15. For suggested_languages: Extract ONLY actual programming languages. **Map development frameworks to languages:**
+   - **Java ecosystem:** "Core Java", "Java", "J2EE", "JEE", "Spring", "Spring Boot", "Hibernate", "Maven", "Gradle", "Struts", "JPA", "Servlet", "JSP" → "Java"
+   - **Python ecosystem:** "Python", "Django", "Flask", "FastAPI", "Pandas", "NumPy", "TensorFlow", "PyTorch", "Scikit-learn", "Jupyter" → "Python"
+   - **JavaScript ecosystem:** "JavaScript", "JS", "Node.js", "React", "Angular", "Vue", "Express", "Next.js", "jQuery", "Redux", "Svelte", "Gatsby" → "JavaScript"
+   - **TypeScript:** "TypeScript", "TS" → "TypeScript"
+   - **C#/.NET ecosystem:** "C#", "CSharp", ".NET", "ASP.NET", "Entity Framework", "Blazor", "LINQ", "WPF", "Xamarin" → "C#"
+   - **C/C++:** "C++", "CPP", "C Programming", "Embedded C", "STL", "Qt", "Boost" → "C++" or "C"
+   - **Go:** "Go", "Golang", "Gin", "Echo" → "Go"
+   - **Ruby:** "Ruby", "Rails", "Ruby on Rails", "Sinatra" → "Ruby"
+   - **PHP:** "PHP", "Laravel", "Symfony", "CodeIgniter", "WordPress Development" → "PHP"
+   - **Mobile:** "Kotlin", "Android Development" → "Kotlin"; "Swift", "iOS Development", "SwiftUI" → "Swift"; "Flutter", "Dart" → "Dart"
+   - **Others:** "Rust" → "Rust"; "Scala", "Akka", "Spark Scala" → "Scala"; "R Programming", "RStudio" → "R"; "Perl" → "Perl"
+   - **SQL (only if programming):** "PL/SQL", "T-SQL", "Stored Procedures", "Database Development" → "SQL"
+   - **DO NOT include automation tools:** Selenium, Cypress, Playwright, Appium are NOT languages - do not add them
+   - **Return empty array if only automation tools are mentioned without actual programming languages**"""
 
         try:
             response = await self.async_client.chat.completions.create(
@@ -589,29 +590,30 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 11. For certifications: Include ALL certifications mentioned by user
 12. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
 13. If a field is not mentioned in the brief, use null or empty array
-14. For coding_required: Set to true if the job requires programming/coding skills. **IMPORTANT: Look for these indicators:**
-   - **Programming languages in skills:** Java, Core Java, Python, JavaScript, TypeScript, C#, C++, Go, Ruby, PHP, Kotlin, Swift, Rust, Scala, etc.
-   - **Development-related job titles:** Developer, Engineer, Programmer, Architect, SDET
-   - **Technical testing with code:** Selenium, Automation Testing, Test Automation, Playwright, Cypress (these require coding)
-   - **Backend/Frontend/Full-stack development**
-   - Set to **false** for: Manual Testing, QA without automation, HR, Marketing, Sales, Project Management, Business Analyst (unless coding is explicitly required)
-   - **When in doubt and programming languages are mentioned in must_have_skills, set to true**
-15. For suggested_languages: Extract ALL programming languages mentioned. **IMPORTANT: Match these common patterns:**
-   - "Core Java", "Java", "J2EE", "Spring" → "Java"
-   - "Python", "Django", "Flask" → "Python"
-   - "JavaScript", "Node.js", "React", "Angular", "Vue" → "JavaScript"
-   - "TypeScript" → "TypeScript"
-   - "C#", ".NET", "ASP.NET" → "C#"
-   - "C++", "C" → "C++" or "C"
-   - "Go", "Golang" → "Go"
-   - "Ruby", "Rails" → "Ruby"
-   - "PHP", "Laravel" → "PHP"
-   - "Kotlin" → "Kotlin"
-   - "Swift" → "Swift"
-   - "Rust" → "Rust"
-   - "Scala" → "Scala"
-   - "SQL" (only if programming with SQL is required, not just querying)
-   - **If coding_required is true but no languages detected, return empty array - don't guess**"""
+14. For coding_required: Set to true ONLY if actual programming languages are mentioned. **CRITICAL RULES:**
+   - **Set to TRUE for programming languages:** Java, Core Java, Python, JavaScript, TypeScript, C#, C++, Go, Ruby, PHP, Kotlin, Swift, Rust, Scala, Dart, R, Perl, SQL (when programming)
+   - **Set to TRUE for development frameworks:** Spring, Django, Flask, React, Angular, Vue, Node.js, .NET, Rails, Laravel, Flutter (these imply coding)
+   - **Set to TRUE for job titles:** Developer, Software Engineer, Programmer, Architect, DevOps Engineer, Full-Stack, Frontend, Backend
+   - **Set to TRUE for Data Science/ML:** If Python, R, TensorFlow, PyTorch, Pandas, NumPy are mentioned
+   - **Set to FALSE for automation testing tools ALONE:** Selenium, Cypress, Playwright, Appium, TestNG, JUnit, PyTest, Robot Framework - these are assessed in Technical round, NOT coding round
+   - **EXCEPTION:** If automation tool is mentioned WITH a programming language (e.g., "Java with Selenium", "Python Selenium"), set to TRUE because of the language
+   - **Set to FALSE for:** Manual Testing, QA (without programming language), HR, Marketing, Sales, Content Writing, Project Management, Business Analyst
+   - **IMPORTANT: Only actual programming languages trigger coding_required, NOT testing tools/frameworks alone**
+15. For suggested_languages: Extract ONLY actual programming languages. **Map development frameworks to languages:**
+   - **Java ecosystem:** "Core Java", "Java", "J2EE", "JEE", "Spring", "Spring Boot", "Hibernate", "Maven", "Gradle", "Struts", "JPA", "Servlet", "JSP" → "Java"
+   - **Python ecosystem:** "Python", "Django", "Flask", "FastAPI", "Pandas", "NumPy", "TensorFlow", "PyTorch", "Scikit-learn", "Jupyter" → "Python"
+   - **JavaScript ecosystem:** "JavaScript", "JS", "Node.js", "React", "Angular", "Vue", "Express", "Next.js", "jQuery", "Redux", "Svelte", "Gatsby" → "JavaScript"
+   - **TypeScript:** "TypeScript", "TS" → "TypeScript"
+   - **C#/.NET ecosystem:** "C#", "CSharp", ".NET", "ASP.NET", "Entity Framework", "Blazor", "LINQ", "WPF", "Xamarin" → "C#"
+   - **C/C++:** "C++", "CPP", "C Programming", "Embedded C", "STL", "Qt", "Boost" → "C++" or "C"
+   - **Go:** "Go", "Golang", "Gin", "Echo" → "Go"
+   - **Ruby:** "Ruby", "Rails", "Ruby on Rails", "Sinatra" → "Ruby"
+   - **PHP:** "PHP", "Laravel", "Symfony", "CodeIgniter", "WordPress Development" → "PHP"
+   - **Mobile:** "Kotlin", "Android Development" → "Kotlin"; "Swift", "iOS Development", "SwiftUI" → "Swift"; "Flutter", "Dart" → "Dart"
+   - **Others:** "Rust" → "Rust"; "Scala", "Akka", "Spark Scala" → "Scala"; "R Programming", "RStudio" → "R"; "Perl" → "Perl"
+   - **SQL (only if programming):** "PL/SQL", "T-SQL", "Stored Procedures", "Database Development" → "SQL"
+   - **DO NOT include automation tools:** Selenium, Cypress, Playwright, Appium are NOT languages - do not add them
+   - **Return empty array if only automation tools are mentioned without actual programming languages**"""
 
         try:
             # Enable streaming with stream=True parameter
