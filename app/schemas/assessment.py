@@ -64,9 +64,12 @@ class AssessmentResponse(BaseModel):
     jd_title: str
     created_by: UUID
     created_by_name: Optional[str] = None
+    sequence_number: Optional[int] = None  # Per-tenant sequence number
+    short_id: Optional[str] = None  # Formatted ID like "AS-001"
 
     title: str
     description: Optional[str] = None
+    version: int = 1  # Assessment version - increments on each edit/publish
     duration_minutes: int = 30
 
     hr_enabled: bool
@@ -143,6 +146,14 @@ class InvitationResponse(BaseModel):
 
     consent_accepted: bool = False
 
+    # Progress tracking (from attempt data)
+    progress_percent: Optional[int] = None  # 0-100 percentage
+    current_question: Optional[int] = None  # Current question number
+    total_questions: Optional[int] = None  # Total questions in assessment
+    time_spent_minutes: Optional[int] = None  # Time spent in minutes
+    overall_score: Optional[float] = None  # Final score (if completed)
+    passed: Optional[bool] = None  # Pass/fail status (if completed)
+
     created_at: datetime
 
     class Config:
@@ -199,10 +210,10 @@ class AssessmentProgressResponse(BaseModel):
 
 
 class AssessmentAttemptResponse(BaseModel):
-    id: UUID
+    id: Optional[UUID] = None  # None for pending candidates (no attempt yet)
     invitation_id: UUID
     assessment_id: UUID  # AS-22: Assessment Definition ID
-    jd_id: UUID  # AS-22: JD ID for JD-wise mapping
+    jd_id: Optional[UUID] = None  # AS-22: JD ID for JD-wise mapping (optional if no JD linked)
     candidate_name: str
     candidate_email: str
     candidate_phone: Optional[str] = None
@@ -237,6 +248,7 @@ class AssessmentResultsListResponse(BaseModel):
     passed_count: int = 0
     failed_count: int = 0
     in_progress_count: int = 0  # Added for "Progressing" stat
+    pending_count: int = 0  # Invited but not started
     average_score: Optional[Decimal] = None
 
 
@@ -246,6 +258,8 @@ class AssessmentResultsListResponse(BaseModel):
 class AssessmentStatsResponse(BaseModel):
     """Dashboard stats for assessments"""
     total_assessments: int = 0
+    total_ever_created: int = 0  # Total ever created (from audit logs, never decreases)
+    total_deleted: int = 0  # Total deleted (from audit logs, increases on delete)
     active_assessments: int = 0
     draft_assessments: int = 0
     closed_assessments: int = 0
@@ -330,6 +344,7 @@ class AuditLogResponse(BaseModel):
     refund_requested_by_name: Optional[str] = None
     refund_requested_at: Optional[datetime] = None
     refund_processed_by: Optional[UUID] = None
+    refund_processed_by_name: Optional[str] = None
     refund_processed_at: Optional[datetime] = None
     refund_rejection_reason: Optional[str] = None
 
@@ -352,6 +367,75 @@ class AuditTrailListResponse(BaseModel):
     units_consumed: float = 0  # Can be fractional (0.5 per completion)
     refunds_pending: int = 0
     refunds_approved: int = 0
+
+
+# Combined Audit Activity Schema (for unified audit trail view)
+class AuditActivityCategory(str, Enum):
+    ASSESSMENT_LIFECYCLE = "assessment_lifecycle"  # Create, update, delete, archive, publish
+    CANDIDATE_ACTIVITY = "candidate_activity"  # Invite, start, complete, fail
+
+class AuditActivityType(str, Enum):
+    # Assessment Lifecycle
+    ASSESSMENT_CREATED = "assessment_created"
+    ASSESSMENT_UPDATED = "assessment_updated"
+    ASSESSMENT_DELETED = "assessment_deleted"
+    ASSESSMENT_PUBLISHED = "assessment_published"
+    ASSESSMENT_ARCHIVED = "assessment_archived"
+    # Candidate Activities
+    CANDIDATE_INVITED = "candidate_invited"
+    CANDIDATE_STARTED = "candidate_started"
+    CANDIDATE_COMPLETED = "candidate_completed"
+    CANDIDATE_FAILED = "candidate_failed"
+    CANDIDATE_EXPIRED = "candidate_expired"
+
+class CombinedAuditActivity(BaseModel):
+    id: UUID
+    category: AuditActivityCategory
+    activity_type: AuditActivityType
+    title: str  # Human-readable title
+    description: str  # Detailed description
+
+    # Assessment info
+    assessment_id: Optional[UUID] = None
+    assessment_title: Optional[str] = None
+    jd_title: Optional[str] = None
+
+    # Actor (who performed the action)
+    actor_id: Optional[UUID] = None
+    actor_name: Optional[str] = None
+    actor_email: Optional[str] = None
+
+    # Target (for candidate activities)
+    candidate_name: Optional[str] = None
+    candidate_email: Optional[str] = None
+
+    # Result info (for completed assessments)
+    score: Optional[float] = None
+    passed: Optional[bool] = None
+
+    # Metadata
+    timestamp: datetime
+    details: Optional[dict] = None
+
+    class Config:
+        from_attributes = True
+        use_enum_values = True
+
+class CombinedAuditTrailResponse(BaseModel):
+    items: List[CombinedAuditActivity]
+    total: int
+    page: int
+    page_size: int
+    # Summary stats
+    total_lifecycle_events: int = 0
+    total_candidate_events: int = 0
+    assessments_created: int = 0
+    assessments_deleted: int = 0
+    assessments_archived: int = 0
+    candidates_invited: int = 0
+    candidates_completed: int = 0
+    candidates_in_progress: int = 0
+    candidates_not_started: int = 0
 
 
 # 5. Refund Request Schema

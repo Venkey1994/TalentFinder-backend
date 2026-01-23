@@ -580,29 +580,50 @@ def calculate_completion_percentage(
     return round(percentage, 2)
 
 
-def determine_unit_deduction(completion_percentage: float) -> float:
+def determine_unit_deduction(
+    completion_percentage: float,
+    time_spent_seconds: int = 0,
+    duration_minutes: int = 30,
+) -> float:
     """
-    UN04 AC1 & AC2: Determine AS units to deduct based on completion percentage
+    UN04 AC1 & AC2: Determine AS units to deduct based on TIME percentage
 
-    Completion-Based Deduction Model:
-    - 0% completion → 0 AS units (candidate didn't start or exited immediately)
-    - 1-99% completion → 0 AS units (partial completion - no charge)
-    - 100% completion → 0.5 AS units (full completion)
-
-    Only fully completed assessments consume units.
+    Time-Based Deduction Model:
+    - < 20% of duration → 0 AS units (quick completion - minimal engagement)
+    - 20-80% of duration → 0.5 AS units (normal completion)
+    - > 80% of duration → 1 AS unit (full time usage)
 
     Args:
-        completion_percentage: Completion percentage (0.0 to 100.0)
+        completion_percentage: Completion percentage (0.0 to 100.0) - still required for validation
+        time_spent_seconds: Time spent by candidate in seconds
+        duration_minutes: Assessment duration in minutes
 
     Returns:
-        Units to deduct: 0 or 0.5
+        Units to deduct: 0, 0.5, or 1
     """
-    if completion_percentage >= 100:
-        # Full completion - charge 0.5 units
+    # Convert duration to seconds for comparison
+    duration_seconds = duration_minutes * 60
+
+    # Calculate time percentage
+    if duration_seconds <= 0:
+        time_percentage = 0
+    else:
+        time_percentage = (time_spent_seconds / duration_seconds) * 100
+
+    print(f"[UNIT] Time-based calculation: {time_spent_seconds}s / {duration_seconds}s = {time_percentage:.1f}%")
+
+    if time_percentage < 20:
+        # Quick completion (< 20% of time) - no charge
+        print(f"[UNIT] Time < 20% -> 0 units")
+        return 0.0
+    elif time_percentage <= 80:
+        # Normal completion (20-80% of time) - half unit
+        print(f"[UNIT] Time 20-80% -> 0.5 units")
         return 0.5
     else:
-        # Not completed (0-99%) - no charge
-        return 0.0
+        # Full time usage (> 80% of time) - full unit
+        print(f"[UNIT] Time > 80% -> 1 unit")
+        return 1.0
 
 
 async def consume_assessment_units(

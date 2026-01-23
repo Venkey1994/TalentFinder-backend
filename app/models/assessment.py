@@ -1,7 +1,7 @@
 """
 Assessment Models
 """
-from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL
+from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL, Numeric
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from datetime import datetime
@@ -145,6 +145,7 @@ class Assessment(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # No FK - tenants table is in landlord DB
+    sequence_number = Column(Integer, nullable=True)  # Per-tenant sequence number for short_id (AS-001, AS-002, etc.)
     jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="CASCADE"), nullable=False)
     jd_version = Column(Integer, default=1)  # Tracks which JD version was used when assessment was created
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
@@ -161,6 +162,7 @@ class Assessment(Base):
 
     title = Column(String(255), nullable=False)
     description = Column(Text)
+    version = Column(Integer, default=1)  # Assessment version - increments on each edit/publish
 
     # Duration is FIXED at 30 minutes
     duration_minutes = Column(Integer, default=30)
@@ -227,6 +229,10 @@ class AssessmentInvitation(Base):
     consent_accepted_at = Column(DateTime)
     consent_ip = Column(String(50))
 
+    # Session enforcement - prevent multi-device/tab access
+    session_token = Column(String(64))  # Set when consent is accepted
+    session_user_agent = Column(String(500))  # Browser info for the session
+
     # Refund tracking
     refund_status = Column(Enum(RefundStatus, native_enum=False), default=RefundStatus.NONE)
     refund_reason = Column(Text)
@@ -236,6 +242,7 @@ class AssessmentInvitation(Base):
     refund_processed_at = Column(DateTime)
     refund_rejection_reason = Column(Text)
     unit_consumed = Column(Boolean, default=False)
+    units_consumed_amount = Column(Numeric(3, 1), default=0)  # Actual units consumed: 0, 0.5, or 1
 
     # Error tracking
     errors = Column(JSONB, default=[])
@@ -299,6 +306,8 @@ class AssessmentAttempt(Base):
     last_heartbeat = Column(DateTime)
     browser_info = Column(JSONB)  # {"userAgent": "...", "platform": "...", "screenResolution": "..."}
     ip_address = Column(String(50))
+    user_agent = Column(String(500))  # Browser user agent string
+    session_token = Column(String(64))  # Unique session identifier to prevent multi-device access
     resumed_count = Column(Integer, default=0)
 
     # System Check Results

@@ -234,7 +234,7 @@ Expected: `can_manage_roles | boolean | false`
 
 ### 2. Test API Response
 ```bash
-curl http://localhost:8001/api/v1/users
+curl http://localhost:8000/api/v1/users
 ```
 
 Should include `"can_manage_roles": true/false` in permissions object.

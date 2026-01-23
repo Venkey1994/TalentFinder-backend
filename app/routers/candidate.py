@@ -10,7 +10,7 @@ from typing import Optional, List, Dict, Any
 from uuid import UUID
 import uuid as uuid_module
 from datetime import datetime, timedelta
-from sqlalchemy import select, update, or_
+from sqlalchemy import select, update, or_, delete
 from sqlalchemy.orm import joinedload
 import asyncio
 
@@ -135,9 +135,11 @@ class AssessmentInfoResponse(BaseModel):
     # Attempt status - ADDED these missing fields!
     attempt_id: Optional[str] = None
     attempt_status: Optional[str] = None
+    attempt_started_at: Optional[datetime] = None  # When attempt started - for timer resume on page refresh
     can_start: bool  # ADDED - was missing!
     can_resume: bool  # ADDED - was missing!
     message: str  # ADDED - was missing!
+    session_token: Optional[str] = None  # Return session token for page refresh support
 
 
 class ConsentRequest(BaseModel):
@@ -165,6 +167,7 @@ class StartAssessmentResponse(BaseModel):
     rounds: List[Dict[str, Any]]
     first_question: Optional["QuestionResponse"] = None  # Forward reference
     message: str = "Assessment started successfully"
+    session_token: Optional[str] = None  # Unique session token for single-session enforcement
 
 
 class RoundProgress(BaseModel):
@@ -308,9 +311,12 @@ class QuestionEvaluationResponse(BaseModel):
     points_earned: float
     points_possible: float
     is_correct: bool
-    feedback: str
+    feedback: str  # Summary/main feedback text
+    feedback_summary: Optional[str] = None  # One-line assessment
+    ideal_answer: Optional[str] = None  # What a correct/good answer should include (for text questions)
     strengths: List[str]
     areas_for_improvement: List[str]
+    penalties_applied: List[str] = []  # Any penalties (buzzwords, etc.)
     # Candidate's answer
     candidate_answer_text: Optional[str] = None
     candidate_selected_options: Optional[List[str]] = None
@@ -507,20 +513,40 @@ async def run_background_scoring_legacy(scoring_info: dict):
             overall_score = scoring_result.get("overall_score", 0)
             print(f"[SCORING] Scoring complete! Overall score: {overall_score}%")
 
-            # Store results
-            result_record = AssessmentResult(
-                attempt_id=attempt.id,
-                overall_score=overall_score,
-                pass_status=scoring_result.get("pass_status", "failed"),
-                passing_threshold=scoring_result.get("passing_threshold", 60),
-                round_scores=scoring_result.get("round_scores", []),
-                candidate_insights=scoring_result.get("candidate_insights"),
-                hiring_recommendation=scoring_result.get("hiring_recommendation"),
-                recommendation_reason=scoring_result.get("recommendation_reason"),
-                summary=scoring_result.get("candidate_insights", {}).get("summary"),
-                total_time_taken_seconds=attempt.time_spent_seconds,
+            # Check if result already exists for this attempt
+            existing_result = await db.execute(
+                select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
             )
-            db.add(result_record)
+            existing_result = existing_result.scalar_one_or_none()
+
+            if existing_result:
+                # Update existing result
+                print(f"[SCORING] Updating existing result for attempt {attempt.id}")
+                existing_result.overall_score = overall_score
+                existing_result.pass_status = scoring_result.get("pass_status", "failed")
+                existing_result.passing_threshold = scoring_result.get("passing_threshold", 60)
+                existing_result.round_scores = scoring_result.get("round_scores", [])
+                existing_result.candidate_insights = scoring_result.get("candidate_insights")
+                existing_result.hiring_recommendation = scoring_result.get("hiring_recommendation")
+                existing_result.recommendation_reason = scoring_result.get("recommendation_reason")
+                existing_result.summary = scoring_result.get("candidate_insights", {}).get("summary")
+                existing_result.total_time_taken_seconds = attempt.time_spent_seconds
+            else:
+                # Store new results
+                print(f"[SCORING] Creating new result for attempt {attempt.id}")
+                result_record = AssessmentResult(
+                    attempt_id=attempt.id,
+                    overall_score=overall_score,
+                    pass_status=scoring_result.get("pass_status", "failed"),
+                    passing_threshold=scoring_result.get("passing_threshold", 60),
+                    round_scores=scoring_result.get("round_scores", []),
+                    candidate_insights=scoring_result.get("candidate_insights"),
+                    hiring_recommendation=scoring_result.get("hiring_recommendation"),
+                    recommendation_reason=scoring_result.get("recommendation_reason"),
+                    summary=scoring_result.get("candidate_insights", {}).get("summary"),
+                    total_time_taken_seconds=attempt.time_spent_seconds,
+                )
+                db.add(result_record)
 
             # Update attempt with score
             attempt.overall_score = overall_score
@@ -533,7 +559,9 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     # Handle feedback - could be string or object
                     feedback_data = q_eval.get("feedback", "")
                     if isinstance(feedback_data, dict):
-                        feedback_text = feedback_data.get("summary", "")
+                        # Store full feedback as JSON string (includes correct_answer for text questions)
+                        import json
+                        feedback_text = json.dumps(feedback_data)
                         strengths = feedback_data.get("strengths", [])
                         improvements = feedback_data.get("improvements", [])
                     else:
@@ -541,12 +569,22 @@ async def run_background_scoring_legacy(scoring_info: dict):
                         strengths = q_eval.get("strengths", [])
                         improvements = q_eval.get("improvements", q_eval.get("areas_for_improvement", []))
 
+                    # Calculate points_earned from score percentage and question points
+                    score_percent = q_eval.get("score", 0) or 0
+                    # Fetch question to get its points value
+                    q_result = await db.execute(
+                        select(AssessmentQuizAns).where(AssessmentQuizAns.id == q_id)
+                    )
+                    question = q_result.scalar_one_or_none()
+                    q_points = question.points if question else 10
+                    points_earned = (score_percent / 100) * q_points
+
                     await db.execute(
                         update(AssessmentQuizAns)
                         .where(AssessmentQuizAns.id == q_id)
                         .values(
-                            score=q_eval.get("score", 0),
-                            points_earned=q_eval.get("points_earned", 0),
+                            score=score_percent,
+                            points_earned=points_earned,
                             is_correct=q_eval.get("is_correct", False),
                             feedback=feedback_text,
                             strengths=strengths,
@@ -771,6 +809,17 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     attempt_status = "not_started"
                     print(f"[DEBUG] Attempt {attempt_id} not started yet")
 
+            # ========== SINGLE SESSION SUPPORT ==========
+            # NOTE: Session enforcement is NOT done here on GET /assessment/{token}
+            # because page refresh would lose the session token from browser memory.
+            # Instead, we return the existing session_token in the response so the
+            # frontend can use it for subsequent state-changing requests.
+            # Session enforcement is done on POST/PUT endpoints (answer, submit, etc.)
+            existing_session_token = invitation.session_token if attempt_status == "in_progress" else None
+            if existing_session_token:
+                print(f"[SESSION-INFO] Returning existing session token for in-progress assessment")
+            # ========== END SINGLE SESSION SUPPORT ==========
+
             # Check if attempt has questions (for proper resume detection)
             has_questions = False
             if attempt:
@@ -831,9 +880,11 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 expires_at=invitation.expires_at,
                 attempt_id=attempt_id,
                 attempt_status=attempt_status,
+                attempt_started_at=attempt.started_at if attempt else None,  # For timer resume on page refresh
                 can_start=can_start,  # CRITICAL - was missing!
                 can_resume=can_resume,  # CRITICAL - was missing!
                 message=message,  # CRITICAL - was missing!
+                session_token=existing_session_token,  # Return for page refresh support
             )
 
     except HTTPException:
@@ -896,6 +947,48 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
             # Get client info for consent logging
             ip_address = consent.ip_address or (request.client.host if request.client else "unknown")
             user_agent = request.headers.get("User-Agent", "unknown")
+            incoming_session_token = request.headers.get("X-Session-Token")
+
+            # ==========================================
+            # SINGLE SESSION ENFORCEMENT (at consent level)
+            # Block if another device/browser already accepted consent
+            # ==========================================
+            import secrets
+
+            print(f"[CONSENT-SESSION] Invitation ID: {invitation.id}")
+            print(f"[CONSENT-SESSION] Consent already accepted: {invitation.consent_accepted}")
+            print(f"[CONSENT-SESSION] Existing session_token: {bool(invitation.session_token)}")
+            print(f"[CONSENT-SESSION] Incoming X-Session-Token: {bool(incoming_session_token)}")
+
+            if invitation.consent_accepted and invitation.session_token:
+                # Consent was already accepted - check if this is the same session
+                if incoming_session_token == invitation.session_token:
+                    # Same session - allow (browser refresh)
+                    print(f"[CONSENT-SESSION] Same session - allowing refresh")
+                    return {
+                        "success": True,
+                        "message": "Consent already accepted",
+                        "session_token": invitation.session_token,
+                    }
+                else:
+                    # Different session trying to accept - BLOCK
+                    print(f"[CONSENT-SESSION] ========== BLOCKING MULTI-DEVICE ATTEMPT ==========")
+                    print(f"[CONSENT-SESSION] Original session: {invitation.session_token[:20]}...")
+                    print(f"[CONSENT-SESSION] Blocked session: {incoming_session_token[:20] if incoming_session_token else 'None'}...")
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "SESSION_ALREADY_ACTIVE",
+                            "message": "This assessment is already in progress on another device or browser. Only one active session is allowed.",
+                            "action_required": "Please continue on your original device/browser."
+                        }
+                    )
+
+            # First time accepting consent - create session token
+            new_session_token = secrets.token_hex(32)
+            invitation.session_token = new_session_token
+            invitation.session_user_agent = user_agent[:500]
+            print(f"[CONSENT-SESSION] New session created: {new_session_token[:20]}...")
 
             # Update consent on invitation (legacy field)
             invitation.consent_accepted = True
@@ -907,31 +1000,43 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
                 invitation.status = InvitationStatus.OPENED
                 invitation.opened_at = datetime.utcnow()
 
-            # Candidate Consent Logging: Create immutable consent log
-            from app.services.consent import ConsentService
-            consent_service = ConsentService(db)
-
-            consent_log_result = await consent_service.log_consent(
-                tenant_id=invitation.tenant_id,
-                candidate_email=invitation.candidate_email,
-                feature_name="ASSESSMENT",
-                consent_status=True,
-                ip_address=ip_address,
-                user_agent=user_agent,
-                candidate_name=invitation.candidate_name,
-                feature_context_id=invitation.assessment_id,
-                feature_context_type="assessment_invitation",
-                invitation_id=invitation.id,
-                proctoring_consent=consent.proctoring_consent,
-                data_processing_consent=True,  # Implied by terms acceptance
-            )
-
+            # Commit the core consent changes first (this is the primary record)
             await db.commit()
+
+            # Candidate Consent Logging: Create detailed consent log (optional, non-blocking)
+            # This is supplementary - the invitation.consent_accepted is the primary consent record
+            consent_log_id = None
+            try:
+                from app.services.consent import ConsentService
+                consent_service = ConsentService(db)
+
+                consent_log_result = await consent_service.log_consent(
+                    tenant_id=invitation.tenant_id,
+                    candidate_email=invitation.candidate_email,
+                    feature_name="ASSESSMENT",
+                    consent_status=True,
+                    ip_address=ip_address,
+                    user_agent=user_agent,
+                    candidate_name=invitation.candidate_name,
+                    feature_context_id=invitation.assessment_id,
+                    feature_context_type="assessment_invitation",
+                    invitation_id=invitation.id,
+                    proctoring_consent=consent.proctoring_consent,
+                    data_processing_consent=True,  # Implied by terms acceptance
+                )
+                consent_log_id = consent_log_result.get("id")
+                await db.commit()
+            except Exception as consent_log_err:
+                # Log the error but don't fail - consent is already recorded on invitation
+                print(f"[CONSENT] Warning: Failed to create detailed consent log (non-critical): {consent_log_err}")
+                # No rollback needed - we already committed the core consent changes
+                # The detailed consent log table may not exist in all tenant schemas
 
             return {
                 "success": True,
                 "message": "Consent accepted",
-                "consent_log_id": consent_log_result["id"],
+                "consent_log_id": consent_log_id,
+                "session_token": new_session_token,  # Return session token for frontend to store
             }
 
     except HTTPException:
@@ -1539,17 +1644,96 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     detail="Assessment not prepared. Please click Begin Assessment first."
                 )
 
+            # ==========================================
+            # SINGLE SESSION ENFORCEMENT
+            # Prevent same assessment link from being used on multiple devices
+            # ==========================================
+            import secrets
+            current_user_agent = request.headers.get("user-agent", "")[:500]
+            current_ip = request.client.host if request.client else None
+            incoming_session_token = request.headers.get("X-Session-Token")
+
+            # DEBUG: Log session state for troubleshooting
+            print(f"[SESSION-DEBUG] Attempt status: {attempt.status}")
+            print(f"[SESSION-DEBUG] Attempt session_token exists: {bool(attempt.session_token)}")
+            print(f"[SESSION-DEBUG] Incoming X-Session-Token exists: {bool(incoming_session_token)}")
+
+            # If attempt is already in_progress, enforce single session
+            if attempt.status == "in_progress":
+                # Handle legacy attempts (in_progress but no session_token) - set token for first device
+                if not attempt.session_token:
+                    print(f"[SESSION-DEBUG] Legacy attempt detected - setting session token for first request")
+                    attempt.session_token = secrets.token_hex(32)
+                    attempt.ip_address = current_ip
+                    attempt.user_agent = current_user_agent
+                    await db.commit()
+                    # Continue with assessment - this is the first device claiming this session
+                elif incoming_session_token == attempt.session_token:
+                    # Same session - allow (browser refresh/resume)
+                    print(f"[SESSION-DEBUG] Same session token - allowing resume for invitation {invitation.id}")
+                else:
+                    # Different device/browser trying to access - BLOCK (incoming is None or different)
+                    print(f"[SECURITY] ========== BLOCKING MULTI-DEVICE ATTEMPT ==========")
+                    print(f"[SECURITY] Multi-device attempt detected for invitation {invitation.id}")
+                    print(f"[SECURITY] Original session: {attempt.session_token[:20]}..., IP: {attempt.ip_address}")
+                    print(f"[SECURITY] Incoming session: {incoming_session_token[:20] if incoming_session_token else 'None'}..., IP: {current_ip}")
+
+                    # Log as proctoring violation
+                    proctor_event = ProctoringEvent(
+                        attempt_id=attempt.id,
+                        tenant_id=invitation.tenant_id,
+                        event_type="multi_device_attempt",
+                        severity="critical",
+                        timestamp=datetime.utcnow(),
+                        details={
+                            "original_ip": attempt.ip_address,
+                            "original_user_agent": attempt.user_agent[:100] if attempt.user_agent else None,
+                            "blocked_ip": current_ip,
+                            "blocked_user_agent": current_user_agent[:100],
+                            "message": "Attempt to access assessment from different device/browser"
+                        },
+                        client_info={"user_agent": current_user_agent, "ip": current_ip}
+                    )
+                    db.add(proctor_event)
+
+                    # Add to proctoring violations
+                    violations = attempt.proctoring_violations or []
+                    violations.append({
+                        "type": "multi_device_attempt",
+                        "timestamp": datetime.utcnow().isoformat(),
+                        "blocked_ip": current_ip,
+                        "severity": "critical"
+                    })
+                    attempt.proctoring_violations = violations
+
+                    await db.commit()
+
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "error": "SESSION_ALREADY_ACTIVE",
+                            "message": "This assessment is already in progress on another device or browser. Only one active session is allowed.",
+                            "action_required": "Please continue on your original device/browser, or wait for the session to expire."
+                        }
+                    )
+
             # Check if questions are ready (from parallel generation)
             print(f"[DEBUG] Attempt status: {attempt.status}, questions_generated_at: {attempt.questions_generated_at}, completed_at: {attempt.completed_at}")
             if attempt.status == "ready" and attempt.questions_generated_at:
                 # Questions already generated in background - just start!
                 print(f"[CANDIDATE] Questions already generated, starting assessment immediately")
 
-                # Update attempt to in_progress
+                # Generate unique session token for this session
+                new_session_token = secrets.token_hex(32)
+
+                # Update attempt to in_progress with session tracking
                 attempt.started_at = datetime.utcnow()
                 attempt.status = "in_progress"
                 attempt.last_heartbeat = datetime.utcnow()
-                attempt.ip_address = request.client.host if request.client else None
+                attempt.ip_address = current_ip
+                attempt.user_agent = current_user_agent
+                attempt.session_token = new_session_token
+                print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
                 # Determine first round
                 first_round = attempt.current_round or ("hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"))
@@ -1648,6 +1832,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     rounds=rounds,
                     first_question=first_question_response,
                     message="Assessment started successfully (questions pre-generated)",
+                    session_token=new_session_token,  # Return session token for single-session enforcement
                 )
 
             # Check if still generating
@@ -1754,6 +1939,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         rounds=rounds,
                         first_question=first_question_response,
                         message="Resuming assessment",
+                        session_token=attempt.session_token,  # Return existing session token for resume
                     )
                 else:
                     # Attempt exists but no questions - reset and regenerate
@@ -1780,14 +1966,20 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             # Determine first round
             first_round = rounds[0]["type"] if rounds else "hr"
 
-            # Update attempt
+            # Generate unique session token for this session
+            new_session_token = secrets.token_hex(32)
+
+            # Update attempt with session tracking
             attempt.started_at = datetime.utcnow()
             attempt.current_round = first_round
             attempt.current_round_order = 1
             attempt.current_question_index = 0
             attempt.last_heartbeat = datetime.utcnow()
-            attempt.ip_address = request.client.host if request.client else None
+            attempt.ip_address = current_ip
+            attempt.user_agent = current_user_agent
+            attempt.session_token = new_session_token
             attempt.round_start_times = {first_round: datetime.utcnow().isoformat()}
+            print(f"[SECURITY] New session created: {new_session_token[:20]}... for invitation {invitation.id}")
 
             # Update invitation status
             invitation.status = InvitationStatus.STARTED
@@ -1966,6 +2158,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 rounds=rounds,
                 first_question=first_question_response,
                 message="Assessment started successfully" if first_question_response else "No questions generated",
+                session_token=new_session_token,
             )
 
     except HTTPException:
@@ -2097,8 +2290,21 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                         if not question:
                             raise HTTPException(status_code=400, detail="No questions available")
 
-                # Get overall question number
-                overall_question_number = attempt.current_question_index + 1
+                # Get overall question number by counting questions before current one
+                # This ensures the counter doesn't reset between rounds
+                all_questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                all_questions = all_questions_result.scalars().all()
+
+                # Find position of current question in the overall list
+                overall_question_number = 1
+                for idx, q in enumerate(all_questions):
+                    if q.id == question.id:
+                        overall_question_number = idx + 1
+                        break
 
             # Get total questions in current question's round
             count_result = await db.execute(
@@ -2225,6 +2431,9 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             if question.attempt_id != attempt.id:
                 raise HTTPException(status_code=403, detail="Question does not belong to this attempt")
 
+            # Check if this is a new answer or editing a previous one
+            is_editing_previous = question.status == "answered"
+
             # Update question with answer (use helper methods for alternate field names)
             question.candidate_answer_text = answer.text_response
             question.candidate_answer_video_url = answer.get_video_url()
@@ -2235,31 +2444,31 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             question.answered_at = datetime.utcnow()
             question.status = "answered"
 
-            # Move to next question
-            attempt.current_question_index += 1
             attempt.auto_saved_at = datetime.utcnow()
 
-            # Check if there's a next question in current round
+            # Get the next question based on the submitted question's position and round
+            # This works correctly for both new answers and editing previous answers
             next_question_result = await db.execute(
                 select(AssessmentQuizAns)
                 .where(
                     AssessmentQuizAns.attempt_id == attempt.id,
-                    AssessmentQuizAns.round_type == attempt.current_round,
-                    AssessmentQuizAns.question_order == attempt.current_question_index + 1,
+                    AssessmentQuizAns.round_type == question.round_type,
+                    AssessmentQuizAns.question_order == question.question_order + 1,
                 )
                 .limit(1)
             )
             next_question = next_question_result.scalar_one_or_none()
 
+            # Only update current tracking if answering a new question (not editing)
+            if not is_editing_previous:
+                attempt.current_question_index = question.question_order
+                attempt.current_round = question.round_type
+
+            # Check if we've reached the end of this round (for the submitted question's round)
             round_completed = next_question is None
             assessment_completed = False
 
             if round_completed:
-                # Mark round end time
-                round_end_times = attempt.round_end_times or {}
-                round_end_times[attempt.current_round] = datetime.utcnow().isoformat()
-                attempt.round_end_times = round_end_times
-
                 # Check if there's a next round
                 rounds_order = []
                 if invitation.assessment.hr_enabled:
@@ -2269,19 +2478,12 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 if invitation.assessment.coding_enabled:
                     rounds_order.append("coding")
 
-                current_round_idx = rounds_order.index(attempt.current_round) if attempt.current_round in rounds_order else 0
+                # Find the index of the submitted question's round (not current_round)
+                submitted_round_idx = rounds_order.index(question.round_type) if question.round_type in rounds_order else 0
 
-                if current_round_idx < len(rounds_order) - 1:
-                    # Move to next round
-                    next_round = rounds_order[current_round_idx + 1]
-                    attempt.current_round = next_round
-                    attempt.current_round_order += 1
-                    attempt.current_question_index = 0
-
-                    # Mark round start time
-                    round_start_times = attempt.round_start_times or {}
-                    round_start_times[next_round] = datetime.utcnow().isoformat()
-                    attempt.round_start_times = round_start_times
+                if submitted_round_idx < len(rounds_order) - 1:
+                    # There's a next round - get its first question for the response
+                    next_round = rounds_order[submitted_round_idx + 1]
 
                     # Get first question of next round
                     next_question_result = await db.execute(
@@ -2294,16 +2496,39 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         .limit(1)
                     )
                     next_question = next_question_result.scalar_one_or_none()
-                else:
-                    # All rounds completed
-                    assessment_completed = True
 
-                    # Mark attempt and invitation as completed
-                    attempt.completed_at = datetime.utcnow()
-                    if attempt.started_at:
-                        attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
-                    invitation.status = InvitationStatus.COMPLETED
-                    invitation.completed_at = datetime.utcnow()
+                    # Only update tracking if this is a new answer (not editing previous)
+                    if not is_editing_previous:
+                        # Mark round end time
+                        round_end_times = attempt.round_end_times or {}
+                        round_end_times[question.round_type] = datetime.utcnow().isoformat()
+                        attempt.round_end_times = round_end_times
+
+                        # Move to next round
+                        attempt.current_round = next_round
+                        attempt.current_round_order += 1
+                        attempt.current_question_index = 0
+
+                        # Mark round start time
+                        round_start_times = attempt.round_start_times or {}
+                        round_start_times[next_round] = datetime.utcnow().isoformat()
+                        attempt.round_start_times = round_start_times
+                else:
+                    # All rounds completed - only mark as complete if not editing
+                    if not is_editing_previous:
+                        assessment_completed = True
+
+                        # Mark round end time
+                        round_end_times = attempt.round_end_times or {}
+                        round_end_times[question.round_type] = datetime.utcnow().isoformat()
+                        attempt.round_end_times = round_end_times
+
+                        # Mark attempt and invitation as completed
+                        attempt.completed_at = datetime.utcnow()
+                        if attempt.started_at:
+                            attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
+                        invitation.status = InvitationStatus.COMPLETED
+                        invitation.completed_at = datetime.utcnow()
 
             await db.commit()
 
@@ -2341,6 +2566,21 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                 )
                 questions_in_round = len(count_result.scalars().all())
 
+                # Calculate correct overall question number for next question
+                # by finding its position in the overall ordered list
+                all_questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                all_questions = all_questions_result.scalars().all()
+
+                next_overall_question_number = 1
+                for idx, q in enumerate(all_questions):
+                    if q.id == next_question.id:
+                        next_overall_question_number = idx + 1
+                        break
+
                 # Round name mapping
                 round_names = {
                     "hr": "HR Round",
@@ -2351,7 +2591,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
                 next_q_response = QuestionResponse(
                     question_id=str(next_question.id),
-                    question_number=attempt.current_question_index + 1,
+                    question_number=next_overall_question_number,
                     total_questions=attempt.total_questions or 0,
                     round_type=next_question.round_type,
                     round_name=round_name,
@@ -2426,17 +2666,17 @@ async def run_background_scoring(
     tenant_port: Optional[int],
     isolation_type: str,
     task_retry: int = 0,
-    max_task_retries: int = 1,  # Only 1 task retry (2 total attempts) to minimize API costs
+    max_task_retries: int = 3,  # More retries for accurate, complete evaluation
 ):
     """
     Background task to run scoring agent and save results.
     This runs independently of the HTTP request with its own database session.
 
-    For production - Cost-optimized retry strategy:
-    - Agent level: 3 attempts (2 retries) per task attempt
-    - Task level: 2 attempts (1 retry)
-    - Total worst case: 3 × 2 = 6 API calls max
-    - No fallback scoring - we need accurate AI scores only
+    PRIORITY: Accurate evaluation over speed.
+    - Agent level: 5 attempts per task attempt
+    - Task level: 4 attempts (3 retries)
+    - Will take time but ensures accurate, complete scoring
+    - NO fallback/partial scoring - only accurate AI evaluation
     """
     import traceback
 
@@ -2492,9 +2732,10 @@ async def run_background_scoring(
 
             print(f"[BACKGROUND_SCORING] Calling scoring agent for {len(quiz_answers)} questions...")
 
-            # Run scoring agent with retry mechanism (3 attempts)
-            MAX_SCORING_RETRIES = 3
-            RETRY_DELAY_SECONDS = 2
+            # Run scoring agent with retry mechanism
+            # PRIORITY: Accurate evaluation - allow multiple retries and sufficient time
+            MAX_SCORING_RETRIES = 5  # More retries for reliable completion
+            RETRY_DELAY_SECONDS = 10  # More wait time between retries
 
             scoring_result = None
             last_error = None
@@ -2527,48 +2768,107 @@ async def run_background_scoring(
 
             print(f"[BACKGROUND_SCORING] Scoring complete: {scoring_result.get('overall_score', 'N/A')}%")
 
-            # Store results in database
-            result_record = AssessmentResult(
-                attempt_id=attempt.id,
-                overall_score=scoring_result.get("overall_score", 0),
-                pass_status=scoring_result.get("pass_status", "failed"),
-                passing_threshold=scoring_result.get("passing_threshold", 60),
-                round_scores=scoring_result.get("round_scores", []),
-                candidate_insights=scoring_result.get("candidate_insights"),
-                skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
-                hiring_recommendation=scoring_result.get("hiring_recommendation"),
-                recommendation_reason=scoring_result.get("recommendation_reason"),
-                summary=scoring_result.get("candidate_insights", {}).get("summary"),
-                total_time_taken_seconds=scoring_result.get("time_analysis", {}).get("total_time_taken_seconds"),
-                average_time_per_question=scoring_result.get("time_analysis", {}).get("average_time_per_question"),
-                time_management_rating=scoring_result.get("time_analysis", {}).get("time_management_rating"),
+            # Check if result already exists for this attempt
+            existing_result = await db.execute(
+                select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
             )
+            existing_result = existing_result.scalar_one_or_none()
 
-            # Extract round scores
+            # Prepare round scores data
+            hr_score = None
+            hr_weightage = None
+            hr_questions_total = None
+            hr_questions_correct = None
+            technical_score = None
+            technical_weightage = None
+            technical_questions_total = None
+            technical_questions_correct = None
+            coding_score = None
+            coding_weightage = None
+            coding_questions_total = None
+
             for round_score in scoring_result.get("round_scores", []):
                 if round_score.get("round_type") == "hr":
-                    result_record.hr_score = round_score.get("raw_score")
-                    result_record.hr_weightage = round_score.get("weightage_percent")
-                    result_record.hr_questions_total = round_score.get("questions_total")
-                    result_record.hr_questions_correct = round_score.get("questions_correct")
+                    hr_score = round_score.get("raw_score")
+                    hr_weightage = round_score.get("weightage_percent")
+                    hr_questions_total = round_score.get("questions_total")
+                    hr_questions_correct = round_score.get("questions_correct")
                 elif round_score.get("round_type") == "technical":
-                    result_record.technical_score = round_score.get("raw_score")
-                    result_record.technical_weightage = round_score.get("weightage_percent")
-                    result_record.technical_questions_total = round_score.get("questions_total")
-                    result_record.technical_questions_correct = round_score.get("questions_correct")
+                    technical_score = round_score.get("raw_score")
+                    technical_weightage = round_score.get("weightage_percent")
+                    technical_questions_total = round_score.get("questions_total")
+                    technical_questions_correct = round_score.get("questions_correct")
                 elif round_score.get("round_type") == "coding":
-                    result_record.coding_score = round_score.get("raw_score")
-                    result_record.coding_weightage = round_score.get("weightage_percent")
-                    result_record.coding_questions_total = round_score.get("questions_total")
+                    coding_score = round_score.get("raw_score")
+                    coding_weightage = round_score.get("weightage_percent")
+                    coding_questions_total = round_score.get("questions_total")
 
-            db.add(result_record)
+            if existing_result:
+                # Update existing result
+                print(f"[BACKGROUND_SCORING] Updating existing result for attempt {attempt.id}")
+                existing_result.overall_score = scoring_result.get("overall_score", 0)
+                existing_result.pass_status = scoring_result.get("pass_status", "failed")
+                existing_result.passing_threshold = scoring_result.get("passing_threshold", 60)
+                existing_result.round_scores = scoring_result.get("round_scores", [])
+                existing_result.candidate_insights = scoring_result.get("candidate_insights")
+                existing_result.skill_assessment = scoring_result.get("candidate_insights", {}).get("skill_assessment")
+                existing_result.hiring_recommendation = scoring_result.get("hiring_recommendation")
+                existing_result.recommendation_reason = scoring_result.get("recommendation_reason")
+                existing_result.summary = scoring_result.get("candidate_insights", {}).get("summary")
+                existing_result.total_time_taken_seconds = scoring_result.get("time_analysis", {}).get("total_time_taken_seconds")
+                existing_result.average_time_per_question = scoring_result.get("time_analysis", {}).get("average_time_per_question")
+                existing_result.time_management_rating = scoring_result.get("time_analysis", {}).get("time_management_rating")
+                existing_result.hr_score = hr_score
+                existing_result.hr_weightage = hr_weightage
+                existing_result.hr_questions_total = hr_questions_total
+                existing_result.hr_questions_correct = hr_questions_correct
+                existing_result.technical_score = technical_score
+                existing_result.technical_weightage = technical_weightage
+                existing_result.technical_questions_total = technical_questions_total
+                existing_result.technical_questions_correct = technical_questions_correct
+                existing_result.coding_score = coding_score
+                existing_result.coding_weightage = coding_weightage
+                existing_result.coding_questions_total = coding_questions_total
+            else:
+                # Create new result
+                print(f"[BACKGROUND_SCORING] Creating new result for attempt {attempt.id}")
+                result_record = AssessmentResult(
+                    attempt_id=attempt.id,
+                    overall_score=scoring_result.get("overall_score", 0),
+                    pass_status=scoring_result.get("pass_status", "failed"),
+                    passing_threshold=scoring_result.get("passing_threshold", 60),
+                    round_scores=scoring_result.get("round_scores", []),
+                    candidate_insights=scoring_result.get("candidate_insights"),
+                    skill_assessment=scoring_result.get("candidate_insights", {}).get("skill_assessment"),
+                    hiring_recommendation=scoring_result.get("hiring_recommendation"),
+                    recommendation_reason=scoring_result.get("recommendation_reason"),
+                    summary=scoring_result.get("candidate_insights", {}).get("summary"),
+                    total_time_taken_seconds=scoring_result.get("time_analysis", {}).get("total_time_taken_seconds"),
+                    average_time_per_question=scoring_result.get("time_analysis", {}).get("average_time_per_question"),
+                    time_management_rating=scoring_result.get("time_analysis", {}).get("time_management_rating"),
+                    hr_score=hr_score,
+                    hr_weightage=hr_weightage,
+                    hr_questions_total=hr_questions_total,
+                    hr_questions_correct=hr_questions_correct,
+                    technical_score=technical_score,
+                    technical_weightage=technical_weightage,
+                    technical_questions_total=technical_questions_total,
+                    technical_questions_correct=technical_questions_correct,
+                    coding_score=coding_score,
+                    coding_weightage=coding_weightage,
+                    coding_questions_total=coding_questions_total,
+                )
+                db.add(result_record)
 
             # Update individual question scores
             for q_eval in scoring_result.get("question_evaluations", []):
                 # Handle feedback - could be string or object
                 feedback_data = q_eval.get("feedback", "")
                 if isinstance(feedback_data, dict):
-                    feedback_text = feedback_data.get("summary", "")
+                    # Store full feedback as JSON string to preserve all components
+                    # (summary, correct_answer, strengths, improvements, penalties_applied)
+                    import json
+                    feedback_text = json.dumps(feedback_data)
                     strengths = feedback_data.get("strengths", [])
                     improvements = feedback_data.get("improvements", [])
                 else:
@@ -2636,10 +2936,21 @@ async def run_background_scoring(
                 )
                 print(f"[BACKGROUND_SCORING] Updated question {question_uuid}: score={score_percent}%")
 
-            # Update attempt with final scores
-            attempt.overall_score = scoring_result.get("overall_score", 0)
-            attempt.passed = scoring_result.get("pass_status") == "passed"
-            attempt.ai_evaluation = scoring_result
+            # Update attempt with final scores using explicit update() for reliable commit
+            # Direct object modification may not track properly in async sessions
+            pass_status = scoring_result.get("pass_status", "failed")
+            is_passed = pass_status == "passed"
+
+            await db.execute(
+                update(AssessmentAttempt)
+                .where(AssessmentAttempt.id == attempt_id)
+                .values(
+                    overall_score=scoring_result.get("overall_score", 0),
+                    passed=is_passed,
+                    ai_evaluation=scoring_result,
+                )
+            )
+            print(f"[BACKGROUND_SCORING] Updated attempt: overall_score={scoring_result.get('overall_score', 0)}%, passed={is_passed}")
 
             await db.commit()
             print(f"[BACKGROUND_SCORING] [OK] Scoring results stored for attempt {attempt_id}")
@@ -2650,7 +2961,7 @@ async def run_background_scoring(
 
         # Retry the entire task if we haven't exceeded max retries
         if task_retry < max_task_retries:
-            wait_time = (task_retry + 1) * 10  # Progressive backoff: 10s, 20s, 30s
+            wait_time = (task_retry + 1) * 30  # Progressive backoff: 30s, 60s, 90s, 120s
             print(f"[BACKGROUND_SCORING] Will retry in {wait_time} seconds (attempt {task_retry + 2}/{max_task_retries + 1})")
             await asyncio.sleep(wait_time)
 
@@ -2668,10 +2979,11 @@ async def run_background_scoring(
                 max_task_retries=max_task_retries,
             )
         else:
-            # All retries exhausted - create fallback error result so candidate isn't stuck forever
+            # All retries exhausted - mark for MANUAL REVIEW (not fake scores)
+            # This does NOT create fake scores - it flags the submission for human review
             print(f"[BACKGROUND_SCORING] [CRITICAL] All {max_task_retries + 1} scoring attempts failed for attempt {attempt_id}")
             print(f"[BACKGROUND_SCORING] Error: {scoring_error}")
-            print(f"[BACKGROUND_SCORING] Creating fallback error result...")
+            print(f"[BACKGROUND_SCORING] Marking submission for MANUAL REVIEW (no automated scores assigned)...")
 
             # Create a fallback result so the candidate can see something instead of waiting forever
             try:
@@ -2690,33 +3002,35 @@ async def run_background_scoring(
                         print(f"[BACKGROUND_SCORING] Result already exists for attempt {attempt_id}, skipping fallback")
                         return
 
-                    # Create error result so candidate isn't stuck
+                    # Create MANUAL REVIEW marker - NOT fake scores
+                    # This flags the submission for human evaluation
                     error_result = AssessmentResult(
                         attempt_id=attempt_id,
-                        overall_score=0,
-                        pass_status="error",
+                        overall_score=None,  # NULL - no automated score assigned
+                        pass_status="pending_manual_review",  # Requires human review
                         passing_threshold=70,
                         round_scores=[],
                         candidate_insights={
-                            "summary": "We encountered an issue while evaluating your responses. Our team has been notified and will review your submission manually.",
+                            "summary": "Automated evaluation could not be completed. This submission requires manual review by a recruiter.",
                             "strengths": [],
                             "improvement_areas": [],
-                            "error": str(scoring_error)[:500],
+                            "status": "manual_review_required",
+                            "error_details": str(scoring_error)[:500],
                         },
-                        hiring_recommendation="pending_review",
-                        recommendation_reason="Automated scoring encountered an error. Manual review required.",
-                        summary="Scoring error - manual review required",
+                        hiring_recommendation="pending_manual_review",
+                        recommendation_reason="Automated scoring could not complete after multiple attempts. Human review is required to evaluate this candidate's submission accurately.",
+                        summary="Requires manual review - automated scoring unavailable",
                     )
                     db.add(error_result)
 
-                    # Update attempt to show error state
+                    # Update attempt - DO NOT set passed=True/False, leave as None for manual review
                     await db.execute(
                         update(AssessmentAttempt)
                         .where(AssessmentAttempt.id == attempt_id)
                         .values(
-                            overall_score=0,
-                            passed=False,
-                            ai_evaluation={"error": str(scoring_error)[:500], "status": "scoring_failed"},
+                            overall_score=None,  # No automated score
+                            passed=None,  # Requires manual determination
+                            ai_evaluation={"status": "manual_review_required", "error": str(scoring_error)[:500]},
                         )
                     )
 
@@ -2779,6 +3093,14 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             if not attempt:
                 raise HTTPException(status_code=400, detail="No attempt found")
 
+            # Load assessment to get duration_minutes for time-based unit calculation
+            from app.models.assessment import Assessment
+            assessment_result = await db.execute(
+                select(Assessment).where(Assessment.id == invitation.assessment_id)
+            )
+            assessment = assessment_result.scalar_one_or_none()
+            duration_minutes = assessment.duration_minutes if assessment else 30  # Default 30 minutes
+
             # Mark as completed
             attempt.completed_at = datetime.utcnow()
             if attempt.started_at:
@@ -2811,12 +3133,17 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             await db.commit()
 
             # UN04: Consume units from tenant's pool (landlord DB)
-            # Only deduct 0.5 units if 100% completed, otherwise 0 units
+            # Time-based unit deduction: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
             from app.middleware.unit_validation import determine_unit_deduction, consume_assessment_units, log_assessment_attempt
             from app.database import AsyncSessionLocal
             from app.services.usage_tracking import track_usage_external
 
-            units_to_deduct = determine_unit_deduction(completion_percentage)
+            time_spent_seconds = attempt.time_spent_seconds or 0
+            units_to_deduct = determine_unit_deduction(
+                completion_percentage=completion_percentage,
+                time_spent_seconds=time_spent_seconds,
+                duration_minutes=duration_minutes,
+            )
             print(f"[UNIT] Units to deduct: {units_to_deduct} AS")
 
             if units_to_deduct > 0:
@@ -2837,6 +3164,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
 
                         if unit_consumed:
                             invitation.unit_consumed = True
+                            invitation.units_consumed_amount = units_to_deduct  # Store actual unit amount (0, 0.5, or 1)
                             await db.commit()
                             print(f"[UNIT] Successfully consumed {units_to_deduct} AS units. Remaining: {remaining_units}")
 
@@ -2883,8 +3211,9 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                         print(f"[UNIT] Error during unit consumption: {unit_error}")
                         # Don't fail the completion, just log the error
             else:
-                print(f"[UNIT] No units deducted (completion: {completion_percentage}%)")
+                print(f"[UNIT] No units deducted (time: {time_spent_seconds}s < 20% of {duration_minutes} min)")
                 invitation.unit_consumed = False
+                invitation.units_consumed_amount = 0  # Explicitly set to 0
                 await db.commit()
 
             # Start background scoring task
@@ -3043,6 +3372,36 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                 if q.correct_answer:
                     correct_ans = q.correct_answer if isinstance(q.correct_answer, list) else [q.correct_answer]
 
+                # Parse feedback JSON to extract all components
+                feedback_text = ""
+                feedback_summary = ""
+                ideal_answer = ""
+                strengths = q.strengths or []
+                improvements = q.improvements or []
+                penalties_applied = []
+
+                if q.feedback:
+                    try:
+                        import json
+                        feedback_data = json.loads(q.feedback) if isinstance(q.feedback, str) and q.feedback.startswith('{') else None
+                        if feedback_data and isinstance(feedback_data, dict):
+                            feedback_summary = feedback_data.get("summary", "")
+                            ideal_answer = feedback_data.get("correct_answer", "")
+                            # Use from JSON if not already set from columns
+                            if not strengths:
+                                strengths = feedback_data.get("strengths", [])
+                            if not improvements:
+                                improvements = feedback_data.get("improvements", [])
+                            penalties_applied = feedback_data.get("penalties_applied", [])
+                            # Build readable feedback text
+                            feedback_text = feedback_summary
+                        else:
+                            feedback_text = q.feedback
+                            feedback_summary = q.feedback
+                    except (json.JSONDecodeError, TypeError):
+                        feedback_text = q.feedback or ""
+                        feedback_summary = q.feedback or ""
+
                 question_evaluations.append(QuestionEvaluationResponse(
                     question_id=str(q.id),
                     question_text=q.question_text or "",
@@ -3052,9 +3411,12 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                     points_earned=float(q.points_earned or 0),
                     points_possible=float(q.points or 10),
                     is_correct=q.is_correct or False,
-                    feedback=q.feedback or "",
-                    strengths=q.strengths or [],
-                    areas_for_improvement=q.improvements or [],
+                    feedback=feedback_text,
+                    feedback_summary=feedback_summary,
+                    ideal_answer=ideal_answer,
+                    strengths=strengths,
+                    areas_for_improvement=improvements,
+                    penalties_applied=penalties_applied,
                     # Candidate's answer
                     candidate_answer_text=q.candidate_answer_text,
                     candidate_selected_options=q.candidate_selected_options,
@@ -3072,28 +3434,29 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
                 round_questions = [q for q in questions if q.round_type == round_type]
                 if round_questions:
                     total_points = sum(q.points or 10 for q in round_questions)
-                    earned_points = sum(q.score or 0 for q in round_questions)
+                    # Use points_earned (actual points) instead of score (percentage)
+                    earned_points = sum(q.points_earned or 0 for q in round_questions)
                     raw_score = (earned_points / total_points * 100) if total_points > 0 else 0
                     # Count correct answers based on question type
                     # MCQ: must be 100% correct (exact match)
                     # Behavioral/Text: must score >= 70% to be considered "correct"
                     # Coding: must score >= 60% (pass most test cases)
+                    # Note: q.score is a percentage (0-100)
                     def is_correct(q):
-                        score = q.score or 0
-                        points = q.points or 10
+                        score = q.score or 0  # This is percentage 0-100
                         q_type = (q.question_type or "").lower()
                         if q_type in ("single_choice", "multiple_choice"):
-                            # MCQ must be exactly correct
-                            return score >= points * 0.99  # Allow tiny float errors
+                            # MCQ must be ~100% (allow tiny float errors)
+                            return score >= 99
                         elif q_type in ("behavioral", "situational", "text"):
                             # Text questions need >= 70% to be "correct"
-                            return score >= points * 0.7
+                            return score >= 70
                         elif q_type == "coding":
                             # Coding needs >= 60%
-                            return score >= points * 0.6
+                            return score >= 60
                         else:
                             # Default: 70% threshold
-                            return score >= points * 0.7
+                            return score >= 70
                     correct_count = sum(1 for q in round_questions if is_correct(q))
 
                     # Get weightage from assessment
@@ -3171,6 +3534,9 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
     Send heartbeat to keep session alive and track proctoring status.
     AS-20: This endpoint is for candidates only.
     """
+    from sqlalchemy.orm.attributes import flag_modified
+    import traceback
+
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -3184,12 +3550,18 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
         tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
         isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
 
+    # Safely convert port to int
+    try:
+        port_int = int(tenant_port) if tenant_port and str(tenant_port).strip() else None
+    except (ValueError, TypeError):
+        port_int = None
+
     try:
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             tenant_db_name,
             tenant_schema,
             tenant_host,
-            int(tenant_port) if tenant_port else None,
+            port_int,
             isolation_type,
         ) as db:
             # Find invitation
@@ -3221,13 +3593,17 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
             # Track tab switch if tab not visible
             if heartbeat.tab_visible is False:  # Explicitly false, not just falsy
                 attempt.tab_switch_count = (attempt.tab_switch_count or 0) + 1
-                violations = attempt.proctoring_violations or []
+                # Create a NEW list to avoid JSONB mutation issues on Windows
+                existing_violations = attempt.proctoring_violations or []
                 event_timestamp = heartbeat.timestamp or datetime.utcnow()
-                violations.append({
+                new_violations = list(existing_violations)  # Create a copy
+                new_violations.append({
                     "type": "tab_not_visible",
-                    "timestamp": event_timestamp.isoformat(),
+                    "timestamp": event_timestamp.isoformat() if hasattr(event_timestamp, 'isoformat') else str(event_timestamp),
                 })
-                attempt.proctoring_violations = violations
+                attempt.proctoring_violations = new_violations
+                # Mark JSONB field as modified for SQLAlchemy dirty tracking
+                flag_modified(attempt, "proctoring_violations")
 
             # Update camera/screen status
             if heartbeat.camera_active is not None:
@@ -3254,7 +3630,8 @@ async def send_heartbeat(token: str, heartbeat: HeartbeatRequest, request: Reque
     except HTTPException:
         raise
     except Exception as e:
-        print(f"[CANDIDATE] Error processing heartbeat: {e}")
+        print(f"[CANDIDATE] Error processing heartbeat: {type(e).__name__}: {e}")
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -3318,8 +3695,14 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
             severity = "low"
             if event.event_type in ["copy_attempt", "paste_attempt"]:
                 severity = "medium"
-            elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
+            elif event.event_type in ["camera_disabled", "microphone_disabled", "screen_share_stopped"]:
                 severity = "high"
+            elif event.event_type in ["camera_obstructed", "multiple_voices"]:
+                severity = "high"
+            elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
+                severity = "high"
+            elif event.event_type in ["voice_detected"]:
+                severity = "medium"
             elif event.event_type in ["tab_switch", "window_blur"]:
                 severity = "low"
 
@@ -3367,6 +3750,34 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 attempt.proctoring_violations = violations
 
             elif event.event_type in ["camera_disabled", "screen_share_stopped"]:
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            # New proctoring events
+            elif event.event_type in ["voice_detected", "multiple_voices"]:
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            elif event.event_type in ["microphone_disabled", "camera_obstructed"]:
+                violations = attempt.proctoring_violations or []
+                violations.append({
+                    "type": event.event_type,
+                    "timestamp": event_timestamp.isoformat(),
+                    "details": event_details,
+                })
+                attempt.proctoring_violations = violations
+
+            elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
                 violations = attempt.proctoring_violations or []
                 violations.append({
                     "type": event.event_type,
@@ -3686,13 +4097,22 @@ async def retry_scoring(attempt_id: str, request: Request):
             )
             existing_result = result_check.scalar_one_or_none()
 
+            # Allow re-scoring if existing result is an error or has pass_status="error"
             if existing_result:
-                return {
-                    "success": False,
-                    "message": "Results already exist for this attempt",
-                    "overall_score": existing_result.overall_score,
-                    "pass_status": existing_result.pass_status,
-                }
+                if existing_result.pass_status == "error" or existing_result.overall_score == 0:
+                    # Delete the error result to allow re-scoring
+                    print(f"[ADMIN] Deleting error result for attempt {attempt_id} to allow re-scoring")
+                    await db.execute(
+                        delete(AssessmentResult).where(AssessmentResult.attempt_id == attempt_uuid)
+                    )
+                    await db.commit()
+                else:
+                    return {
+                        "success": False,
+                        "message": "Valid results already exist for this attempt",
+                        "overall_score": existing_result.overall_score,
+                        "pass_status": existing_result.pass_status,
+                    }
 
             # Start background scoring task
             print(f"[ADMIN] Starting manual scoring retry for attempt {attempt_id}")

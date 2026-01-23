@@ -37,7 +37,7 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8001
 
 2. **Check the API:**
    ```bash
-   curl http://localhost:8001/api/v1/users
+   curl http://localhost:8000/api/v1/users
    ```
 
 3. **Verify the response:**
