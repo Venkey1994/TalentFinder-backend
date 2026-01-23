@@ -136,6 +136,15 @@ class AssessmentService:
             )
             jd_titles = {row[0]: row[1] for row in jd_result.fetchall()}
 
+        # Fetch user names for created_by
+        user_ids = [a.created_by for a in assessments if a.created_by]
+        user_names = {}
+        if user_ids:
+            user_result = await self.db.execute(
+                select(User.id, User.name).where(User.id.in_(user_ids))
+            )
+            user_names = {row[0]: row[1] for row in user_result.fetchall()}
+
         # Get all assessment IDs to batch fetch counts
         assessment_ids = [a.id for a in assessments]
 
@@ -237,13 +246,19 @@ class AssessmentService:
             tech_score = avg_tech_scores.get(a.id)
             coding_score = avg_coding_scores.get(a.id)
 
+            # Generate short_id from sequence_number (e.g., AS-001)
+            seq_num = getattr(a, 'sequence_number', None)
+            short_id = f"AS-{str(seq_num).zfill(3)}" if seq_num else None
+
             assessment_list.append({
                 "id": a.id,
                 "tenant_id": a.tenant_id,
                 "jd_id": a.jd_id,
                 "jd_title": jd_titles.get(a.jd_id, "Unknown"),
                 "created_by": a.created_by,
-                "created_by_name": None,
+                "created_by_name": user_names.get(a.created_by, "System"),
+                "sequence_number": seq_num,
+                "short_id": short_id,
                 "title": a.title,
                 "description": a.description,
                 "version": getattr(a, 'version', 1) or 1,
@@ -297,8 +312,16 @@ class AssessmentService:
         jd_coding_required = jd.coding_required if jd else False
         jd_supported_languages = jd.supported_languages if jd else []
 
+        # Generate sequence_number for this tenant (for persistent Assessment ID like AS-001)
+        max_seq_result = await self.db.execute(
+            select(func.coalesce(func.max(Assessment.sequence_number), 0))
+            .where(Assessment.tenant_id == tenant_id)
+        )
+        next_sequence_number = (max_seq_result.scalar() or 0) + 1
+
         assessment = Assessment(
             tenant_id=tenant_id,
+            sequence_number=next_sequence_number,  # Persistent sequence for AS-001, AS-002, etc.
             jd_id=data.jd_id,
             jd_version=jd_version,  # Store the JD version at time of assessment creation
             # JD Metadata Snapshot
@@ -1433,28 +1456,36 @@ class AssessmentService:
         result = await self.db.execute(query)
         invitations = result.unique().scalars().all()
 
-        # Get user names for invited_by
-        # Use raw SQL to avoid User model tenant_id column issue in schema-isolated tenants
-        from sqlalchemy import text
-        user_ids = list(set([inv.invited_by for inv in invitations if inv.invited_by]))
+        # Get user names for invited_by, refund_requested_by, and refund_processed_by using ORM
+        from app.models.user import User
+        user_ids = set()
+        for inv in invitations:
+            if inv.invited_by:
+                user_ids.add(inv.invited_by)
+            if inv.refund_requested_by:
+                user_ids.add(inv.refund_requested_by)
+            if inv.refund_processed_by:
+                user_ids.add(inv.refund_processed_by)
+
         user_map = {}
         if user_ids:
-            # Convert UUIDs to strings for SQL IN clause
-            user_ids_str = ", ".join([f"'{str(uid)}'" for uid in user_ids])
             try:
-                result = await self.db.execute(
-                    text(f"SELECT id, name, email FROM users WHERE id IN ({user_ids_str})")
+                user_result = await self.db.execute(
+                    select(User.id, User.name, User.email).where(User.id.in_(list(user_ids)))
                 )
-                for row in result.all():
-                    user_map[str(row.id)] = {"name": row.name, "email": row.email}
+                for row in user_result.fetchall():
+                    user_map[str(row[0])] = {"name": row[1], "email": row[2]}
             except Exception as e:
-                # If query fails, just continue without user info
-                pass
+                # Log the error but continue without user info
+                print(f"[AUDIT-TRAIL] Warning: Failed to fetch user names: {e}")
 
         # Format response
         items = []
         for inv in invitations:
-            invited_by_info = user_map.get(str(inv.invited_by), {})
+            invited_by_info = user_map.get(str(inv.invited_by), {}) if inv.invited_by else {}
+            refund_requested_by_info = user_map.get(str(inv.refund_requested_by), {}) if inv.refund_requested_by else {}
+            refund_processed_by_info = user_map.get(str(inv.refund_processed_by), {}) if inv.refund_processed_by else {}
+
             items.append({
                 "id": inv.id,
                 "tenant_id": inv.tenant_id,
@@ -1480,8 +1511,10 @@ class AssessmentService:
                 "refund_status": inv.refund_status or RefundStatus.NONE,
                 "refund_reason": inv.refund_reason,
                 "refund_requested_by": inv.refund_requested_by,
+                "refund_requested_by_name": refund_requested_by_info.get("name"),
                 "refund_requested_at": inv.refund_requested_at,
                 "refund_processed_by": inv.refund_processed_by,
+                "refund_processed_by_name": refund_processed_by_info.get("name"),
                 "refund_processed_at": inv.refund_processed_at,
                 "refund_rejection_reason": inv.refund_rejection_reason,
             })
@@ -1498,6 +1531,304 @@ class AssessmentService:
         }
 
         return items, total, summary_stats
+
+    # 4b. Combined Audit Trail API (Lifecycle + Candidate Activities)
+    async def get_combined_audit_trail(
+        self,
+        tenant_id: UUID,
+        category: Optional[str] = None,  # "assessment_lifecycle" or "candidate_activity"
+        assessment_id: Optional[UUID] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> Tuple[List[Dict], int, Dict]:
+        """Get combined audit trail with both lifecycle events and candidate activities."""
+        from app.models.audit import AuditLog, AuditAction
+        from app.models.user import User
+
+        all_activities = []
+
+        # 1. Fetch Assessment Lifecycle Events from audit_logs table
+        if category is None or category == "assessment_lifecycle":
+            lifecycle_actions = [
+                AuditAction.ASSESSMENT_CREATE,
+                AuditAction.ASSESSMENT_UPDATE,
+                AuditAction.ASSESSMENT_DELETE,
+                AuditAction.ASSESSMENT_PUBLISH,
+            ]
+
+            lifecycle_query = select(AuditLog).where(
+                AuditLog.action.in_(lifecycle_actions),
+                AuditLog.entity_type == "assessment"
+            )
+
+            if not self.skip_tenant_filter:
+                lifecycle_query = lifecycle_query.where(AuditLog.tenant_id == tenant_id)
+
+            if assessment_id:
+                lifecycle_query = lifecycle_query.where(AuditLog.entity_id == assessment_id)
+
+            if date_from:
+                lifecycle_query = lifecycle_query.where(AuditLog.created_at >= date_from)
+
+            if date_to:
+                lifecycle_query = lifecycle_query.where(AuditLog.created_at <= date_to)
+
+            lifecycle_result = await self.db.execute(lifecycle_query)
+            lifecycle_logs = lifecycle_result.scalars().all()
+
+            # Get user names for lifecycle events
+            user_ids = set([log.user_id for log in lifecycle_logs if log.user_id])
+            user_map = {}
+            if user_ids:
+                try:
+                    user_result = await self.db.execute(
+                        select(User.id, User.name, User.email).where(User.id.in_(list(user_ids)))
+                    )
+                    for row in user_result.fetchall():
+                        user_map[str(row[0])] = {"name": row[1], "email": row[2]}
+                except Exception as e:
+                    print(f"[COMBINED-AUDIT] Warning: Failed to fetch user names: {e}")
+
+            # Map lifecycle events to combined format
+            action_to_type = {
+                AuditAction.ASSESSMENT_CREATE: ("assessment_created", "Assessment Created"),
+                AuditAction.ASSESSMENT_UPDATE: ("assessment_updated", "Assessment Updated"),
+                AuditAction.ASSESSMENT_DELETE: ("assessment_deleted", "Assessment Deleted"),
+                AuditAction.ASSESSMENT_PUBLISH: ("assessment_published", "Assessment Published"),
+            }
+
+            for log in lifecycle_logs:
+                activity_type, title = action_to_type.get(log.action, ("unknown", "Unknown Action"))
+                actor_info = user_map.get(str(log.user_id), {}) if log.user_id else {}
+                details = log.details or {}
+
+                all_activities.append({
+                    "id": log.id,
+                    "category": "assessment_lifecycle",
+                    "activity_type": activity_type,
+                    "title": title,
+                    "description": f"{title}: {details.get('title', details.get('assessment_title', 'Unknown'))}",
+                    "assessment_id": log.entity_id,
+                    "assessment_title": details.get("title") or details.get("assessment_title"),
+                    "jd_title": details.get("jd_title"),
+                    "actor_id": log.user_id,
+                    "actor_name": actor_info.get("name") or details.get("user_name") or details.get("created_by_name"),
+                    "actor_email": actor_info.get("email") or details.get("user_email") or details.get("created_by_email"),
+                    "candidate_name": None,
+                    "candidate_email": None,
+                    "score": None,
+                    "passed": None,
+                    "timestamp": log.created_at,
+                    "details": details,
+                })
+
+        # 2. Fetch Candidate Activities from assessment_invitations and audit_logs
+        if category is None or category == "candidate_activity":
+            # Get invitation-based events
+            inv_query = (
+                select(AssessmentInvitation)
+                .options(
+                    joinedload(AssessmentInvitation.assessment).joinedload(Assessment.job_description),
+                )
+            )
+
+            if not self.skip_tenant_filter:
+                inv_query = inv_query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+            if assessment_id:
+                inv_query = inv_query.where(AssessmentInvitation.assessment_id == assessment_id)
+
+            if date_from:
+                inv_query = inv_query.where(AssessmentInvitation.created_at >= date_from)
+
+            if date_to:
+                inv_query = inv_query.where(AssessmentInvitation.created_at <= date_to)
+
+            if search:
+                inv_query = inv_query.where(
+                    or_(
+                        AssessmentInvitation.candidate_name.ilike(f"%{search}%"),
+                        AssessmentInvitation.candidate_email.ilike(f"%{search}%"),
+                    )
+                )
+
+            inv_result = await self.db.execute(inv_query)
+            invitations = inv_result.unique().scalars().all()
+
+            # Get user names for invited_by
+            inv_user_ids = set([inv.invited_by for inv in invitations if inv.invited_by])
+            inv_user_map = {}
+            if inv_user_ids:
+                try:
+                    user_result = await self.db.execute(
+                        select(User.id, User.name, User.email).where(User.id.in_(list(inv_user_ids)))
+                    )
+                    for row in user_result.fetchall():
+                        inv_user_map[str(row[0])] = {"name": row[1], "email": row[2]}
+                except Exception as e:
+                    print(f"[COMBINED-AUDIT] Warning: Failed to fetch inviter names: {e}")
+
+            # Create events for each invitation based on status
+            for inv in invitations:
+                actor_info = inv_user_map.get(str(inv.invited_by), {}) if inv.invited_by else {}
+                assessment_title = inv.assessment.title if inv.assessment else "Unknown"
+                jd_title = inv.assessment.job_description.title if inv.assessment and inv.assessment.job_description else "Unknown"
+
+                # Invitation sent event
+                all_activities.append({
+                    "id": inv.id,
+                    "category": "candidate_activity",
+                    "activity_type": "candidate_invited",
+                    "title": "Candidate Invited",
+                    "description": f"Invited {inv.candidate_name} to {assessment_title}",
+                    "assessment_id": inv.assessment_id,
+                    "assessment_title": assessment_title,
+                    "jd_title": jd_title,
+                    "actor_id": inv.invited_by,
+                    "actor_name": actor_info.get("name"),
+                    "actor_email": actor_info.get("email"),
+                    "candidate_name": inv.candidate_name,
+                    "candidate_email": inv.candidate_email,
+                    "score": None,
+                    "passed": None,
+                    "timestamp": inv.created_at,
+                    "details": {"invitation_id": str(inv.id)},
+                })
+
+                # Assessment started event (if started)
+                if inv.started_at:
+                    all_activities.append({
+                        "id": uuid.uuid4(),  # Generate unique ID for this event
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_started",
+                        "title": "Assessment Started",
+                        "description": f"{inv.candidate_name} started {assessment_title}",
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": inv.candidate_name,
+                        "actor_email": inv.candidate_email,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": None,
+                        "passed": None,
+                        "timestamp": inv.started_at,
+                        "details": {"invitation_id": str(inv.id)},
+                    })
+
+                # Assessment completed/failed/expired event
+                if inv.status == InvitationStatus.COMPLETED and inv.completed_at:
+                    # Try to get score from attempt
+                    attempt_query = select(AssessmentAttempt).where(
+                        AssessmentAttempt.invitation_id == inv.id
+                    )
+                    attempt_result = await self.db.execute(attempt_query)
+                    attempt = attempt_result.scalar_one_or_none()
+
+                    score = attempt.overall_score if attempt else None
+                    passed = attempt.passed if attempt else None
+
+                    all_activities.append({
+                        "id": uuid.uuid4(),
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_completed",
+                        "title": "Assessment Completed",
+                        "description": f"{inv.candidate_name} completed {assessment_title}" + (f" - Score: {score:.1f}%" if score else ""),
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": inv.candidate_name,
+                        "actor_email": inv.candidate_email,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": score,
+                        "passed": passed,
+                        "timestamp": inv.completed_at,
+                        "details": {"invitation_id": str(inv.id)},
+                    })
+                elif inv.status == InvitationStatus.FAILED:
+                    all_activities.append({
+                        "id": uuid.uuid4(),
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_failed",
+                        "title": "Assessment Failed",
+                        "description": f"{inv.candidate_name} failed {assessment_title}",
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": inv.candidate_name,
+                        "actor_email": inv.candidate_email,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": None,
+                        "passed": False,
+                        "timestamp": inv.completed_at or inv.created_at,
+                        "details": {"invitation_id": str(inv.id), "errors": inv.errors},
+                    })
+                elif inv.status == InvitationStatus.EXPIRED:
+                    all_activities.append({
+                        "id": uuid.uuid4(),
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_expired",
+                        "title": "Invitation Expired",
+                        "description": f"Invitation for {inv.candidate_name} to {assessment_title} expired",
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": None,
+                        "actor_email": None,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": None,
+                        "passed": None,
+                        "timestamp": inv.expires_at or inv.created_at,
+                        "details": {"invitation_id": str(inv.id)},
+                    })
+
+        # Sort all activities by timestamp (newest first)
+        all_activities.sort(key=lambda x: x["timestamp"] or datetime.min, reverse=True)
+
+        # Apply search filter if provided (for lifecycle events)
+        if search and category != "candidate_activity":
+            search_lower = search.lower()
+            all_activities = [
+                a for a in all_activities
+                if search_lower in (a.get("assessment_title") or "").lower()
+                or search_lower in (a.get("actor_name") or "").lower()
+                or search_lower in (a.get("candidate_name") or "").lower()
+                or search_lower in (a.get("description") or "").lower()
+            ]
+
+        # Calculate total and apply pagination
+        total = len(all_activities)
+        start_idx = (page - 1) * page_size
+        end_idx = start_idx + page_size
+        paginated_activities = all_activities[start_idx:end_idx]
+
+        # Calculate stats
+        lifecycle_events = [a for a in all_activities if a["category"] == "assessment_lifecycle"]
+        candidate_events = [a for a in all_activities if a["category"] == "candidate_activity"]
+
+        stats = {
+            "total_lifecycle_events": len(lifecycle_events),
+            "total_candidate_events": len(candidate_events),
+            "assessments_created": len([a for a in lifecycle_events if a["activity_type"] == "assessment_created"]),
+            "assessments_deleted": len([a for a in lifecycle_events if a["activity_type"] == "assessment_deleted"]),
+            "assessments_archived": len([a for a in lifecycle_events if a["activity_type"] == "assessment_archived"]),
+            "candidates_invited": len([a for a in candidate_events if a["activity_type"] == "candidate_invited"]),
+            "candidates_completed": len([a for a in candidate_events if a["activity_type"] == "candidate_completed"]),
+            "candidates_in_progress": len([a for a in candidate_events if a["activity_type"] == "candidate_started"]) - len([a for a in candidate_events if a["activity_type"] in ["candidate_completed", "candidate_failed", "candidate_expired"]]),
+            "candidates_not_started": len([a for a in candidate_events if a["activity_type"] == "candidate_invited"]) - len([a for a in candidate_events if a["activity_type"] == "candidate_started"]),
+        }
+
+        return paginated_activities, total, stats
 
     # 5. Request Refund API
     async def request_refund(

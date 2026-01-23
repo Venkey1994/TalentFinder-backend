@@ -35,6 +35,8 @@ from app.schemas.assessment import (
     AssessmentCloneResponse,
     ExportFormat,
     AuditTrailListResponse,
+    CombinedAuditTrailResponse,
+    CombinedAuditActivity,
     RefundRequestCreate,
     RefundRequestResponse,
     RefundProcessRequest,
@@ -499,6 +501,50 @@ async def get_audit_trail(
 
     return AuditTrailListResponse(
         items=items,
+        total=total,
+        page=page,
+        page_size=page_size,
+        **stats,
+    )
+
+
+# 4b. Combined Audit Trail API (Must be before /{assessment_id} route)
+@router.get("/audit-trail/combined", response_model=CombinedAuditTrailResponse)
+async def get_combined_audit_trail(
+    category: Optional[str] = Query(None, description="Filter by category: 'assessment_lifecycle' or 'candidate_activity'"),
+    assessment_id: Optional[UUID] = None,
+    date_from: Optional[datetime] = None,
+    date_to: Optional[datetime] = None,
+    search: Optional[str] = None,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get combined audit trail showing both assessment lifecycle events and candidate activities.
+
+    Categories:
+    - assessment_lifecycle: Assessment created, updated, deleted, published, archived
+    - candidate_activity: Invitation sent, assessment started, completed, failed, expired
+
+    Returns a unified timeline view sorted by timestamp (newest first).
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    items, total, stats = await assessment_service.get_combined_audit_trail(
+        tenant_id=current_user.tenant_id,
+        category=category,
+        assessment_id=assessment_id,
+        date_from=date_from,
+        date_to=date_to,
+        search=search,
+        page=page,
+        page_size=page_size,
+    )
+
+    return CombinedAuditTrailResponse(
+        items=[CombinedAuditActivity(**item) for item in items],
         total=total,
         page=page,
         page_size=page_size,
@@ -1441,8 +1487,11 @@ async def list_invitations(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    List all invitations for an assessment.
+    List all invitations for an assessment with progress tracking data.
     """
+    from sqlalchemy import select
+    from app.models.assessment import AssessmentAttempt
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     # Get the assessment to get title
@@ -1460,28 +1509,73 @@ async def list_invitations(
         page_size=page_size,
     )
 
-    # Build response items
-    items = [
-        InvitationResponse(
-            id=inv.id,
-            assessment_id=inv.assessment_id,
-            assessment_title=assessment_title,
-            candidate_name=inv.candidate_name,
-            candidate_email=inv.candidate_email,
-            resume_id=inv.resume_id,
-            invitation_token=inv.invitation_token,
-            invitation_link=f"/assessment/take/{inv.invitation_token}",
-            status=inv.status,
-            sent_at=inv.sent_at,
-            opened_at=inv.opened_at,
-            started_at=inv.started_at,
-            completed_at=inv.completed_at,
-            expires_at=inv.expires_at,
-            consent_accepted=inv.consent_accepted or False,
-            created_at=inv.created_at,
+    # Fetch attempt data for all invitations in one query
+    invitation_ids = [inv.id for inv in invitations]
+    attempts_map = {}
+    if invitation_ids:
+        attempts_result = await db.execute(
+            select(AssessmentAttempt).where(AssessmentAttempt.invitation_id.in_(invitation_ids))
         )
-        for inv in invitations
-    ]
+        attempts = attempts_result.scalars().all()
+        attempts_map = {a.invitation_id: a for a in attempts}
+
+    # Build response items with progress data
+    items = []
+    for inv in invitations:
+        attempt = attempts_map.get(inv.id)
+
+        # Calculate progress percentage
+        progress_percent = None
+        current_question = None
+        total_questions = None
+        time_spent_minutes = None
+        overall_score = None
+        passed = None
+
+        if attempt:
+            total_questions = attempt.total_questions or 0
+            current_question = attempt.current_question_index or 0
+
+            if total_questions > 0:
+                progress_percent = int((current_question / total_questions) * 100)
+                # Cap at 100%
+                progress_percent = min(progress_percent, 100)
+
+            if attempt.time_spent_seconds:
+                time_spent_minutes = attempt.time_spent_seconds // 60
+
+            if attempt.overall_score is not None:
+                overall_score = float(attempt.overall_score)
+
+            passed = attempt.passed
+
+        items.append(
+            InvitationResponse(
+                id=inv.id,
+                assessment_id=inv.assessment_id,
+                assessment_title=assessment_title,
+                candidate_name=inv.candidate_name,
+                candidate_email=inv.candidate_email,
+                resume_id=inv.resume_id,
+                invitation_token=inv.invitation_token,
+                invitation_link=f"/assessment/take/{inv.invitation_token}",
+                status=inv.status,
+                sent_at=inv.sent_at,
+                opened_at=inv.opened_at,
+                started_at=inv.started_at,
+                completed_at=inv.completed_at,
+                expires_at=inv.expires_at,
+                consent_accepted=inv.consent_accepted or False,
+                created_at=inv.created_at,
+                # Progress tracking fields
+                progress_percent=progress_percent,
+                current_question=current_question,
+                total_questions=total_questions,
+                time_spent_minutes=time_spent_minutes,
+                overall_score=overall_score,
+                passed=passed,
+            )
+        )
 
     return InvitationListResponse(
         items=items,

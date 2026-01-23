@@ -145,6 +145,7 @@ class Assessment(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # No FK - tenants table is in landlord DB
+    sequence_number = Column(Integer, nullable=True)  # Per-tenant sequence number for short_id (AS-001, AS-002, etc.)
     jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="CASCADE"), nullable=False)
     jd_version = Column(Integer, default=1)  # Tracks which JD version was used when assessment was created
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
