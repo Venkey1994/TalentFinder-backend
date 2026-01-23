@@ -136,6 +136,16 @@ class AssessmentService:
             )
             jd_titles = {row[0]: row[1] for row in jd_result.fetchall()}
 
+        # Fetch user emails for created_by (use email as display name since name column may not exist)
+        user_ids = [a.created_by for a in assessments if a.created_by]
+        user_names = {}
+        if user_ids:
+            user_result = await self.db.execute(
+                select(User.id, User.email).where(User.id.in_(user_ids))
+            )
+            # Use email username (before @) as display name
+            user_names = {row[0]: row[1].split('@')[0] if row[1] else None for row in user_result.fetchall()}
+
         # Get all assessment IDs to batch fetch counts
         assessment_ids = [a.id for a in assessments]
 
@@ -237,15 +247,22 @@ class AssessmentService:
             tech_score = avg_tech_scores.get(a.id)
             coding_score = avg_coding_scores.get(a.id)
 
+            # Generate short_id from sequence_number (e.g., AS-001)
+            seq_num = getattr(a, 'sequence_number', None)
+            short_id = f"AS-{str(seq_num).zfill(3)}" if seq_num else None
+
             assessment_list.append({
                 "id": a.id,
                 "tenant_id": a.tenant_id,
                 "jd_id": a.jd_id,
                 "jd_title": jd_titles.get(a.jd_id, "Unknown"),
                 "created_by": a.created_by,
-                "created_by_name": None,
+                "created_by_name": user_names.get(a.created_by, "System"),
+                "sequence_number": seq_num,
+                "short_id": short_id,
                 "title": a.title,
                 "description": a.description,
+                "version": getattr(a, 'version', 1) or 1,
                 "duration_minutes": a.duration_minutes,
                 "hr_enabled": a.hr_enabled,
                 "hr_percentage": a.hr_percentage,
@@ -257,6 +274,7 @@ class AssessmentService:
                 "coding_percentage": a.coding_percentage,
                 "coding_topics": a.coding_topics or [],
                 "coding_languages": a.coding_languages or [],
+                "proctoring_enabled": getattr(a, 'proctoring_enabled', True),
                 "status": a.status,
                 "published_at": a.published_at,
                 "invitations_count": inv_count,
@@ -280,7 +298,6 @@ class AssessmentService:
     ) -> Assessment:
         # Fetch the full JD to capture metadata snapshot
         from app.models.job_description import JobDescription
-        from app.models.activity_log import ActivityLog
 
         jd_result = await self.db.execute(
             select(JobDescription).where(JobDescription.id == data.jd_id)
@@ -296,8 +313,16 @@ class AssessmentService:
         jd_coding_required = jd.coding_required if jd else False
         jd_supported_languages = jd.supported_languages if jd else []
 
+        # Generate sequence_number for this tenant (for persistent Assessment ID like AS-001)
+        max_seq_result = await self.db.execute(
+            select(func.coalesce(func.max(Assessment.sequence_number), 0))
+            .where(Assessment.tenant_id == tenant_id)
+        )
+        next_sequence_number = (max_seq_result.scalar() or 0) + 1
+
         assessment = Assessment(
             tenant_id=tenant_id,
+            sequence_number=next_sequence_number,  # Persistent sequence for AS-001, AS-002, etc.
             jd_id=data.jd_id,
             jd_version=jd_version,  # Store the JD version at time of assessment creation
             # JD Metadata Snapshot
@@ -327,18 +352,23 @@ class AssessmentService:
         await self.db.flush()
 
         # Log assessment creation for "total created" tracking (never decreases)
+        # Use AuditLog (not ActivityLog) for proper audit trail that persists
         try:
-            activity_log = ActivityLog(
+            from app.models.audit import AuditLog, AuditAction
+            audit_log = AuditLog(
+                tenant_id=tenant_id,
                 user_id=user_id,
-                action="assessment_created",
+                action=AuditAction.ASSESSMENT_CREATE,
                 entity_type="assessment",
                 entity_id=assessment.id,
-                entity_name=assessment.title,
                 details={"jd_id": str(data.jd_id), "title": data.title}
             )
-            self.db.add(activity_log)
+            self.db.add(audit_log)
+            print(f"[ASSESSMENT] Logged ASSESSMENT_CREATE audit for assessment {assessment.id}")
         except Exception as e:
-            print(f"[ASSESSMENT] Failed to log activity: {e}")
+            print(f"[ASSESSMENT] Failed to log audit: {e}")
+            import traceback
+            traceback.print_exc()
 
         await self.db.commit()
         return assessment
@@ -417,17 +447,30 @@ class AssessmentService:
             return 'low'
 
     async def update_assessment(
-        self, assessment_id: UUID, tenant_id: UUID, data
+        self, assessment_id: UUID, tenant_id: UUID, data, is_admin: bool = False
     ) -> Optional[Assessment]:
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return None
 
-        # AS-07: Block editing of published assessments
-        if assessment.status == "published":
+        # AS-07: Block editing of published assessments (admin can bypass)
+        if assessment.status == "published" and not is_admin:
             raise ValueError(
                 "Cannot edit a published assessment. "
                 "Please unpublish the assessment first or create a new one."
+            )
+
+        # Block editing if candidates have been invited
+        inv_count_result = await self.db.execute(
+            select(func.count(AssessmentInvitation.id))
+            .where(AssessmentInvitation.assessment_id == assessment_id)
+        )
+        invitations_count = inv_count_result.scalar() or 0
+
+        if invitations_count > 0:
+            raise ValueError(
+                f"Cannot edit assessment - {invitations_count} candidate(s) have already been invited. "
+                "Create a new assessment instead."
             )
 
         # Handle both dict and Pydantic model
@@ -435,6 +478,23 @@ class AssessmentService:
         for key, value in update_data.items():
             if hasattr(assessment, key) and value is not None:
                 setattr(assessment, key, value)
+
+        # Increment version and update title with new version
+        current_version = getattr(assessment, 'version', 1) or 1
+        new_version = current_version + 1
+        assessment.version = new_version
+
+        # Update title to reflect new version (replace old version number if present)
+        import re
+        title = assessment.title
+        # Check if title already has version pattern
+        version_pattern = r' - Version \d+$'
+        if re.search(version_pattern, title):
+            # Replace existing version
+            assessment.title = re.sub(version_pattern, f' - Version {new_version}', title)
+        else:
+            # Append version if not present
+            assessment.title = f"{title} - Version {new_version}"
 
         await self.db.commit()
         return assessment
@@ -504,29 +564,54 @@ class AssessmentService:
         await self.db.commit()
         return assessment
 
+    async def close_assessment(
+        self, assessment_id: UUID, tenant_id: UUID
+    ) -> Optional[Assessment]:
+        """
+        Close/complete an assessment.
+        Only published assessments can be closed.
+        """
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not assessment:
+            return None
+
+        # Only published assessments can be closed
+        if assessment.status != "published":
+            raise ValueError(
+                f"Only published assessments can be marked as completed. "
+                f"Current status: {assessment.status}"
+            )
+
+        assessment.status = "closed"
+        await self.db.commit()
+        return assessment
+
     async def delete_assessment(
         self, assessment_id: UUID, tenant_id: UUID, deleted_by: Optional[UUID] = None
     ) -> bool:
         """Delete an assessment and all related data."""
-        from app.models.activity_log import ActivityLog
-
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return False
 
         # Log deletion BEFORE deleting (so we have access to assessment title)
+        # Use AuditLog (not ActivityLog) for proper audit trail that persists
         try:
-            activity_log = ActivityLog(
+            from app.models.audit import AuditLog, AuditAction
+            audit_log = AuditLog(
+                tenant_id=tenant_id,
                 user_id=deleted_by,
-                action="assessment_deleted",
+                action=AuditAction.ASSESSMENT_DELETE,
                 entity_type="assessment",
                 entity_id=assessment_id,
-                entity_name=assessment.title,
                 details={"title": assessment.title, "status": str(assessment.status)}
             )
-            self.db.add(activity_log)
+            self.db.add(audit_log)
+            print(f"[ASSESSMENT] Logged ASSESSMENT_DELETE audit for assessment {assessment_id}")
         except Exception as e:
-            print(f"[ASSESSMENT] Failed to log deletion: {e}")
+            print(f"[ASSESSMENT] Failed to log deletion audit: {e}")
+            import traceback
+            traceback.print_exc()
 
         # Delete related records in correct order to avoid FK constraints
         # 1. Delete quiz answers (references attempts and assessments)
@@ -923,25 +1008,35 @@ class AssessmentService:
         search: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
-    ) -> Tuple[List[AssessmentAttempt], int]:
-        """Internal implementation of list_results."""
+    ) -> Tuple[List, int]:
+        """Internal implementation of list_results.
+
+        Returns ALL candidates including:
+        - Completed: finished the assessment
+        - In Progress: started but not completed
+        - Pending: invited but not started (invitation without attempt)
+        """
+        from sqlalchemy.orm import outerjoin
+
         # Get all attempts for this assessment
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return [], 0
 
+        # Query from AssessmentInvitation and LEFT JOIN AssessmentAttempt
+        # This ensures we get ALL invitations, even those without attempts (pending)
         query = (
-            select(AssessmentAttempt)
-            .join(AssessmentInvitation)
-            .options(selectinload(AssessmentAttempt.invitation))  # Eagerly load invitation
-            .where(
-                AssessmentInvitation.assessment_id == assessment_id,
-                AssessmentAttempt.completed_at.isnot(None),
-            )
+            select(AssessmentInvitation, AssessmentAttempt)
+            .outerjoin(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+            .where(AssessmentInvitation.assessment_id == assessment_id)
         )
 
+        # Only apply passed filter for completed attempts
         if passed is not None:
-            query = query.where(AssessmentAttempt.passed == passed)
+            query = query.where(
+                AssessmentAttempt.completed_at.isnot(None),
+                AssessmentAttempt.passed == passed
+            )
 
         if score_min is not None:
             query = query.where(AssessmentAttempt.overall_score >= score_min)
@@ -962,13 +1057,23 @@ class AssessmentService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
-        query = query.order_by(AssessmentAttempt.overall_score.desc().nullslast())
+        # Order by completion status first (completed > in_progress > pending), then by score
+        query = query.order_by(
+            # Completed first, then in_progress, then pending
+            case(
+                (AssessmentAttempt.completed_at.isnot(None), 0),
+                (AssessmentAttempt.started_at.isnot(None), 1),
+                else_=2
+            ),
+            AssessmentAttempt.overall_score.desc().nullslast()
+        )
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)
-        attempts = result.scalars().all()
+        rows = result.all()
 
-        return list(attempts), total
+        # Return list of (invitation, attempt) tuples - attempt may be None for pending
+        return list(rows), total
 
     async def get_jd_assessments(
         self, jd_id: UUID, tenant_id: UUID
@@ -1003,7 +1108,7 @@ class AssessmentService:
 
     async def _get_stats_impl(self, tenant_id: UUID) -> Dict[str, Any]:
         """Internal implementation of get_stats."""
-        from app.models.activity_log import ActivityLog
+        from app.models.audit import AuditLog, AuditAction
 
         try:
             # Assessment counts by status
@@ -1020,29 +1125,44 @@ class AssessmentService:
             assessment_result = await self.db.execute(assessment_query)
             assessment_stats = assessment_result.first()
 
-            # Count total ever created from activity logs (never decreases)
+            # Count total ever created and deleted from audit_logs (never decreases)
+            # AuditLog uses AuditAction enum: ASSESSMENT_CREATE = "assessment_create", ASSESSMENT_DELETE = "assessment_delete"
             total_ever_created = 0
             total_deleted = 0
             try:
-                created_query = select(func.count(ActivityLog.id)).where(
-                    ActivityLog.action == "assessment_created",
-                    ActivityLog.entity_type == "assessment"
+                # Use SQLAlchemy ORM for proper schema handling
+                created_query = select(func.count(AuditLog.id)).where(
+                    AuditLog.action == AuditAction.ASSESSMENT_CREATE,
+                    AuditLog.entity_type == "assessment",
+                    AuditLog.tenant_id == tenant_id
                 )
                 created_result = await self.db.execute(created_query)
                 total_ever_created = created_result.scalar() or 0
+                print(f"[STATS] Audit log ASSESSMENT_CREATE count: {total_ever_created}")
 
-                # Count total deleted from activity logs
-                deleted_query = select(func.count(ActivityLog.id)).where(
-                    ActivityLog.action == "assessment_deleted",
-                    ActivityLog.entity_type == "assessment"
+                # Count total deleted from audit_logs
+                deleted_query = select(func.count(AuditLog.id)).where(
+                    AuditLog.action == AuditAction.ASSESSMENT_DELETE,
+                    AuditLog.entity_type == "assessment",
+                    AuditLog.tenant_id == tenant_id
                 )
                 deleted_result = await self.db.execute(deleted_query)
                 total_deleted = deleted_result.scalar() or 0
+                print(f"[STATS] Audit log ASSESSMENT_DELETE count: {total_deleted}")
+
+                # If audit logs are empty but we have assessments, use current + deleted as total created
+                # This handles cases where assessments were created before audit logging was added
+                if total_ever_created == 0 and (assessment_stats.total or 0) > 0:
+                    print(f"[STATS] No audit logs found, using fallback: current({assessment_stats.total}) + deleted({total_deleted})")
+                    total_ever_created = (assessment_stats.total or 0) + total_deleted
             except Exception as e:
-                print(f"[STATS] Failed to get counts from activity logs: {e}")
-                # Fallback to current total if activity logs not available
-                total_ever_created = assessment_stats.total or 0
-                total_deleted = 0
+                print(f"[STATS] Failed to get counts from audit logs: {e}")
+                import traceback
+                traceback.print_exc()
+                # Fallback: total_ever_created = current assessments + deleted count
+                # This ensures the count never goes down on delete
+                total_ever_created = (assessment_stats.total or 0) + total_deleted
+                # Keep total_deleted as is (from any partial query that worked)
 
             # Invitation stats (basic - without new columns that may not exist)
             invitation_query = select(
@@ -1073,10 +1193,37 @@ class AssessmentService:
             total_passed = attempt_stats.passed or 0
             avg_pass_rate = (total_passed / total_tested * 100) if total_tested > 0 else None
 
+            # Calculate units consumed from invitations (sum of actual units_consumed_amount)
+            # Time-based: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
+            units_consumed = 0
+            try:
+                # Sum actual units_consumed_amount from invitations
+                units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
+                if not self.skip_tenant_filter:
+                    units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                units_result = await self.db.execute(units_query)
+                units_consumed = float(units_result.scalar() or 0)
+
+                # Fallback: if units_consumed_amount column is empty/null, use legacy calculation
+                if units_consumed == 0 and (invitation_stats.completed or 0) > 0:
+                    # Legacy: count completed invitations with unit_consumed=True * 0.5
+                    legacy_query = select(func.count(AssessmentInvitation.id)).where(
+                        AssessmentInvitation.unit_consumed == True
+                    )
+                    if not self.skip_tenant_filter:
+                        legacy_query = legacy_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                    legacy_result = await self.db.execute(legacy_query)
+                    legacy_count = legacy_result.scalar() or 0
+                    units_consumed = legacy_count * 0.5
+            except Exception as e:
+                print(f"[STATS] Failed to get units: {e}")
+                # Fallback to legacy count
+                units_consumed = (invitation_stats.completed or 0) * 0.5
+
             return {
                 "total_assessments": assessment_stats.total or 0,
-                "total_ever_created": total_ever_created,  # Never decreases (from activity logs)
-                "total_deleted": total_deleted,  # Never decreases (from activity logs)
+                "total_ever_created": total_ever_created,  # Never decreases (from audit logs)
+                "total_deleted": total_deleted,  # Increases on delete (from audit logs)
                 "active_assessments": assessment_stats.active or 0,
                 "draft_assessments": assessment_stats.draft or 0,
                 "closed_assessments": assessment_stats.closed or 0,
@@ -1087,7 +1234,7 @@ class AssessmentService:
                 "total_failed": attempt_stats.failed or 0,
                 "average_pass_rate": round(avg_pass_rate, 1) if avg_pass_rate else None,
                 "average_score": round(float(attempt_stats.avg_score), 1) if attempt_stats.avg_score else None,
-                "units_consumed": (invitation_stats.completed or 0) * 0.5,  # Each 100% completion = 0.5 units
+                "units_consumed": units_consumed,  # From audit logs - doesn't decrease on delete
                 "units_refunded": 0,  # Not available without new columns
             }
         except Exception as e:
@@ -1293,7 +1440,7 @@ class AssessmentService:
             func.sum(case((AssessmentInvitation.status == InvitationStatus.STARTED, 1), else_=0)).label('in_progress'),
             func.sum(case((AssessmentInvitation.status == InvitationStatus.PENDING, 1), else_=0)).label('not_started'),
             func.sum(case((AssessmentInvitation.status == InvitationStatus.EXPIRED, 1), else_=0)).label('expired'),
-            func.sum(case((AssessmentInvitation.unit_consumed == True, 0.5), else_=0)).label('units_consumed'),  # Each completion = 0.5 units
+            func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0).label('units_consumed'),  # Time-based: 0, 0.5, or 1 units
             func.sum(case((AssessmentInvitation.refund_status == RefundStatus.REQUESTED, 1), else_=0)).label('refunds_pending'),
             func.sum(case((AssessmentInvitation.refund_status == RefundStatus.APPROVED, 1), else_=0)).label('refunds_approved'),
         )
@@ -1310,28 +1457,39 @@ class AssessmentService:
         result = await self.db.execute(query)
         invitations = result.unique().scalars().all()
 
-        # Get user names for invited_by
-        # Use raw SQL to avoid User model tenant_id column issue in schema-isolated tenants
-        from sqlalchemy import text
-        user_ids = list(set([inv.invited_by for inv in invitations if inv.invited_by]))
+        # Get user names for invited_by, refund_requested_by, and refund_processed_by using ORM
+        from app.models.user import User
+        user_ids = set()
+        for inv in invitations:
+            if inv.invited_by:
+                user_ids.add(inv.invited_by)
+            if inv.refund_requested_by:
+                user_ids.add(inv.refund_requested_by)
+            if inv.refund_processed_by:
+                user_ids.add(inv.refund_processed_by)
+
         user_map = {}
         if user_ids:
-            # Convert UUIDs to strings for SQL IN clause
-            user_ids_str = ", ".join([f"'{str(uid)}'" for uid in user_ids])
             try:
-                result = await self.db.execute(
-                    text(f"SELECT id, name, email FROM users WHERE id IN ({user_ids_str})")
+                user_result = await self.db.execute(
+                    select(User.id, User.email).where(User.id.in_(list(user_ids)))
                 )
-                for row in result.all():
-                    user_map[str(row.id)] = {"name": row.name, "email": row.email}
+                for row in user_result.fetchall():
+                    email = row[1]
+                    # Use email username (before @) as display name
+                    display_name = email.split('@')[0] if email else None
+                    user_map[str(row[0])] = {"name": display_name, "email": email}
             except Exception as e:
-                # If query fails, just continue without user info
-                pass
+                # Log the error but continue without user info
+                print(f"[AUDIT-TRAIL] Warning: Failed to fetch user names: {e}")
 
         # Format response
         items = []
         for inv in invitations:
-            invited_by_info = user_map.get(str(inv.invited_by), {})
+            invited_by_info = user_map.get(str(inv.invited_by), {}) if inv.invited_by else {}
+            refund_requested_by_info = user_map.get(str(inv.refund_requested_by), {}) if inv.refund_requested_by else {}
+            refund_processed_by_info = user_map.get(str(inv.refund_processed_by), {}) if inv.refund_processed_by else {}
+
             items.append({
                 "id": inv.id,
                 "tenant_id": inv.tenant_id,
@@ -1357,8 +1515,10 @@ class AssessmentService:
                 "refund_status": inv.refund_status or RefundStatus.NONE,
                 "refund_reason": inv.refund_reason,
                 "refund_requested_by": inv.refund_requested_by,
+                "refund_requested_by_name": refund_requested_by_info.get("name"),
                 "refund_requested_at": inv.refund_requested_at,
                 "refund_processed_by": inv.refund_processed_by,
+                "refund_processed_by_name": refund_processed_by_info.get("name"),
                 "refund_processed_at": inv.refund_processed_at,
                 "refund_rejection_reason": inv.refund_rejection_reason,
             })
@@ -1375,6 +1535,310 @@ class AssessmentService:
         }
 
         return items, total, summary_stats
+
+    # 4b. Combined Audit Trail API (Lifecycle + Candidate Activities)
+    async def get_combined_audit_trail(
+        self,
+        tenant_id: UUID,
+        category: Optional[str] = None,  # "assessment_lifecycle" or "candidate_activity"
+        assessment_id: Optional[UUID] = None,
+        date_from: Optional[datetime] = None,
+        date_to: Optional[datetime] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> Tuple[List[Dict], int, Dict]:
+        """Get combined audit trail with both lifecycle events and candidate activities."""
+        from app.models.audit import AuditLog, AuditAction
+        from app.models.user import User
+
+        all_activities = []
+
+        # 1. Fetch Assessment Lifecycle Events from audit_logs table
+        if category is None or category == "assessment_lifecycle":
+            lifecycle_actions = [
+                AuditAction.ASSESSMENT_CREATE,
+                AuditAction.ASSESSMENT_UPDATE,
+                AuditAction.ASSESSMENT_DELETE,
+                AuditAction.ASSESSMENT_PUBLISH,
+            ]
+
+            lifecycle_query = select(AuditLog).where(
+                AuditLog.action.in_(lifecycle_actions),
+                AuditLog.entity_type == "assessment"
+            )
+
+            if not self.skip_tenant_filter:
+                lifecycle_query = lifecycle_query.where(AuditLog.tenant_id == tenant_id)
+
+            if assessment_id:
+                lifecycle_query = lifecycle_query.where(AuditLog.entity_id == assessment_id)
+
+            if date_from:
+                lifecycle_query = lifecycle_query.where(AuditLog.created_at >= date_from)
+
+            if date_to:
+                lifecycle_query = lifecycle_query.where(AuditLog.created_at <= date_to)
+
+            lifecycle_result = await self.db.execute(lifecycle_query)
+            lifecycle_logs = lifecycle_result.scalars().all()
+
+            # Get user names for lifecycle events
+            user_ids = set([log.user_id for log in lifecycle_logs if log.user_id])
+            user_map = {}
+            if user_ids:
+                try:
+                    user_result = await self.db.execute(
+                        select(User.id, User.email).where(User.id.in_(list(user_ids)))
+                    )
+                    for row in user_result.fetchall():
+                        email = row[1]
+                        # Use email username (before @) as display name
+                        display_name = email.split('@')[0] if email else None
+                        user_map[str(row[0])] = {"name": display_name, "email": email}
+                except Exception as e:
+                    print(f"[COMBINED-AUDIT] Warning: Failed to fetch user names: {e}")
+
+            # Map lifecycle events to combined format
+            action_to_type = {
+                AuditAction.ASSESSMENT_CREATE: ("assessment_created", "Assessment Created"),
+                AuditAction.ASSESSMENT_UPDATE: ("assessment_updated", "Assessment Updated"),
+                AuditAction.ASSESSMENT_DELETE: ("assessment_deleted", "Assessment Deleted"),
+                AuditAction.ASSESSMENT_PUBLISH: ("assessment_published", "Assessment Published"),
+            }
+
+            for log in lifecycle_logs:
+                activity_type, title = action_to_type.get(log.action, ("unknown", "Unknown Action"))
+                actor_info = user_map.get(str(log.user_id), {}) if log.user_id else {}
+                details = log.details or {}
+
+                all_activities.append({
+                    "id": log.id,
+                    "category": "assessment_lifecycle",
+                    "activity_type": activity_type,
+                    "title": title,
+                    "description": f"{title}: {details.get('title', details.get('assessment_title', 'Unknown'))}",
+                    "assessment_id": log.entity_id,
+                    "assessment_title": details.get("title") or details.get("assessment_title"),
+                    "jd_title": details.get("jd_title"),
+                    "actor_id": log.user_id,
+                    "actor_name": actor_info.get("name") or details.get("user_name") or details.get("created_by_name"),
+                    "actor_email": actor_info.get("email") or details.get("user_email") or details.get("created_by_email"),
+                    "candidate_name": None,
+                    "candidate_email": None,
+                    "score": None,
+                    "passed": None,
+                    "timestamp": log.created_at,
+                    "details": details,
+                })
+
+        # 2. Fetch Candidate Activities from assessment_invitations and audit_logs
+        if category is None or category == "candidate_activity":
+            # Get invitation-based events
+            inv_query = (
+                select(AssessmentInvitation)
+                .options(
+                    joinedload(AssessmentInvitation.assessment).joinedload(Assessment.job_description),
+                )
+            )
+
+            if not self.skip_tenant_filter:
+                inv_query = inv_query.where(AssessmentInvitation.tenant_id == tenant_id)
+
+            if assessment_id:
+                inv_query = inv_query.where(AssessmentInvitation.assessment_id == assessment_id)
+
+            if date_from:
+                inv_query = inv_query.where(AssessmentInvitation.created_at >= date_from)
+
+            if date_to:
+                inv_query = inv_query.where(AssessmentInvitation.created_at <= date_to)
+
+            if search:
+                inv_query = inv_query.where(
+                    or_(
+                        AssessmentInvitation.candidate_name.ilike(f"%{search}%"),
+                        AssessmentInvitation.candidate_email.ilike(f"%{search}%"),
+                    )
+                )
+
+            inv_result = await self.db.execute(inv_query)
+            invitations = inv_result.unique().scalars().all()
+
+            # Get user names for invited_by
+            inv_user_ids = set([inv.invited_by for inv in invitations if inv.invited_by])
+            inv_user_map = {}
+            if inv_user_ids:
+                try:
+                    user_result = await self.db.execute(
+                        select(User.id, User.email).where(User.id.in_(list(inv_user_ids)))
+                    )
+                    for row in user_result.fetchall():
+                        email = row[1]
+                        # Use email username (before @) as display name
+                        display_name = email.split('@')[0] if email else None
+                        inv_user_map[str(row[0])] = {"name": display_name, "email": email}
+                except Exception as e:
+                    print(f"[COMBINED-AUDIT] Warning: Failed to fetch inviter names: {e}")
+
+            # Create events for each invitation based on status
+            for inv in invitations:
+                actor_info = inv_user_map.get(str(inv.invited_by), {}) if inv.invited_by else {}
+                assessment_title = inv.assessment.title if inv.assessment else "Unknown"
+                jd_title = inv.assessment.job_description.title if inv.assessment and inv.assessment.job_description else "Unknown"
+
+                # Invitation sent event
+                all_activities.append({
+                    "id": inv.id,
+                    "category": "candidate_activity",
+                    "activity_type": "candidate_invited",
+                    "title": "Candidate Invited",
+                    "description": f"Invited {inv.candidate_name} to {assessment_title}",
+                    "assessment_id": inv.assessment_id,
+                    "assessment_title": assessment_title,
+                    "jd_title": jd_title,
+                    "actor_id": inv.invited_by,
+                    "actor_name": actor_info.get("name"),
+                    "actor_email": actor_info.get("email"),
+                    "candidate_name": inv.candidate_name,
+                    "candidate_email": inv.candidate_email,
+                    "score": None,
+                    "passed": None,
+                    "timestamp": inv.created_at,
+                    "details": {"invitation_id": str(inv.id)},
+                })
+
+                # Assessment started event (if started)
+                if inv.started_at:
+                    all_activities.append({
+                        "id": uuid.uuid4(),  # Generate unique ID for this event
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_started",
+                        "title": "Assessment Started",
+                        "description": f"{inv.candidate_name} started {assessment_title}",
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": inv.candidate_name,
+                        "actor_email": inv.candidate_email,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": None,
+                        "passed": None,
+                        "timestamp": inv.started_at,
+                        "details": {"invitation_id": str(inv.id)},
+                    })
+
+                # Assessment completed/failed/expired event
+                if inv.status == InvitationStatus.COMPLETED and inv.completed_at:
+                    # Try to get score from attempt
+                    attempt_query = select(AssessmentAttempt).where(
+                        AssessmentAttempt.invitation_id == inv.id
+                    )
+                    attempt_result = await self.db.execute(attempt_query)
+                    attempt = attempt_result.scalar_one_or_none()
+
+                    score = attempt.overall_score if attempt else None
+                    passed = attempt.passed if attempt else None
+
+                    all_activities.append({
+                        "id": uuid.uuid4(),
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_completed",
+                        "title": "Assessment Completed",
+                        "description": f"{inv.candidate_name} completed {assessment_title}" + (f" - Score: {score:.1f}%" if score else ""),
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": inv.candidate_name,
+                        "actor_email": inv.candidate_email,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": score,
+                        "passed": passed,
+                        "timestamp": inv.completed_at,
+                        "details": {"invitation_id": str(inv.id)},
+                    })
+                elif inv.status == InvitationStatus.FAILED:
+                    all_activities.append({
+                        "id": uuid.uuid4(),
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_failed",
+                        "title": "Assessment Failed",
+                        "description": f"{inv.candidate_name} failed {assessment_title}",
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": inv.candidate_name,
+                        "actor_email": inv.candidate_email,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": None,
+                        "passed": False,
+                        "timestamp": inv.completed_at or inv.created_at,
+                        "details": {"invitation_id": str(inv.id), "errors": inv.errors},
+                    })
+                elif inv.status == InvitationStatus.EXPIRED:
+                    all_activities.append({
+                        "id": uuid.uuid4(),
+                        "category": "candidate_activity",
+                        "activity_type": "candidate_expired",
+                        "title": "Invitation Expired",
+                        "description": f"Invitation for {inv.candidate_name} to {assessment_title} expired",
+                        "assessment_id": inv.assessment_id,
+                        "assessment_title": assessment_title,
+                        "jd_title": jd_title,
+                        "actor_id": None,
+                        "actor_name": None,
+                        "actor_email": None,
+                        "candidate_name": inv.candidate_name,
+                        "candidate_email": inv.candidate_email,
+                        "score": None,
+                        "passed": None,
+                        "timestamp": inv.expires_at or inv.created_at,
+                        "details": {"invitation_id": str(inv.id)},
+                    })
+
+        # Sort all activities by timestamp (newest first)
+        all_activities.sort(key=lambda x: x["timestamp"] or datetime.min, reverse=True)
+
+        # Apply search filter if provided (for lifecycle events)
+        if search and category != "candidate_activity":
+            search_lower = search.lower()
+            all_activities = [
+                a for a in all_activities
+                if search_lower in (a.get("assessment_title") or "").lower()
+                or search_lower in (a.get("actor_name") or "").lower()
+                or search_lower in (a.get("candidate_name") or "").lower()
+                or search_lower in (a.get("description") or "").lower()
+            ]
+
+        # Calculate total and apply pagination
+        total = len(all_activities)
+        start_idx = (page - 1) * page_size
+        end_idx = start_idx + page_size
+        paginated_activities = all_activities[start_idx:end_idx]
+
+        # Calculate stats
+        lifecycle_events = [a for a in all_activities if a["category"] == "assessment_lifecycle"]
+        candidate_events = [a for a in all_activities if a["category"] == "candidate_activity"]
+
+        stats = {
+            "total_lifecycle_events": len(lifecycle_events),
+            "total_candidate_events": len(candidate_events),
+            "assessments_created": len([a for a in lifecycle_events if a["activity_type"] == "assessment_created"]),
+            "assessments_deleted": len([a for a in lifecycle_events if a["activity_type"] == "assessment_deleted"]),
+            "assessments_archived": len([a for a in lifecycle_events if a["activity_type"] == "assessment_archived"]),
+            "candidates_invited": len([a for a in candidate_events if a["activity_type"] == "candidate_invited"]),
+            "candidates_completed": len([a for a in candidate_events if a["activity_type"] == "candidate_completed"]),
+            "candidates_in_progress": len([a for a in candidate_events if a["activity_type"] == "candidate_started"]) - len([a for a in candidate_events if a["activity_type"] in ["candidate_completed", "candidate_failed", "candidate_expired"]]),
+            "candidates_not_started": len([a for a in candidate_events if a["activity_type"] == "candidate_invited"]) - len([a for a in candidate_events if a["activity_type"] == "candidate_started"]),
+        }
+
+        return paginated_activities, total, stats
 
     # 5. Request Refund API
     async def request_refund(

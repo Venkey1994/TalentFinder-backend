@@ -116,12 +116,12 @@ These fields are:
 
 ```bash
 # Upload a resume (should work now without transaction errors)
-curl -X POST http://localhost:8001/api/v1/resumes/upload \
+curl -X POST http://localhost:8000/api/v1/resumes/upload \
   -H "Authorization: Bearer $TOKEN" \
   -F "file=@resume.pdf"
 
 # Upload same resume again (should work now without duplicate error)
-curl -X POST http://localhost:8001/api/v1/resumes/upload \
+curl -X POST http://localhost:8000/api/v1/resumes/upload \
   -H "Authorization: Bearer $TOKEN" \
   -F "file=@resume.pdf"
 ```
@@ -130,7 +130,7 @@ curl -X POST http://localhost:8001/api/v1/resumes/upload \
 
 ```bash
 # Score a resume
-curl -X POST http://localhost:8001/api/v1/scoring/score \
+curl -X POST http://localhost:8000/api/v1/scoring/score \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{

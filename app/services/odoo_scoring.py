@@ -80,10 +80,12 @@ class OdooScoringService:
             "industry", "location"
         ]
 
-        # Required criteria (Must Have only) - as per Odoo scoring
+        # Required criteria (Must Have only)
         essential_criteria = ["must_have_skills", "must_have_comments"]
+
         # Preferred criteria (everything else)
-        non_essential_criteria = ["job_title", "experience", "education", "job_hopping", "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+        non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
+                                   "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
 
         essential_scores = []
         non_essential_scores = []
@@ -126,13 +128,30 @@ class OdooScoringService:
             else:
                 non_essential_scores.append(score_val)
 
-        # Calculate overall scores (same as Odoo)
-        # Required Score % = (sum of required scores) / (count × 10) × 100
-        # Preferred Score % = (sum of preferred scores) / (count × 10) × 100
-        essential_score = (sum(essential_scores) / (len(essential_scores) * 10) * 100) if essential_scores else 0
-        non_essential_score = (sum(non_essential_scores) / (len(non_essential_scores) * 10) * 100) if non_essential_scores else 0
+        # Calculate scores:
+        # Each criterion has max marks of 10
+        #
+        # REQUIRED CRITERIA (2 criteria, max 20 total):
+        # - Must Have Skills (max 10)
+        # - Must Have Comments (max 10)
+        # Required Score % = (sum of required scores) / 20 × 100
+        #
+        # PREFERRED CRITERIA (8 criteria, max 80 total):
+        # - Job Title, Experience, Education, Job Hopping, Nice to Have Skills,
+        #   Nice to Have Comments, Industry, Location (max 10 each)
+        # Preferred Score % = (sum of preferred scores) / 80 × 100
+        #
+        # FINAL SCORE = (Required % + Preferred %) / 2
 
-        # Overall = (Required % + Preferred %) / 2 (50/50 split as per Odoo)
+        required_sum = sum(essential_scores)
+        required_max = len(essential_criteria) * 10  # 2 × 10 = 20
+        essential_score = (required_sum / required_max * 100) if required_max > 0 else 0
+
+        preferred_sum = sum(non_essential_scores)
+        preferred_max = len(non_essential_criteria) * 10  # 8 × 10 = 80
+        non_essential_score = (preferred_sum / preferred_max * 100) if preferred_max > 0 else 0
+
+        # Final Score = (Required % + Preferred %) / 2
         overall_score = (essential_score + non_essential_score) / 2
 
         # Determine match status based on overall score
@@ -149,6 +168,22 @@ class OdooScoringService:
         else:
             match_status = "no_match"
 
+        # Build detailed breakdown for UI display
+        required_breakdown = [
+            {"name": "Must Have Skills", "score": criteria_scores.get("must_have_skills", {}).get("score", 0), "max": 10},
+            {"name": "Must Have Comments", "score": criteria_scores.get("must_have_comments", {}).get("score", 0), "max": 10},
+        ]
+        preferred_breakdown = [
+            {"name": "Job Title", "score": criteria_scores.get("job_title", {}).get("score", 0), "max": 10},
+            {"name": "Experience", "score": criteria_scores.get("experience", {}).get("score", 0), "max": 10},
+            {"name": "Education", "score": criteria_scores.get("education", {}).get("score", 0), "max": 10},
+            {"name": "Job Hopping", "score": criteria_scores.get("job_hopping", {}).get("score", 0), "max": 10},
+            {"name": "Nice to Have Skills", "score": criteria_scores.get("nice_to_have_skills", {}).get("score", 0), "max": 10},
+            {"name": "Nice to Have Comments", "score": criteria_scores.get("nice_to_have_comments", {}).get("score", 0), "max": 10},
+            {"name": "Industry", "score": criteria_scores.get("industry", {}).get("score", 0), "max": 10},
+            {"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10},
+        ]
+
         return {
             "criteria_scores": criteria_scores,
             "score_breakdown": score_records,
@@ -156,10 +191,17 @@ class OdooScoringService:
             "non_essential_score": round(non_essential_score, 2),
             "overall_score": round(overall_score, 2),
             "match_status": match_status,
-            "evaluation_reasoning": f"Required: {essential_score:.1f}% (Must Have Skills + Must Have Comments), Preferred: {non_essential_score:.1f}% (Other criteria). Overall = ({essential_score:.1f}% + {non_essential_score:.1f}%) / 2 = {overall_score:.1f}%",
+            # Detailed breakdown for UI
+            "required_criteria": required_breakdown,
+            "preferred_criteria": preferred_breakdown,
+            "required_sum": required_sum,
+            "required_max": required_max,
+            "preferred_sum": preferred_sum,
+            "preferred_max": preferred_max,
+            "evaluation_reasoning": f"Required: ({required_sum:.0f}/{required_max}) = {essential_score:.0f}%, Preferred: ({preferred_sum:.0f}/{preferred_max}) = {non_essential_score:.0f}%, Total Score = ({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall_score:.0f}%",
             "strengths": [],
             "gaps": [],
-            "ai_summary": f"Resume scored {overall_score:.1f}% overall. Required: {essential_score:.1f}%, Preferred: {non_essential_score:.1f}%. Match status: {match_status}."
+            "ai_summary": f"Candidate Total Score: {overall_score:.0f}% | Required: {essential_score:.0f}%, Preferred: {non_essential_score:.0f}%"
         }
 
     async def evaluate_job_title(self, resume_text: str, job_title: str) -> Tuple[str, float, str]:

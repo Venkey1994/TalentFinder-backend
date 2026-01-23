@@ -260,7 +260,7 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8001 --reload
 ### Step 2: Verify Backend Started
 
 ```bash
-curl http://localhost:8001/health
+curl http://localhost:8000/health
 
 # Should return: {"status": "healthy"}
 ```
@@ -273,7 +273,7 @@ TOKEN="your-jwt-token-here"
 
 # Test users:read permission
 curl -H "Authorization: Bearer $TOKEN" \
-     http://localhost:8001/api/v1/users
+     http://localhost:8000/api/v1/users
 
 # If you have users:read permission → Returns user list (200)
 # If you don't have users:read → Returns 403 Forbidden
@@ -284,7 +284,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 ```bash
 # Test invoices:read permission
 curl -H "Authorization: Bearer $TOKEN" \
-     http://localhost:8001/api/v1/billing/invoices
+     http://localhost:8000/api/v1/billing/invoices
 
 # If you have invoices:read permission → Returns invoices (200)
 # If you don't have invoices:read → Returns 403 Forbidden
@@ -393,7 +393,7 @@ from app.dependencies import get_current_user, require_rbac_permission, ...
 **Solution**:
 ```bash
 # Run the constraint fix endpoint
-curl -X POST http://localhost:8001/api/v1/migrations/fix-role-permission-constraint
+curl -X POST http://localhost:8000/api/v1/migrations/fix-role-permission-constraint
 
 # OR run standalone script
 python add_role_permission_constraint.py

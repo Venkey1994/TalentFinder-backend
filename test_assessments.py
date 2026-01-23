@@ -10,7 +10,7 @@ import sys
 if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
-BASE_URL = "http://localhost:8001/api/v1"
+BASE_URL = "http://localhost:8000/api/v1"
 
 # Test credentials
 TEST_EMAIL = "sudharsanp@xmediasolutions.in"
