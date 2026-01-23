@@ -45,10 +45,10 @@ class ResourceType(str, Enum):
 
 class ActivityType(str, Enum):
     """Activity types for activity logging"""
-    # AUTHENTICATION
-    LOGIN = "LOGIN"
-    LOGOUT = "LOGOUT"
-    LOGIN_FAILED = "LOGIN_FAILED"
+    # AUTHENTICATION (control plane expects USER_ prefix)
+    LOGIN = "USER_LOGIN"
+    LOGOUT = "USER_LOGOUT"
+    LOGIN_FAILED = "USER_LOGIN_FAILED"
     PASSWORD_CHANGED = "PASSWORD_CHANGED"
     PASSWORD_RESET_REQUESTED = "PASSWORD_RESET_REQUESTED"
     PASSWORD_RESET_COMPLETED = "PASSWORD_RESET_COMPLETED"
@@ -144,10 +144,13 @@ class ActivityType(str, Enum):
 
 # Mapping activity types to resource categories
 ACTIVITY_TO_RESOURCE: Dict[str, str] = {
-    # AUTHENTICATION
-    "LOGIN": "AUTHENTICATION",
-    "LOGOUT": "AUTHENTICATION",
-    "LOGIN_FAILED": "AUTHENTICATION",
+    # AUTHENTICATION (control plane uses USER_ prefix)
+    "USER_LOGIN": "AUTHENTICATION",
+    "USER_LOGOUT": "AUTHENTICATION",
+    "USER_LOGIN_FAILED": "AUTHENTICATION",
+    "LOGIN": "AUTHENTICATION",  # Legacy support
+    "LOGOUT": "AUTHENTICATION",  # Legacy support
+    "LOGIN_FAILED": "AUTHENTICATION",  # Legacy support
     "PASSWORD_CHANGED": "AUTHENTICATION",
     "PASSWORD_RESET_REQUESTED": "AUTHENTICATION",
     "PASSWORD_RESET_COMPLETED": "AUTHENTICATION",
@@ -489,7 +492,7 @@ def log_login(tenant_id: UUID, user_id: UUID, user_email: str, ip_address: str =
         tenant_id=tenant_id,
         user_id=user_id,
         user_email=user_email,
-        activity_type="LOGIN",
+        activity_type="USER_LOGIN",
         ip_address=ip_address,
     )
 
@@ -500,7 +503,7 @@ def log_logout(tenant_id: UUID, user_id: UUID, user_email: str):
         tenant_id=tenant_id,
         user_id=user_id,
         user_email=user_email,
-        activity_type="LOGOUT",
+        activity_type="USER_LOGOUT",
     )
 
 
@@ -510,8 +513,9 @@ def log_logout(tenant_id: UUID, user_id: UUID, user_email: str):
 
 class Actions:
     """Legacy action names - mapped to new activity types"""
-    LOGIN = "LOGIN"
-    LOGOUT = "LOGOUT"
+    LOGIN = "USER_LOGIN"
+    LOGOUT = "USER_LOGOUT"
+    LOGIN_FAILED = "USER_LOGIN_FAILED"
     PASSWORD_CHANGE = "PASSWORD_CHANGED"
     PASSWORD_RESET = "PASSWORD_RESET_COMPLETED"
 
