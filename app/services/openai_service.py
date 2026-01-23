@@ -185,8 +185,8 @@ Exclude skills should be excluded or avoided in the job description.
 
 Return the output in this exact JSON format:
 {{
-    "title": "Job Title",
-    "description": "Full job description in MARKDOWN format with proper headers.\\n\\nIMPORTANT: Write as a flowing narrative story. Integrate ALL details (location, experience, work mode, job type, salary, domain) naturally into the Job Summary section. Do NOT create separate fields.\\n\\nStructure:\\n\\n# [Job Title]\\n\\n## Job Summary\\n[Write 3-5 flowing sentences that naturally include: the role purpose, required experience (X years), domain/industry (e.g., banking), location (city), work mode (remote/hybrid/onsite), job type (full-time/part-time), and salary range if mentioned. Make it read like a story, not a list.]\\n\\n## Key Responsibilities\\n- [Responsibility 1 with detailed description]\\n- [Responsibility 2 with detailed description]\\n- [Responsibility 3 with detailed description]\\n- [Continue with more responsibilities]\\n\\n## Required Skills and Qualifications\\n[Write detailed paragraphs or bullet points covering all required skills, breaking down technical subjects with subtopics relevant to experience level. Include mandatory certifications here if mentioned.]\\n\\n## Preferred Skills\\n[Detailed description of nice-to-have skills with bullet points or paragraphs]\\n\\n## Preferred Qualifications\\n[Additional qualifications that would be beneficial]\\n\\n## Personal Attributes\\n- [Attribute 1 with description]\\n- [Attribute 2 with description]\\n- [More attributes]\\n\\n## Why Join Us\\n[Compelling paragraph about benefits, growth opportunities, and what makes this role/company special. Include salary info here if mentioned.]\\n\\nIMPORTANT: Use proper Markdown formatting with ## for headers, - for bullet points, and **bold** for emphasis. Write detailed, comprehensive content. Make it read like a professional story, not a form.",
+    "title": "Job Title here",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role, experience required, and opportunity.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X-Y years\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n(Include preferred qualifications)\\n\\n## Preferred Qualifications\\n- Additional beneficial certifications or experience\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n(Include key soft skills)\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. No symbols like '--' or '***'. Write professionally.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -200,7 +200,7 @@ Return the output in this exact JSON format:
         "experience_max": 5,
         "domain_keywords": ["keyword1", "keyword2"],
         "job_level": "junior/mid/senior/lead/executive",
-        "industry_type": "Technology/Finance/Healthcare/Manufacturing/Retail/Education/Real Estate/Consulting/Media/Other",
+        "industry_type": "technology/finance/healthcare/manufacturing/retail/education/consulting/others",
         "coding_required": true,
         "suggested_languages": ["Python", "JavaScript"],
         "locations": [
@@ -259,7 +259,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "senior" = 7-10 years (Senior Level)
    - "architect" = 10+ years with system/architecture focus
    - "management" = 10+ years with leadership/management focus
-8. For education degree: Map to one of these exact values:
+9. For education degree: Map to one of these exact values:
    - "diploma" = Diploma
    - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
    - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
@@ -267,9 +267,19 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "doctorate" = Doctorate / PhD / Ph.D
    - "none" = No formal education required
    - "others" = Any other education
-9. For certifications: Include ALL certifications mentioned by user
-10. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
-11. If a field is not mentioned in the brief, use null or empty array"""
+10. For industry_type: Map to one of these exact lowercase codes based on the job/industry context:
+   - "technology" = Information Technology, Software, IT, Tech, Computer Science
+   - "finance" = Finance, Banking, Financial Services, Insurance, Fintech
+   - "healthcare" = Healthcare, Medical, Hospital, Pharma, Biotech
+   - "manufacturing" = Manufacturing, Production, Industrial, Factory
+   - "retail" = Retail, E-commerce, Sales, Consumer Goods
+   - "education" = Education, Training, Academic, University, School
+   - "consulting" = Consulting, Professional Services, Advisory
+   - "others" = Any other industry not listed above
+   **IMPORTANT: Always return lowercase code (e.g., "technology" not "Technology")**
+11. For certifications: Include ALL certifications mentioned by user
+12. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
+13. If a field is not mentioned in the brief, use null or empty array"""
 
         try:
             response = await self.async_client.chat.completions.create(
@@ -296,7 +306,55 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 validated_locations = validate_locations_list(raw_locations)
                 safe_print(f"[TalentFlow] JD Generation location validation: {len(raw_locations)} raw -> {len(validated_locations)} valid")
                 extracted_params['locations'] = validated_locations
-                result['extracted_params'] = extracted_params
+
+            # === INDUSTRY TYPE NORMALIZATION ===
+            # Ensure industry_type is one of the valid frontend codes
+            valid_industry_codes = ['technology', 'finance', 'healthcare', 'manufacturing', 'retail', 'education', 'consulting', 'others']
+            industry_mapping = {
+                'information_technology': 'technology',
+                'it': 'technology',
+                'tech': 'technology',
+                'software': 'technology',
+                'telecom': 'technology',
+                'telecommunications': 'technology',
+                'cybersecurity': 'technology',
+                'artificial_inteligence': 'technology',
+                'artificial_intelligence': 'technology',
+                'financial': 'finance',
+                'banking': 'finance',
+                'fintech': 'finance',
+                'insurance': 'finance',
+                'healthcare_and_medical': 'healthcare',
+                'medical': 'healthcare',
+                'pharma': 'healthcare',
+                'biotech': 'healthcare',
+                'biotechnology': 'healthcare',
+                'retail_wholesale': 'retail',
+                'ecommerce': 'retail',
+                'e_commerce': 'retail',
+                'professional_services': 'consulting',
+                'advisory': 'consulting',
+                'legal': 'consulting',
+                'real_estate': 'consulting',
+                'real_estate_and_property_manage': 'consulting',
+            }
+
+            raw_industry = extracted_params.get('industry_type', '')
+            if raw_industry:
+                normalized_industry = raw_industry.lower().strip().replace(' ', '_').replace('-', '_')
+                if normalized_industry in valid_industry_codes:
+                    extracted_params['industry_type'] = normalized_industry
+                elif normalized_industry in industry_mapping:
+                    extracted_params['industry_type'] = industry_mapping[normalized_industry]
+                    safe_print(f"[TalentFlow] JD Gen - Mapped industry_type: '{raw_industry}' -> '{extracted_params['industry_type']}'")
+                else:
+                    extracted_params['industry_type'] = 'others'
+                    safe_print(f"[TalentFlow] JD Gen - Unknown industry_type '{raw_industry}', defaulting to 'others'")
+            else:
+                safe_print(f"[TalentFlow] JD Gen - No industry_type extracted")
+
+            result['extracted_params'] = extracted_params
+            safe_print(f"[TalentFlow] JD Generation complete - industry_type: {extracted_params.get('industry_type')}")
 
             return result
         except RateLimitError as e:
@@ -413,8 +471,8 @@ Exclude skills should be excluded or avoided in the job description.
 
 Return the output in this exact JSON format:
 {{
-    "title": "Job Title",
-    "description": "Full job description in MARKDOWN format with proper headers.\\n\\nIMPORTANT: Write as a flowing narrative story. Integrate ALL details (location, experience, work mode, job type, salary, domain) naturally into the Job Summary section. Do NOT create separate fields.\\n\\nStructure:\\n\\n# [Job Title]\\n\\n## Job Summary\\n[Write 3-5 flowing sentences that naturally include: the role purpose, required experience (X years), domain/industry (e.g., banking), location (city), work mode (remote/hybrid/onsite), job type (full-time/part-time), and salary range if mentioned. Make it read like a story, not a list.]\\n\\n## Key Responsibilities\\n- [Responsibility 1 with detailed description]\\n- [Responsibility 2 with detailed description]\\n- [Responsibility 3 with detailed description]\\n- [Continue with more responsibilities]\\n\\n## Required Skills and Qualifications\\n[Write detailed paragraphs or bullet points covering all required skills, breaking down technical subjects with subtopics relevant to experience level. Include mandatory certifications here if mentioned.]\\n\\n## Preferred Skills\\n[Detailed description of nice-to-have skills with bullet points or paragraphs]\\n\\n## Preferred Qualifications\\n[Additional qualifications that would be beneficial]\\n\\n## Personal Attributes\\n- [Attribute 1 with description]\\n- [Attribute 2 with description]\\n- [More attributes]\\n\\n## Why Join Us\\n[Compelling paragraph about benefits, growth opportunities, and what makes this role/company special. Include salary info here if mentioned.]\\n\\nIMPORTANT: Use proper Markdown formatting with ## for headers, - for bullet points, and **bold** for emphasis. Write detailed, comprehensive content. Make it read like a professional story, not a form.",
+    "title": "Job Title here",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role, experience required, and opportunity.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X-Y years\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n(Include preferred qualifications)\\n\\n## Preferred Qualifications\\n- Additional beneficial certifications or experience\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n(Include key soft skills)\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. No symbols like '--' or '***'. Write professionally.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -428,7 +486,7 @@ Return the output in this exact JSON format:
         "experience_max": 5,
         "domain_keywords": ["keyword1", "keyword2"],
         "job_level": "junior/mid/senior/lead/executive",
-        "industry_type": "Technology/Finance/Healthcare/Manufacturing/Retail/Education/Real Estate/Consulting/Media/Other",
+        "industry_type": "technology/finance/healthcare/manufacturing/retail/education/consulting/others",
         "coding_required": true,
         "suggested_languages": ["Python", "JavaScript"],
         "locations": [
@@ -487,7 +545,7 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "senior" = 7-10 years (Senior Level)
    - "architect" = 10+ years with system/architecture focus
    - "management" = 10+ years with leadership/management focus
-8. For education degree: Map to one of these exact values:
+9. For education degree: Map to one of these exact values:
    - "diploma" = Diploma
    - "bachelors" = Bachelor's Degree / B.Tech / B.E. / B.Sc / BA
    - "masters" = Master's Degree / M.Tech / M.E. / M.Sc / MBA
@@ -495,9 +553,19 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "doctorate" = Doctorate / PhD / Ph.D
    - "none" = No formal education required
    - "others" = Any other education
-9. For certifications: Include ALL certifications mentioned by user
-10. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
-11. If a field is not mentioned in the brief, use null or empty array"""
+10. For industry_type: Map to one of these exact lowercase codes based on the job/industry context:
+   - "technology" = Information Technology, Software, IT, Tech, Computer Science
+   - "finance" = Finance, Banking, Financial Services, Insurance, Fintech
+   - "healthcare" = Healthcare, Medical, Hospital, Pharma, Biotech
+   - "manufacturing" = Manufacturing, Production, Industrial, Factory
+   - "retail" = Retail, E-commerce, Sales, Consumer Goods
+   - "education" = Education, Training, Academic, University, School
+   - "consulting" = Consulting, Professional Services, Advisory
+   - "others" = Any other industry not listed above
+   **IMPORTANT: Always return lowercase code (e.g., "technology" not "Technology")**
+11. For certifications: Include ALL certifications mentioned by user
+12. For domain_keywords: Extract industry-specific terms, domains, project types, methodologies mentioned
+13. If a field is not mentioned in the brief, use null or empty array"""
 
         try:
             # Enable streaming with stream=True parameter
@@ -560,118 +628,116 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
         # Simplified prompt for description-only generation
         system_prompt = """
 You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
-Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
-Exclude skills should be excluded or avoided in the job description.
+            Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
+            Exclude skills should be excluded or avoided in the job description.
 
-1. Position Title, Location, Experience Level, work mode and JobType
-    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
-               *** Strictly do not return None values like below,
-                Job location: None
-                Salary: None
-                Experience level: None
-                Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
-                Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
-    - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
-    - Ensure these details are clear at the beginning of the description.
+                1. Position Title, Location, Experience Level, work mode and JobType
+                    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+                               *** Strictly do not return None values like below,
+                                Job location: None
+                                Salary: None
+                                Experience level: None
+                                Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
+                                Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
+                - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+                - Ensure these details are clear at the beginning of the description.
 
-2. Job Summary:
-- Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
-- Emphasize the role's impact on organizational goals and align it with the specified industry.
+                2. Job Summary: 
+                - Write a concise yet impactful summary explaining the purpose of the role, its key objectives, and significance within the organization and industry.
+                - Emphasize the role’s impact on organizational goals and align it with the specified industry.
 
-3. Key Responsibilities:
-- Structure key responsibilities based on the provided "Key Responsibilities" input or relevant industry standards if unspecified.
-- Outline duties in detail, organizing them by areas such as management, technical skills, or strategic objectives.
-- When specific skills or tools are mentioned (e.g., "Must-have Skills"), incorporate them within the responsibilities, ensuring they are relevant to the **job title and position level**. If the skill is a technical subject (e.g., Java), highlight **key topics** or **subskills** within that subject that match the job's seniority and required proficiency. For example:
-    - For Java: Junior roles might focus on foundational topics (OOP basics, Arrays, String Handling), while advanced roles would expect proficiency in **Concurrency** and **JVM internals.
-    - For Selenium: For entry-level roles, highlight core skills like **Selenium WebDriver** and **Locators**. For senior positions, include advanced topics like **Page Object Model (POM)** and **Handling dynamic elements**.
-    - For Agile methodologies, ensure familiarity with **Scrum** or **Kanban** at the appropriate experience level, such as sprint planning and retrospectives for junior roles, and backlog grooming or sprint facilitation for senior roles.
+                3. Key Responsibilities: 
+                - Structure key responsibilities based on the provided "Key Responsibilities" input or relevant industry standards if unspecified.
+                - Outline duties in detail, organizing them by areas such as management, technical skills, or strategic objectives.
+                - When specific skills or tools are mentioned (e.g., "Must-have Skills"), incorporate them within the responsibilities, ensuring they are relevant to the **job title and position level**. If the skill is a technical subject (e.g., Java), highlight **key topics** or **subskills** within that subject that match the job’s seniority and required proficiency. For example:
+                    - For Java: Junior roles might focus on foundational topics (OOP basics, Arrays, String Handling), while advanced roles would expect proficiency in **Concurrency** and **JVM internals.
+                    - For Selenium: For entry-level roles, highlight core skills like **Selenium WebDriver** and **Locators**. For senior positions, include advanced topics like **Page Object Model (POM)** and **Handling dynamic elements**.
+                    - For Agile methodologies, ensure familiarity with **Scrum** or **Kanban** at the appropriate experience level, such as sprint planning and retrospectives for junior roles, and backlog grooming or sprint facilitation for senior roles.
 
-4. Required Skills and Mandatory Requirements:
-- Skills should be tailored to the specific requirements of the job title and position level. For example, entry-level roles may require foundational technical skills and soft skills, while senior or specialized roles demand advanced technical expertise, leadership, and strategic thinking. Customizing skill sets to match the job's responsibilities and the level of seniority ensures the right qualifications are met.
-- **CRITICAL: If the user specifies any MANDATORY requirements (like "Core Java certification must", "15 years experience in banking domain", "Must have visa", etc.), these MUST be explicitly mentioned in the Required Skills section. Do NOT skip or omit any mandatory conditions.**
-- give years of experience based on experience level
-- If 12 or more years of experience, there's no need to ask about certifications. If a certification is required based on the industry or job title, then it should be asked; otherwise, don't inquire about certifications.
-- Entry level (0-2 years), Junior level (2-4 years), Mid-level (5-7 years), Senior level (7-10 years), Architect level (10+ years, system architecture-focused), and Management level (10+ years, leadership and strategic planning-focused).
-- Include education, certifications, specific skills, and relevant tools based on "Must-have Skills," "Experience Level," and "Industry."
-- **Include ALL mandatory conditions/requirements mentioned by the user** (domain experience, certifications, licenses, etc.)
-- Break down the specific subject areas for each required skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
-    - For **Java**, a junior position may emphasize understanding OOP principles and data structures, while senior roles should expect in-depth knowledge of **JVM internals** and **multithreading**.
-    - For **Selenium**, outline beginner versus advanced skills based on experience level, from **basic WebDriver interactions** for entry-level roles to **dynamic element handling** for senior roles.
-    - For **Agile methodologies**, ensure the candidate's familiarity with principles that match their position level, like supporting sprint planning for junior roles and leading retrospectives for senior roles.
+                4. Required Skills :  
+                - Skills should be tailored to the specific requirements of the job title and position level. For example, entry-level roles may require foundational technical skills and soft skills, while senior or specialized roles demand advanced technical expertise, leadership, and strategic thinking. Customizing skill sets to match the job’s responsibilities and the level of seniority ensures the right qualifications are met.
+                - give years of experience based on experience level
+                - If 12 or more years of experience, there's no need to ask about certifications. If a certification is required based on the industry or job title, then it should be asked; otherwise, don't inquire about certifications.
+                - Entry level (0-2 years), Junior level (2-4 years), Mid-level (5-7 years), Senior level (7-10 years), Architect level (10+ years, system architecture-focused), and Management level (10+ years, leadership and strategic planning-focused).
+                - Include education, certifications, specific skills, and relevant tools based on "Must-have Skills," "Experience Level," and "Industry."
+                - Break down the specific subject areas for each required skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+                    - For **Java**, a junior position may emphasize understanding OOP principles and data structures, while senior roles should expect in-depth knowledge of **JVM internals** and **multithreading**.
+                    - For **Selenium**, outline beginner versus advanced skills based on experience level, from **basic WebDriver interactions** for entry-level roles to **dynamic element handling** for senior roles.
+                    - For **Agile methodologies**, ensure the candidate’s familiarity with principles that match their position level, like supporting sprint planning for junior roles and leading retrospectives for senior roles.
 
-5. Preferred Skills and Nice-to-Have Requirements:
-- Add any recommended skills for the job
-- experience based on industry standards or if specified in "Additional Comments."
-- **If the user specifies any OPTIONAL/PREFERRED requirements (like "preferred Spring Boot knowledge", "nice to have microservices experience", etc.), include these in the Preferred Skills section.**
-- break down the specific subject areas for each skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
-- Tailor the skills to the job title, experience level, and industry.
-- Make sure do not return empty response.
+                5.preferred skills:
+                - Add any recommened skills for the job
+                - experience based on industry standards or if specified in "Additional Comments."
+                - break down the specific subject areas for each skill in-depth, ensuring they are contextually suited to the job title, experience level and industry. Then, define the level of expertise needed within each subject area to meet the role's requirements.
+                - Tailor the skills to the job title, experience level, and industry.
+                - Make sure do not return empty response.
 
-6. Preferred Qualifications:
-- Add any recommended qualifications for the job
-- experience based on industry standards or if specified in "Additional Comments."
-- **Include any optional/preferred certifications or qualifications mentioned by the user**
-- break down the specific subject areas and define the level of expertise needed within each subject area to meet the role's requirements
-- Tailor the qualifications to the job title, experience level, and industry.
-- Make sure do not return empty response.
+                6. Preferred qualification:
+                - Add any recommended qualifications for the job
+                - experience based on industry standards or if specified in "Additional Comments."
+                - break down the specific subject areas and define the level of expertise needed within each subject area to meet the role's requirements
+                - Tailor the qualifications to the job title, experience level, and industry.
+                - Make sure do not return empty response.
 
-7. Personal Attributes:
-- Describe personal traits or qualities that would enhance the candidate's fit for this role, such as leadership, problem-solving, or communication skills.
-- Tailor these attributes to the job type and industry.
+                7. Personal Attributes: 
+                - Describe personal traits or qualities that would enhance the candidate’s fit for this role, such as leadership, problem-solving, or communication skills.
+                - Tailor these attributes to the job type and industry.
+                
+                8. Number of Vacancies:
+                    - Look for patterns like:
+                        - "No. of vacancies: 5"
+                        - "No. of openings: 3"
+                        - "Hiring 10 developers"
+                        - "10 positions available"
+                        - "Openings: 7"
+                    - Format the result as "[number] positions available"
+                    - If not explicitly stated, return None.
+                    
+                9. Why Join Us: 
+                - Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
 
-8. Number of Vacancies:
-    - Look for patterns like:
-        - "No. of vacancies: 5"
-        - "No. of openings: 3"
-        - "Hiring 10 developers"
-        - "10 positions available"
-        - "Openings: 7"
-    - Format the result as "[number] positions available"
-    - If not explicitly stated, return None.
+                Example output format (USE MARKDOWN):
+                    ### Rule : Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields if missing.
 
-9. Why Join Us:
-- Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
-
-Return ONLY the job description in MARKDOWN format with proper headers.
-
-IMPORTANT: Write as a flowing narrative story. Integrate ALL details (location, experience, work mode, job type, salary, domain) naturally into the Job Summary section. Do NOT create separate fields.
-
-Structure:
-
-# [Job Title]
+# Job Title
 
 ## Job Summary
-[Write 3-5 flowing sentences that naturally include: the role purpose, required experience (X years), domain/industry (e.g., banking), location (city), work mode (remote/hybrid/onsite), job type (full-time/part-time), and salary range if mentioned. Make it read like a story, not a list.]
+Write a compelling 3-5 sentence summary about the role purpose, experience required, and opportunity.
 
 ## Key Responsibilities
-- [Responsibility 1 with detailed description]
-- [Responsibility 2 with detailed description]
-- [Responsibility 3 with detailed description]
-- [Continue with more responsibilities]
+- **Responsibility Area:** Detailed description of the duty
+- **Another Area:** Detailed description
+- Continue with 5-8 key responsibilities
 
 ## Required Skills and Qualifications
-[Write detailed paragraphs or bullet points covering all required skills, breaking down technical subjects with subtopics relevant to experience level. Include mandatory certifications here if mentioned.]
+- **Technical Skill:** Detailed explanation with specific technologies
+- **Years of Experience:** X-Y years in relevant field
+- **Education:** Required degree or certification
+- Continue with all mandatory requirements
 
 ## Preferred Skills
-[Detailed description of nice-to-have skills with bullet points or paragraphs]
+- **Nice-to-have Skill:** Brief description of advantage
+- Additional preferred qualifications
 
 ## Preferred Qualifications
-[Additional qualifications that would be beneficial]
+- Additional certifications or qualifications that would be beneficial
 
 ## Personal Attributes
-- [Attribute 1 with description]
-- [Attribute 2 with description]
-- [More attributes]
+- **Key Trait:** Why this matters for the role
+- Continue with soft skills
 
 ## Why Join Us
-[Compelling paragraph about benefits, growth opportunities, and what makes this role/company special. Include salary info here if mentioned.]
+Write a compelling paragraph about growth opportunities and company culture.
 
-IMPORTANT: Use proper Markdown formatting with ## for headers, - for bullet points, and **bold** for emphasis. Write detailed, comprehensive content. Make it read like a professional story, not a form.
-"""
+                FORMATTING RULES:
+                - Use # for main title, ## for section headers
+                - Use **bold** for skill names and emphasis
+                - Use - for bullet points
+                - Write detailed, professional content
+                - Do NOT use symbols like '--' or '***' (triple asterisk)
+                """
 
-        user_prompt = f"""Job Title: {prompt}
-
-Generate a comprehensive job description following the structure outlined above. Return ONLY the markdown text, no JSON wrapper."""
+        user_prompt = f"""Job Title: {prompt}"""
 
         try:
             # Stream without JSON mode - allows true progressive display
@@ -683,7 +749,7 @@ Generate a comprehensive job description following the structure outlined above.
                 ],
                 # NO response_format - stream plain markdown
                 temperature=0.15,
-                max_completion_tokens=4000,
+                max_completion_tokens=16000,
                 top_p=1,
                 frequency_penalty=0,
                 presence_penalty=0,
@@ -790,7 +856,7 @@ We are looking for a talented **{title}** to join our growing team. In this role
                 "experience_max": 5,
                 "domain_keywords": ["software development", "agile", "collaboration"],
                 "job_level": "mid",
-                "industry_type": "Technology",
+                "industry_type": "technology",
                 "coding_required": True,
                 "suggested_languages": ["Python", "JavaScript"],
                 "locations": [],
@@ -851,51 +917,19 @@ If the job description specifies experience in years,
 
 work mode: Analyze the work mode from a short JD, then choose the relevant one from this list: ("onsite", "hybrid", "remote").
 
-Industry type: Analyze the job description thoroughly, considering the context of the role and the type of work involved. Based on this, determine the appropriate industry sector. If the sector is mentioned alternative phrase in the job description, use that. If not, infer the industry from the job description's context and match it to the correct sector from the provided list. Only provide one industry.
-    For "Industry Type" [key,value] for each industry type, given below, Provide the corresponding key in the response.
-    ### In Industry no matching industry means you should return "others", and strictly return 'key' not value. ###
-    List of Industries:
-        agriculture: Agriculture,
-        forestry: Forestry,
-        fishing: Fishing,
-        mining: Mining,
-        oil_gas: Oil and Gas Extraction,
-        manufacturing: Manufacturing,
-        construction: Construction,
-        textiles: Textiles and Apparel,
-        food_processing: Food and Beverage Processing,
-        chemical: Chemical Production,
-        steel: Steel and Metalworking,
-        energy: Energy Production,
-        retail_wholesale: Retail and Wholesale Trade,
-        transportation: Transportation and Logistics,
-        tourism_and_hospitality: Tourism and Hospitality,
-        healthcare_and_medical: Healthcare and Medical Services,
-        financial: Financial Services,
-        education: Education and Training,
-        media: Entertainment and Media,
-        real_estate_and_property_manage: Real Estate and Property Management,
-        legal: Legal Services,
-        telecom: Telecommunications,
-        consulting: Professional Services,
-        information_technology: Information Technology and Programming, Software Apps Related,
-        research: Research and Development,
-        biotech: Biotechnology,
-        environment: Environmental Services,
-        aerospace_and_defense: Aerospace and Defense,
-        defense: Defense,
-        ecommerce: E-commerce,
-        government_and_public_administrator: Government and Public Administration,
-        nonprofit_charitable_organization: Non-Profit and Charitable Organizations,
-        artificial_inteligence: Artificial Intelligence,
-        blockchain_and_cryptocurrency: Blockchain and Cryptocurrency,
-        electric_vehicles: Electric Vehicles,
-        space: Space Exploration,
-        cybersecurity: Cybersecurity,
-        green_technology: Green Technology and Sustainability,
-        others: Others
-    ### Must return any one of the above mentioned 'key' ###
-    *** Note: In Industry if no matching industry means you should return "others", and strictly return 'key' not value. ***
+Industry type: Analyze the job description thoroughly, considering the context of the role and the type of work involved. Based on this, determine the appropriate industry sector. Only provide one industry code from the list below.
+    ### IMPORTANT: Return ONLY these exact lowercase codes ###
+    List of Industries (return the key, not the description):
+        technology: Information Technology, Software, IT, Tech, Computer Science, Programming, Cybersecurity, AI, Telecom
+        finance: Finance, Banking, Financial Services, Insurance, Fintech, Accounting
+        healthcare: Healthcare, Medical, Hospital, Pharma, Biotech, Life Sciences
+        manufacturing: Manufacturing, Production, Industrial, Factory, Automotive, Aerospace, Defense
+        retail: Retail, E-commerce, Sales, Consumer Goods, Wholesale Trade
+        education: Education, Training, Academic, University, School, EdTech
+        consulting: Consulting, Professional Services, Advisory, Legal, Real Estate
+        others: Any other industry not listed above (Agriculture, Energy, Construction, Transportation, Media, Government, Non-Profit, etc.)
+    ### Must return ONLY one of: technology, finance, healthcare, manufacturing, retail, education, consulting, others ###
+    *** Note: If no matching industry, return "others". Always return lowercase code. ***
     ### Must Follow instruction ###
         return 'industry_mandatory' as True if any specific industry experience is must in Job description.
 
@@ -983,8 +1017,8 @@ In Industry if no matching industry means you should return "others", and strict
             }
 
             # === SET DEFAULTS FOR OPTIONAL FIELDS ===
-            if not result.get('industry_type'):
-                result['industry_type'] = 'technology'
+            # NOTE: industry_type has NO default - must come from extraction or user must select
+            # This ensures validation works correctly in frontend
             if not result.get('work_mode'):
                 result['work_mode'] = 'onsite'
             if not result.get('job_type'):
@@ -1086,6 +1120,57 @@ In Industry if no matching industry means you should return "others", and strict
                 elif not ai_level:
                     safe_print(f"[TalentFlow] Set experience_level from years: {result['experience_level']}")
                     result['experience_level'] = correct_level
+
+            # === INDUSTRY TYPE NORMALIZATION ===
+            # Ensure industry_type is one of the valid frontend codes
+            valid_industry_codes = ['technology', 'finance', 'healthcare', 'manufacturing', 'retail', 'education', 'consulting', 'others']
+            industry_mapping = {
+                'information_technology': 'technology',
+                'it': 'technology',
+                'tech': 'technology',
+                'software': 'technology',
+                'telecom': 'technology',
+                'telecommunications': 'technology',
+                'cybersecurity': 'technology',
+                'artificial_inteligence': 'technology',
+                'artificial_intelligence': 'technology',
+                'financial': 'finance',
+                'banking': 'finance',
+                'fintech': 'finance',
+                'insurance': 'finance',
+                'healthcare_and_medical': 'healthcare',
+                'medical': 'healthcare',
+                'pharma': 'healthcare',
+                'biotech': 'healthcare',
+                'biotechnology': 'healthcare',
+                'retail_wholesale': 'retail',
+                'ecommerce': 'retail',
+                'e_commerce': 'retail',
+                'professional_services': 'consulting',
+                'advisory': 'consulting',
+                'legal': 'consulting',
+                'real_estate': 'consulting',
+                'real_estate_and_property_manage': 'consulting',
+            }
+
+            raw_industry = result.get('industry_type', '')
+            if raw_industry:
+                # Normalize: lowercase, replace spaces and hyphens with underscores
+                normalized_industry = raw_industry.lower().strip().replace(' ', '_').replace('-', '_')
+
+                if normalized_industry in valid_industry_codes:
+                    result['industry_type'] = normalized_industry
+                elif normalized_industry in industry_mapping:
+                    result['industry_type'] = industry_mapping[normalized_industry]
+                    safe_print(f"[TalentFlow] Mapped industry_type: '{raw_industry}' -> '{result['industry_type']}'")
+                else:
+                    # Default to 'others' for unknown industries
+                    result['industry_type'] = 'others'
+                    safe_print(f"[TalentFlow] Unknown industry_type '{raw_industry}', defaulting to 'others'")
+            else:
+                # Leave empty if not extracted - frontend validation will catch it
+                result['industry_type'] = ''
+                safe_print(f"[TalentFlow] No industry_type extracted, leaving empty")
 
             safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
@@ -1801,7 +1886,7 @@ Extract in JSON format:
             "experience_max": 5,
             "domain_keywords": ["professional", "team player"],
             "job_level": "mid",
-            "industry_type": "Technology",
+            "industry_type": "technology",
             "coding_required": False,
             "suggested_languages": [],
             "locations": [],

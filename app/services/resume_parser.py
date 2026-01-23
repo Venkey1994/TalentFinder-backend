@@ -974,15 +974,41 @@ class ResumeParserService:
         elif filename_lower.endswith('.rtf'):
             # RTF files - use striprtf library if available
             try:
-                rtf_content = file_content.decode('utf-8', errors='ignore')
+                # Try multiple encodings
+                rtf_content = None
+                for encoding in ['utf-8', 'latin-1', 'cp1252', 'iso-8859-1']:
+                    try:
+                        rtf_content = file_content.decode(encoding)
+                        break
+                    except:
+                        continue
+
+                if not rtf_content:
+                    rtf_content = file_content.decode('utf-8', errors='ignore')
+
+                print(f"[RTF-PARSER] Raw RTF size: {len(rtf_content)} chars")
+
                 if RTF_SUPPORT:
                     # Use striprtf for proper RTF parsing
                     text = rtf_to_text(rtf_content)
+                    print(f"[RTF-PARSER] striprtf extracted: {len(text)} chars")
                 else:
                     # Fallback: basic RTF control code removal
                     import re
                     text = re.sub(r'\\[a-z]+\d*\s?', '', rtf_content)
                     text = re.sub(r'[{}]', '', text)
+                    print(f"[RTF-PARSER] Regex fallback extracted: {len(text)} chars")
+
+                # If striprtf got very little, try regex fallback too
+                if len(text.strip()) < 500 and RTF_SUPPORT:
+                    import re
+                    # Try alternative extraction
+                    alt_text = re.sub(r'\\[a-z]+\d*\s?', '', rtf_content)
+                    alt_text = re.sub(r'[{}\\]', '', alt_text)
+                    alt_text = re.sub(r'\s+', ' ', alt_text).strip()
+                    if len(alt_text) > len(text):
+                        print(f"[RTF-PARSER] Regex fallback got more: {len(alt_text)} vs {len(text)} chars")
+                        text = alt_text
 
                 # RTF can contain embedded images - try to extract them
                 if len(text.strip()) < 100:
@@ -1303,6 +1329,19 @@ CRITICAL RULES:
                 certifications=data.get('certifications', []),
                 languages=data.get('languages', []),
                 notice_period=data.get('notice_period'),
+                # Additional sections - MUST be included!
+                projects=data.get('projects', []),
+                publications=data.get('publications', []),
+                awards=data.get('awards', []),
+                hobbies=data.get('hobbies', []),
+                references=data.get('references', []),
+                linkedin=data.get('linkedin'),
+                github=data.get('github'),
+                portfolio=data.get('portfolio'),
+                objective=data.get('objective'),
+                achievements=data.get('achievements', []),
+                volunteer_experience=data.get('volunteer_experience', []),
+                additional_info=data.get('additional_info'),
                 is_valid_resume=data.get('is_valid_resume', False)
             )
 
@@ -1600,6 +1639,19 @@ CRITICAL RULES:
                 certifications=data.get('certifications', []),
                 languages=data.get('languages', []),
                 notice_period=data.get('notice_period'),
+                # Additional sections - MUST be included!
+                projects=data.get('projects', []),
+                publications=data.get('publications', []),
+                awards=data.get('awards', []),
+                hobbies=data.get('hobbies', []),
+                references=data.get('references', []),
+                linkedin=data.get('linkedin'),
+                github=data.get('github'),
+                portfolio=data.get('portfolio'),
+                objective=data.get('objective'),
+                achievements=data.get('achievements', []),
+                volunteer_experience=data.get('volunteer_experience', []),
+                additional_info=data.get('additional_info'),
                 is_valid_resume=data.get('is_valid_resume', False)
             )
 

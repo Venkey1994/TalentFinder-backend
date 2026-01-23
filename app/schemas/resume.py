@@ -64,6 +64,24 @@ class ResumeResponse(BaseModel):
     location: Optional[str] = None
     notice_period: Optional[str] = None
 
+    # Additional Sections (NEW)
+    projects: List[Any] = []  # [{name, description, technologies, url, duration}]
+    publications: List[Any] = []  # [{title, journal, date, url, description}]
+    awards: List[Any] = []  # [{name, issuer, date, description}]
+    hobbies: List[Any] = []  # List of hobbies/interests
+    references: List[Any] = []  # [{name, title, company, contact}]
+    volunteer_experience: List[Any] = []  # [{role, organization, duration, description}]
+    achievements: List[Any] = []  # Standalone achievements list
+
+    # Social/Portfolio Links (NEW)
+    linkedin_url: Optional[str] = None
+    github_url: Optional[str] = None
+    portfolio_url: Optional[str] = None
+
+    # Additional Content (NEW)
+    objective: Optional[str] = None  # Career objective if different from summary
+    additional_info: Optional[str] = None  # Any other content
+
     # Full extracted content from resume
     extracted_text: Optional[str] = None
 
