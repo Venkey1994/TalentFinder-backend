@@ -966,15 +966,47 @@ work mode: Analyze the work mode from a short JD, then choose the relevant one f
 Industry type: Analyze the job description thoroughly, considering the context of the role and the type of work involved. Based on this, determine the appropriate industry sector. Only provide one industry code from the list below.
     ### IMPORTANT: Return ONLY these exact lowercase codes ###
     List of Industries (return the key, not the description):
-        technology: Information Technology, Software, IT, Tech, Computer Science, Programming, Cybersecurity, AI, Telecom
-        finance: Finance, Banking, Financial Services, Insurance, Fintech, Accounting
-        healthcare: Healthcare, Medical, Hospital, Pharma, Biotech, Life Sciences
-        manufacturing: Manufacturing, Production, Industrial, Factory, Automotive, Aerospace, Defense
-        retail: Retail, E-commerce, Sales, Consumer Goods, Wholesale Trade
-        education: Education, Training, Academic, University, School, EdTech
-        consulting: Consulting, Professional Services, Advisory, Legal, Real Estate
-        others: Any other industry not listed above (Agriculture, Energy, Construction, Transportation, Media, Government, Non-Profit, etc.)
-    ### Must return ONLY one of: technology, finance, healthcare, manufacturing, retail, education, consulting, others ###
+        agriculture: Agriculture
+        forestry: Forestry
+        fishing: Fishing
+        mining: Mining
+        oil_gas: Oil and Gas Extraction
+        manufacturing: Manufacturing
+        construction: Construction
+        textiles: Textiles and Apparel
+        food_processing: Food and Beverage Processing
+        chemical: Chemical Production
+        steel: Steel and Metalworking
+        energy: Energy Production
+        retail_wholesale: Retail and Wholesale Trade
+        transportation: Transportation and Logistics
+        tourism_and_hospitality: Tourism and Hospitality
+        healthcare_and_medical: Healthcare and Medical Services
+        financial: Financial Services
+        education: Education and Training
+        media: Entertainment and Media
+        real_estate_and_property_manage: Real Estate and Property Management
+        legal: Legal Services
+        telecom: Telecommunications
+        consulting: Professional Services
+        information_technology: Information Technology, Software, IT, Tech, Programming
+        research: Research and Development
+        biotech: Biotechnology
+        environment: Environmental Services
+        aerospace_and_defense: Aerospace and Defense
+        defense: Defense
+        ecommerce: E-commerce
+        government_and_public_administrator: Government and Public Administration
+        nonprofit_charitable_organization: Non-Profit and Charitable Organizations
+        artificial_inteligence: Artificial Intelligence
+        blockchain_and_cryptocurrency: Blockchain and Cryptocurrency
+        electric_vehicles: Electric Vehicles
+        space: Space Exploration
+        cybersecurity: Cybersecurity
+        green_technology: Green Technology and Sustainability
+        others: Others (if no matching industry)
+    ### In Industry if no matching industry means you should return "others", and strictly return 'key' not value. ###
+    ### Must return any one of the above mentioned 'key' ###
     *** Note: If no matching industry, return "others". Always return lowercase code. ***
     ### Must Follow instruction ###
         return 'industry_mandatory' as True if any specific industry experience is must in Job description.

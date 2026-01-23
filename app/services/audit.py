@@ -75,6 +75,51 @@ ACTION_CATEGORY_MAP = {
     "subscription_upgrade": "compliance",
     "subscription_downgrade": "compliance",
     "subscription_cancel": "compliance",
+    "downgrade_notification_sent": "compliance",
+    # User Limit Enforcement (RBAC01)
+    "user_limit_exceeded": "authorization",
+    "user_limit_approaching": "authorization",
+    "user_limit_notification_sent": "authorization",
+    "user_count_check": "authorization",
+    # Tenant Admin Role (RBAC02)
+    "tenant_admin_assigned": "authorization",
+    "tenant_admin_revoked": "authorization",
+    "tenant_admin_role_configured": "authorization",
+    "last_admin_revoke_blocked": "authorization",
+    "feature_access_granted": "authorization",
+    "feature_access_revoked": "authorization",
+    "feature_access_blocked_plan": "authorization",
+    "team_created": "data_access",
+    "team_updated": "data_access",
+    "team_deleted": "data_access",
+    "team_members_added": "data_access",
+    "team_member_removed": "data_access",
+    "team_creation_blocked_plan": "authorization",
+    "unit_visibility_accessed": "data_access",
+    "billing_visibility_accessed": "data_access",
+    "role_assignment_changed": "authorization",
+    # Billing Manager Role (RBAC03)
+    "billing_manager_assigned": "authorization",
+    "billing_manager_revoked": "authorization",
+    "billing_data_accessed": "data_access",
+    "invoice_viewed": "data_access",
+    "subscription_details_viewed": "data_access",
+    "usage_summary_viewed": "data_access",
+    "billing_operation_blocked": "authorization",
+    "operational_action_blocked": "authorization",
+    "billing_permission_granted": "authorization",
+    # Standard User Role (RBAC04)
+    "standard_user_created": "data_access",
+    "standard_user_permission_granted": "authorization",
+    "standard_user_permission_revoked": "authorization",
+    "standard_user_access_denied": "authorization",
+    "standard_user_role_assigned": "authorization",
+    "feature_access_denied": "authorization",
+    "explicit_permission_required": "authorization",
+    # Viewer Role (RBAC05)
+    "viewer_role_assigned": "authorization",
+    "viewer_role_revoked": "authorization",
+    "viewer_dashboard_accessed": "data_access",
 }
 
 def get_category_for_action(action_value: str) -> str:
@@ -160,21 +205,25 @@ class AuditService:
                 await conn.execute(f'SET search_path TO {tenant_schema}, public')
                 print(f"[AUDIT-DEBUG] Set search_path to: {tenant_schema}, public")
 
+                # Get category for this action
+                category = get_category_for_action(action.value)
+
                 # Insert audit log - this will auto-commit in asyncpg
                 await conn.execute(
                     """
                     INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action, entity_type, entity_id,
+                        id, tenant_id, user_id, action, category, entity_type, entity_id,
                         details, ip_address, user_agent, units_consumed, unit_type, created_at
                     ) VALUES (
-                        $1::uuid, $2::uuid, $3::uuid, $4, $5, $6::uuid,
-                        $7::jsonb, $8, $9, $10, $11, CURRENT_TIMESTAMP
+                        $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7::uuid,
+                        $8::jsonb, $9, $10, $11, $12, CURRENT_TIMESTAMP
                     )
                     """,
                     str(audit_id),
                     str(tenant_id) if tenant_id else None,
                     str(user_id) if user_id else None,
                     action.value,
+                    category,
                     entity_type,
                     str(entity_id) if entity_id else None,
                     details_json,
