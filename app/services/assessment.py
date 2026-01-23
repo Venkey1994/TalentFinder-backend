@@ -136,14 +136,15 @@ class AssessmentService:
             )
             jd_titles = {row[0]: row[1] for row in jd_result.fetchall()}
 
-        # Fetch user names for created_by
+        # Fetch user emails for created_by (use email as display name since name column may not exist)
         user_ids = [a.created_by for a in assessments if a.created_by]
         user_names = {}
         if user_ids:
             user_result = await self.db.execute(
-                select(User.id, User.name).where(User.id.in_(user_ids))
+                select(User.id, User.email).where(User.id.in_(user_ids))
             )
-            user_names = {row[0]: row[1] for row in user_result.fetchall()}
+            # Use email username (before @) as display name
+            user_names = {row[0]: row[1].split('@')[0] if row[1] else None for row in user_result.fetchall()}
 
         # Get all assessment IDs to batch fetch counts
         assessment_ids = [a.id for a in assessments]
@@ -1471,10 +1472,13 @@ class AssessmentService:
         if user_ids:
             try:
                 user_result = await self.db.execute(
-                    select(User.id, User.name, User.email).where(User.id.in_(list(user_ids)))
+                    select(User.id, User.email).where(User.id.in_(list(user_ids)))
                 )
                 for row in user_result.fetchall():
-                    user_map[str(row[0])] = {"name": row[1], "email": row[2]}
+                    email = row[1]
+                    # Use email username (before @) as display name
+                    display_name = email.split('@')[0] if email else None
+                    user_map[str(row[0])] = {"name": display_name, "email": email}
             except Exception as e:
                 # Log the error but continue without user info
                 print(f"[AUDIT-TRAIL] Warning: Failed to fetch user names: {e}")
@@ -1585,10 +1589,13 @@ class AssessmentService:
             if user_ids:
                 try:
                     user_result = await self.db.execute(
-                        select(User.id, User.name, User.email).where(User.id.in_(list(user_ids)))
+                        select(User.id, User.email).where(User.id.in_(list(user_ids)))
                     )
                     for row in user_result.fetchall():
-                        user_map[str(row[0])] = {"name": row[1], "email": row[2]}
+                        email = row[1]
+                        # Use email username (before @) as display name
+                        display_name = email.split('@')[0] if email else None
+                        user_map[str(row[0])] = {"name": display_name, "email": email}
                 except Exception as e:
                     print(f"[COMBINED-AUDIT] Warning: Failed to fetch user names: {e}")
 
@@ -1664,10 +1671,13 @@ class AssessmentService:
             if inv_user_ids:
                 try:
                     user_result = await self.db.execute(
-                        select(User.id, User.name, User.email).where(User.id.in_(list(inv_user_ids)))
+                        select(User.id, User.email).where(User.id.in_(list(inv_user_ids)))
                     )
                     for row in user_result.fetchall():
-                        inv_user_map[str(row[0])] = {"name": row[1], "email": row[2]}
+                        email = row[1]
+                        # Use email username (before @) as display name
+                        display_name = email.split('@')[0] if email else None
+                        inv_user_map[str(row[0])] = {"name": display_name, "email": email}
                 except Exception as e:
                     print(f"[COMBINED-AUDIT] Warning: Failed to fetch inviter names: {e}")
 
