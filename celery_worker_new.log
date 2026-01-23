@@ -173,3 +173,50 @@ Warning: striprtf not installed. RTF parsing will use basic extraction.
 [2026-01-23 08:26:04,214: WARNING/ForkPoolWorker-4] [CELERY-RESUME] Additional Info: is_doc_or_docx=False, has_personal_contact=False, has_content=False
 [2026-01-23 08:26:04,217: WARNING/ForkPoolWorker-4] [CELERY-DEBUG] Current search_path before update: tenant_729f79b0_0452_4def_b8c6_821a86922932, public
 [2026-01-23 08:26:04,250: INFO/ForkPoolWorker-4] Task app.tasks.resume_tasks.process_resume_task[de7ca0bd-d009-4a33-910b-4d3409e32a7a] succeeded in 5.430202038958669s: {'status': 'error', 'error': 'Invalid Resume - This document is empty or contains no readable content. Please upload only personal resume/CV documents.'}
+[2026-01-23 08:46:06,654: INFO/MainProcess] Task app.tasks.resume_tasks.process_resume_task[79ce008a-fd9b-4bb4-a0bb-162af02c0c74] received
+[2026-01-23 08:46:06,736: WARNING/ForkPoolWorker-1] [CELERY] Creating sync session for database: talentflow_trail (driver: psycopg2)
+[2026-01-23 08:46:06,801: WARNING/ForkPoolWorker-1] [CELERY] Set search_path to: tenant_729f79b0_0452_4def_b8c6_821a86922932
+[2026-01-23 08:46:06,808: WARNING/ForkPoolWorker-1] [CELERY-DEBUG] Current search_path before update: tenant_729f79b0_0452_4def_b8c6_821a86922932, public
+[2026-01-23 08:46:06,827: WARNING/ForkPoolWorker-1] [CELERY-RESUME] Started processing: CYNTHIA DWAYNE.docx
+[2026-01-23 08:46:06,829: WARNING/ForkPoolWorker-1] [CELERY-RESUME] File: CYNTHIA DWAYNE.docx, Extension: '.docx', Is DOC/DOCX: True
+[2026-01-23 08:46:06,979: WARNING/ForkPoolWorker-1] [RESUME-PARSER-SYNC] Sending resume text: 1883 chars
+[2026-01-23 08:46:18,252: INFO/ForkPoolWorker-1] HTTP Request: POST https://api.openai.com/v1/chat/completions "HTTP/1.1 200 OK"
+[2026-01-23 08:46:18,260: WARNING/ForkPoolWorker-1] [CELERY-RESUME-VALIDATION] File: CYNTHIA DWAYNE.docx
+[2026-01-23 08:46:18,260: WARNING/ForkPoolWorker-1]   - is_valid_resume flag: True
+[2026-01-23 08:46:18,260: WARNING/ForkPoolWorker-1]   - Name: True (Cynthia)
+[2026-01-23 08:46:18,261: WARNING/ForkPoolWorker-1]   - Email: True (cynthia@beamjobs.com)
+[2026-01-23 08:46:18,261: WARNING/ForkPoolWorker-1]   - Phone: True ((123) 456-7890)
+[2026-01-23 08:46:18,261: WARNING/ForkPoolWorker-1]   - Skills: True (4 items)
+[2026-01-23 08:46:18,261: WARNING/ForkPoolWorker-1]   - Experience: True (2 items)
+[2026-01-23 08:46:18,262: WARNING/ForkPoolWorker-1]   - Education: True (1 items)
+[2026-01-23 08:46:18,262: WARNING/ForkPoolWorker-1]   - Summary: False
+[2026-01-23 08:46:18,262: WARNING/ForkPoolWorker-1]   - TOTAL FIELD COUNT: 6
+[2026-01-23 08:46:18,262: WARNING/ForkPoolWorker-1] [CELERY-RESUME-DEBUG] Validation check:
+[2026-01-23 08:46:18,263: WARNING/ForkPoolWorker-1]   - is_doc_or_docx: True
+[2026-01-23 08:46:18,263: WARNING/ForkPoolWorker-1]   - has_any_resume_content: True
+[2026-01-23 08:46:18,263: WARNING/ForkPoolWorker-1]   - AI is_valid_resume: True
+[2026-01-23 08:46:18,263: WARNING/ForkPoolWorker-1]   - candidate_email: cynthia@beamjobs.com
+[2026-01-23 08:46:18,263: WARNING/ForkPoolWorker-1]   - candidate_name: Cynthia
+[2026-01-23 08:46:18,264: WARNING/ForkPoolWorker-1] [CELERY-RESUME] ✅ ACCEPTED - AI validated as resume: CYNTHIA DWAYNE.docx
+[2026-01-23 08:46:18,271: WARNING/ForkPoolWorker-1] [CELERY-METADATA-STORED] Stored metadata for CYNTHIA DWAYNE.docx: email=cynthia@beamjobs.com
+[2026-01-23 08:46:18,271: WARNING/ForkPoolWorker-1] [CELERY-BATCH-LOCK] Acquiring batch-level lock for: cynthia@beamjobs.com (lock_id: 219456862296233620)
+[2026-01-23 08:46:18,276: WARNING/ForkPoolWorker-1] [CELERY-BATCH-LOCK] Batch lock acquired
+[2026-01-23 08:46:18,286: WARNING/ForkPoolWorker-1] [CELERY-BATCH-LOCK] Batch lock released
+[2026-01-23 08:46:18,286: WARNING/ForkPoolWorker-1] [CELERY-LOCK] Acquiring lock for email: cynthia@beamjobs.com (lock_id: 999877081932291905)
+[2026-01-23 08:46:18,288: WARNING/ForkPoolWorker-1] [CELERY-LOCK] Lock acquired for: cynthia@beamjobs.com
+[2026-01-23 08:46:18,340: WARNING/ForkPoolWorker-1] [CELERY-DUPLICATE-CHECK] Found existing resume for cynthia@beamjobs.com: id=77a8cb30-b4f6-4cad-ace2-c8974f52bce1, hash=5d052eb323747cb3...
+[2026-01-23 08:46:18,341: WARNING/ForkPoolWorker-1] [CELERY-DUPLICATE-CHECK] Current file hash: b4b35b36b19820ef...
+[2026-01-23 08:46:18,357: WARNING/ForkPoolWorker-1] [CELERY-RESUME] Same email, different content - treating as NEW VERSION
+[2026-01-23 08:46:18,363: WARNING/ForkPoolWorker-1] [CELERY-RESUME] New version detected: CYNTHIA DWAYNE.docx (email: cynthia@beamjobs.com, version: 2)
+[2026-01-23 08:46:18,495: WARNING/ForkPoolWorker-1] [CELERY-RESUME] Parsed: CYNTHIA DWAYNE.docx -> Cynthia (v2)
+[2026-01-23 08:46:19,284: INFO/ForkPoolWorker-1] HTTP Request: POST https://api.openai.com/v1/embeddings "HTTP/1.1 200 OK"
+[2026-01-23 08:46:20,029: WARNING/ForkPoolWorker-1] [CELERY-RESUME] Embedding generated for: CYNTHIA DWAYNE.docx
+[2026-01-23 08:46:20,156: WARNING/ForkPoolWorker-1] [CELERY-DEBUG] Current search_path before update: tenant_729f79b0_0452_4def_b8c6_821a86922932, public
+[2026-01-23 08:46:20,158: WARNING/ForkPoolWorker-1] [CELERY-DEBUG] Resume c28da75d-79d4-4d94-b06a-bd9765352be0 exists in current schema: True
+[2026-01-23 08:46:20,690: WARNING/ForkPoolWorker-1] /usr/local/lib/python3.11/site-packages/urllib3/connectionpool.py:1097: InsecureRequestWarning: Unverified HTTPS request is being made to host 'talentflowapi.mo.vc'. Adding certificate verification is strongly advised. See: https://urllib3.readthedocs.io/en/latest/advanced-usage.html#tls-warnings
+  warnings.warn(
+
+[2026-01-23 08:46:20,731: WARNING/ForkPoolWorker-1] [USAGE-EXTERNAL-SYNC] Recorded: RU x1
+[2026-01-23 08:46:20,732: WARNING/ForkPoolWorker-1] [CELERY-RESUME] Completed: CYNTHIA DWAYNE.docx (v2, resume_id: c28da75d-79d4-4d94-b06a-bd9765352be0)
+[2026-01-23 08:46:20,745: WARNING/ForkPoolWorker-1] [CELERY-LOCK] Lock released for lock_id: 999877081932291905
+[2026-01-23 08:46:20,758: INFO/ForkPoolWorker-1] Task app.tasks.resume_tasks.process_resume_task[79ce008a-fd9b-4bb4-a0bb-162af02c0c74] succeeded in 14.08287794701755s: {'status': 'success', 'resume_id': 'c28da75d-79d4-4d94-b06a-bd9765352be0', 'candidate_name': 'Cynthia'}
