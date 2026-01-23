@@ -182,6 +182,7 @@ class PreviousAnswer(BaseModel):
     text_response: Optional[str] = None
     selected_options: Optional[List[str]] = None
     code_submission: Optional[str] = None
+    is_locked: bool = False  # True = submitted (not editable), False = draft (editable)
 
 
 class QuestionResponse(BaseModel):
@@ -235,6 +236,7 @@ class AnswerSubmitRequest(BaseModel):
     code_language: Optional[str] = None
     language: Optional[str] = None  # Frontend alternate field name
     time_taken_seconds: Optional[int] = 0  # Default to 0 if not provided
+    is_draft: Optional[bool] = True  # True = draft (auto-save, editable), False = submitted (locked)
 
     def get_video_url(self) -> Optional[str]:
         """Get video URL from either field"""
@@ -2331,6 +2333,7 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     text_response=question.candidate_answer_text,
                     selected_options=question.candidate_selected_options,
                     code_submission=question.candidate_code_submission,
+                    is_locked=question.is_locked or False,  # Include lock status
                 )
 
             return QuestionResponse(
@@ -2431,8 +2434,16 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             if question.attempt_id != attempt.id:
                 raise HTTPException(status_code=403, detail="Question does not belong to this attempt")
 
+            # Check if the answer is already locked (submitted) - cannot edit
+            if question.is_locked:
+                raise HTTPException(status_code=403, detail="This answer has been submitted and cannot be edited")
+
             # Check if this is a new answer or editing a previous one
             is_editing_previous = question.status == "answered"
+
+            # Determine if this should be locked (submitted) or draft
+            # is_draft=True (default) means draft (editable), is_draft=False means locked (submitted)
+            should_lock = not answer.is_draft if answer.is_draft is not None else False
 
             # Update question with answer (use helper methods for alternate field names)
             question.candidate_answer_text = answer.text_response
@@ -2443,6 +2454,7 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             question.time_taken_seconds = answer.time_taken_seconds or 0
             question.answered_at = datetime.utcnow()
             question.status = "answered"
+            question.is_locked = should_lock  # Lock answer if is_draft=False
 
             attempt.auto_saved_at = datetime.utcnow()
 
@@ -3173,7 +3185,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                                 external_result = await track_usage_external(
                                     api_key=str(invitation.tenant_id),
                                     quota_type="AS",
-                                    amount=1,  # Admin API tracks whole units, 0.5 units = 1 assessment completion
+                                    amount=units_to_deduct,  # Send actual units consumed (0.5 or 1)
                                     operation_type="assessment_completion",
                                     resource_id=str(attempt.id),
                                     tenant_id=str(invitation.tenant_id),

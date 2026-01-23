@@ -693,7 +693,7 @@ async def check_quota_external(
 async def track_usage_external(
     api_key: str,
     quota_type: str,
-    amount: int = 1,
+    amount: float = 1.0,
     operation_type: Optional[str] = None,
     resource_id: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
@@ -706,7 +706,7 @@ async def track_usage_external(
     Args:
         api_key: Tenant's API key for authentication
         quota_type: Quota type (RU, RS, AS, AIU, storage_gb)
-        amount: Units to consume (default: 1)
+        amount: Units to consume (default: 1.0, supports fractional like 0.5)
         operation_type: Description of the operation
         resource_id: ID of the resource created/processed
         metadata: Additional context data
@@ -774,7 +774,7 @@ async def track_usage_external(
 def track_usage_external_sync(
     api_key: str,
     quota_type: str,
-    amount: int = 1,
+    amount: float = 1.0,
     operation_type: Optional[str] = None,
     resource_id: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
@@ -782,6 +782,7 @@ def track_usage_external_sync(
 ) -> Dict[str, Any]:
     """
     Synchronous version of track_usage_external for Celery tasks.
+    Supports fractional amounts (0.5, 1.0, etc.)
     """
     import requests
 

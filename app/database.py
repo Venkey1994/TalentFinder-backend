@@ -453,5 +453,21 @@ async def init_db():
         except Exception as e:
             print(f"[MIGRATION] Warning during units_consumed_amount column check: {e}")
 
+        # Add is_locked column to assessment_quiz_ans for answer submission tracking
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- is_locked: True = answer submitted (not editable), False = draft (editable)
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_quiz_ans' AND column_name='is_locked') THEN
+                        ALTER TABLE assessment_quiz_ans ADD COLUMN is_locked BOOLEAN DEFAULT FALSE;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured assessment_quiz_ans.is_locked column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during is_locked column check: {e}")
+
     # AS-XX: Also migrate tenant database schemas (talentflow_trail)
     await migrate_tenant_schemas()

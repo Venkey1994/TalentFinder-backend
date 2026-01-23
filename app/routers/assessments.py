@@ -54,7 +54,7 @@ from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, require_assessment_access
 from app.models.user import User
-from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns
 
 router = APIRouter()
 
@@ -317,6 +317,36 @@ async def get_assessment_stats(
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
     stats = await assessment_service.get_stats(tenant_id=current_user.tenant_id)
     return AssessmentStatsResponse(**stats)
+
+
+# 1b. Get JD IDs that already have assessments (for 1:1 JD-Assessment filtering)
+@router.get("/jds-with-assessments", response_model=List[str])
+async def get_jds_with_assessments(
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get list of JD IDs that already have assessments.
+
+    Used by frontend to filter out JDs when creating new assessments
+    (enforces 1:1 JD to Assessment relationship).
+
+    Only returns JDs with non-archived assessments.
+    """
+    from sqlalchemy import func as sql_func
+
+    # Get all JD IDs that have non-archived assessments
+    result = await db.execute(
+        select(Assessment.jd_id)
+        .where(
+            Assessment.tenant_id == current_user.tenant_id,
+            Assessment.status != AssessmentStatus.ARCHIVED
+        )
+        .distinct()
+    )
+    jd_ids = [str(row[0]) for row in result.fetchall() if row[0]]
+
+    return jd_ids
 
 
 # ==================== TOPIC SETTINGS ENDPOINTS ====================
@@ -1512,12 +1542,35 @@ async def list_invitations(
     # Fetch attempt data for all invitations in one query
     invitation_ids = [inv.id for inv in invitations]
     attempts_map = {}
+    answered_counts_map = {}
     if invitation_ids:
         attempts_result = await db.execute(
             select(AssessmentAttempt).where(AssessmentAttempt.invitation_id.in_(invitation_ids))
         )
         attempts = attempts_result.scalars().all()
         attempts_map = {a.invitation_id: a for a in attempts}
+
+        # Get actual answered question counts for each attempt
+        attempt_ids = [a.id for a in attempts]
+        if attempt_ids:
+            from sqlalchemy import func as sql_func, or_
+            answered_result = await db.execute(
+                select(
+                    AssessmentQuizAns.attempt_id,
+                    sql_func.count(AssessmentQuizAns.id).label('answered_count')
+                )
+                .where(
+                    AssessmentQuizAns.attempt_id.in_(attempt_ids),
+                    or_(
+                        AssessmentQuizAns.candidate_answer_text.isnot(None),
+                        AssessmentQuizAns.candidate_selected_options.isnot(None),
+                        AssessmentQuizAns.candidate_code_submission.isnot(None),
+                    )
+                )
+                .group_by(AssessmentQuizAns.attempt_id)
+            )
+            for row in answered_result.fetchall():
+                answered_counts_map[row[0]] = row[1]
 
     # Build response items with progress data
     items = []
@@ -1534,10 +1587,12 @@ async def list_invitations(
 
         if attempt:
             total_questions = attempt.total_questions or 0
-            current_question = attempt.current_question_index or 0
+            # Use actual answered count instead of current_question_index
+            answered_count = answered_counts_map.get(attempt.id, 0)
+            current_question = answered_count
 
             if total_questions > 0:
-                progress_percent = int((current_question / total_questions) * 100)
+                progress_percent = int((answered_count / total_questions) * 100)
                 # Cap at 100%
                 progress_percent = min(progress_percent, 100)
 
@@ -1869,8 +1924,6 @@ async def export_assessment_results(
 
 
 # NEW: Get detailed result for a specific candidate (for recruiter view)
-from app.models.assessment import AssessmentQuizAns
-
 @router.get("/{assessment_id}/results/{result_id}")
 async def get_result_details(
     assessment_id: UUID,
@@ -2075,12 +2128,63 @@ async def get_result_details(
                 "weightage_percent": assessment.coding_percentage or 0,
             })
 
+    # Get proctoring violation stats
+    proctoring_stats = {
+        "tab_switch_count": attempt.tab_switch_count or 0,
+        "copy_paste_count": attempt.copy_paste_count or 0,
+        "window_blur_count": 0,
+        "video_violation_count": 0,
+        "voice_violation_count": 0,
+        "total_violations": 0,
+        "integrity_status": "clean",
+        "proctoring_score": None,
+    }
+
+    # Count violations from ProctoringEvent table for more detailed stats
+    try:
+        violation_counts = await db.execute(
+            select(
+                func.count().filter(ProctoringEvent.event_type == 'tab_switch').label('tab_switches'),
+                func.count().filter(ProctoringEvent.event_type == 'copy_attempt').label('copy_attempts'),
+                func.count().filter(ProctoringEvent.event_type == 'paste_attempt').label('paste_attempts'),
+                func.count().filter(ProctoringEvent.event_type == 'window_blur').label('window_blurs'),
+                func.count().filter(ProctoringEvent.event_type == 'camera_disabled').label('video_violations'),
+                func.count().filter(ProctoringEvent.event_type == 'face_not_detected').label('face_violations'),
+                func.count().filter(ProctoringEvent.event_type == 'multiple_faces').label('multiple_faces'),
+                func.count().filter(ProctoringEvent.event_type == 'voice_detected').label('voice_violations'),
+                func.count().filter(ProctoringEvent.event_type == 'fullscreen_exit').label('fullscreen_exits'),
+                func.count().label('total'),
+            )
+            .where(ProctoringEvent.attempt_id == result_id)
+        )
+        v_counts = violation_counts.one()
+
+        proctoring_stats["tab_switch_count"] = v_counts.tab_switches or attempt.tab_switch_count or 0
+        proctoring_stats["copy_count"] = v_counts.copy_attempts or 0
+        proctoring_stats["paste_count"] = v_counts.paste_attempts or 0
+        proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
+        proctoring_stats["video_violation_count"] = (v_counts.video_violations or 0) + (v_counts.face_violations or 0) + (v_counts.multiple_faces or 0)
+        proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
+        proctoring_stats["fullscreen_exit_count"] = v_counts.fullscreen_exits or 0
+        proctoring_stats["total_violations"] = v_counts.total or 0
+
+        # Get integrity status and proctoring score from result if available
+        if assessment_result:
+            proctoring_stats["integrity_status"] = assessment_result.integrity_status or "clean"
+            proctoring_stats["proctoring_score"] = float(assessment_result.proctoring_score) if assessment_result.proctoring_score else None
+
+    except Exception as e:
+        print(f"[DEBUG-RESULTS] Error fetching proctoring stats: {e}")
+        # Use attempt-level counts as fallback
+        proctoring_stats["total_violations"] = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
+
     return {
         "id": str(attempt.id),
         "assessment_id": str(assessment_id),
         "jd_id": str(assessment.jd_id) if assessment else None,  # AS-22: JD ID for JD-wise mapping
         "candidate_name": attempt.invitation.candidate_name if attempt.invitation else "Unknown",
         "candidate_email": attempt.invitation.candidate_email if attempt.invitation else "",
+        "candidate_phone": attempt.invitation.candidate_phone if attempt.invitation else "",
         "assessment_title": assessment.title if assessment else "Assessment",
         "jd_title": assessment.job_description.title if assessment and assessment.job_description else "General Assessment",  # AS-22
         "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
@@ -2093,6 +2197,7 @@ async def get_result_details(
         "question_evaluations": question_evaluations,
         "candidate_insights": assessment_result.candidate_insights if assessment_result else None,
         "hiring_recommendation": assessment_result.hiring_recommendation if assessment_result else None,
+        "proctoring_stats": proctoring_stats,  # Violation counts
     }
 
 
