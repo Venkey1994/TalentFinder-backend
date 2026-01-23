@@ -4,6 +4,7 @@ TalentFlow API - Main Application
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.responses import Response
 from contextlib import asynccontextmanager
 import traceback
 import asyncio
@@ -146,19 +147,56 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
 # ---------------------------
-# CORS CONFIGURATION
+# CORS CONFIGURATION (Updated)
 # ---------------------------
-# Note: allow_origins=["*"] with allow_credentials=True is not allowed by browsers
-# Using allow_origin_regex to allow all origins while supporting credentials
+print("[STARTUP] Applying CORS middleware with allow_origins=['*']")
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r".*",  # Allow all origins (regex pattern)
-    allow_credentials=True,
+    allow_origins=["*"],  # Allow all origins for development
+    allow_credentials=False,  # Disable credentials since we use Bearer tokens
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["*"],
 )
+
+
+# ---------------------------
+# CORS RESPONSE HELPER
+# ---------------------------
+def add_cors_headers_to_response(response: Response) -> Response:
+    """Add CORS headers to any response."""
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-Session-Token, x-session-token"
+    return response
+
+
+@app.middleware("http")
+async def cors_error_middleware(request: Request, call_next):
+    """
+    HTTP middleware to ensure CORS headers are added to ALL responses.
+    This uses @app.middleware which is more reliable than BaseHTTPMiddleware for error handling.
+    """
+    # Handle preflight OPTIONS requests
+    if request.method == "OPTIONS":
+        response = Response(status_code=200)
+        return add_cors_headers_to_response(response)
+
+    try:
+        response = await call_next(request)
+        # Always add CORS headers
+        return add_cors_headers_to_response(response)
+    except Exception as exc:
+        # This catches errors that slip through other handlers
+        print(f"[CORS_MIDDLEWARE] Caught exception: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        error_response = JSONResponse(
+            status_code=500,
+            content={"detail": str(exc), "type": type(exc).__name__}
+        )
+        return add_cors_headers_to_response(error_response)
 
 
 # ---------------------------
@@ -167,16 +205,13 @@ app.add_middleware(
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
     """Handle HTTP exceptions with proper CORS headers."""
-    origin = request.headers.get("origin", "*")
-
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail},
         headers={
-            "Access-Control-Allow-Origin": origin,
-            "Access-Control-Allow-Credentials": "true",
-            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token",
         }
     )
 
@@ -187,17 +222,13 @@ async def global_exception_handler(request: Request, exc: Exception):
     print(f"[ERROR] Unhandled exception: {exc}")
     traceback.print_exc()
 
-    # Get origin from request for proper CORS with credentials
-    origin = request.headers.get("origin", "*")
-
     return JSONResponse(
         status_code=500,
         content={"detail": str(exc)},
         headers={
-            "Access-Control-Allow-Origin": origin,
-            "Access-Control-Allow-Credentials": "true",
-            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token",
         }
     )
 
@@ -266,6 +297,6 @@ if __name__ == "__main__":
     uvicorn.run(
         "app.main:app",
         host="0.0.0.0",
-        port=8001,
+        port=8000,
         reload=True
     )

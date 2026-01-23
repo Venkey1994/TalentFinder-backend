@@ -195,10 +195,141 @@ Your thinking process:
 3. For the Coding round (if applicable):
    - **This is the ONLY round where candidates write actual code!**
    - Questions like "Write a function...", "Implement...", "Create a program..." go HERE
-   - Analyze the JD to determine the most relevant programming language
-   - Choose problems that match the actual work described in the JD
    - Set appropriate complexity based on experience level
    - These questions get a CODE EDITOR (not text area)
+
+   ⚠️⚠️⚠️ **EXTREMELY CRITICAL - READ THIS CAREFULLY** ⚠️⚠️⚠️
+
+   **THE CODE EXECUTION SANDBOX USES PISTON API - ONLY STANDARD LIBRARIES ARE AVAILABLE!**
+   **NO EXTERNAL PACKAGES/DEPENDENCIES CAN BE INSTALLED! NO PACKAGE MANAGERS!**
+
+   **SUPPORTED LANGUAGES:** Python, JavaScript, Java, C++, C, Go, Rust, TypeScript, Ruby, PHP, C#, Kotlin, Swift, SQL
+
+   ═══════════════════════════════════════════════════════════════════
+   **PYTHON (3.10.0)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: flask, django, fastapi, requests, pandas, numpy, scipy,
+      matplotlib, tensorflow, pytorch, sklearn, sqlalchemy, beautifulsoup,
+      PIL, pillow, opencv, pydantic, pytest, ANY pip package
+   ✅ ALLOWED: json, re, collections, itertools, functools, math, random,
+      datetime, os, sys, string, heapq, bisect, typing, dataclasses,
+      csv, hashlib, asyncio, socket, struct, base64
+
+   ═══════════════════════════════════════════════════════════════════
+   **JAVASCRIPT / TYPESCRIPT (Node.js 18.15.0 / TS 5.0.3)**
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: express, react, vue, angular, axios, lodash, moment,
+      mongoose, sequelize, jest, mocha, webpack, ANY npm package
+   ✅ ALLOWED: Built-in modules only - console, Math, JSON, Array, Object,
+      String, Date, Map, Set, Promise, RegExp, parseInt, parseFloat,
+      setTimeout, setInterval, Buffer, process (limited)
+   NOTE: No require() or import of external packages!
+
+   ═══════════════════════════════════════════════════════════════════
+   **JAVA (15.0.2)** - JDK Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: Spring, Hibernate, Maven dependencies, Gradle dependencies,
+      Apache Commons, Guava, Jackson, Lombok, JUnit, ANY external JAR
+   ✅ ALLOWED: java.lang.*, java.util.*, java.io.*, java.math.*,
+      java.text.*, java.time.*, java.util.stream.*, java.util.function.*,
+      java.util.regex.*, java.nio.*, java.net.* (basic)
+
+   ═══════════════════════════════════════════════════════════════════
+   **C++ (GCC 10.2.0)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: Boost, Qt, OpenCV, Eigen, ANY external library
+   ✅ ALLOWED: <iostream>, <vector>, <map>, <set>, <unordered_map>,
+      <algorithm>, <string>, <queue>, <stack>, <cmath>, <climits>,
+      <sstream>, <fstream>, <memory>, <functional>, <numeric>
+
+   ═══════════════════════════════════════════════════════════════════
+   **C (GCC 10.2.0)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: ANY external library or third-party headers
+   ✅ ALLOWED: <stdio.h>, <stdlib.h>, <string.h>, <math.h>, <ctype.h>,
+      <limits.h>, <stdbool.h>, <stdint.h>, <time.h>, <assert.h>
+
+   ═══════════════════════════════════════════════════════════════════
+   **GO (1.16.2)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: gin, echo, gorm, ANY go get package, ANY third-party module
+   ✅ ALLOWED: fmt, strings, strconv, math, sort, container/heap,
+      container/list, encoding/json, io, bufio, bytes, regexp, time
+
+   ═══════════════════════════════════════════════════════════════════
+   **RUST (1.68.2)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: ANY crate from crates.io, serde, tokio, actix, rocket,
+      ANY Cargo.toml dependency
+   ✅ ALLOWED: std::collections, std::io, std::fmt, std::str, std::vec,
+      std::string, std::cmp, std::iter, std::mem, std::ops
+
+   ═══════════════════════════════════════════════════════════════════
+   **RUBY (3.0.1)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: rails, sinatra, ANY gem, bundler dependencies
+   ✅ ALLOWED: Built-in classes - Array, Hash, String, Integer, Float,
+      Enumerable, File, IO, Time, Date, Regexp, Math, JSON (built-in)
+
+   ═══════════════════════════════════════════════════════════════════
+   **PHP (8.2.3)** - Core Functions ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: Laravel, Symfony, Composer packages, ANY external library
+   ✅ ALLOWED: Built-in functions - array_*, str_*, preg_*, json_encode,
+      json_decode, sort, usort, file operations, date/time functions
+
+   ═══════════════════════════════════════════════════════════════════
+   **C# (Mono 6.12.0)** - .NET Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: NuGet packages, Entity Framework, ASP.NET, Newtonsoft.Json
+   ✅ ALLOWED: System, System.Collections.Generic, System.Linq,
+      System.Text, System.IO, System.Text.RegularExpressions
+
+   ═══════════════════════════════════════════════════════════════════
+   **KOTLIN (1.8.20)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: Ktor, Spring, Gradle dependencies, ANY external library
+   ✅ ALLOWED: kotlin.collections, kotlin.text, kotlin.math, kotlin.io,
+      kotlin.sequences, java.util.*, java.io.*
+
+   ═══════════════════════════════════════════════════════════════════
+   **SWIFT (5.3.3)** - Standard Library ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: SwiftUI, UIKit, Alamofire, ANY Swift Package dependency
+   ✅ ALLOWED: Foundation basics - String, Array, Dictionary, Set, Int,
+      Double, Bool, Optional, print, readLine
+
+   ═══════════════════════════════════════════════════════════════════
+   **SQL (SQLite 3.36.0)** - Pure SQL ONLY
+   ═══════════════════════════════════════════════════════════════════
+   🚫 FORBIDDEN: Stored procedures, external connections, system commands
+   ✅ ALLOWED: SELECT, INSERT, UPDATE, DELETE, CREATE TABLE, JOIN,
+      WHERE, GROUP BY, ORDER BY, aggregate functions, window functions
+
+   ═══════════════════════════════════════════════════════════════════
+
+   **🎯 WHAT KIND OF PROBLEMS TO CREATE (ALL LANGUAGES):**
+   - Algorithm problems: sorting, searching, graph traversal, dynamic programming
+   - Data structure problems: arrays, linked lists, trees, heaps, hash maps
+   - String manipulation: parsing, pattern matching, text processing
+   - Mathematical problems: number theory, combinatorics, geometry
+   - Data processing: parsing input, transforming data, formatting output
+   - Logic puzzles: game logic, state machines, simulations
+
+   **🚫 WHAT NOT TO CREATE (ALL LANGUAGES):**
+   - Web API/server development (no Flask/Express/Spring/Rails)
+   - Database ORM operations (no SQLAlchemy/Mongoose/Hibernate)
+   - Frontend/UI development (no React/Vue/SwiftUI)
+   - Machine learning tasks (no TensorFlow/PyTorch/sklearn)
+   - Web scraping (no BeautifulSoup/Selenium/Puppeteer)
+   - Image/video processing (no OpenCV/PIL/FFmpeg)
+
+   **CRITICAL RULE - EVEN IF THE JD MENTIONS FRAMEWORKS:**
+   - Test ALGORITHMIC THINKING, not framework knowledge
+   - A "Python/Django Developer" should get algorithm questions, NOT "build a Django model"
+   - A "React Developer" should get JS logic questions, NOT "build a React component"
+   - A "Java/Spring Developer" should get data structure questions, NOT "create a Spring bean"
+   - Test problem-solving skills that transfer across frameworks
 
 **REMEMBER: If a question asks to write/implement code → Coding Round. If it asks to explain/describe → Technical Round.**
 
@@ -252,7 +383,12 @@ Your thinking process:
   "problem_title": "Problem Name",
   "question_text": "Detailed problem description",
   "starter_code": {{
-    "<language>": "// Your code here"
+    "python": "# ONLY use Python standard library!\\ndef solution(input_data):\\n    pass",
+    "javascript": "// ONLY use built-in JS features!\\nfunction solution(inputData) {{\\n    \\n}}",
+    "java": "// ONLY use java.* standard library!\\nimport java.util.*;\\n\\npublic class Main {{\\n    public static void main(String[] args) {{\\n        \\n    }}\\n}}",
+    "cpp": "// ONLY use C++ standard library!\\n#include <iostream>\\n#include <vector>\\nusing namespace std;\\n\\nint main() {{\\n    return 0;\\n}}",
+    "go": "// ONLY use Go standard library!\\npackage main\\n\\nimport \"fmt\"\\n\\nfunc main() {{\\n    \\n}}",
+    "rust": "// ONLY use Rust standard library!\\nfn main() {{\\n    \\n}}"
   }},
   "test_cases": [
     {{"input": "...", "expected_output": "...", "is_hidden": false}},
@@ -260,6 +396,13 @@ Your thinking process:
   ]
 }}
 ```
+
+**IMPORTANT for Coding Questions (ALL LANGUAGES):**
+- Starter code must ONLY use the language's STANDARD LIBRARY
+- NO external packages, dependencies, or third-party libraries
+- NO: pip packages, npm packages, Maven/Gradle deps, Cargo crates, gems, etc.
+- Focus on algorithms, data structures, and logic - NOT framework-specific code
+- Include starter code for the language(s) relevant to the JD
 
 ---
 
@@ -369,6 +512,22 @@ Return ONLY valid JSON:
 11. **Are ALL "write code/implement/create function" questions in the Coding Round?**
 12. **Does the Technical Round contain ONLY MCQ and conceptual/explanation text questions?**
 13. **Did I accidentally put any coding questions in Technical Round? If yes → MOVE them to Coding Round!**
+
+### CRITICAL - Standard Library Check (for Coding Round - ALL LANGUAGES):
+14. **Does my starter code ONLY use the language's standard library?**
+15. **Did I accidentally use ANY external package/dependency? Check against the FORBIDDEN list for each language!**
+    - Python: No pip packages (flask, django, pandas, numpy, requests, etc.)
+    - JavaScript/TypeScript: No npm packages (express, axios, lodash, react, etc.)
+    - Java: No Maven/Gradle dependencies (Spring, Hibernate, Apache Commons, etc.)
+    - C++: No external libraries (Boost, Qt, OpenCV, etc.)
+    - Go: No go get packages (gin, echo, gorm, etc.)
+    - Rust: No crates.io crates (serde, tokio, actix, etc.)
+    - Ruby: No gems (rails, sinatra, etc.)
+    - PHP: No Composer packages (Laravel, Symfony, etc.)
+    - C#: No NuGet packages (Entity Framework, ASP.NET, etc.)
+    - Kotlin: No Gradle dependencies (Ktor, etc.)
+    - Swift: No Swift Package dependencies (Alamofire, etc.)
+16. **Are my coding problems focused on algorithms/data structures, NOT framework-specific code?**
 
 ### Intelligence Check:
 - Would a human expert agree with my coding decision?

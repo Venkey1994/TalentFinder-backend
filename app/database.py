@@ -168,6 +168,10 @@ async def migrate_tenant_schemas():
                             await conn.execute(text(
                                 f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS invite_source VARCHAR(100)"
                             ))
+                            # UN04: Add units_consumed_amount for time-based unit consumption
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS units_consumed_amount NUMERIC(3,1) DEFAULT 0"
+                            ))
                     except Exception:
                         pass
 
@@ -432,6 +436,22 @@ async def init_db():
             print("[MIGRATION] Ensured assessment_invitations.candidate_phone and invite_source columns exist")
         except Exception as e:
             print(f"[MIGRATION] Warning during assessment_invitations columns check: {e}")
+
+        # UN04: Add units_consumed_amount for time-based unit consumption
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- units_consumed_amount: Actual units consumed (0, 0.5, or 1) based on time percentage
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_invitations' AND column_name='units_consumed_amount') THEN
+                        ALTER TABLE assessment_invitations ADD COLUMN units_consumed_amount NUMERIC(3,1) DEFAULT 0;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured assessment_invitations.units_consumed_amount column exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during units_consumed_amount column check: {e}")
 
     # AS-XX: Also migrate tenant database schemas (talentflow_trail)
     await migrate_tenant_schemas()
