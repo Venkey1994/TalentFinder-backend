@@ -489,6 +489,23 @@ async def score_resume(
     # Preferred % = sum / (num × 10) × 100
     non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
+    # Build required/preferred criteria lists for score table display
+    required_criteria_list = []
+    preferred_criteria_list = []
+    for item in breakdown:
+        criteria_item = {
+            "name": item["category"],
+            "key": item["key"],
+            "score": item["rating"],  # 0-10 scale
+            "max_score": 10,
+            "reasoning": item["reasoning"],
+            "match_status": item["match_status"],
+        }
+        if item["is_essential"]:
+            required_criteria_list.append(criteria_item)
+        else:
+            preferred_criteria_list.append(criteria_item)
+
     # Debug: Log resume data being returned
     print(f"[SCORING-API] ========== RETURNING SCORE DATA ==========")
     print(f"[SCORING-API] Resume found: {resume is not None}")
@@ -541,12 +558,85 @@ async def score_resume(
         "overall_score": overall,
         "essential_score": essential_score,
         "non_essential_score": non_essential_score,
+        # Clearer names for UI display
+        "required_percentage": essential_score,  # Required % for UI
+        "preferred_percentage": non_essential_score,  # Preferred % for UI
+        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
         "match_status": match_status,
         "ai_summary": score.ai_summary,
         "strengths": score.strengths or [],
         "gaps": score.weaknesses or [],
-        "score_breakdown": breakdown,
+        # Score breakdown with summary rows for Required %, Preferred %, Final %
+        "score_breakdown": breakdown + [
+            # Required Total summary row
+            {
+                "category": "Required Total",
+                "key": "required_total",
+                "score": essential_raw_total * 10,
+                "rating": essential_raw_total,
+                "max_rating": num_essential * 10,
+                "reasoning": f"Sum of required criteria: {essential_raw_total:.0f}/{num_essential * 10}",
+                "is_essential": True,
+                "requirement": "Required",
+                "eligible": essential_score >= 70,
+                "match_status": "summary",
+                "is_summary": True,
+                "percentage": essential_score,
+            },
+            # Preferred Total summary row
+            {
+                "category": "Preferred Total",
+                "key": "preferred_total",
+                "score": non_essential_raw_total * 10,
+                "rating": non_essential_raw_total,
+                "max_rating": num_non_essential * 10,
+                "reasoning": f"Sum of preferred criteria: {non_essential_raw_total:.0f}/{num_non_essential * 10}",
+                "is_essential": False,
+                "requirement": "Preferred",
+                "eligible": non_essential_score >= 70,
+                "match_status": "summary",
+                "is_summary": True,
+                "percentage": non_essential_score,
+            },
+            # Final Score summary row
+            {
+                "category": "Final Score",
+                "key": "final_score",
+                "score": overall,
+                "rating": overall / 10,
+                "max_rating": 10,
+                "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+                "is_essential": True,
+                "requirement": "Final",
+                "eligible": overall >= 70,
+                "match_status": "summary",
+                "is_summary": True,
+                "percentage": overall,
+            },
+        ],
         "criteria_scores": score.scoring_details,
+        # Score table data with Required/Preferred grouping
+        "score_table": {
+            "required": {
+                "label": "Required",
+                "criteria": required_criteria_list,
+                "total_score": essential_raw_total,
+                "max_score": num_essential * 10,  # 2 × 10 = 20
+                "percentage": essential_score,
+            },
+            "preferred": {
+                "label": "Preferred",
+                "criteria": preferred_criteria_list,
+                "total_score": non_essential_raw_total,
+                "max_score": num_non_essential * 10,  # 8 × 10 = 80
+                "percentage": non_essential_score,
+            },
+            "final": {
+                "label": "Final Score",
+                "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2",
+                "percentage": overall,
+            }
+        },
         # UN03: Unit consumption tracking
         "unit_consumed": unit_consumed,
         "remaining_units": remaining_units if unit_consumed else available_units,
@@ -1040,6 +1130,10 @@ async def get_score_detail(
         "overall_score": overall,
         "essential_score": essential_score,
         "non_essential_score": non_essential_score,
+        # Clearer names for UI display
+        "required_percentage": essential_score,  # Required % for UI
+        "preferred_percentage": non_essential_score,  # Preferred % for UI
+        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
         "match_status": match_status,
         "ai_summary": score.ai_summary,
         "strengths": score.strengths or [],

@@ -101,7 +101,7 @@ class ScoringService:
             location=location,
         )
 
-        # Extract criteria scores
+        # Extract criteria scores - USE DIRECTLY from odoo_scoring, no fallback overwrites
         criteria_scores = score_result.get("criteria_scores", {}) or {}
 
         # Helper function to safely get score value (handles None)
@@ -120,32 +120,31 @@ class ScoringService:
         skills_score = safe_get_score(criteria_scores, "must_have_skills") * 10
         cultural_fit_score = safe_get_score(criteria_scores, "nice_to_have_skills") * 10
 
-        # Fallback: If we have overall_score but criteria_scores is empty/all zeros,
-        # estimate individual scores from overall_score to match devrms-staging behavior
-        total_component_score = experience_score + education_score + skills_score + cultural_fit_score
-        if overall_score > 0 and total_component_score == 0:
-            print(f"[SCORING-WARNING] Overall score is {overall_score} but criteria_scores are all 0. Estimating from overall.")
-            # Estimate: assume overall represents average of all criteria
-            # Convert overall (0-100) to individual scores (0-100 scale, stored as 0-100)
-            estimated_score = overall_score  # Use overall as estimate for each component
-            experience_score = estimated_score
-            education_score = estimated_score
-            skills_score = estimated_score
-            cultural_fit_score = estimated_score * 0.8  # Nice-to-have slightly lower
-
-            # Build estimated criteria_scores for storage
+        # NOTE: Removed the fallback that was overwriting AI reasoning with "Estimated from overall score"
+        # The odoo_scoring service already returns proper criteria_scores with AI reasoning
+        # Only use fallback if criteria_scores dict is completely empty (not just some criteria are 0)
+        if not criteria_scores or len(criteria_scores) == 0:
+            print(f"[SCORING-WARNING] criteria_scores is empty, using overall_score={overall_score} as fallback")
+            # Build fallback criteria_scores ONLY if dict is completely empty
             criteria_scores = {
-                "job_title": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "experience": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "must_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "education": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "must_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "nice_to_have_skills": {"score": (overall_score * 0.8) / 10, "eligible": (overall_score * 0.8) >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "nice_to_have_comments": {"score": (overall_score * 0.8) / 10, "eligible": (overall_score * 0.8) >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "industry": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "location": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "job_hopping": {"score": 8, "eligible": True, "reasoning": "Default - career stability assumed stable", "is_essential": False},
+                "job_title": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "experience": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "must_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": True},
+                "education": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "must_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": True},
+                "nice_to_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "nice_to_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "industry": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "location": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "job_hopping": {"score": 7, "eligible": True, "reasoning": "AI evaluation not available", "is_essential": False},
             }
+            experience_score = overall_score
+            education_score = overall_score
+            skills_score = overall_score
+            cultural_fit_score = overall_score
+
+        # Calculate total component score for potential fallback
+        total_component_score = experience_score + education_score + skills_score + cultural_fit_score
 
         # If overall not calculated by AI, calculate it from components
         if overall_score == 0 and total_component_score > 0:
@@ -285,10 +284,27 @@ class ScoringService:
         page_size: int = 20,
     ) -> dict:
         """Get all scored resumes for a specific JD with resume details."""
-        # Build base query joining ResumeScore with Resume
+        # Create a subquery to get the latest score ID for each resume (to handle duplicates)
+        from sqlalchemy import func as sql_func
+        latest_scores_subq = (
+            select(
+                ResumeScore.resume_id,
+                sql_func.max(ResumeScore.created_at).label('max_created')
+            )
+            .where(ResumeScore.job_description_id == jd_id)
+            .group_by(ResumeScore.resume_id)
+            .subquery()
+        )
+
+        # Build base query joining ResumeScore with Resume, only getting latest scores
         query = (
             select(ResumeScore, Resume)
             .join(Resume, ResumeScore.resume_id == Resume.id)
+            .join(
+                latest_scores_subq,
+                (ResumeScore.resume_id == latest_scores_subq.c.resume_id) &
+                (ResumeScore.created_at == latest_scores_subq.c.max_created)
+            )
             .where(ResumeScore.job_description_id == jd_id)
         )
 
@@ -299,8 +315,10 @@ class ScoringService:
                 | (Resume.candidate_email.ilike(search_filter))
             )
 
-        # Count total
-        count_query = select(func.count()).select_from(query.subquery())
+        # Count total unique resumes scored
+        count_query = select(sql_func.count(sql_func.distinct(ResumeScore.resume_id))).where(
+            ResumeScore.job_description_id == jd_id
+        )
         total = (await self.db.execute(count_query)).scalar() or 0
 
         # Count by match status (based on overall_score thresholds)
@@ -382,6 +400,7 @@ class ScoringService:
 
                 breakdown.append({
                     "category": name,
+                    "key": key,  # Add key for reference
                     "rating": int(score_float),
                     "max_rating": 10,
                     "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
@@ -419,6 +438,23 @@ class ScoringService:
             # Preferred % = sum / (num × 10) × 100
             non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
+            # Build required/preferred criteria lists for score table display
+            required_criteria_list = []
+            preferred_criteria_list = []
+            for item in breakdown:
+                criteria_item = {
+                    "name": item["category"],
+                    "key": item["key"],
+                    "score": item["rating"],  # 0-10 scale
+                    "max_score": 10,
+                    "reasoning": item["reasoning"],
+                    "match_status": item["match_status"],
+                }
+                if item["is_essential"]:
+                    required_criteria_list.append(criteria_item)
+                else:
+                    preferred_criteria_list.append(criteria_item)
+
             items.append({
                 "id": str(score.id),
                 "resume_id": str(resume.id),
@@ -446,13 +482,85 @@ class ScoringService:
                 "overall_score": round((essential_score + non_essential_score) / 2, 2),  # Final score
                 "essential_score": essential_score,  # Required score percentage
                 "non_essential_score": non_essential_score,  # Preferred score percentage
+                # Clearer names for UI display
+                "required_percentage": essential_score,  # Required % for UI
+                "preferred_percentage": non_essential_score,  # Preferred % for UI
+                "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
                 "match_status": match_status_val,
                 "ai_summary": score.ai_summary,
                 "strengths": score.strengths or [],
                 "gaps": score.weaknesses or [],
-                # Detailed scoring breakdown
-                "score_breakdown": breakdown,
+                # Detailed scoring breakdown with summary rows
+                "score_breakdown": breakdown + [
+                    # Summary row for Required total
+                    {
+                        "category": "Required Total",
+                        "key": "required_total",
+                        "score": essential_raw_total * 10,  # Convert to 0-100
+                        "rating": essential_raw_total,
+                        "max_rating": num_essential * 10,
+                        "reasoning": f"Sum of required criteria: {essential_raw_total:.0f}/{num_essential * 10}",
+                        "is_essential": True,
+                        "requirement": "Required",
+                        "eligible": essential_score >= 70,
+                        "match_status": "summary",
+                        "is_summary": True,
+                        "percentage": essential_score,
+                    },
+                    # Summary row for Preferred total
+                    {
+                        "category": "Preferred Total",
+                        "key": "preferred_total",
+                        "score": non_essential_raw_total * 10,  # Convert to 0-100
+                        "rating": non_essential_raw_total,
+                        "max_rating": num_non_essential * 10,
+                        "reasoning": f"Sum of preferred criteria: {non_essential_raw_total:.0f}/{num_non_essential * 10}",
+                        "is_essential": False,
+                        "requirement": "Preferred",
+                        "eligible": non_essential_score >= 70,
+                        "match_status": "summary",
+                        "is_summary": True,
+                        "percentage": non_essential_score,
+                    },
+                    # Final score row
+                    {
+                        "category": "Final Score",
+                        "key": "final_score",
+                        "score": round((essential_score + non_essential_score) / 2, 2),
+                        "rating": round((essential_score + non_essential_score) / 2, 2) / 10,
+                        "max_rating": 10,
+                        "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
+                        "is_essential": True,
+                        "requirement": "Final",
+                        "eligible": round((essential_score + non_essential_score) / 2, 2) >= 70,
+                        "match_status": "summary",
+                        "is_summary": True,
+                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                    },
+                ],
                 "criteria_scores": score.scoring_details or {},
+                # Score table data with Required/Preferred grouping
+                "score_table": {
+                    "required": {
+                        "label": "Required",
+                        "criteria": required_criteria_list,
+                        "total_score": essential_raw_total,
+                        "max_score": num_essential * 10,  # 2 × 10 = 20
+                        "percentage": essential_score,
+                    },
+                    "preferred": {
+                        "label": "Preferred",
+                        "criteria": preferred_criteria_list,
+                        "total_score": non_essential_raw_total,
+                        "max_score": num_non_essential * 10,  # 8 × 10 = 80
+                        "percentage": non_essential_score,
+                    },
+                    "final": {
+                        "label": "Final Score",
+                        "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2",
+                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                    }
+                },
                 "created_at": score.created_at.isoformat() if score.created_at else None,
             })
 

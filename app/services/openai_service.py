@@ -308,35 +308,68 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 extracted_params['locations'] = validated_locations
 
             # === INDUSTRY TYPE NORMALIZATION ===
-            # Ensure industry_type is one of the valid frontend codes
-            valid_industry_codes = ['technology', 'finance', 'healthcare', 'manufacturing', 'retail', 'education', 'consulting', 'others']
+            # ALL 39 valid industry codes from master_industry_types
+            valid_industry_codes = [
+                'agriculture', 'forestry', 'fishing', 'mining', 'oil_gas',
+                'manufacturing', 'construction', 'textiles', 'food_processing',
+                'chemical', 'steel', 'energy', 'retail_wholesale', 'transportation',
+                'tourism_and_hospitality', 'healthcare_and_medical', 'financial',
+                'education', 'media', 'real_estate_and_property_manage', 'legal',
+                'telecom', 'consulting', 'information_technology', 'research',
+                'biotech', 'environment', 'aerospace_and_defense', 'defense',
+                'ecommerce', 'government_and_public_administrator',
+                'nonprofit_charitable_organization', 'artificial_inteligence',
+                'blockchain_and_cryptocurrency', 'electric_vehicles', 'space',
+                'cybersecurity', 'green_technology', 'others'
+            ]
+
+            # Aliases mapping to valid codes
             industry_mapping = {
-                'information_technology': 'technology',
-                'it': 'technology',
-                'tech': 'technology',
-                'software': 'technology',
-                'telecom': 'technology',
-                'telecommunications': 'technology',
-                'cybersecurity': 'technology',
-                'artificial_inteligence': 'technology',
-                'artificial_intelligence': 'technology',
-                'financial': 'finance',
-                'banking': 'finance',
-                'fintech': 'finance',
-                'insurance': 'finance',
-                'healthcare_and_medical': 'healthcare',
-                'medical': 'healthcare',
-                'pharma': 'healthcare',
-                'biotech': 'healthcare',
-                'biotechnology': 'healthcare',
-                'retail_wholesale': 'retail',
-                'ecommerce': 'retail',
-                'e_commerce': 'retail',
+                'it': 'information_technology',
+                'tech': 'information_technology',
+                'technology': 'information_technology',
+                'software': 'information_technology',
+                'programming': 'information_technology',
+                'telecommunications': 'telecom',
+                'ai': 'artificial_inteligence',
+                'artificial_intelligence': 'artificial_inteligence',
+                'finance': 'financial',
+                'banking': 'financial',
+                'fintech': 'financial',
+                'insurance': 'financial',
+                'healthcare': 'healthcare_and_medical',
+                'medical': 'healthcare_and_medical',
+                'pharma': 'healthcare_and_medical',
+                'pharmaceutical': 'healthcare_and_medical',
+                'biotechnology': 'biotech',
+                'retail': 'retail_wholesale',
+                'wholesale': 'retail_wholesale',
+                'e_commerce': 'ecommerce',
+                'e-commerce': 'ecommerce',
                 'professional_services': 'consulting',
                 'advisory': 'consulting',
-                'legal': 'consulting',
-                'real_estate': 'consulting',
-                'real_estate_and_property_manage': 'consulting',
+                'real_estate': 'real_estate_and_property_manage',
+                'property': 'real_estate_and_property_manage',
+                'hospitality': 'tourism_and_hospitality',
+                'tourism': 'tourism_and_hospitality',
+                'hotel': 'tourism_and_hospitality',
+                'travel': 'tourism_and_hospitality',
+                'logistics': 'transportation',
+                'shipping': 'transportation',
+                'aerospace': 'aerospace_and_defense',
+                'government': 'government_and_public_administrator',
+                'public_sector': 'government_and_public_administrator',
+                'nonprofit': 'nonprofit_charitable_organization',
+                'ngo': 'nonprofit_charitable_organization',
+                'charity': 'nonprofit_charitable_organization',
+                'blockchain': 'blockchain_and_cryptocurrency',
+                'crypto': 'blockchain_and_cryptocurrency',
+                'cryptocurrency': 'blockchain_and_cryptocurrency',
+                'ev': 'electric_vehicles',
+                'automotive': 'electric_vehicles',
+                'sustainability': 'green_technology',
+                'cleantech': 'green_technology',
+                'renewable': 'green_technology',
             }
 
             raw_industry = extracted_params.get('industry_type', '')
@@ -344,12 +377,28 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
                 normalized_industry = raw_industry.lower().strip().replace(' ', '_').replace('-', '_')
                 if normalized_industry in valid_industry_codes:
                     extracted_params['industry_type'] = normalized_industry
+                    safe_print(f"[TalentFlow] JD Gen - Industry type valid: '{normalized_industry}'")
                 elif normalized_industry in industry_mapping:
                     extracted_params['industry_type'] = industry_mapping[normalized_industry]
                     safe_print(f"[TalentFlow] JD Gen - Mapped industry_type: '{raw_industry}' -> '{extracted_params['industry_type']}'")
                 else:
                     extracted_params['industry_type'] = 'others'
                     safe_print(f"[TalentFlow] JD Gen - Unknown industry_type '{raw_industry}', defaulting to 'others'")
+
+                # FALLBACK: If AI returned 'others' but JD has tech keywords, use 'information_technology'
+                if extracted_params['industry_type'] == 'others':
+                    skills_text = ' '.join(extracted_params.get('must_have_skills', [])).lower()
+                    title_text = (extracted_params.get('title', '') or '').lower()
+                    tech_keywords = ['developer', 'engineer', 'qa', 'tester', 'testing', 'devops', 'software',
+                                     'python', 'java', 'javascript', 'react', 'angular', 'node', 'aws', 'azure',
+                                     'cloud', 'data', 'machine learning', 'ml', 'ai', 'frontend', 'backend',
+                                     'full stack', 'fullstack', 'api', 'database', 'sql', 'automation', 'selenium',
+                                     'programming', 'coding', 'agile', 'scrum', 'ci/cd', 'docker', 'kubernetes']
+
+                    has_tech = any(kw in skills_text or kw in title_text for kw in tech_keywords)
+                    if has_tech:
+                        extracted_params['industry_type'] = 'information_technology'
+                        safe_print(f"[TalentFlow] JD Gen Fallback: Changed 'others' to 'information_technology' (tech keywords detected)")
             else:
                 safe_print(f"[TalentFlow] JD Gen - No industry_type extracted")
 
@@ -917,7 +966,13 @@ If the job description specifies experience in years,
 
 work mode: Analyze the work mode from a short JD, then choose the relevant one from this list: ("onsite", "hybrid", "remote").
 
-Industry type: Analyze the job description thoroughly, considering the context of the role and the type of work involved. Based on this, determine the appropriate industry sector. Only provide one industry code from the list below.
+Industry type: Analyze the job description thoroughly and determine the PRIMARY industry sector based on the JOB ROLE itself, NOT the client domains mentioned.
+
+    ### CRITICAL RULE FOR INDUSTRY SELECTION ###
+    - For Software Developer, QA, Tester, DevOps, Data Engineer, Data Scientist, ML Engineer, Full Stack, Backend, Frontend, Mobile Developer, Cloud Engineer, SRE, IT Support roles → ALWAYS return 'information_technology'
+    - If the JD mentions serving multiple client industries (Banking, Healthcare, Retail, etc.) but the ROLE is a tech/IT role → return 'information_technology'
+    - Only return other industries if the role itself is in that industry (e.g., Nurse → healthcare_and_medical, Accountant at bank → financial)
+
     ### IMPORTANT: Return ONLY these exact lowercase codes ###
     List of Industries (return the key, not the description):
         agriculture: Agriculture
@@ -942,8 +997,8 @@ Industry type: Analyze the job description thoroughly, considering the context o
         real_estate_and_property_manage: Real Estate and Property Management
         legal: Legal Services
         telecom: Telecommunications
-        consulting: Professional Services
-        information_technology: Information Technology, Software, IT, Tech, Programming
+        consulting: Professional Services (non-IT consulting)
+        information_technology: Information Technology, Software, IT, Tech, Programming, QA, Testing, DevOps, Data, Cloud, Engineering roles
         research: Research and Development
         biotech: Biotechnology
         environment: Environmental Services
@@ -958,10 +1013,10 @@ Industry type: Analyze the job description thoroughly, considering the context o
         space: Space Exploration
         cybersecurity: Cybersecurity
         green_technology: Green Technology and Sustainability
-        others: Others (if no matching industry)
-    ### In Industry if no matching industry means you should return "others", and strictly return 'key' not value. ###
+        others: Others (ONLY if truly no matching industry - avoid using this for tech roles)
+
+    ### AVOID returning 'others' for tech/IT roles - use 'information_technology' instead ###
     ### Must return any one of the above mentioned 'key' ###
-    *** Note: If no matching industry, return "others". Always return lowercase code. ***
     ### Must Follow instruction ###
         return 'industry_mandatory' as True if any specific industry experience is must in Job description.
 
@@ -1158,35 +1213,68 @@ In Industry if no matching industry means you should return "others", and strict
                     result['experience_level'] = correct_level
 
             # === INDUSTRY TYPE NORMALIZATION ===
-            # Ensure industry_type is one of the valid frontend codes
-            valid_industry_codes = ['technology', 'finance', 'healthcare', 'manufacturing', 'retail', 'education', 'consulting', 'others']
+            # ALL 39 valid industry codes from master_industry_types
+            valid_industry_codes = [
+                'agriculture', 'forestry', 'fishing', 'mining', 'oil_gas',
+                'manufacturing', 'construction', 'textiles', 'food_processing',
+                'chemical', 'steel', 'energy', 'retail_wholesale', 'transportation',
+                'tourism_and_hospitality', 'healthcare_and_medical', 'financial',
+                'education', 'media', 'real_estate_and_property_manage', 'legal',
+                'telecom', 'consulting', 'information_technology', 'research',
+                'biotech', 'environment', 'aerospace_and_defense', 'defense',
+                'ecommerce', 'government_and_public_administrator',
+                'nonprofit_charitable_organization', 'artificial_inteligence',
+                'blockchain_and_cryptocurrency', 'electric_vehicles', 'space',
+                'cybersecurity', 'green_technology', 'others'
+            ]
+
+            # Aliases mapping to valid codes
             industry_mapping = {
-                'information_technology': 'technology',
-                'it': 'technology',
-                'tech': 'technology',
-                'software': 'technology',
-                'telecom': 'technology',
-                'telecommunications': 'technology',
-                'cybersecurity': 'technology',
-                'artificial_inteligence': 'technology',
-                'artificial_intelligence': 'technology',
-                'financial': 'finance',
-                'banking': 'finance',
-                'fintech': 'finance',
-                'insurance': 'finance',
-                'healthcare_and_medical': 'healthcare',
-                'medical': 'healthcare',
-                'pharma': 'healthcare',
-                'biotech': 'healthcare',
-                'biotechnology': 'healthcare',
-                'retail_wholesale': 'retail',
-                'ecommerce': 'retail',
-                'e_commerce': 'retail',
+                'it': 'information_technology',
+                'tech': 'information_technology',
+                'technology': 'information_technology',
+                'software': 'information_technology',
+                'programming': 'information_technology',
+                'telecommunications': 'telecom',
+                'ai': 'artificial_inteligence',
+                'artificial_intelligence': 'artificial_inteligence',
+                'finance': 'financial',
+                'banking': 'financial',
+                'fintech': 'financial',
+                'insurance': 'financial',
+                'healthcare': 'healthcare_and_medical',
+                'medical': 'healthcare_and_medical',
+                'pharma': 'healthcare_and_medical',
+                'pharmaceutical': 'healthcare_and_medical',
+                'biotechnology': 'biotech',
+                'retail': 'retail_wholesale',
+                'wholesale': 'retail_wholesale',
+                'e_commerce': 'ecommerce',
+                'e-commerce': 'ecommerce',
                 'professional_services': 'consulting',
                 'advisory': 'consulting',
-                'legal': 'consulting',
-                'real_estate': 'consulting',
-                'real_estate_and_property_manage': 'consulting',
+                'real_estate': 'real_estate_and_property_manage',
+                'property': 'real_estate_and_property_manage',
+                'hospitality': 'tourism_and_hospitality',
+                'tourism': 'tourism_and_hospitality',
+                'hotel': 'tourism_and_hospitality',
+                'travel': 'tourism_and_hospitality',
+                'logistics': 'transportation',
+                'shipping': 'transportation',
+                'aerospace': 'aerospace_and_defense',
+                'government': 'government_and_public_administrator',
+                'public_sector': 'government_and_public_administrator',
+                'nonprofit': 'nonprofit_charitable_organization',
+                'ngo': 'nonprofit_charitable_organization',
+                'charity': 'nonprofit_charitable_organization',
+                'blockchain': 'blockchain_and_cryptocurrency',
+                'crypto': 'blockchain_and_cryptocurrency',
+                'cryptocurrency': 'blockchain_and_cryptocurrency',
+                'ev': 'electric_vehicles',
+                'automotive': 'electric_vehicles',
+                'sustainability': 'green_technology',
+                'cleantech': 'green_technology',
+                'renewable': 'green_technology',
             }
 
             raw_industry = result.get('industry_type', '')
@@ -1196,6 +1284,7 @@ In Industry if no matching industry means you should return "others", and strict
 
                 if normalized_industry in valid_industry_codes:
                     result['industry_type'] = normalized_industry
+                    safe_print(f"[TalentFlow] Industry type valid: '{normalized_industry}'")
                 elif normalized_industry in industry_mapping:
                     result['industry_type'] = industry_mapping[normalized_industry]
                     safe_print(f"[TalentFlow] Mapped industry_type: '{raw_industry}' -> '{result['industry_type']}'")
@@ -1203,6 +1292,22 @@ In Industry if no matching industry means you should return "others", and strict
                     # Default to 'others' for unknown industries
                     result['industry_type'] = 'others'
                     safe_print(f"[TalentFlow] Unknown industry_type '{raw_industry}', defaulting to 'others'")
+
+                # FALLBACK: If AI returned 'others' but JD has tech keywords, use 'information_technology'
+                if result['industry_type'] == 'others':
+                    # Check if must_have_skills contain tech keywords
+                    skills_text = ' '.join(result.get('must_have_skills', [])).lower()
+                    title_text = (result.get('title', '') or '').lower()
+                    tech_keywords = ['developer', 'engineer', 'qa', 'tester', 'testing', 'devops', 'software',
+                                     'python', 'java', 'javascript', 'react', 'angular', 'node', 'aws', 'azure',
+                                     'cloud', 'data', 'machine learning', 'ml', 'ai', 'frontend', 'backend',
+                                     'full stack', 'fullstack', 'api', 'database', 'sql', 'automation', 'selenium',
+                                     'programming', 'coding', 'agile', 'scrum', 'ci/cd', 'docker', 'kubernetes']
+
+                    has_tech = any(kw in skills_text or kw in title_text for kw in tech_keywords)
+                    if has_tech:
+                        result['industry_type'] = 'information_technology'
+                        safe_print(f"[TalentFlow] Fallback: Changed 'others' to 'information_technology' (tech keywords detected)")
             else:
                 # Leave empty if not extracted - frontend validation will catch it
                 result['industry_type'] = ''
