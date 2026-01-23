@@ -399,6 +399,7 @@ class AssessmentQuizAns(Base):
 
     # ========== STATUS & FLAGS ==========
     status = Column(String(20), default="pending")  # pending, answered, skipped, scored
+    is_locked = Column(Boolean, default=False)  # True = answer submitted (not editable), False = draft (editable)
     is_flagged = Column(Boolean, default=False)
     flag_reason = Column(Text)
 

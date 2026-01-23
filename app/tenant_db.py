@@ -696,6 +696,8 @@ class TenantDatabaseManager:
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_rejection_reason TEXT",
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE",
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS errors JSONB DEFAULT '[]'",
+            # assessment_quiz_ans table - answer locking for navigation
+            "ALTER TABLE assessment_quiz_ans ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE",
             # resumes table
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE resumes ADD COLUMN IF NOT EXISTS uploaded_by UUID",
@@ -756,6 +758,7 @@ class TenantDatabaseManager:
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS current_version INTEGER DEFAULT 1",
             # assessments table
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
+            "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS sequence_number INTEGER",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_id UUID",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS jd_version INTEGER DEFAULT 1",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS created_by UUID",
@@ -907,6 +910,66 @@ class TenantDatabaseManager:
                         await conn.execute(text(stmt))
                     except Exception:
                         pass  # Index may already exist
+
+                # DATA MIGRATION: Populate job_id for existing JDs that don't have it
+                try:
+                    # Get all JDs without job_id, ordered by created_at
+                    result = await conn.execute(text("""
+                        SELECT id FROM job_descriptions
+                        WHERE job_id IS NULL
+                        ORDER BY created_at ASC
+                    """))
+                    jds_without_job_id = result.fetchall()
+
+                    if jds_without_job_id:
+                        # Get the current max job_id number
+                        max_result = await conn.execute(text("""
+                            SELECT COALESCE(MAX(CAST(REPLACE(job_id, 'JD-', '') AS INTEGER)), 0)
+                            FROM job_descriptions
+                            WHERE job_id IS NOT NULL AND job_id LIKE 'JD-%'
+                        """))
+                        current_max = max_result.scalar() or 0
+
+                        # Assign sequential job_ids to JDs without one
+                        for idx, (jd_id,) in enumerate(jds_without_job_id, start=1):
+                            new_job_id = f"JD-{str(current_max + idx).zfill(3)}"
+                            await conn.execute(text("""
+                                UPDATE job_descriptions SET job_id = :job_id WHERE id = :id
+                            """), {"job_id": new_job_id, "id": jd_id})
+
+                        print(f"[AUTO-MIGRATION] Populated job_id for {len(jds_without_job_id)} existing JDs")
+                except Exception as e:
+                    print(f"[AUTO-MIGRATION] job_id population warning: {e}")
+
+                # DATA MIGRATION: Populate sequence_number for existing Assessments that don't have it
+                try:
+                    # Get all Assessments without sequence_number, ordered by created_at
+                    result = await conn.execute(text("""
+                        SELECT id FROM assessments
+                        WHERE sequence_number IS NULL
+                        ORDER BY created_at ASC
+                    """))
+                    assessments_without_seq = result.fetchall()
+
+                    if assessments_without_seq:
+                        # Get the current max sequence_number
+                        max_result = await conn.execute(text("""
+                            SELECT COALESCE(MAX(sequence_number), 0)
+                            FROM assessments
+                            WHERE sequence_number IS NOT NULL
+                        """))
+                        current_max = max_result.scalar() or 0
+
+                        # Assign sequential numbers to assessments without one
+                        for idx, (assessment_id,) in enumerate(assessments_without_seq, start=1):
+                            new_seq = current_max + idx
+                            await conn.execute(text("""
+                                UPDATE assessments SET sequence_number = :seq WHERE id = :id
+                            """), {"seq": new_seq, "id": assessment_id})
+
+                        print(f"[AUTO-MIGRATION] Populated sequence_number for {len(assessments_without_seq)} existing Assessments")
+                except Exception as e:
+                    print(f"[AUTO-MIGRATION] Assessment sequence_number population warning: {e}")
 
                 # CRITICAL: Drop ALL problematic FK constraints
                 # These FKs fail in multi-tenant isolation because:
@@ -1737,6 +1800,8 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_rejection_reason TEXT',
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE',
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS errors JSONB DEFAULT \'[]\'',
+            # assessment_quiz_ans table - answer locking for navigation
+            f'ALTER TABLE "{schema_name}".assessment_quiz_ans ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE',
             # folders table
             f'ALTER TABLE "{schema_name}".folders ADD COLUMN IF NOT EXISTS tenant_id UUID',
             f'ALTER TABLE "{schema_name}".folders ADD COLUMN IF NOT EXISTS created_by UUID',

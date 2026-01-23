@@ -127,14 +127,17 @@ class AssessmentService:
         result = await self.db.execute(query)
         assessments = result.scalars().all()
 
-        # Fetch JD titles for all assessments
+        # Fetch JD titles and job_ids for all assessments
         jd_ids = [a.jd_id for a in assessments if a.jd_id]
         jd_titles = {}
+        jd_short_ids = {}
         if jd_ids:
             jd_result = await self.db.execute(
-                select(JobDescription.id, JobDescription.title).where(JobDescription.id.in_(jd_ids))
+                select(JobDescription.id, JobDescription.title, JobDescription.job_id).where(JobDescription.id.in_(jd_ids))
             )
-            jd_titles = {row[0]: row[1] for row in jd_result.fetchall()}
+            for row in jd_result.fetchall():
+                jd_titles[row[0]] = row[1]
+                jd_short_ids[row[0]] = row[2]  # job_id is the JD's short ID (e.g., JD-001)
 
         # Fetch user emails for created_by (use email as display name since name column may not exist)
         user_ids = [a.created_by for a in assessments if a.created_by]
@@ -256,6 +259,7 @@ class AssessmentService:
                 "tenant_id": a.tenant_id,
                 "jd_id": a.jd_id,
                 "jd_title": jd_titles.get(a.jd_id, "Unknown"),
+                "jd_short_id": jd_short_ids.get(a.jd_id),  # JD's short ID (e.g., JD-001)
                 "created_by": a.created_by,
                 "created_by_name": user_names.get(a.created_by, "System"),
                 "sequence_number": seq_num,
@@ -296,6 +300,18 @@ class AssessmentService:
     async def create_assessment(
         self, tenant_id: UUID, user_id: UUID, data
     ) -> Assessment:
+        # Check if an assessment already exists for this JD (1:1 relationship enforced)
+        existing_assessment_result = await self.db.execute(
+            select(Assessment).where(
+                Assessment.jd_id == data.jd_id,
+                Assessment.tenant_id == tenant_id,
+                Assessment.status != AssessmentStatus.ARCHIVED  # Allow creating new if old one is archived
+            )
+        )
+        existing_assessment = existing_assessment_result.scalar_one_or_none()
+        if existing_assessment:
+            raise ValueError(f"An assessment already exists for this Job Description (ID: AS-{str(existing_assessment.sequence_number).zfill(3)}). Please edit the existing assessment or archive it first.")
+
         # Fetch the full JD to capture metadata snapshot
         from app.models.job_description import JobDescription
 
@@ -1193,32 +1209,44 @@ class AssessmentService:
             total_passed = attempt_stats.passed or 0
             avg_pass_rate = (total_passed / total_tested * 100) if total_tested > 0 else None
 
-            # Calculate units consumed from invitations (sum of actual units_consumed_amount)
-            # Time-based: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
-            units_consumed = 0
+            # Get units consumed from Admin API (SINGLE SOURCE OF TRUTH)
+            # This ensures consistency with Admin Dashboard and Usage & Quota modules
+            units_consumed = 0.0
             try:
-                # Sum actual units_consumed_amount from invitations
-                units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
-                if not self.skip_tenant_filter:
-                    units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
-                units_result = await self.db.execute(units_query)
-                units_consumed = float(units_result.scalar() or 0)
+                from app.services.usage_tracking import check_quota_external
 
-                # Fallback: if units_consumed_amount column is empty/null, use legacy calculation
-                if units_consumed == 0 and (invitation_stats.completed or 0) > 0:
-                    # Legacy: count completed invitations with unit_consumed=True * 0.5
-                    legacy_query = select(func.count(AssessmentInvitation.id)).where(
-                        AssessmentInvitation.unit_consumed == True
-                    )
+                quota_result = await check_quota_external(
+                    tenant_id=str(tenant_id),
+                    quota_type="AS",
+                    amount=0  # Just checking, not consuming
+                )
+
+                if quota_result and quota_result.get("source") == "admin_api":
+                    # Get 'used' from Admin API response
+                    units_consumed = float(quota_result.get("used", 0))
+                    print(f"[STATS] Units consumed from Admin API: {units_consumed}")
+                else:
+                    # Fallback to local calculation if Admin API unavailable
+                    print(f"[STATS] Admin API unavailable, using local fallback")
+                    units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
                     if not self.skip_tenant_filter:
-                        legacy_query = legacy_query.where(AssessmentInvitation.tenant_id == tenant_id)
-                    legacy_result = await self.db.execute(legacy_query)
-                    legacy_count = legacy_result.scalar() or 0
-                    units_consumed = legacy_count * 0.5
+                        units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                    units_result = await self.db.execute(units_query)
+                    units_consumed = float(units_result.scalar() or 0)
+                    print(f"[STATS] Units consumed from local DB: {units_consumed}")
             except Exception as e:
-                print(f"[STATS] Failed to get units: {e}")
-                # Fallback to legacy count
-                units_consumed = (invitation_stats.completed or 0) * 0.5
+                print(f"[STATS] Failed to get units from Admin API: {e}")
+                import traceback
+                traceback.print_exc()
+                # Fallback to local DB
+                try:
+                    units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
+                    if not self.skip_tenant_filter:
+                        units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                    units_result = await self.db.execute(units_query)
+                    units_consumed = float(units_result.scalar() or 0)
+                except:
+                    units_consumed = float(invitation_stats.completed or 0)
 
             return {
                 "total_assessments": assessment_stats.total or 0,
