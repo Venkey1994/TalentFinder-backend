@@ -544,11 +544,15 @@ async def get_quota_status(
                         print(f"[USAGE] Could not fetch local data: {local_err}")
                         traceback.print_exc()
 
-                    # Add isolation_type - prefer plan_info.isolation_type (what user subscribed to)
-                    # Fall back to current_user.isolation_type (current tenant state)
-                    plan_isolation_type = api_data.get("plan_info", {}).get("isolation_type")
-                    api_data["isolation_type"] = plan_isolation_type or current_user.isolation_type or "SCHEMA"
-                    print(f"[USAGE] isolation_type: plan_info={plan_isolation_type}, current_user={current_user.isolation_type}, final={api_data['isolation_type']}")
+                    # Add isolation_type only if plan_info exists (subscribed users)
+                    # For free trial users (plan_info is null), isolation_type stays null
+                    plan_info = api_data.get("plan_info")
+                    if plan_info:
+                        api_data["isolation_type"] = plan_info.get("isolation_type")
+                        print(f"[USAGE] isolation_type from plan_info: {api_data.get('isolation_type')}")
+                    else:
+                        api_data["isolation_type"] = None
+                        print(f"[USAGE] Free trial user - isolation_type set to null")
 
                     return {
                         "status": "success",
