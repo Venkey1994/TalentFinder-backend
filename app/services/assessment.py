@@ -1711,7 +1711,7 @@ class AssessmentService:
                 # Assessment started event (if started)
                 if inv.started_at:
                     all_activities.append({
-                        "id": uuid.uuid4(),  # Generate unique ID for this event
+                        "id": uuid4(),  # Generate unique ID for this event
                         "category": "candidate_activity",
                         "activity_type": "candidate_started",
                         "title": "Assessment Started",
@@ -1743,7 +1743,7 @@ class AssessmentService:
                     passed = attempt.passed if attempt else None
 
                     all_activities.append({
-                        "id": uuid.uuid4(),
+                        "id": uuid4(),
                         "category": "candidate_activity",
                         "activity_type": "candidate_completed",
                         "title": "Assessment Completed",
@@ -1763,7 +1763,7 @@ class AssessmentService:
                     })
                 elif inv.status == InvitationStatus.FAILED:
                     all_activities.append({
-                        "id": uuid.uuid4(),
+                        "id": uuid4(),
                         "category": "candidate_activity",
                         "activity_type": "candidate_failed",
                         "title": "Assessment Failed",
@@ -1783,7 +1783,7 @@ class AssessmentService:
                     })
                 elif inv.status == InvitationStatus.EXPIRED:
                     all_activities.append({
-                        "id": uuid.uuid4(),
+                        "id": uuid4(),
                         "category": "candidate_activity",
                         "activity_type": "candidate_expired",
                         "title": "Invitation Expired",

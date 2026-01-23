@@ -13,6 +13,7 @@ import httpx
 import logging
 
 from app.database import get_db
+from app.dependencies import get_client_ip
 from app.schemas.tenant import (
     TenantRegisterRequest,
     TenantRegisterResponse,
@@ -401,24 +402,6 @@ class CompleteRegistrationRequest(BaseModel):
     billing_interval: Optional[str] = None  # MONTHLY or ANNUAL
 
 
-def get_client_ip(request: Request) -> str:
-    """Get the real client IP address, considering proxy headers"""
-    # Check for X-Forwarded-For header (common when behind proxy/load balancer)
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        # X-Forwarded-For can contain multiple IPs, first one is the client
-        return forwarded_for.split(",")[0].strip()
-
-    # Check for X-Real-IP header
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
-
-    # Fall back to direct client IP
-    if request.client:
-        return request.client.host
-
-    return "unknown"
 
 
 @router.post("/complete-registration")
