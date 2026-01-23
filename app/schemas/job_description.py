@@ -340,12 +340,24 @@ class JDExtractionOutput(BaseModel):
     @field_validator('industry_type', mode='before')
     @classmethod
     def normalize_industry_type(cls, v):
-        """Normalize industry_type to valid frontend codes"""
+        """Normalize industry_type to valid Odoo industry codes"""
         if not v:
             return None
 
-        # Valid frontend codes
-        valid_codes = ['technology', 'finance', 'healthcare', 'manufacturing', 'retail', 'education', 'consulting', 'others']
+        # Valid Odoo industry codes (matching frontend dropdown)
+        valid_codes = [
+            'agriculture', 'forestry', 'fishing', 'mining', 'oil_gas',
+            'manufacturing', 'construction', 'textiles', 'food_processing',
+            'chemical', 'steel', 'energy', 'retail_wholesale', 'transportation',
+            'tourism_and_hospitality', 'healthcare_and_medical', 'financial',
+            'education', 'media', 'real_estate_and_property_manage', 'legal',
+            'telecom', 'consulting', 'information_technology', 'research',
+            'biotech', 'environment', 'aerospace_and_defense', 'defense',
+            'ecommerce', 'government_and_public_administrator',
+            'nonprofit_charitable_organization', 'artificial_inteligence',
+            'blockchain_and_cryptocurrency', 'electric_vehicles', 'space',
+            'cybersecurity', 'green_technology', 'others'
+        ]
 
         # Normalize: lowercase, replace spaces and hyphens with underscores
         normalized = str(v).lower().strip().replace(' ', '_').replace('-', '_')
@@ -354,104 +366,49 @@ class JDExtractionOutput(BaseModel):
         if normalized in valid_codes:
             return normalized
 
-        # Comprehensive mapping from Odoo codes and variations to TalentFlow codes
+        # Map common variations to valid codes
         industry_mapping = {
-            # Technology variations
-            'information_technology': 'technology',
-            'it': 'technology',
-            'tech': 'technology',
-            'software': 'technology',
-            'telecom': 'technology',
-            'telecommunications': 'technology',
-            'cybersecurity': 'technology',
-            'artificial_inteligence': 'technology',
-            'artificial_intelligence': 'technology',
-            'ai': 'technology',
-            'blockchain': 'technology',
-            'blockchain_and_cryptocurrency': 'technology',
-            'research': 'technology',
-            'research_and_development': 'technology',
+            # IT variations
+            'technology': 'information_technology',
+            'it': 'information_technology',
+            'tech': 'information_technology',
+            'software': 'information_technology',
+            'programming': 'information_technology',
             # Finance variations
-            'financial': 'finance',
-            'financial_services': 'finance',
-            'banking': 'finance',
-            'fintech': 'finance',
-            'insurance': 'finance',
+            'finance': 'financial',
+            'banking': 'financial',
+            'fintech': 'financial',
+            'insurance': 'financial',
             # Healthcare variations
-            'healthcare_and_medical': 'healthcare',
-            'medical': 'healthcare',
-            'pharma': 'healthcare',
-            'biotech': 'healthcare',
-            'biotechnology': 'healthcare',
-            'life_sciences': 'healthcare',
-            # Manufacturing variations
-            'production': 'manufacturing',
-            'industrial': 'manufacturing',
-            'factory': 'manufacturing',
-            'automotive': 'manufacturing',
-            'aerospace': 'manufacturing',
-            'aerospace_and_defense': 'manufacturing',
-            'defense': 'manufacturing',
-            'steel': 'manufacturing',
-            'steel_and_metalworking': 'manufacturing',
-            'chemical': 'manufacturing',
-            'chemical_production': 'manufacturing',
-            'textiles': 'manufacturing',
-            'textiles_and_apparel': 'manufacturing',
-            'food_processing': 'manufacturing',
-            'electric_vehicles': 'manufacturing',
+            'healthcare': 'healthcare_and_medical',
+            'medical': 'healthcare_and_medical',
+            'pharma': 'healthcare_and_medical',
+            'hospital': 'healthcare_and_medical',
             # Retail variations
-            'retail_wholesale': 'retail',
-            'retail_and_wholesale_trade': 'retail',
-            'ecommerce': 'retail',
-            'e_commerce': 'retail',
-            'wholesale': 'retail',
-            'consumer_goods': 'retail',
-            'sales': 'retail',
-            # Education variations
-            'training': 'education',
-            'academic': 'education',
-            'university': 'education',
-            'school': 'education',
-            'edtech': 'education',
-            'education_and_training': 'education',
-            # Consulting variations
+            'retail': 'retail_wholesale',
+            'wholesale': 'retail_wholesale',
+            'e_commerce': 'ecommerce',
+            # Other mappings
+            'ai': 'artificial_inteligence',
+            'artificial_intelligence': 'artificial_inteligence',
+            'blockchain': 'blockchain_and_cryptocurrency',
+            'crypto': 'blockchain_and_cryptocurrency',
+            'government': 'government_and_public_administrator',
+            'public_administration': 'government_and_public_administrator',
+            'nonprofit': 'nonprofit_charitable_organization',
+            'non_profit': 'nonprofit_charitable_organization',
+            'ngo': 'nonprofit_charitable_organization',
+            'hospitality': 'tourism_and_hospitality',
+            'tourism': 'tourism_and_hospitality',
+            'hotel': 'tourism_and_hospitality',
+            'real_estate': 'real_estate_and_property_manage',
+            'property': 'real_estate_and_property_manage',
+            'aerospace': 'aerospace_and_defense',
+            'telecommunications': 'telecom',
+            'logistics': 'transportation',
+            'entertainment': 'media',
             'professional_services': 'consulting',
             'advisory': 'consulting',
-            'legal': 'consulting',
-            'legal_services': 'consulting',
-            'real_estate': 'consulting',
-            'real_estate_and_property_manage': 'consulting',
-            # Others - catch-all
-            'agriculture': 'others',
-            'forestry': 'others',
-            'fishing': 'others',
-            'mining': 'others',
-            'oil_gas': 'others',
-            'oil_and_gas_extraction': 'others',
-            'construction': 'others',
-            'energy': 'others',
-            'energy_production': 'others',
-            'transportation': 'others',
-            'transportation_and_logistics': 'others',
-            'logistics': 'others',
-            'tourism_and_hospitality': 'others',
-            'hospitality': 'others',
-            'tourism': 'others',
-            'media': 'others',
-            'entertainment': 'others',
-            'entertainment_and_media': 'others',
-            'environment': 'others',
-            'environmental_services': 'others',
-            'green_technology': 'others',
-            'government': 'others',
-            'government_and_public_administrator': 'others',
-            'public_administration': 'others',
-            'nonprofit': 'others',
-            'nonprofit_charitable_organization': 'others',
-            'non_profit': 'others',
-            'space': 'others',
-            'space_exploration': 'others',
         }
 
         if normalized in industry_mapping:
