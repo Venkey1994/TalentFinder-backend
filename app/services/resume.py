@@ -568,6 +568,21 @@ class ResumeService:
             resume.notice_period = parsed.notice_period
             resume.is_valid_resume = parsed.is_valid_resume
             resume.extracted_text = parser.extract_text(file_content, resume.file_name)
+
+            # Additional sections - extract ALL content from resume
+            resume.projects = parsed.projects or []
+            resume.publications = parsed.publications or []
+            resume.awards = parsed.awards or []
+            resume.hobbies = parsed.hobbies or []
+            resume.references = parsed.references or []
+            resume.volunteer_experience = parsed.volunteer_experience or []
+            resume.achievements = parsed.achievements or []
+            resume.linkedin_url = parsed.linkedin
+            resume.github_url = parsed.github
+            resume.portfolio_url = parsed.portfolio
+            resume.objective = parsed.objective
+            resume.additional_info = parsed.additional_info
+
             resume.status = "parsed"
 
         except Exception as e:
