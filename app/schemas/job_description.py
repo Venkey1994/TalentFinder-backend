@@ -110,6 +110,12 @@ class JDCreate(BaseModel):
     supported_languages: List[str] = []
     allow_overqualified: bool = True
 
+    # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+    experience_mandatory: bool = False  # If True, experience is a Required criterion
+    education_mandatory: bool = False   # If True, education is a Required criterion
+    industry_mandatory: bool = False    # If True, industry is a Required criterion
+    location_mandatory: bool = False    # If True, location is a Required criterion
+
     # Stage tracking for drafts
     creation_stage: Optional[str] = "create"  # create, extract, review
 
@@ -163,6 +169,12 @@ class JDUpdate(BaseModel):
     supported_languages: Optional[List[str]] = None
     allow_overqualified: Optional[bool] = None
 
+    # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+    experience_mandatory: Optional[bool] = None
+    education_mandatory: Optional[bool] = None
+    industry_mandatory: Optional[bool] = None
+    location_mandatory: Optional[bool] = None
+
     status: Optional[str] = None
     creation_stage: Optional[str] = None  # create, extract, review
     creation_method: Optional[str] = None  # manual, ai_generated
@@ -212,6 +224,12 @@ class JDResponse(BaseModel):
     coding_required: bool = False
     supported_languages: List[str] = []
     allow_overqualified: bool = True
+
+    # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+    experience_mandatory: bool = False
+    education_mandatory: bool = False
+    industry_mandatory: bool = False
+    location_mandatory: bool = False
 
     creation_method: str = "manual"
     ai_prompt: Optional[str] = None  # AI prompt used to generate JD

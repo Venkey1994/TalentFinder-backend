@@ -87,6 +87,14 @@ class ScoringService:
             location_parts = [loc.get('city', '') for loc in locs if isinstance(loc, dict) and loc.get('city')]
             location = ", ".join(location_parts)
 
+        # Get mandatory flags from JD - determines if criteria is Required or Preferred
+        exp_mandatory = getattr(jd, 'experience_mandatory', False) or False
+        edu_mandatory = getattr(jd, 'education_mandatory', False) or False
+        ind_mandatory = getattr(jd, 'industry_mandatory', False) or False
+        loc_mandatory = getattr(jd, 'location_mandatory', False) or False
+        print(f"[RESUME-SCORING] JD Mandatory flags from DB - experience: {exp_mandatory}, education: {edu_mandatory}, industry: {ind_mandatory}, location: {loc_mandatory}")
+        print(f"[RESUME-SCORING] JD raw attributes - experience_mandatory: {getattr(jd, 'experience_mandatory', 'NOT_FOUND')}, education_mandatory: {getattr(jd, 'education_mandatory', 'NOT_FOUND')}, industry_mandatory: {getattr(jd, 'industry_mandatory', 'NOT_FOUND')}, location_mandatory: {getattr(jd, 'location_mandatory', 'NOT_FOUND')}")
+
         score_result = await odoo_scoring_service.score_resume_odoo_style(
             resume_text=resume.extracted_text or "",
             jd_title=jd.title or "",
@@ -99,6 +107,11 @@ class ScoringService:
             education_level=education_level,
             industry_type=jd.industry_type or "",
             location=location,
+            # Pass mandatory flags from JD - determines if criteria is Required or Preferred
+            experience_mandatory=exp_mandatory,
+            education_mandatory=edu_mandatory,
+            industry_mandatory=ind_mandatory,
+            location_mandatory=loc_mandatory,
         )
 
         # Extract criteria scores - USE DIRECTLY from odoo_scoring, no fallback overwrites
@@ -284,6 +297,22 @@ class ScoringService:
         page_size: int = 20,
     ) -> dict:
         """Get all scored resumes for a specific JD with resume details."""
+        # ============================================================
+        # STEP 1: Query the JD to get current mandatory flags
+        # These flags determine which criteria are "Required" vs "Preferred"
+        # ============================================================
+        jd_query = select(JobDescription).where(JobDescription.id == jd_id)
+        jd_result = await self.db.execute(jd_query)
+        jd = jd_result.scalar_one_or_none()
+
+        # Get mandatory flags from JD (default to False if not set)
+        experience_mandatory = getattr(jd, 'experience_mandatory', False) or False if jd else False
+        education_mandatory = getattr(jd, 'education_mandatory', False) or False if jd else False
+        industry_mandatory = getattr(jd, 'industry_mandatory', False) or False if jd else False
+        location_mandatory = getattr(jd, 'location_mandatory', False) or False if jd else False
+
+        print(f"[GET-SCORED-RESUMES] JD {jd_id} mandatory flags: experience={experience_mandatory}, education={education_mandatory}, industry={industry_mandatory}, location={location_mandatory}")
+
         # Create a subquery to get the latest score ID for each resume (to handle duplicates)
         from sqlalchemy import func as sql_func
         latest_scores_subq = (
@@ -362,21 +391,35 @@ class ScoringService:
             else:
                 match_status_val = "no_match"
 
+            # ============================================================
             # Build breakdown array with ALL 10 standard evaluation criteria
-            # Odoo-style scoring: ONLY must_have_skills and must_have_comments are REQUIRED (essential)
-            # All other 8 criteria are PREFERRED (non-essential)
+            # Required/Preferred is determined by JD's mandatory flags
+            # must_have_skills and must_have_comments are ALWAYS required
+            # experience, education, industry, location can be required if JD says so
+            # ============================================================
             STANDARD_CRITERIA = [
-                {"key": "job_title", "name": "Job Title", "is_essential": False},  # Preferred
-                {"key": "experience", "name": "Experience", "is_essential": False},  # Preferred
-                {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},  # REQUIRED
-                {"key": "education", "name": "Education", "is_essential": False},  # Preferred
-                {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},  # REQUIRED
-                {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},  # Preferred
-                {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},  # Preferred
-                {"key": "industry", "name": "Industry", "is_essential": False},  # Preferred
-                {"key": "location", "name": "Location", "is_essential": False},  # Preferred
-                {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},  # Preferred
+                {"key": "job_title", "name": "Job Title"},
+                {"key": "experience", "name": "Experience"},
+                {"key": "must_have_skills", "name": "Must Have Skills"},
+                {"key": "education", "name": "Education"},
+                {"key": "must_have_comments", "name": "Must Have Comments"},
+                {"key": "nice_to_have_skills", "name": "Nice To Have Skills"},
+                {"key": "nice_to_have_comments", "name": "Nice To Have Comments"},
+                {"key": "industry", "name": "Industry"},
+                {"key": "location", "name": "Location"},
+                {"key": "job_hopping", "name": "Job Hopping"},
             ]
+
+            # Build set of essential criteria based on JD's current mandatory flags
+            essential_criteria_keys = {"must_have_skills", "must_have_comments"}  # Always required
+            if experience_mandatory:
+                essential_criteria_keys.add("experience")
+            if education_mandatory:
+                essential_criteria_keys.add("education")
+            if industry_mandatory:
+                essential_criteria_keys.add("industry")
+            if location_mandatory:
+                essential_criteria_keys.add("location")
 
             breakdown = []
             criteria_scores = score.scoring_details or {}
@@ -384,9 +427,11 @@ class ScoringService:
             for criterion in STANDARD_CRITERIA:
                 key = criterion["key"]
                 name = criterion["name"]
-                is_essential = criterion["is_essential"]
 
-                # Get data for this criterion (may be missing)
+                # Determine if this criterion is essential based on JD's mandatory flags
+                is_essential = key in essential_criteria_keys
+
+                # Get data for this criterion from stored scores
                 data = criteria_scores.get(key, {})
 
                 if isinstance(data, dict):
@@ -400,7 +445,7 @@ class ScoringService:
 
                 breakdown.append({
                     "category": name,
-                    "key": key,  # Add key for reference
+                    "key": key,
                     "rating": int(score_float),
                     "max_rating": 10,
                     "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
@@ -416,22 +461,16 @@ class ScoringService:
             # Preferred % = (sum of preferred scores) / (num × 10) × 100
             # Final Score = (Required % + Preferred %) / 2
             # ============================================================
-            essential_criteria_keys = ["must_have_skills", "must_have_comments"]
-            non_essential_criteria_keys = ["job_title", "experience", "education", "job_hopping",
-                                           "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+            essential_items = [item for item in breakdown if item["is_essential"]]
+            non_essential_items = [item for item in breakdown if not item["is_essential"]]
 
-            num_essential = len(essential_criteria_keys)
-            num_non_essential = len(non_essential_criteria_keys)
+            print(f"[GET-SCORED-RESUMES] Required criteria: {[item['key'] for item in essential_items]}, Preferred criteria: {[item['key'] for item in non_essential_items]}")
 
-            essential_raw_total = sum(
-                float(criteria_scores.get(key, {}).get("score", 0) or 0)
-                for key in essential_criteria_keys
-            )
+            num_essential = len(essential_items)
+            num_non_essential = len(non_essential_items)
 
-            non_essential_raw_total = sum(
-                float(criteria_scores.get(key, {}).get("score", 0) or 0)
-                for key in non_essential_criteria_keys
-            )
+            essential_raw_total = sum(item["rating"] for item in essential_items)
+            non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
 
             # Required % = sum / (num × 10) × 100
             essential_score = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
@@ -538,21 +577,28 @@ class ScoringService:
                         "percentage": round((essential_score + non_essential_score) / 2, 2),
                     },
                 ],
-                "criteria_scores": score.scoring_details or {},
-                # Score table data with Required/Preferred grouping
+                # Update criteria_scores with current is_essential values from JD's mandatory flags
+                "criteria_scores": {
+                    key: {
+                        **data,
+                        "is_essential": key in essential_criteria_keys
+                    } if isinstance(data, dict) else data
+                    for key, data in (score.scoring_details or {}).items()
+                },
+                # Score table data with Required/Preferred grouping (dynamic based on JD mandatory flags)
                 "score_table": {
                     "required": {
                         "label": "Required",
                         "criteria": required_criteria_list,
                         "total_score": essential_raw_total,
-                        "max_score": num_essential * 10,  # 2 × 10 = 20
+                        "max_score": num_essential * 10,
                         "percentage": essential_score,
                     },
                     "preferred": {
                         "label": "Preferred",
                         "criteria": preferred_criteria_list,
                         "total_score": non_essential_raw_total,
-                        "max_score": num_non_essential * 10,  # 8 × 10 = 80
+                        "max_score": num_non_essential * 10,
                         "percentage": non_essential_score,
                     },
                     "final": {

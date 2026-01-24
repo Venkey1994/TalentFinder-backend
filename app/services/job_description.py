@@ -171,6 +171,11 @@ class JDService:
             "coding_required": jd.coding_required,
             "supported_languages": jd.supported_languages or [],
             "allow_overqualified": jd.allow_overqualified,
+            # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+            "experience_mandatory": getattr(jd, 'experience_mandatory', False) or False,
+            "education_mandatory": getattr(jd, 'education_mandatory', False) or False,
+            "industry_mandatory": getattr(jd, 'industry_mandatory', False) or False,
+            "location_mandatory": getattr(jd, 'location_mandatory', False) or False,
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
             "creation_stage": jd.creation_stage or "create",
             "creation_method": jd.creation_method or "manual",
@@ -329,6 +334,11 @@ class JDService:
             coding_required=data.coding_required,
             supported_languages=data.supported_languages,
             allow_overqualified=data.allow_overqualified,
+            # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+            experience_mandatory=getattr(data, 'experience_mandatory', False) or False,
+            education_mandatory=getattr(data, 'education_mandatory', False) or False,
+            industry_mandatory=getattr(data, 'industry_mandatory', False) or False,
+            location_mandatory=getattr(data, 'location_mandatory', False) or False,
             creation_stage=data.creation_stage or "create",
             creation_method=data.creation_method or "manual",
             status=data.status if hasattr(data, 'status') and data.status else "draft",
@@ -409,6 +419,11 @@ class JDService:
             "coding_required": jd.coding_required,
             "supported_languages": jd.supported_languages or [],
             "allow_overqualified": jd.allow_overqualified,
+            # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+            "experience_mandatory": getattr(jd, 'experience_mandatory', False) or False,
+            "education_mandatory": getattr(jd, 'education_mandatory', False) or False,
+            "industry_mandatory": getattr(jd, 'industry_mandatory', False) or False,
+            "location_mandatory": getattr(jd, 'location_mandatory', False) or False,
             "status": jd.status.value if hasattr(jd.status, 'value') else str(jd.status) if jd.status else "draft",
             "creation_stage": jd.creation_stage or "create",
             "creation_method": jd.creation_method or "manual",
@@ -468,11 +483,20 @@ class JDService:
         if 'nice_to_have_comments' in update_data:
             print(f"[DEBUG] Updating nice_to_have_comments: {update_data['nice_to_have_comments']}")
 
+        # Debug: Log mandatory flags
+        print(f"[DEBUG] update_data keys: {list(update_data.keys())}")
+        print(f"[DEBUG] MANDATORY FLAGS in update_data: experience_mandatory={update_data.get('experience_mandatory', 'NOT_IN_DATA')}, education_mandatory={update_data.get('education_mandatory', 'NOT_IN_DATA')}, industry_mandatory={update_data.get('industry_mandatory', 'NOT_IN_DATA')}, location_mandatory={update_data.get('location_mandatory', 'NOT_IN_DATA')}")
+
         for key, value in update_data.items():
             if hasattr(jd, key):
                 setattr(jd, key, value)
                 if key == 'nice_to_have_comments':
                     print(f"[DEBUG] Set nice_to_have_comments on JD object: {value}")
+                if key in ['experience_mandatory', 'education_mandatory', 'industry_mandatory', 'location_mandatory']:
+                    print(f"[DEBUG] Set {key} on JD object: {value}")
+
+        # Debug: Log final state of mandatory flags on JD object
+        print(f"[DEBUG] FINAL JD mandatory flags after update: experience_mandatory={getattr(jd, 'experience_mandatory', 'NOT_FOUND')}, education_mandatory={getattr(jd, 'education_mandatory', 'NOT_FOUND')}, industry_mandatory={getattr(jd, 'industry_mandatory', 'NOT_FOUND')}, location_mandatory={getattr(jd, 'location_mandatory', 'NOT_FOUND')}")
 
         # Update locations if provided
         if new_locations is not None:
