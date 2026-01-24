@@ -1172,6 +1172,55 @@ async def get_upload_batch_status(
     }
 
 
+@router.delete("/upload/batches/completed")
+async def delete_completed_batches(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Delete all completed upload batches (where pending = 0).
+    This is used when user closes the upload history modal after all processing is done.
+    """
+    from sqlalchemy import delete, select
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+
+    try:
+        # Find all completed batches (pending = 0) for this tenant
+        result = await db.execute(
+            select(ResumeUploadBatch).where(
+                ResumeUploadBatch.tenant_id == current_user.tenant_id,
+                ResumeUploadBatch.pending == 0
+            )
+        )
+        completed_batches = result.scalars().all()
+
+        deleted_count = 0
+        for batch in completed_batches:
+            # Delete all items for this batch
+            await db.execute(
+                delete(ResumeUploadItem).where(
+                    ResumeUploadItem.batch_id == batch.id
+                )
+            )
+
+            # Delete the batch
+            await db.delete(batch)
+            deleted_count += 1
+
+        await db.commit()
+
+        return {
+            "deleted_batches": deleted_count,
+            "message": f"Deleted {deleted_count} completed batches"
+        }
+    except Exception as e:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete completed batches: {str(e)}"
+        )
+
+
 @router.post("/upload/resolve-duplicate")
 async def resolve_duplicate(
     request: DuplicateResolutionRequest,
