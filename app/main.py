@@ -247,14 +247,14 @@ async def lifespan(app: FastAPI):
 
     # Run auto-migrations for all tenants BEFORE serving requests
     # This prevents deadlocks from concurrent migrations with user requests
-    try:
-        print("[STARTUP] Starting auto-migrations for all tenants...")
-        await run_auto_migrations_for_all_tenants()
-        print("[STARTUP] Auto-migrations completed, about to yield...")
-    except Exception as e:
-        print(f"[STARTUP] ERROR in run_auto_migrations_for_all_tenants(): {e}")
-        traceback.print_exc()
-        raise
+    # try:
+    #     print("[STARTUP] Starting auto-migrations for all tenants...")
+    await run_auto_migrations_for_all_tenants()
+    #     print("[STARTUP] Auto-migrations completed, about to yield...")
+    # except Exception as e:
+    #     print(f"[STARTUP] ERROR in run_auto_migrations_for_all_tenants(): {e}")
+    #     traceback.print_exc()
+    #     raise
 
     print("[STARTUP] About to yield - app should now be ready to serve requests")
     yield
