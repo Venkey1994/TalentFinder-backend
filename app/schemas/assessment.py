@@ -62,6 +62,7 @@ class AssessmentResponse(BaseModel):
     tenant_id: UUID
     jd_id: UUID
     jd_title: str
+    jd_short_id: Optional[str] = None  # JD's short ID like "JD-001"
     created_by: UUID
     created_by_name: Optional[str] = None
     sequence_number: Optional[int] = None  # Per-tenant sequence number
