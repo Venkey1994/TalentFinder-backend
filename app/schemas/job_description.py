@@ -110,6 +110,12 @@ class JDCreate(BaseModel):
     supported_languages: List[str] = []
     allow_overqualified: bool = True
 
+    # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+    experience_mandatory: bool = False  # If True, experience is a Required criterion
+    education_mandatory: bool = False   # If True, education is a Required criterion
+    industry_mandatory: bool = False    # If True, industry is a Required criterion
+    location_mandatory: bool = False    # If True, location is a Required criterion
+
     # Stage tracking for drafts
     creation_stage: Optional[str] = "create"  # create, extract, review
 
@@ -163,6 +169,12 @@ class JDUpdate(BaseModel):
     supported_languages: Optional[List[str]] = None
     allow_overqualified: Optional[bool] = None
 
+    # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+    experience_mandatory: Optional[bool] = None
+    education_mandatory: Optional[bool] = None
+    industry_mandatory: Optional[bool] = None
+    location_mandatory: Optional[bool] = None
+
     status: Optional[str] = None
     creation_stage: Optional[str] = None  # create, extract, review
     creation_method: Optional[str] = None  # manual, ai_generated
@@ -212,6 +224,12 @@ class JDResponse(BaseModel):
     coding_required: bool = False
     supported_languages: List[str] = []
     allow_overqualified: bool = True
+
+    # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+    experience_mandatory: bool = False
+    education_mandatory: bool = False
+    industry_mandatory: bool = False
+    location_mandatory: bool = False
 
     creation_method: str = "manual"
     ai_prompt: Optional[str] = None  # AI prompt used to generate JD
@@ -309,7 +327,7 @@ class JDExtractionOutput(BaseModel):
     education_mandatory: bool = Field(False, description="Whether education is a strict requirement")
 
     # Industry & Job Details
-    industry_type: Optional[str] = Field(None, description="Industry key: technology, finance, healthcare, manufacturing, retail, education, consulting, others")
+    industry_type: Optional[str] = Field(None, description="Industry code (use EXACT lowercase key): agriculture, forestry, fishing, mining, oil_gas, manufacturing, construction, textiles, food_processing, chemical, steel, energy, retail_wholesale, transportation, tourism_and_hospitality, healthcare_and_medical, financial, education, media, real_estate_and_property_manage, legal, telecom, consulting, information_technology, research, biotech, environment, aerospace_and_defense, defense, ecommerce, government_and_public_administrator, nonprofit_charitable_organization, artificial_inteligence, blockchain_and_cryptocurrency, electric_vehicles, space, cybersecurity, green_technology, others")
     industry_mandatory: bool = Field(False, description="Whether industry experience is required")
     job_level: Optional[str] = Field(None, description="Job level: junior/mid/senior/lead/executive")
     work_mode: Optional[str] = Field(None, description="Work mode: onsite/hybrid/remote")
@@ -450,6 +468,67 @@ class JDExtractedParams(BaseModel):
     why_join_us: Optional[str] = None  # Company/role value proposition
     key_responsibilities: List[str] = []  # Main job duties/tasks
     personal_attributes: Optional[str] = None  # Required soft skills/traits
+
+    @field_validator('industry_type', mode='before')
+    @classmethod
+    def normalize_industry_type(cls, v):
+        """Normalize industry_type to valid Odoo industry codes"""
+        if not v:
+            return None
+
+        # Valid Odoo industry codes
+        valid_codes = [
+            'agriculture', 'forestry', 'fishing', 'mining', 'oil_gas',
+            'manufacturing', 'construction', 'textiles', 'food_processing',
+            'chemical', 'steel', 'energy', 'retail_wholesale', 'transportation',
+            'tourism_and_hospitality', 'healthcare_and_medical', 'financial',
+            'education', 'media', 'real_estate_and_property_manage', 'legal',
+            'telecom', 'consulting', 'information_technology', 'research',
+            'biotech', 'environment', 'aerospace_and_defense', 'defense',
+            'ecommerce', 'government_and_public_administrator',
+            'nonprofit_charitable_organization', 'artificial_inteligence',
+            'blockchain_and_cryptocurrency', 'electric_vehicles', 'space',
+            'cybersecurity', 'green_technology', 'others'
+        ]
+
+        # Normalize: lowercase, replace spaces and hyphens with underscores
+        normalized = str(v).lower().strip().replace(' ', '_').replace('-', '_')
+
+        # If already a valid code, return it
+        if normalized in valid_codes:
+            return normalized
+
+        # Map common variations to valid codes
+        industry_mapping = {
+            'technology': 'information_technology',
+            'it': 'information_technology',
+            'tech': 'information_technology',
+            'software': 'information_technology',
+            'finance': 'financial',
+            'banking': 'financial',
+            'healthcare': 'healthcare_and_medical',
+            'medical': 'healthcare_and_medical',
+            'retail': 'retail_wholesale',
+            'ai': 'artificial_inteligence',
+            'artificial_intelligence': 'artificial_inteligence',
+            'blockchain': 'blockchain_and_cryptocurrency',
+            'government': 'government_and_public_administrator',
+            'nonprofit': 'nonprofit_charitable_organization',
+            'hospitality': 'tourism_and_hospitality',
+            'tourism': 'tourism_and_hospitality',
+            'real_estate': 'real_estate_and_property_manage',
+            'aerospace': 'aerospace_and_defense',
+            'telecommunications': 'telecom',
+            'logistics': 'transportation',
+            'entertainment': 'media',
+            'professional_services': 'consulting',
+        }
+
+        if normalized in industry_mapping:
+            return industry_mapping[normalized]
+
+        # Default to 'others' for unknown values
+        return 'others'
 
     @field_validator('salary_currency', mode='before')
     @classmethod

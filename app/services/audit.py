@@ -346,77 +346,54 @@ class AuditService:
             return None
 
         try:
-            import asyncpg
-            from app.config import settings
+            from sqlalchemy import text
 
-            # Audit logs are stored in the landlord (control plane) database
-            # The audit_logs table is in the public schema of talentflow_landlord
-            db_name = settings.LANDLORD_DATABASE_NAME if hasattr(settings, 'LANDLORD_DATABASE_NAME') else "talentflow_landlord"
-            print(f"[AUDIT-DEBUG] Connecting to landlord database: {db_name}, host: {settings.DATABASE_HOST}, port: {settings.DATABASE_PORT}")
+            # Audit logs are stored in the tenant database (same DB as users, for FK integrity)
+            # Use the existing session (self.db) which is already connected to the tenant schema
+            print(f"[AUDIT-DEBUG] Inserting audit log into tenant database using existing session")
 
-            # Create independent connection for audit log (autocommit mode)
-            conn = await asyncpg.connect(
-                user=settings.DATABASE_USER,
-                password=settings.DATABASE_PASSWORD,
-                host=settings.DATABASE_HOST,
-                port=int(settings.DATABASE_PORT),
-                database=db_name,
+            # Insert audit log using raw SQL for schema compatibility
+            sql = text("""
+                INSERT INTO audit_logs (
+                    id, tenant_id, user_id, action, entity_type, entity_id,
+                    details, ip_address, user_agent, units_consumed, unit_type, created_at
+                ) VALUES (
+                    CAST(:audit_id AS uuid),
+                    CAST(:tenant_id AS uuid),
+                    CAST(:user_id AS uuid),
+                    :action,
+                    :entity_type,
+                    CAST(:entity_id AS uuid),
+                    CAST(:details AS jsonb),
+                    :ip_address,
+                    :user_agent,
+                    :units_consumed,
+                    :unit_type,
+                    CURRENT_TIMESTAMP
+                )
+            """)
+
+            await self.db.execute(
+                sql,
+                {
+                    "audit_id": str(audit_id),
+                    "tenant_id": str(tenant_id) if tenant_id else None,
+                    "user_id": str(user_id) if user_id else None,
+                    "action": action_str,
+                    "entity_type": entity_type,
+                    "entity_id": str(entity_id) if entity_id else None,
+                    "details": details_json,
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "units_consumed": units_consumed or 0,
+                    "unit_type": unit_type,
+                }
             )
-            print(f"[AUDIT-DEBUG] asyncpg connection established")
+            print(f"[AUDIT-DEBUG] Insert executed for action={action_str}")
 
-            try:
-                # Use public schema in landlord database for audit_logs
-                await conn.execute('SET search_path TO public')
-                print(f"[AUDIT-DEBUG] Set search_path to: public")
-
-                # Get category for this action and convert to PostgreSQL enum value
-                category = get_category_for_action(action_str)
-                pg_category = get_pg_category(category)
-
-                print(f"[AUDIT-DEBUG] Using pg_action={pg_action}, pg_category={pg_category}")
-
-                # Insert audit log - this will auto-commit in asyncpg
-                # Use pg_action and pg_category (uppercase) which match PostgreSQL enum values in landlord DB
-                sql = f"""
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action, category, entity_type, entity_id,
-                        details, ip_address, user_agent, units_consumed, unit_type, created_at
-                    ) VALUES (
-                        $1::uuid, $2::uuid, $3::uuid, '{pg_action}', '{pg_category}', $4, $5::uuid,
-                        $6::jsonb, $7, $8, $9, $10, CURRENT_TIMESTAMP
-                    )
-                """
-                await conn.execute(
-                    sql,
-                    str(audit_id),
-                    str(tenant_id) if tenant_id else None,
-                    str(user_id) if user_id else None,
-                    entity_type,
-                    str(entity_id) if entity_id else None,
-                    details_json,
-                    ip_address,
-                    user_agent,
-                    units_consumed or 0,
-                    unit_type,
-                )
-                print(f"[AUDIT-DEBUG] Insert executed for action={pg_action}")
-
-                # Verify the insert by querying back
-                verify_result = await conn.fetchval(
-                    "SELECT COUNT(*) FROM audit_logs WHERE id = $1::uuid",
-                    str(audit_id)
-                )
-                print(f"[AUDIT-DEBUG] Verification: found {verify_result} rows with id={audit_id}")
-
-                if verify_result == 0:
-                    print(f"[AUDIT-ERROR] Insert did not persist! Checking table exists...")
-                    table_check = await conn.fetchval(
-                        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'audit_logs'"
-                    )
-                    print(f"[AUDIT-DEBUG] audit_logs table exists: {table_check > 0}")
-            finally:
-                await conn.close()
-                print(f"[AUDIT-DEBUG] asyncpg connection closed")
+            if auto_commit:
+                await self.db.commit()
+                print(f"[AUDIT-DEBUG] Transaction committed")
         except Exception as e:
             print(f"[AUDIT-ERROR] Failed to insert audit log: {type(e).__name__}: {e}")
             import traceback

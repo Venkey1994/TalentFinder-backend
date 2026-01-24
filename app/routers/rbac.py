@@ -295,6 +295,7 @@ async def assign_user_roles(
     db: AsyncSession = Depends(get_tenant_db)
 ):
     """Assign roles to a user (replaces existing roles)"""
+    # ✅ AUTO-SYNC: Role tags are now automatically synced in assign_roles_to_user
     user_roles = await RBACService.assign_roles_to_user(
         db,
         user_id,
@@ -310,23 +311,8 @@ async def assign_user_roles(
     # ⚠️ DISABLED: Don't auto-sync permissions from role
     # The role is just a label/tag, permissions are managed separately
     # Admins manually select which permissions to enable for each user
-    print(f"\n[ROLE ASSIGNMENT] Role assigned but NOT auto-syncing permissions (manual control)")
+    print(f"\n[ROLE ASSIGNMENT] Role assigned with automatic tag sync")
     print(f"[ROLE ASSIGNMENT] Permissions must be set manually through Edit User page\n")
-
-    # ✅ UPDATE users.role column immediately for role tag display
-    if assignment.role_ids and len(assignment.role_ids) > 0:
-        from sqlalchemy import text
-        # Get the role code (not name)
-        role = await RBACService.get_role_by_id(db, assignment.role_ids[0])
-        if role:
-            role_code = role.code  # Use code, not lowercased name
-            print(f"[ROLE ASSIGNMENT] Updating users.role column to: {role_code}")
-            await db.execute(
-                text("UPDATE users SET role = :role WHERE id = :user_id"),
-                {"role": role_code, "user_id": user_id}
-            )
-            await db.commit()
-            print(f"[ROLE ASSIGNMENT] ✅ Role column updated successfully")
 
     # Reload to get full role data
     user_roles = await RBACService.get_user_roles(db, user_id)
@@ -532,6 +518,81 @@ async def sync_all_user_permissions(
     return {
         "success": True,
         "message": f"Successfully synced {synced_count} users",
+        "users_synced": synced_count,
+        "total_users": len(user_ids),
+        "errors": errors if errors else None
+    }
+
+
+@router.post("/admin/sync-all-role-tags")
+async def sync_all_role_tags(
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db)
+):
+    """
+    Admin endpoint to sync all users' role tags (users.role column).
+    This fixes the role tag display in the UI when:
+    1. Users have no role tag displayed
+    2. Role tags are outdated after role code changes
+    3. Tags are inconsistent after migrations
+    """
+    from sqlalchemy import select, text
+
+    print("\n" + "=" * 80)
+    print("ADMIN: SYNCING ALL USER ROLE TAGS")
+    print("=" * 80)
+
+    # Get all users with active role assignments
+    result = await db.execute(
+        select(UserRole.user_id)
+        .where(UserRole.is_active == True)
+        .distinct()
+    )
+    user_ids = [row[0] for row in result.fetchall()]
+
+    print(f"\n Found {len(user_ids)} users with active role assignments")
+
+    if not user_ids:
+        return {
+            "success": True,
+            "message": "No users with role assignments to sync",
+            "users_synced": 0
+        }
+
+    # Sync each user's role tag
+    synced_count = 0
+    errors = []
+
+    for user_id in user_ids:
+        try:
+            # Get user's primary (first) active role
+            user_roles = await RBACService.get_user_roles(db, user_id)
+            if user_roles and len(user_roles) > 0:
+                primary_role_code = user_roles[0].role.code
+                primary_role_name = user_roles[0].role.name
+
+                # Update users.role column
+                await db.execute(
+                    text("UPDATE users SET role = :role WHERE id = :user_id"),
+                    {"role": primary_role_code, "user_id": user_id}
+                )
+
+                print(f"   ✓ User {user_id}: {primary_role_name} ({primary_role_code})")
+                synced_count += 1
+        except Exception as e:
+            error_msg = f"Failed to sync user {user_id}: {str(e)}"
+            print(f"   ❌ {error_msg}")
+            errors.append(error_msg)
+
+    await db.commit()
+
+    print("\n" + "=" * 80)
+    print(f"SYNC COMPLETE: {synced_count}/{len(user_ids)} role tags synced")
+    print("=" * 80 + "\n")
+
+    return {
+        "success": True,
+        "message": f"Successfully synced role tags for {synced_count} users",
         "users_synced": synced_count,
         "total_users": len(user_ids),
         "errors": errors if errors else None

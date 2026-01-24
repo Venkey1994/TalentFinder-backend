@@ -628,6 +628,10 @@ async def create_job_description(
     Note: Quota is only checked/consumed when publishing, not during draft creation.
     """
     safe_print(f"[DEBUG] Creating JD draft in tenant database: {current_user.database_name}")
+    safe_print(f"[DEBUG] JD CREATE - industry_type: {request.industry_type}")
+    safe_print(f"[DEBUG] JD CREATE - experience_min: {request.experience_min}, experience_max: {request.experience_max}")
+    safe_print(f"[DEBUG] JD CREATE - must_have_comments: {request.must_have_comments}")
+    safe_print(f"[DEBUG] JD CREATE - nice_to_have_comments: {request.nice_to_have_comments}")
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd_data = await jd_service.create_jd(
         tenant_id=current_user.tenant_id,
@@ -729,7 +733,14 @@ async def extract_params_from_text(
     print(f"[JD EXTRACT] Received extraction request, JD length: {len(request.description)} chars")
     jd_service = JDService(db, isolation_type=current_user.isolation_type)
     result = await jd_service.extract_parameters(request.description)
-    print(f"[JD EXTRACT] Extraction complete - Skills: {len(result.get('must_have_skills', []))}, Experience: {result.get('experience_min')}-{result.get('experience_max')}, Industry: {result.get('industry_type')}")
+    print(f"[JD EXTRACT] ========== EXTRACTION RESULT ==========")
+    print(f"[JD EXTRACT] industry_type: {result.get('industry_type')}")
+    print(f"[JD EXTRACT] experience_min: {result.get('experience_min')}, experience_max: {result.get('experience_max')}")
+    print(f"[JD EXTRACT] experience_level: {result.get('experience_level')}")
+    print(f"[JD EXTRACT] must_have_skills: {len(result.get('must_have_skills', []))}")
+    print(f"[JD EXTRACT] must_have_comments: {result.get('must_have_comments')}")
+    print(f"[JD EXTRACT] nice_to_have_comments: {result.get('nice_to_have_comments')}")
+    print(f"[JD EXTRACT] =========================================")
     return result
 
 
@@ -886,6 +897,11 @@ async def update_job_description(
     AC3: Edit Restriction for Used JDs
     If JD has been used in any module, update is blocked with error message.
     """
+    safe_print(f"[DEBUG] JD UPDATE {jd_id} - industry_type: {request.industry_type}")
+    safe_print(f"[DEBUG] JD UPDATE {jd_id} - experience_min: {request.experience_min}, experience_max: {request.experience_max}")
+    safe_print(f"[DEBUG] JD UPDATE {jd_id} - must_have_comments: {request.must_have_comments}")
+    safe_print(f"[DEBUG] JD UPDATE {jd_id} - nice_to_have_comments: {request.nice_to_have_comments}")
+    safe_print(f"[DEBUG] JD UPDATE {jd_id} - MANDATORY FLAGS: experience={request.experience_mandatory}, education={request.education_mandatory}, industry={request.industry_mandatory}, location={request.location_mandatory}")
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
 
     try:

@@ -66,9 +66,11 @@ MIGRATION_TABLES = {
     "users": """
         CREATE TABLE IF NOT EXISTS users (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
             email VARCHAR(255) NOT NULL UNIQUE,
             password VARCHAR(255),
             password_hash VARCHAR(255),
+            name VARCHAR(255),
             full_name VARCHAR(255) NOT NULL,
             avatar_url TEXT,
             phone VARCHAR(50),
@@ -291,6 +293,18 @@ MIGRATION_TABLES = {
             certifications JSONB DEFAULT '[]',
             languages JSONB DEFAULT '[]',
             experience_years DECIMAL(4,1),
+            projects JSONB DEFAULT '[]',
+            publications JSONB DEFAULT '[]',
+            awards JSONB DEFAULT '[]',
+            hobbies JSONB DEFAULT '[]',
+            "references" JSONB DEFAULT '[]',
+            volunteer_experience JSONB DEFAULT '[]',
+            achievements JSONB DEFAULT '[]',
+            linkedin_url VARCHAR(500),
+            github_url VARCHAR(500),
+            portfolio_url VARCHAR(500),
+            objective TEXT,
+            additional_info TEXT,
             file_name VARCHAR(500),
             file_path TEXT,
             file_size INTEGER,
@@ -1566,28 +1580,46 @@ ON CONFLICT (code) DO UPDATE SET label = EXCLUDED.label, level = EXCLUDED.level,
 """
 
 MASTER_INDUSTRY_TYPES_SEED = """
-INSERT INTO master_industry_types (code, label, sort_order) VALUES
-('technology', 'Technology', 1),
-('healthcare', 'Healthcare', 2),
-('finance_banking', 'Finance & Banking', 3),
-('retail_ecommerce', 'Retail & E-commerce', 4),
-('manufacturing', 'Manufacturing', 5),
-('education', 'Education', 6),
-('consulting', 'Consulting', 7),
-('real_estate', 'Real Estate', 8),
-('hospitality_tourism', 'Hospitality & Tourism', 9),
-('media_entertainment', 'Media & Entertainment', 10),
-('telecommunications', 'Telecommunications', 11),
-('automotive', 'Automotive', 12),
-('energy_utilities', 'Energy & Utilities', 13),
-('government_public', 'Government & Public Sector', 14),
-('nonprofit', 'Non-Profit', 15),
-('legal_services', 'Legal Services', 16),
-('insurance', 'Insurance', 17),
-('transportation_logistics', 'Transportation & Logistics', 18),
-('agriculture', 'Agriculture', 19),
-('construction', 'Construction', 20),
-('other', 'Other', 99)
+INSERT INTO master_industry_types (code, label, sort_order, is_active) VALUES
+('agriculture', 'Agriculture', 1, true),
+('forestry', 'Forestry', 2, true),
+('fishing', 'Fishing', 3, true),
+('mining', 'Mining', 4, true),
+('oil_gas', 'Oil and Gas Extraction', 5, true),
+('manufacturing', 'Manufacturing', 6, true),
+('construction', 'Construction', 7, true),
+('textiles', 'Textiles and Apparel', 8, true),
+('food_processing', 'Food and Beverage Processing', 9, true),
+('chemical', 'Chemical Production', 10, true),
+('steel', 'Steel and Metalworking', 11, true),
+('energy', 'Energy Production', 12, true),
+('retail_wholesale', 'Retail and Wholesale Trade', 13, true),
+('transportation', 'Transportation and Logistics', 14, true),
+('tourism_and_hospitality', 'Tourism and Hospitality', 15, true),
+('healthcare_and_medical', 'Healthcare and Medical Services', 16, true),
+('financial', 'Financial Services', 17, true),
+('education', 'Education and Training', 18, true),
+('media', 'Entertainment and Media', 19, true),
+('real_estate_and_property_manage', 'Real Estate and Property Management', 20, true),
+('legal', 'Legal Services', 21, true),
+('telecom', 'Telecommunications', 22, true),
+('consulting', 'Professional Services', 23, true),
+('information_technology', 'Information Technology', 24, true),
+('research', 'Research and Development', 25, true),
+('biotech', 'Biotechnology', 26, true),
+('environment', 'Environmental Services', 27, true),
+('aerospace_and_defense', 'Aerospace and Defense', 28, true),
+('defense', 'Defense', 29, true),
+('ecommerce', 'E-commerce', 30, true),
+('government_and_public_administrator', 'Government and Public Administration', 31, true),
+('nonprofit_charitable_organization', 'Non-Profit and Charitable Organizations', 32, true),
+('artificial_inteligence', 'Artificial Intelligence', 33, true),
+('blockchain_and_cryptocurrency', 'Blockchain and Cryptocurrency', 34, true),
+('electric_vehicles', 'Electric Vehicles', 35, true),
+('space', 'Space Exploration', 36, true),
+('cybersecurity', 'Cybersecurity', 37, true),
+('green_technology', 'Green Technology and Sustainability', 38, true),
+('others', 'Others', 99, true)
 ON CONFLICT (code) DO NOTHING
 """
 
@@ -1838,6 +1870,18 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 if schema_name:
                     await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
+                # Combined ALTER statements for users table
+                alter_users_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS name VARCHAR(255);
+                        CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id);
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_users_sql))
+
                 # Combined ALTER statements for resumes table
                 alter_resumes_sql = """
                     DO $$
@@ -1865,6 +1909,18 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS projects JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS publications JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS awards JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS hobbies JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS "references" JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS volunteer_experience JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS achievements JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS linkedin_url VARCHAR(500);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS github_url VARCHAR(500);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS portfolio_url VARCHAR(500);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS objective TEXT;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS additional_info TEXT;
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;
                 """
@@ -2047,22 +2103,9 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         # Find missing columns
                         missing_columns = model_columns - db_columns
 
-                        # CRITICAL FIX: Skip landlord-specific columns for users table in tenant DBs
-                        # Tenant databases don't have tenant_id, name, or individual can_* columns
-                        LANDLORD_USER_COLUMNS = {
-                            'tenant_id',  # FK to tenants table - doesn't exist in tenant DBs
-                            'name',  # Tenant DBs use full_name instead
-                            'password_hash',  # Tenant DBs use password column
-                            'can_create_jd', 'can_manage_jd', 'can_upload_resumes',
-                            'can_view_resumes', 'can_access_internal_db', 'can_create_assessments',
-                            'can_view_analytics', 'can_manage_settings', 'can_manage_users',
-                        }
-
-                        if table_name == 'users':
-                            # Skip landlord columns for users table in tenant databases
-                            missing_columns = missing_columns - LANDLORD_USER_COLUMNS
-                            if model_columns & LANDLORD_USER_COLUMNS:
-                                print(f"[AUTO-SYNC] Skipping {len(model_columns & LANDLORD_USER_COLUMNS)} landlord-specific columns for users table in tenant DB")
+                        # NOTE: Previously we skipped certain columns for users table, but this caused
+                        # schema mismatch errors. Now we sync ALL columns from the models.
+                        # The users table in tenant DBs should match the SQLAlchemy model.
 
                         if missing_columns:
                             print(f"[AUTO-SYNC] Table '{table_name}' missing columns: {missing_columns}")

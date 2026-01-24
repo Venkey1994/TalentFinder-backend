@@ -127,14 +127,19 @@ class AssessmentService:
         result = await self.db.execute(query)
         assessments = result.scalars().all()
 
-        # Fetch JD titles for all assessments
+        # Fetch JD titles and job_ids for all assessments
         jd_ids = [a.jd_id for a in assessments if a.jd_id]
         jd_titles = {}
+        jd_short_ids = {}
         if jd_ids:
             jd_result = await self.db.execute(
-                select(JobDescription.id, JobDescription.title).where(JobDescription.id.in_(jd_ids))
+                select(JobDescription.id, JobDescription.title, JobDescription.job_id).where(JobDescription.id.in_(jd_ids))
             )
-            jd_titles = {row[0]: row[1] for row in jd_result.fetchall()}
+            for row in jd_result.fetchall():
+                # Use string keys to avoid UUID type mismatch issues
+                jd_uuid_str = str(row[0])
+                jd_titles[jd_uuid_str] = row[1]
+                jd_short_ids[jd_uuid_str] = row[2]  # job_id is the JD's short ID (e.g., JD-001)
 
         # Fetch user emails for created_by (use email as display name since name column may not exist)
         user_ids = [a.created_by for a in assessments if a.created_by]
@@ -143,8 +148,8 @@ class AssessmentService:
             user_result = await self.db.execute(
                 select(User.id, User.email).where(User.id.in_(user_ids))
             )
-            # Use email username (before @) as display name
-            user_names = {row[0]: row[1].split('@')[0] if row[1] else None for row in user_result.fetchall()}
+            # Use email username (before @) as display name, with string keys for consistency
+            user_names = {str(row[0]): row[1].split('@')[0] if row[1] else None for row in user_result.fetchall()}
 
         # Get all assessment IDs to batch fetch counts
         assessment_ids = [a.id for a in assessments]
@@ -251,13 +256,16 @@ class AssessmentService:
             seq_num = getattr(a, 'sequence_number', None)
             short_id = f"AS-{str(seq_num).zfill(3)}" if seq_num else None
 
+            # Use string key for lookup to match how we stored it
+            jd_id_str = str(a.jd_id) if a.jd_id else None
             assessment_list.append({
                 "id": a.id,
                 "tenant_id": a.tenant_id,
                 "jd_id": a.jd_id,
-                "jd_title": jd_titles.get(a.jd_id, "Unknown"),
+                "jd_title": jd_titles.get(jd_id_str, "Unknown") if jd_id_str else "Unknown",
+                "jd_short_id": jd_short_ids.get(jd_id_str) if jd_id_str else None,  # JD's short ID (e.g., JD-001)
                 "created_by": a.created_by,
-                "created_by_name": user_names.get(a.created_by, "System"),
+                "created_by_name": user_names.get(str(a.created_by), "System") if a.created_by else "System",
                 "sequence_number": seq_num,
                 "short_id": short_id,
                 "title": a.title,
@@ -296,6 +304,18 @@ class AssessmentService:
     async def create_assessment(
         self, tenant_id: UUID, user_id: UUID, data
     ) -> Assessment:
+        # Check if an assessment already exists for this JD (1:1 relationship enforced)
+        existing_assessment_result = await self.db.execute(
+            select(Assessment).where(
+                Assessment.jd_id == data.jd_id,
+                Assessment.tenant_id == tenant_id,
+                Assessment.status != AssessmentStatus.ARCHIVED  # Allow creating new if old one is archived
+            )
+        )
+        existing_assessment = existing_assessment_result.scalar_one_or_none()
+        if existing_assessment:
+            raise ValueError(f"An assessment already exists for this Job Description (ID: AS-{str(existing_assessment.sequence_number).zfill(3)}). Please edit the existing assessment or archive it first.")
+
         # Fetch the full JD to capture metadata snapshot
         from app.models.job_description import JobDescription
 
@@ -313,65 +333,89 @@ class AssessmentService:
         jd_coding_required = jd.coding_required if jd else False
         jd_supported_languages = jd.supported_languages if jd else []
 
-        # Generate sequence_number for this tenant (for persistent Assessment ID like AS-001)
-        max_seq_result = await self.db.execute(
-            select(func.coalesce(func.max(Assessment.sequence_number), 0))
-            .where(Assessment.tenant_id == tenant_id)
-        )
-        next_sequence_number = (max_seq_result.scalar() or 0) + 1
+        # Generate sequence_number with retry logic to handle race conditions
+        # This prevents duplicate AS-XXX IDs when multiple assessments are created concurrently
+        max_retries = 5
+        last_error = None
 
-        assessment = Assessment(
-            tenant_id=tenant_id,
-            sequence_number=next_sequence_number,  # Persistent sequence for AS-001, AS-002, etc.
-            jd_id=data.jd_id,
-            jd_version=jd_version,  # Store the JD version at time of assessment creation
-            # JD Metadata Snapshot
-            jd_experience_level=jd_experience_level,
-            jd_complexity=jd_complexity,
-            jd_primary_domain=jd_primary_domain,
-            jd_skill_depth=jd_skill_depth or [],
-            jd_coding_required=jd_coding_required,
-            jd_supported_languages=jd_supported_languages or [],
-            created_by=user_id,
-            title=data.title,
-            description=data.description,
-            duration_minutes=getattr(data, 'duration_minutes', 30),  # Use configured duration or default to 30
-            hr_enabled=data.hr_enabled,
-            hr_percentage=data.hr_percentage,
-            hr_topics=data.hr_topics or [],
-            technical_enabled=data.technical_enabled,
-            technical_percentage=data.technical_percentage,
-            technical_topics=data.technical_topics or [],
-            coding_enabled=data.coding_enabled,
-            coding_percentage=data.coding_percentage,
-            coding_topics=data.coding_topics or [],
-            coding_languages=data.coding_languages or [],
-            proctoring_enabled=getattr(data, 'proctoring_enabled', True),  # Use configured proctoring or default to True
-        )
-        self.db.add(assessment)
-        await self.db.flush()
+        for attempt in range(max_retries):
+            try:
+                # Get the current max sequence_number for this tenant
+                max_seq_result = await self.db.execute(
+                    select(func.coalesce(func.max(Assessment.sequence_number), 0))
+                    .where(Assessment.tenant_id == tenant_id)
+                )
+                next_sequence_number = (max_seq_result.scalar() or 0) + 1
 
-        # Log assessment creation for "total created" tracking (never decreases)
-        # Use AuditLog (not ActivityLog) for proper audit trail that persists
-        try:
-            from app.models.audit import AuditLog, AuditAction
-            audit_log = AuditLog(
-                tenant_id=tenant_id,
-                user_id=user_id,
-                action=AuditAction.ASSESSMENT_CREATE,
-                entity_type="assessment",
-                entity_id=assessment.id,
-                details={"jd_id": str(data.jd_id), "title": data.title}
-            )
-            self.db.add(audit_log)
-            print(f"[ASSESSMENT] Logged ASSESSMENT_CREATE audit for assessment {assessment.id}")
-        except Exception as e:
-            print(f"[ASSESSMENT] Failed to log audit: {e}")
-            import traceback
-            traceback.print_exc()
+                assessment = Assessment(
+                    tenant_id=tenant_id,
+                    sequence_number=next_sequence_number,  # Persistent sequence for AS-001, AS-002, etc.
+                    jd_id=data.jd_id,
+                    jd_version=jd_version,  # Store the JD version at time of assessment creation
+                    # JD Metadata Snapshot
+                    jd_experience_level=jd_experience_level,
+                    jd_complexity=jd_complexity,
+                    jd_primary_domain=jd_primary_domain,
+                    jd_skill_depth=jd_skill_depth or [],
+                    jd_coding_required=jd_coding_required,
+                    jd_supported_languages=jd_supported_languages or [],
+                    created_by=user_id,
+                    title=data.title,
+                    description=data.description,
+                    duration_minutes=getattr(data, 'duration_minutes', 30),  # Use configured duration or default to 30
+                    hr_enabled=data.hr_enabled,
+                    hr_percentage=data.hr_percentage,
+                    hr_topics=data.hr_topics or [],
+                    technical_enabled=data.technical_enabled,
+                    technical_percentage=data.technical_percentage,
+                    technical_topics=data.technical_topics or [],
+                    coding_enabled=data.coding_enabled,
+                    coding_percentage=data.coding_percentage,
+                    coding_topics=data.coding_topics or [],
+                    coding_languages=data.coding_languages or [],
+                    proctoring_enabled=getattr(data, 'proctoring_enabled', True),  # Use configured proctoring or default to True
+                )
+                self.db.add(assessment)
+                await self.db.flush()
 
-        await self.db.commit()
-        return assessment
+                # Log assessment creation for "total created" tracking (never decreases)
+                # Use AuditLog (not ActivityLog) for proper audit trail that persists
+                try:
+                    from app.models.audit import AuditLog, AuditAction
+                    audit_log = AuditLog(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        action=AuditAction.ASSESSMENT_CREATE,
+                        entity_type="assessment",
+                        entity_id=assessment.id,
+                        details={"jd_id": str(data.jd_id), "title": data.title}
+                    )
+                    self.db.add(audit_log)
+                    print(f"[ASSESSMENT] Logged ASSESSMENT_CREATE audit for assessment {assessment.id}")
+                except Exception as e:
+                    print(f"[ASSESSMENT] Failed to log audit: {e}")
+                    import traceback
+                    traceback.print_exc()
+
+                await self.db.commit()
+                return assessment
+
+            except Exception as e:
+                last_error = e
+                error_str = str(e).lower()
+                # Check if this is a unique constraint violation (duplicate sequence_number)
+                if "unique" in error_str or "duplicate" in error_str or "violates" in error_str:
+                    print(f"[ASSESSMENT] Sequence number collision (attempt {attempt + 1}/{max_retries}), retrying...")
+                    await self.db.rollback()
+                    # Small delay before retry
+                    await asyncio.sleep(0.05 * (attempt + 1))
+                    continue
+                else:
+                    # Not a sequence collision, re-raise
+                    raise
+
+        # All retries exhausted
+        raise Exception(f"Failed to create assessment after {max_retries} attempts due to sequence number collision: {last_error}")
 
     def _determine_experience_level(self, jd) -> str:
         """Determine experience level from JD metadata."""
@@ -1193,32 +1237,44 @@ class AssessmentService:
             total_passed = attempt_stats.passed or 0
             avg_pass_rate = (total_passed / total_tested * 100) if total_tested > 0 else None
 
-            # Calculate units consumed from invitations (sum of actual units_consumed_amount)
-            # Time-based: < 20% → 0 units, 20-80% → 0.5 units, > 80% → 1 unit
-            units_consumed = 0
+            # Get units consumed from Admin API (SINGLE SOURCE OF TRUTH)
+            # This ensures consistency with Admin Dashboard and Usage & Quota modules
+            units_consumed = 0.0
             try:
-                # Sum actual units_consumed_amount from invitations
-                units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
-                if not self.skip_tenant_filter:
-                    units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
-                units_result = await self.db.execute(units_query)
-                units_consumed = float(units_result.scalar() or 0)
+                from app.services.usage_tracking import check_quota_external
 
-                # Fallback: if units_consumed_amount column is empty/null, use legacy calculation
-                if units_consumed == 0 and (invitation_stats.completed or 0) > 0:
-                    # Legacy: count completed invitations with unit_consumed=True * 0.5
-                    legacy_query = select(func.count(AssessmentInvitation.id)).where(
-                        AssessmentInvitation.unit_consumed == True
-                    )
+                quota_result = await check_quota_external(
+                    tenant_id=str(tenant_id),
+                    quota_type="AS",
+                    amount=0  # Just checking, not consuming
+                )
+
+                if quota_result and quota_result.get("source") == "admin_api":
+                    # Get 'used' from Admin API response
+                    units_consumed = float(quota_result.get("used", 0))
+                    print(f"[STATS] Units consumed from Admin API: {units_consumed}")
+                else:
+                    # Fallback to local calculation if Admin API unavailable
+                    print(f"[STATS] Admin API unavailable, using local fallback")
+                    units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
                     if not self.skip_tenant_filter:
-                        legacy_query = legacy_query.where(AssessmentInvitation.tenant_id == tenant_id)
-                    legacy_result = await self.db.execute(legacy_query)
-                    legacy_count = legacy_result.scalar() or 0
-                    units_consumed = legacy_count * 0.5
+                        units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                    units_result = await self.db.execute(units_query)
+                    units_consumed = float(units_result.scalar() or 0)
+                    print(f"[STATS] Units consumed from local DB: {units_consumed}")
             except Exception as e:
-                print(f"[STATS] Failed to get units: {e}")
-                # Fallback to legacy count
-                units_consumed = (invitation_stats.completed or 0) * 0.5
+                print(f"[STATS] Failed to get units from Admin API: {e}")
+                import traceback
+                traceback.print_exc()
+                # Fallback to local DB
+                try:
+                    units_query = select(func.coalesce(func.sum(AssessmentInvitation.units_consumed_amount), 0))
+                    if not self.skip_tenant_filter:
+                        units_query = units_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                    units_result = await self.db.execute(units_query)
+                    units_consumed = float(units_result.scalar() or 0)
+                except:
+                    units_consumed = float(invitation_stats.completed or 0)
 
             return {
                 "total_assessments": assessment_stats.total or 0,
@@ -1711,7 +1767,7 @@ class AssessmentService:
                 # Assessment started event (if started)
                 if inv.started_at:
                     all_activities.append({
-                        "id": uuid.uuid4(),  # Generate unique ID for this event
+                        "id": uuid4(),  # Generate unique ID for this event
                         "category": "candidate_activity",
                         "activity_type": "candidate_started",
                         "title": "Assessment Started",
@@ -1743,7 +1799,7 @@ class AssessmentService:
                     passed = attempt.passed if attempt else None
 
                     all_activities.append({
-                        "id": uuid.uuid4(),
+                        "id": uuid4(),
                         "category": "candidate_activity",
                         "activity_type": "candidate_completed",
                         "title": "Assessment Completed",
@@ -1763,7 +1819,7 @@ class AssessmentService:
                     })
                 elif inv.status == InvitationStatus.FAILED:
                     all_activities.append({
-                        "id": uuid.uuid4(),
+                        "id": uuid4(),
                         "category": "candidate_activity",
                         "activity_type": "candidate_failed",
                         "title": "Assessment Failed",
@@ -1783,7 +1839,7 @@ class AssessmentService:
                     })
                 elif inv.status == InvitationStatus.EXPIRED:
                     all_activities.append({
-                        "id": uuid.uuid4(),
+                        "id": uuid4(),
                         "category": "candidate_activity",
                         "activity_type": "candidate_expired",
                         "title": "Invitation Expired",

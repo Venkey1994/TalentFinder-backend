@@ -99,8 +99,7 @@ def process_resume_task(
         file_ext = os.path.splitext(file_name)[1].lower()
         file_hash = compute_file_hash(file_content)
 
-        # EARLY DOC/DOCX CHECK - these files are always accepted regardless of content
-        # DOC/DOCX parsing is unreliable, so we never reject them based on content validation
+        # Note file type for logging (but don't auto-accept anymore)
         is_doc_or_docx = file_ext in ['.doc', '.docx']
         print(f"[CELERY-RESUME] File: {file_name}, Extension: '{file_ext}', Is DOC/DOCX: {is_doc_or_docx}")
 
@@ -173,34 +172,47 @@ def process_resume_task(
             has_any_resume_content = field_count >= 1 or has_experience or has_education or has_skills or has_name or has_email
 
             print(f"[CELERY-RESUME-DEBUG] Validation check:")
-            print(f"  - is_doc_or_docx (from early check): {is_doc_or_docx}")
+            print(f"  - is_doc_or_docx: {is_doc_or_docx}")
             print(f"  - has_any_resume_content: {has_any_resume_content}")
             print(f"  - AI is_valid_resume: {parsed.is_valid_resume}")
+            print(f"  - candidate_email: {candidate_email}")
+            print(f"  - candidate_name: {parsed.candidate_name}")
 
-            # DOC/DOCX files are ALWAYS accepted - no exceptions
-            if is_doc_or_docx:
-                print(f"[CELERY-RESUME] ACCEPTED - DOC/DOCX file (always accepted): {file_name}")
-                parsed.is_valid_resume = True
-            # If AI says valid, always accept
-            elif parsed.is_valid_resume:
-                print(f"[CELERY-RESUME] ACCEPTED - AI flagged as valid resume: {file_name}")
-            # If AI says invalid but we have some content, accept anyway
-            elif has_any_resume_content:
-                print(f"[CELERY-RESUME] OVERRIDE - AI flagged invalid but document has {field_count} resume fields: {file_name}")
-                parsed.is_valid_resume = True
-            # Only reject if AI says invalid AND we have almost no content AND it's not DOC/DOCX
+            # STRICT VALIDATION - Check if AI flagged as valid
+            if parsed.is_valid_resume:
+                print(f"[CELERY-RESUME] ✅ ACCEPTED - AI validated as resume: {file_name}")
+            # If AI says invalid, do additional checks
             else:
-                error_msg = "Invalid resume - This does not appear to be a valid resume document (may be a scorecard, invoice, or other document type)."
-                print(f"[CELERY-RESUME] REJECTED - AI flagged invalid and only {field_count} fields found: {file_name}")
-                print(f"[CELERY-RESUME] REJECTED REASON: is_doc_or_docx={is_doc_or_docx}, is_valid_resume={parsed.is_valid_resume}, has_content={has_any_resume_content}")
-                update_batch_item(
-                    db, batch_item_id, "error", None, error_msg,
-                    candidate_email=candidate_email
-                )
-                update_batch_counts(db, batch_id)
-                # Don't delete file - let cleanup job handle it later
-                # This prevents "file not found" errors on retry
-                return {"status": "error", "error": error_msg}
+                # Check if we have PERSONAL contact info (email of ONE person)
+                # This helps distinguish resumes from job descriptions
+                has_personal_contact = bool(candidate_email and parsed.candidate_name)
+
+                # For DOC/DOCX files with personal contact, be slightly lenient
+                # (parsing may be messy but if we have email+name it's likely a resume)
+                if is_doc_or_docx and has_personal_contact and has_any_resume_content:
+                    print(f"[CELERY-RESUME] ⚠️  OVERRIDE - DOC/DOCX with personal contact ({candidate_email}): {file_name}")
+                    parsed.is_valid_resume = True
+                # Otherwise, reject if AI flagged as invalid
+                else:
+                    # Use dynamic error message based on detected document type
+                    doc_type = parsed.detected_document_type or 'unknown'
+                    rejection_reason = parsed.rejection_reason or "This document does not appear to be a valid resume"
+
+                    # Create user-friendly error message
+                    error_msg = f"Invalid Resume - {rejection_reason}. Please upload only personal resume/CV documents."
+
+                    print(f"[CELERY-RESUME] ❌ REJECTED - Not a valid resume: {file_name}")
+                    print(f"[CELERY-RESUME] Document Type: {doc_type}")
+                    print(f"[CELERY-RESUME] Rejection Reason: {rejection_reason}")
+                    print(f"[CELERY-RESUME] Additional Info: is_doc_or_docx={is_doc_or_docx}, has_personal_contact={has_personal_contact}, has_content={has_any_resume_content}")
+
+                    update_batch_item(
+                        db, batch_item_id, "error", None, error_msg,
+                        candidate_email=candidate_email
+                    )
+                    update_batch_counts(db, batch_id)
+                    # Don't delete file - let cleanup job handle it later
+                    return {"status": "error", "error": error_msg}
 
         # CRITICAL FIX: Store email and name in batch item IMMEDIATELY after extraction
         # This ensures duplicate detection works even if first file fails before creating resume
@@ -774,33 +786,3 @@ def update_batch_counts(db: Session, batch_id: str):
         batch.completed_at = datetime.utcnow()
 
     db.commit()
-
-
-@celery_app.task(bind=True)
-def process_bulk_batch(self, batch_id: str, database_name: str):
-    """
-    Monitor a bulk batch and update its status.
-    Called periodically to check batch completion.
-    """
-    try:
-        db = get_sync_session(database_name)
-        update_batch_counts(db, batch_id)
-
-        batch = db.query(ResumeUploadBatch).filter(
-            ResumeUploadBatch.id == UUID(batch_id)
-        ).first()
-
-        if batch:
-            print(f"[CELERY-BATCH] Batch {batch_id}: {batch.completed}/{batch.total_files} completed, {batch.pending} pending")
-            return {
-                "batch_id": batch_id,
-                "status": batch.status,
-                "completed": batch.completed,
-                "total": batch.total_files,
-            }
-
-    except Exception as e:
-        print(f"[CELERY-BATCH] Error checking batch {batch_id}: {e}")
-    finally:
-        if db:
-            db.close()

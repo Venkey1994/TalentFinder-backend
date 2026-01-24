@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 from app.models.resume_score import ResumeScore, BulkScoringJob, BulkScoringItem
 from app.models.job_description import JobDescription
 from app.models.resume import Resume
+from app.models.user import User
 
 
 class ScoringService:
@@ -87,6 +88,14 @@ class ScoringService:
             location_parts = [loc.get('city', '') for loc in locs if isinstance(loc, dict) and loc.get('city')]
             location = ", ".join(location_parts)
 
+        # Get mandatory flags from JD - determines if criteria is Required or Preferred
+        exp_mandatory = getattr(jd, 'experience_mandatory', False) or False
+        edu_mandatory = getattr(jd, 'education_mandatory', False) or False
+        ind_mandatory = getattr(jd, 'industry_mandatory', False) or False
+        loc_mandatory = getattr(jd, 'location_mandatory', False) or False
+        print(f"[RESUME-SCORING] JD Mandatory flags from DB - experience: {exp_mandatory}, education: {edu_mandatory}, industry: {ind_mandatory}, location: {loc_mandatory}")
+        print(f"[RESUME-SCORING] JD raw attributes - experience_mandatory: {getattr(jd, 'experience_mandatory', 'NOT_FOUND')}, education_mandatory: {getattr(jd, 'education_mandatory', 'NOT_FOUND')}, industry_mandatory: {getattr(jd, 'industry_mandatory', 'NOT_FOUND')}, location_mandatory: {getattr(jd, 'location_mandatory', 'NOT_FOUND')}")
+
         score_result = await odoo_scoring_service.score_resume_odoo_style(
             resume_text=resume.extracted_text or "",
             jd_title=jd.title or "",
@@ -99,9 +108,14 @@ class ScoringService:
             education_level=education_level,
             industry_type=jd.industry_type or "",
             location=location,
+            # Pass mandatory flags from JD - determines if criteria is Required or Preferred
+            experience_mandatory=exp_mandatory,
+            education_mandatory=edu_mandatory,
+            industry_mandatory=ind_mandatory,
+            location_mandatory=loc_mandatory,
         )
 
-        # Extract criteria scores
+        # Extract criteria scores - USE DIRECTLY from odoo_scoring, no fallback overwrites
         criteria_scores = score_result.get("criteria_scores", {}) or {}
 
         # Helper function to safely get score value (handles None)
@@ -120,32 +134,31 @@ class ScoringService:
         skills_score = safe_get_score(criteria_scores, "must_have_skills") * 10
         cultural_fit_score = safe_get_score(criteria_scores, "nice_to_have_skills") * 10
 
-        # Fallback: If we have overall_score but criteria_scores is empty/all zeros,
-        # estimate individual scores from overall_score to match devrms-staging behavior
-        total_component_score = experience_score + education_score + skills_score + cultural_fit_score
-        if overall_score > 0 and total_component_score == 0:
-            print(f"[SCORING-WARNING] Overall score is {overall_score} but criteria_scores are all 0. Estimating from overall.")
-            # Estimate: assume overall represents average of all criteria
-            # Convert overall (0-100) to individual scores (0-100 scale, stored as 0-100)
-            estimated_score = overall_score  # Use overall as estimate for each component
-            experience_score = estimated_score
-            education_score = estimated_score
-            skills_score = estimated_score
-            cultural_fit_score = estimated_score * 0.8  # Nice-to-have slightly lower
-
-            # Build estimated criteria_scores for storage
+        # NOTE: Removed the fallback that was overwriting AI reasoning with "Estimated from overall score"
+        # The odoo_scoring service already returns proper criteria_scores with AI reasoning
+        # Only use fallback if criteria_scores dict is completely empty (not just some criteria are 0)
+        if not criteria_scores or len(criteria_scores) == 0:
+            print(f"[SCORING-WARNING] criteria_scores is empty, using overall_score={overall_score} as fallback")
+            # Build fallback criteria_scores ONLY if dict is completely empty
             criteria_scores = {
-                "job_title": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "experience": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "must_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "education": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "must_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": True},
-                "nice_to_have_skills": {"score": (overall_score * 0.8) / 10, "eligible": (overall_score * 0.8) >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "nice_to_have_comments": {"score": (overall_score * 0.8) / 10, "eligible": (overall_score * 0.8) >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "industry": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "location": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "Estimated from overall score", "is_essential": False},
-                "job_hopping": {"score": 8, "eligible": True, "reasoning": "Default - career stability assumed stable", "is_essential": False},
+                "job_title": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "experience": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "must_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": True},
+                "education": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "must_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": True},
+                "nice_to_have_skills": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "nice_to_have_comments": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "industry": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "location": {"score": overall_score / 10, "eligible": overall_score >= 70, "reasoning": "AI evaluation not available", "is_essential": False},
+                "job_hopping": {"score": 7, "eligible": True, "reasoning": "AI evaluation not available", "is_essential": False},
             }
+            experience_score = overall_score
+            education_score = overall_score
+            skills_score = overall_score
+            cultural_fit_score = overall_score
+
+        # Calculate total component score for potential fallback
+        total_component_score = experience_score + education_score + skills_score + cultural_fit_score
 
         # If overall not calculated by AI, calculate it from components
         if overall_score == 0 and total_component_score > 0:
@@ -285,10 +298,43 @@ class ScoringService:
         page_size: int = 20,
     ) -> dict:
         """Get all scored resumes for a specific JD with resume details."""
-        # Build base query joining ResumeScore with Resume
+        # ============================================================
+        # STEP 1: Query the JD to get current mandatory flags
+        # These flags determine which criteria are "Required" vs "Preferred"
+        # ============================================================
+        jd_query = select(JobDescription).where(JobDescription.id == jd_id)
+        jd_result = await self.db.execute(jd_query)
+        jd = jd_result.scalar_one_or_none()
+
+        # Get mandatory flags from JD (default to False if not set)
+        experience_mandatory = getattr(jd, 'experience_mandatory', False) or False if jd else False
+        education_mandatory = getattr(jd, 'education_mandatory', False) or False if jd else False
+        industry_mandatory = getattr(jd, 'industry_mandatory', False) or False if jd else False
+        location_mandatory = getattr(jd, 'location_mandatory', False) or False if jd else False
+
+        print(f"[GET-SCORED-RESUMES] JD {jd_id} mandatory flags: experience={experience_mandatory}, education={education_mandatory}, industry={industry_mandatory}, location={location_mandatory}")
+
+        # Create a subquery to get the latest score ID for each resume (to handle duplicates)
+        from sqlalchemy import func as sql_func
+        latest_scores_subq = (
+            select(
+                ResumeScore.resume_id,
+                sql_func.max(ResumeScore.created_at).label('max_created')
+            )
+            .where(ResumeScore.job_description_id == jd_id)
+            .group_by(ResumeScore.resume_id)
+            .subquery()
+        )
+
+        # Build base query joining ResumeScore with Resume, only getting latest scores
         query = (
             select(ResumeScore, Resume)
             .join(Resume, ResumeScore.resume_id == Resume.id)
+            .join(
+                latest_scores_subq,
+                (ResumeScore.resume_id == latest_scores_subq.c.resume_id) &
+                (ResumeScore.created_at == latest_scores_subq.c.max_created)
+            )
             .where(ResumeScore.job_description_id == jd_id)
         )
 
@@ -299,8 +345,10 @@ class ScoringService:
                 | (Resume.candidate_email.ilike(search_filter))
             )
 
-        # Count total
-        count_query = select(func.count()).select_from(query.subquery())
+        # Count total unique resumes scored
+        count_query = select(sql_func.count(sql_func.distinct(ResumeScore.resume_id))).where(
+            ResumeScore.job_description_id == jd_id
+        )
         total = (await self.db.execute(count_query)).scalar() or 0
 
         # Count by match status (based on overall_score thresholds)
@@ -344,31 +392,45 @@ class ScoringService:
             else:
                 match_status_val = "no_match"
 
-            # Build breakdown array with ALL 9 standard evaluation criteria
-            # Standard criteria that are ALWAYS returned
-            STANDARD_CRITERIA = [
-                {"key": "job_title", "name": "Job Title", "is_essential": True},
-                {"key": "experience", "name": "Experience", "is_essential": True},
-                {"key": "must_have_skills", "name": "Must Have Skills", "is_essential": True},
-                {"key": "education", "name": "Education", "is_essential": True},
-                {"key": "must_have_comments", "name": "Must Have Comments", "is_essential": True},
-                {"key": "nice_to_have_skills", "name": "Nice To Have Skills", "is_essential": False},
-                {"key": "nice_to_have_comments", "name": "Nice To Have Comments", "is_essential": False},
-                {"key": "industry", "name": "Industry", "is_essential": False},
-                {"key": "location", "name": "Location", "is_essential": False},
-                {"key": "job_hopping", "name": "Job Hopping", "is_essential": False},
-            ]
+            # ============================================================
+            # Build breakdown array ONLY for criteria that were evaluated
+            # Only show criteria that exist in scoring_details (had data in JD Stage 2)
+            # Required/Preferred is determined by JD's mandatory flags
+            # ============================================================
+            CRITERIA_NAMES = {
+                "job_title": "Job Title",
+                "experience": "Experience",
+                "must_have_skills": "Must Have Skills",
+                "education": "Education",
+                "must_have_comments": "Must Have Comments",
+                "nice_to_have_skills": "Nice To Have Skills",
+                "nice_to_have_comments": "Nice To Have Comments",
+                "industry": "Industry",
+                "location": "Location",
+                "job_hopping": "Job Hopping",
+            }
+
+            # Build set of essential criteria based on JD's current mandatory flags
+            essential_criteria_keys = {"must_have_skills", "must_have_comments"}  # Always required if present
+            if experience_mandatory:
+                essential_criteria_keys.add("experience")
+            if education_mandatory:
+                essential_criteria_keys.add("education")
+            if industry_mandatory:
+                essential_criteria_keys.add("industry")
+            if location_mandatory:
+                essential_criteria_keys.add("location")
 
             breakdown = []
             criteria_scores = score.scoring_details or {}
 
-            for criterion in STANDARD_CRITERIA:
-                key = criterion["key"]
-                name = criterion["name"]
-                is_essential = criterion["is_essential"]
+            # Only include criteria that were actually evaluated (exist in scoring_details)
+            for key, data in criteria_scores.items():
+                if key not in CRITERIA_NAMES:
+                    continue  # Skip unknown criteria
 
-                # Get data for this criterion (may be missing)
-                data = criteria_scores.get(key, {})
+                name = CRITERIA_NAMES[key]
+                is_essential = key in essential_criteria_keys
 
                 if isinstance(data, dict):
                     score_value = data.get("score", 0) or 0
@@ -381,6 +443,7 @@ class ScoringService:
 
                 breakdown.append({
                     "category": name,
+                    "key": key,
                     "rating": int(score_float),
                     "max_rating": 10,
                     "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
@@ -390,13 +453,49 @@ class ScoringService:
                     "is_essential": is_essential
                 })
 
-            # Calculate essential/non-essential from component scores
-            essential_score = 0
-            non_essential_score = 0
-            if score.skills_score and score.experience_score and score.education_score:
-                essential_score = float((score.skills_score + score.experience_score + score.education_score) / 3)
-            if score.cultural_fit_score:
-                non_essential_score = float(score.cultural_fit_score)
+            # Sort breakdown by a consistent order
+            CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
+                              "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+            breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
+
+            # ============================================================
+            # SIMPLE SCORING FORMULA
+            # Required %  = (sum of required scores) / (num × 10) × 100
+            # Preferred % = (sum of preferred scores) / (num × 10) × 100
+            # Final Score = (Required % + Preferred %) / 2
+            # ============================================================
+            essential_items = [item for item in breakdown if item["is_essential"]]
+            non_essential_items = [item for item in breakdown if not item["is_essential"]]
+
+            print(f"[GET-SCORED-RESUMES] Required criteria: {[item['key'] for item in essential_items]}, Preferred criteria: {[item['key'] for item in non_essential_items]}")
+
+            num_essential = len(essential_items)
+            num_non_essential = len(non_essential_items)
+
+            essential_raw_total = sum(item["rating"] for item in essential_items)
+            non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
+
+            # Required % = sum / (num × 10) × 100
+            essential_score = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+            # Preferred % = sum / (num × 10) × 100
+            non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+            # Build required/preferred criteria lists for score table display
+            required_criteria_list = []
+            preferred_criteria_list = []
+            for item in breakdown:
+                criteria_item = {
+                    "name": item["category"],
+                    "key": item["key"],
+                    "score": item["rating"],  # 0-10 scale
+                    "max_score": 10,
+                    "reasoning": item["reasoning"],
+                    "match_status": item["match_status"],
+                }
+                if item["is_essential"]:
+                    required_criteria_list.append(criteria_item)
+                else:
+                    preferred_criteria_list.append(criteria_item)
 
             items.append({
                 "id": str(score.id),
@@ -421,19 +520,113 @@ class ScoringService:
                 "experience_details": resume.experience or [],
                 "certifications": resume.certifications or [],
                 "languages": resume.languages or [],
-                # Scoring results
-                "overall_score": overall,
-                "essential_score": essential_score,
-                "non_essential_score": non_essential_score,
+                # Scoring results (simple formula: (Required% + Preferred%) / 2)
+                "overall_score": round((essential_score + non_essential_score) / 2, 2),  # Final score
+                "essential_score": essential_score,  # Required score percentage
+                "non_essential_score": non_essential_score,  # Preferred score percentage
+                # Clearer names for UI display
+                "required_percentage": essential_score,  # Required % for UI
+                "preferred_percentage": non_essential_score,  # Preferred % for UI
+                "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
                 "match_status": match_status_val,
                 "ai_summary": score.ai_summary,
                 "strengths": score.strengths or [],
                 "gaps": score.weaknesses or [],
-                # Detailed scoring breakdown
-                "score_breakdown": breakdown,
-                "criteria_scores": score.scoring_details or {},
+                # Detailed scoring breakdown with summary rows
+                "score_breakdown": breakdown + [
+                    # Summary row for Required total
+                    {
+                        "category": "Required Total",
+                        "key": "required_total",
+                        "score": essential_raw_total * 10,  # Convert to 0-100
+                        "rating": essential_raw_total,
+                        "max_rating": num_essential * 10,
+                        "reasoning": f"Sum of required criteria: {essential_raw_total:.0f}/{num_essential * 10}",
+                        "is_essential": True,
+                        "requirement": "Required",
+                        "eligible": essential_score >= 70,
+                        "match_status": "summary",
+                        "is_summary": True,
+                        "percentage": essential_score,
+                    },
+                    # Summary row for Preferred total
+                    {
+                        "category": "Preferred Total",
+                        "key": "preferred_total",
+                        "score": non_essential_raw_total * 10,  # Convert to 0-100
+                        "rating": non_essential_raw_total,
+                        "max_rating": num_non_essential * 10,
+                        "reasoning": f"Sum of preferred criteria: {non_essential_raw_total:.0f}/{num_non_essential * 10}",
+                        "is_essential": False,
+                        "requirement": "Preferred",
+                        "eligible": non_essential_score >= 70,
+                        "match_status": "summary",
+                        "is_summary": True,
+                        "percentage": non_essential_score,
+                    },
+                    # Final score row
+                    {
+                        "category": "Final Score",
+                        "key": "final_score",
+                        "score": round((essential_score + non_essential_score) / 2, 2),
+                        "rating": round((essential_score + non_essential_score) / 2, 2) / 10,
+                        "max_rating": 10,
+                        "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
+                        "is_essential": True,
+                        "requirement": "Final",
+                        "eligible": round((essential_score + non_essential_score) / 2, 2) >= 70,
+                        "match_status": "summary",
+                        "is_summary": True,
+                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                    },
+                ],
+                # Update criteria_scores with current is_essential values from JD's mandatory flags
+                "criteria_scores": {
+                    key: {
+                        **data,
+                        "is_essential": key in essential_criteria_keys
+                    } if isinstance(data, dict) else data
+                    for key, data in (score.scoring_details or {}).items()
+                },
+                # Score table data with Required/Preferred grouping (dynamic based on JD mandatory flags)
+                "score_table": {
+                    "required": {
+                        "label": "Required",
+                        "criteria": required_criteria_list,
+                        "total_score": essential_raw_total,
+                        "max_score": num_essential * 10,
+                        "percentage": essential_score,
+                    },
+                    "preferred": {
+                        "label": "Preferred",
+                        "criteria": preferred_criteria_list,
+                        "total_score": non_essential_raw_total,
+                        "max_score": num_non_essential * 10,
+                        "percentage": non_essential_score,
+                    },
+                    "final": {
+                        "label": "Final Score",
+                        "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2",
+                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                    }
+                },
                 "created_at": score.created_at.isoformat() if score.created_at else None,
+                # Scored by user name - lookup from User table
+                "scored_by": None,  # Will be populated below
+                "scored_by_id": str(score.scored_by) if score.scored_by else None,
             })
+
+        # Batch lookup user names for scored_by field
+        user_ids = [UUID(item["scored_by_id"]) for item in items if item.get("scored_by_id")]
+        if user_ids:
+            user_query = select(User).where(User.id.in_(user_ids))
+            user_result = await self.db.execute(user_query)
+            users = {str(u.id): u.name for u in user_result.scalars().all()}
+            for item in items:
+                if item.get("scored_by_id"):
+                    item["scored_by"] = users.get(item["scored_by_id"], "System")
+                else:
+                    item["scored_by"] = "System"
 
         total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
