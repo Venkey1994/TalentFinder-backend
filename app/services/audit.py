@@ -15,6 +15,166 @@ from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
+# Map Python enum values to PostgreSQL enum values (landlord DB has uppercase)
+PYTHON_TO_PG_ACTION_MAP = {
+    # Authentication - map to landlord's uppercase enum values
+    "login": "LOGIN_SUCCESS",
+    "logout": "LOGOUT",
+    "login_failed": "LOGIN_FAILED",
+    "password_change": "PASSWORD_CHANGED",
+    "password_reset": "PASSWORD_RESET_COMPLETED",
+    "password_reset_requested": "PASSWORD_RESET_REQUESTED",
+    "password_reset_otp_sent": "PASSWORD_RESET_REQUESTED",  # Map to closest
+    "password_reset_otp_verified": "PASSWORD_RESET_REQUESTED",  # Map to closest
+    "password_reset_completed": "PASSWORD_RESET_COMPLETED",
+    "password_reset_failed": "LOGIN_FAILED",  # Map to closest
+    "password_reset_rate_limited": "LOGIN_FAILED",  # Map to closest
+    # User management
+    "user_create": "ADMIN_USER_CREATED",
+    "user_update": "ADMIN_USER_UPDATED",
+    "user_delete": "ADMIN_USER_DELETED",
+    "user_activate": "ADMIN_USER_UPDATED",
+    "user_deactivate": "ADMIN_USER_UPDATED",
+    "user_invite": "ADMIN_USER_CREATED",
+    "user_role_change": "ADMIN_ROLE_CHANGED",
+    # Roles
+    "role_create": "ADMIN_ROLE_CHANGED",
+    "role_update": "ADMIN_ROLE_CHANGED",
+    "role_delete": "ADMIN_ROLE_CHANGED",
+    "permission_update": "USER_PERMISSIONS_UPDATED",
+    # Settings
+    "settings_update": "SETTINGS_CHANGED",
+    "company_settings_update": "CONFIG_UPDATED",
+    # Subscription
+    "subscription_upgrade": "SUBSCRIPTION_PLAN_CHANGED",
+    "subscription_downgrade": "SUBSCRIPTION_PLAN_CHANGED",
+    "subscription_cancel": "SUBSCRIPTION_CANCELLED",
+    # Resources (JD, Resume, etc.) - map to generic resource actions
+    "jd_create": "RESOURCE_CREATED",
+    "jd_update": "RESOURCE_UPDATED",
+    "jd_delete": "RESOURCE_DELETED",
+    "jd_publish": "RESOURCE_UPDATED",
+    "jd_archive": "RESOURCE_UPDATED",
+    "resume_upload": "RESOURCE_CREATED",
+    "resume_update": "RESOURCE_UPDATED",
+    "resume_delete": "RESOURCE_DELETED",
+    "resume_version": "RESOURCE_CREATED",
+    "resume_move": "RESOURCE_UPDATED",
+    "folder_create": "RESOURCE_CREATED",
+    "folder_update": "RESOURCE_UPDATED",
+    "folder_delete": "RESOURCE_DELETED",
+    "assessment_create": "RESOURCE_CREATED",
+    "assessment_update": "RESOURCE_UPDATED",
+    "assessment_delete": "RESOURCE_DELETED",
+    "assessment_publish": "RESOURCE_UPDATED",
+    "assessment_invite": "RESOURCE_UPDATED",
+    "assessment_start": "RESOURCE_VIEWED",
+    "assessment_complete": "RESOURCE_UPDATED",
+    "scoring_submit": "RESOURCE_CREATED",
+    "scoring_complete": "RESOURCE_UPDATED",
+    "ai_match_run": "RESOURCE_CREATED",
+    "master_create": "RESOURCE_CREATED",
+    "master_update": "RESOURCE_UPDATED",
+    "master_delete": "RESOURCE_DELETED",
+    # Exports
+    "export_excel": "RESOURCE_VIEWED",
+    "export_pdf": "RESOURCE_VIEWED",
+    "export_csv": "RESOURCE_VIEWED",
+    # Generic
+    "view": "RESOURCE_VIEWED",
+    "search": "RESOURCE_VIEWED",
+    # Teams
+    "team_created": "TEAM_CREATED",
+    "team_updated": "TEAM_UPDATED",
+    "team_deleted": "TEAM_DELETED",
+    "team_members_added": "TEAM_UPDATED",
+    "team_member_removed": "TEAM_UPDATED",
+    "team_creation_blocked_plan": "TEAM_CREATION_BLOCKED_PLAN",
+    # Tenant admin
+    "tenant_admin_assigned": "TENANT_ADMIN_ASSIGNED",
+    "tenant_admin_revoked": "TENANT_ADMIN_REVOKED",
+    "tenant_admin_role_configured": "TENANT_ADMIN_ROLE_CONFIGURED",
+    "last_admin_revoke_blocked": "LAST_ADMIN_REVOKE_BLOCKED",
+    # Billing
+    "billing_manager_assigned": "BILLING_MANAGER_ASSIGNED",
+    "billing_manager_revoked": "BILLING_MANAGER_REVOKED",
+    "billing_data_accessed": "BILLING_DATA_ACCESSED",
+    "invoice_viewed": "INVOICE_VIEWED",
+    "subscription_details_viewed": "SUBSCRIPTION_DETAILS_VIEWED",
+    "usage_summary_viewed": "USAGE_SUMMARY_VIEWED",
+    "billing_operation_blocked": "BILLING_OPERATION_BLOCKED",
+    "operational_action_blocked": "OPERATIONAL_ACTION_BLOCKED",
+    "billing_permission_granted": "BILLING_PERMISSION_GRANTED",
+    # Viewer role
+    "viewer_role_assigned": "VIEWER_ROLE_ASSIGNED",
+    "viewer_role_revoked": "VIEWER_ROLE_REVOKED",
+    "viewer_dashboard_accessed": "RESOURCE_VIEWED",
+    "viewer_report_accessed": "RESOURCE_VIEWED",
+    "viewer_analytics_viewed": "RESOURCE_VIEWED",
+    "viewer_action_blocked": "VIEWER_ACCESS_DENIED",
+    "viewer_modification_blocked": "VIEWER_ACCESS_DENIED",
+    "viewer_download_blocked": "VIEWER_EXPORT_BLOCKED",
+    "viewer_permission_expansion_blocked": "VIEWER_ACCESS_DENIED",
+    "viewer_export_blocked": "VIEWER_EXPORT_BLOCKED",
+    # Standard user
+    "standard_user_created": "STANDARD_USER_CREATED",
+    "standard_user_permission_granted": "STANDARD_USER_PERMISSION_GRANTED",
+    "standard_user_permission_revoked": "STANDARD_USER_PERMISSION_REVOKED",
+    "standard_user_access_denied": "STANDARD_USER_ACCESS_DENIED",
+    "standard_user_role_assigned": "STANDARD_USER_ROLE_ASSIGNED",
+    "feature_access_denied": "FEATURE_ACCESS_DENIED",
+    "explicit_permission_required": "EXPLICIT_PERMISSION_REQUIRED",
+    # Feature flags
+    "feature_access_granted": "FEATURE_ACCESS_GRANTED",
+    "feature_access_revoked": "FEATURE_ACCESS_REVOKED",
+    "feature_access_blocked_plan": "FEATURE_ACCESS_BLOCKED_PLAN",
+    "feature_flag_assigned": "FEATURE_FLAG_ENABLED",
+    "feature_flag_revoked": "FEATURE_FLAG_DISABLED",
+    "feature_flag_bulk_update": "FEATURE_FLAGS_BULK_UPDATED",
+    "feature_flag_blocked_plan": "FEATURE_BLOCKED_BY_PLAN",
+    "feature_flags_viewed": "FEATURE_FLAGS_VIEWED",
+    # Dependencies
+    "dependency_auto_enabled": "DEPENDENCY_AUTO_ENABLED",
+    "dependency_revoke_blocked": "DEPENDENCY_REVOKE_BLOCKED",
+    "dependency_validation_failed": "DEPENDENCY_VALIDATION_FAILED",
+    "dependency_plan_check_failed": "DEPENDENCY_PLAN_CHECK_FAILED",
+    "dependency_matrix_applied": "DEPENDENCY_MATRIX_APPLIED",
+    "parent_permission_enabled": "PARENT_PERMISSION_ENABLED",
+    "dependent_permissions_enabled": "DEPENDENT_PERMISSIONS_ENABLED",
+    "dependency_chain_resolved": "DEPENDENCY_CHAIN_RESOLVED",
+    # User limits
+    "user_limit_exceeded": "USER_LIMIT_EXCEEDED",
+    "user_limit_approaching": "USER_LIMIT_WARNING",
+    "user_limit_notification_sent": "USER_LIMIT_WARNING",
+    "user_count_check": "USER_COUNT_CHECK",
+    # Access blocked
+    "access_blocked_suspended": "ACCESS_BLOCKED_SUSPENDED",
+    "access_blocked_expired": "ACCESS_BLOCKED_EXPIRED",
+    "access_blocked_inactive": "ACCESS_BLOCKED_INACTIVE",
+    # Unit visibility
+    "unit_visibility_accessed": "UNIT_VISIBILITY_ACCESSED",
+    "billing_visibility_accessed": "BILLING_VISIBILITY_ACCESSED",
+    "role_assignment_changed": "ROLE_ASSIGNMENT_CHANGED",
+}
+
+def get_pg_action(python_action: str) -> str:
+    """Convert Python action value to PostgreSQL enum value."""
+    return PYTHON_TO_PG_ACTION_MAP.get(python_action, "RESOURCE_VIEWED")
+
+# Map Python category values to PostgreSQL enum values (uppercase)
+PYTHON_TO_PG_CATEGORY_MAP = {
+    "authentication": "AUTHENTICATION",
+    "authorization": "AUTHORIZATION",
+    "data_access": "DATA_ACCESS",
+    "system": "SYSTEM_OPERATIONS",
+    "compliance": "COMPLIANCE",
+    "security": "SECURITY",
+}
+
+def get_pg_category(python_category: str) -> str:
+    """Convert Python category value to PostgreSQL enum value."""
+    return PYTHON_TO_PG_CATEGORY_MAP.get(python_category, "DATA_ACCESS")
+
 # Map audit actions to categories (lowercase for compatibility)
 ACTION_CATEGORY_MAP = {
     # Authentication
@@ -171,85 +331,69 @@ class AuditService:
         audit_id = uuid_module.uuid4()
         details_json = json.dumps(details or {})
 
-        print(f"[AUDIT-DEBUG] Inserting audit log: action={action.value}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
+        # Get action value - ensure lowercase for lookup
+        action_str = action.value if hasattr(action, 'value') else str(action)
+        action_str = action_str.lower()  # Ensure lowercase for lookup
+
+        # Convert to PostgreSQL enum value (uppercase format used in landlord DB)
+        pg_action = get_pg_action(action_str)
+
+        print(f"[AUDIT-DEBUG] Inserting audit log: action={action_str} -> pg_action={pg_action}, entity_type={entity_type}, entity_id={entity_id}, tenant_id={tenant_id}")
+
+        # Skip audit logging if no tenant_id - can't track audit without knowing the tenant
+        if tenant_id is None:
+            print(f"[AUDIT-DEBUG] Skipping audit log - no tenant_id provided")
+            return None
 
         try:
-            import asyncpg
-            from app.config import settings
+            from sqlalchemy import text
 
-            # Derive schema name from tenant_id - this is more reliable than session's search_path
-            # which can be corrupted by transaction rollbacks
-            tenant_schema = f"tenant_{str(tenant_id).replace('-', '_')}"
-            print(f"[AUDIT-DEBUG] Derived tenant schema: {tenant_schema}")
+            # Audit logs are stored in the tenant database (same DB as users, for FK integrity)
+            # Use the existing session (self.db) which is already connected to the tenant schema
+            print(f"[AUDIT-DEBUG] Inserting audit log into tenant database using existing session")
 
-            # Get the database name from the session's connection URL
-            # This ensures we use the correct tenant database (could be talentflow_shared, talentflow_trail, etc.)
-            bind = self.db.get_bind()
-            db_url = str(bind.url)
-            # Parse database name from URL like postgresql+asyncpg://user:pass@host:port/dbname
-            db_name = db_url.split("/")[-1].split("?")[0] if "/" in db_url else settings.SHARED_DATABASE_NAME
-            print(f"[AUDIT-DEBUG] Connecting to database: {db_name}, host: {settings.DATABASE_HOST}, port: {settings.DATABASE_PORT}")
+            # Insert audit log using raw SQL for schema compatibility
+            sql = text("""
+                INSERT INTO audit_logs (
+                    id, tenant_id, user_id, action, entity_type, entity_id,
+                    details, ip_address, user_agent, units_consumed, unit_type, created_at
+                ) VALUES (
+                    CAST(:audit_id AS uuid),
+                    CAST(:tenant_id AS uuid),
+                    CAST(:user_id AS uuid),
+                    :action,
+                    :entity_type,
+                    CAST(:entity_id AS uuid),
+                    CAST(:details AS jsonb),
+                    :ip_address,
+                    :user_agent,
+                    :units_consumed,
+                    :unit_type,
+                    CURRENT_TIMESTAMP
+                )
+            """)
 
-            # Create independent connection for audit log (autocommit mode)
-            conn = await asyncpg.connect(
-                user=settings.DATABASE_USER,
-                password=settings.DATABASE_PASSWORD,
-                host=settings.DATABASE_HOST,
-                port=int(settings.DATABASE_PORT),
-                database=db_name,
+            await self.db.execute(
+                sql,
+                {
+                    "audit_id": str(audit_id),
+                    "tenant_id": str(tenant_id) if tenant_id else None,
+                    "user_id": str(user_id) if user_id else None,
+                    "action": action_str,
+                    "entity_type": entity_type,
+                    "entity_id": str(entity_id) if entity_id else None,
+                    "details": details_json,
+                    "ip_address": ip_address,
+                    "user_agent": user_agent,
+                    "units_consumed": units_consumed or 0,
+                    "unit_type": unit_type,
+                }
             )
-            print(f"[AUDIT-DEBUG] asyncpg connection established")
+            print(f"[AUDIT-DEBUG] Insert executed for action={action_str}")
 
-            try:
-                # Set search_path to tenant schema derived from tenant_id
-                await conn.execute(f'SET search_path TO {tenant_schema}, public')
-                print(f"[AUDIT-DEBUG] Set search_path to: {tenant_schema}, public")
-
-                # Get category for this action
-                category = get_category_for_action(action.value)
-
-                # Insert audit log - this will auto-commit in asyncpg
-                await conn.execute(
-                    """
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action, category, entity_type, entity_id,
-                        details, ip_address, user_agent, units_consumed, unit_type, created_at
-                    ) VALUES (
-                        $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7::uuid,
-                        $8::jsonb, $9, $10, $11, $12, CURRENT_TIMESTAMP
-                    )
-                    """,
-                    str(audit_id),
-                    str(tenant_id) if tenant_id else None,
-                    str(user_id) if user_id else None,
-                    action.value,
-                    category,
-                    entity_type,
-                    str(entity_id) if entity_id else None,
-                    details_json,
-                    ip_address,
-                    user_agent,
-                    units_consumed or 0,
-                    unit_type,
-                )
-                print(f"[AUDIT-DEBUG] Insert executed for action={action.value}")
-
-                # Verify the insert by querying back
-                verify_result = await conn.fetchval(
-                    "SELECT COUNT(*) FROM audit_logs WHERE id = $1::uuid",
-                    str(audit_id)
-                )
-                print(f"[AUDIT-DEBUG] Verification: found {verify_result} rows with id={audit_id}")
-
-                if verify_result == 0:
-                    print(f"[AUDIT-ERROR] Insert did not persist! Checking table exists...")
-                    table_check = await conn.fetchval(
-                        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'audit_logs'"
-                    )
-                    print(f"[AUDIT-DEBUG] audit_logs table exists: {table_check > 0}")
-            finally:
-                await conn.close()
-                print(f"[AUDIT-DEBUG] asyncpg connection closed")
+            if auto_commit:
+                await self.db.commit()
+                print(f"[AUDIT-DEBUG] Transaction committed")
         except Exception as e:
             print(f"[AUDIT-ERROR] Failed to insert audit log: {type(e).__name__}: {e}")
             import traceback
@@ -272,7 +416,7 @@ class AuditService:
             unit_type=unit_type,
         )
 
-        logger.info(f"Audit: {action.value} by user {user_id} on {entity_type}/{entity_id}")
+        logger.info(f"Audit: {action_str} by user {user_id} on {entity_type}/{entity_id}")
 
         return audit_log
 

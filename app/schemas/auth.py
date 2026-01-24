@@ -161,6 +161,9 @@ class LoginResponse(BaseModel):
     user: UserResponse
     tenant_name: str
     tokens: TokenResponse
+    # Pending payment info - if set, frontend should redirect to payment page
+    pending_payment: Optional[bool] = False
+    pending_payment_redirect: Optional[str] = None  # Full redirect URL with query params
 
 
 # Union type for login result - either success response or error

@@ -552,50 +552,60 @@ async def upload_single_resume(
     print(f"  - Has any text: {has_any_text}")
     print(f"  - TOTAL FIELD COUNT: {field_count}")
 
-    # ULTRA LENIENT VALIDATION - Support resumes with images
-    # Accept if ANY of these conditions are true:
-    # 1. AI parser says it's a valid resume
-    # 2. Has at least 1 field (name, email, phone, skills, experience, education)
-    # 3. Has any text content at all (even if not structured)
-    # 4. File is DOC/DOCX (parsing is unreliable for these formats)
-    # Only reject if document is completely empty or clearly not a resume
+    # STRICT VALIDATION - Reject job descriptions and non-resume documents
+    # Accept only if AI validates it as a resume
+    # Additional check: DOC/DOCX with personal contact info (parsing can be messy)
 
-    # Check if file is DOC/DOCX - always accept these (parsing can be unreliable)
     import os
     file_ext = os.path.splitext(file.filename)[1].lower()
     is_doc_or_docx = file_ext in ['.doc', '.docx']
 
-    # Check if document has ANY resume-like content (lowered threshold to 1 field)
+    # Check if document has resume-like content
     has_any_resume_content = (
-        field_count >= 1 or  # Changed from 2 to 1 - accept if ANY field is found
+        field_count >= 1 or
         has_name or
         has_email or
         has_phone or
         has_experience or
         has_education or
-        has_skills or
-        has_any_text  # Accept if document has any text at all (supports image-heavy resumes)
+        has_skills
     )
 
-    # DOC/DOCX files are ALWAYS accepted - parsing is unreliable for these formats
-    if is_doc_or_docx:
-        print(f"[RESUME-VALIDATION] ACCEPTED - DOC/DOCX file (always accepted, parsing can be unreliable): {file.filename}")
-    # If AI says valid, always accept
-    elif parsed_resume.is_valid_resume:
-        print(f"[RESUME-VALIDATION] ACCEPTED - AI flagged as valid resume")
-    # If we have ANY resume content, accept (very lenient for image-based resumes)
-    elif has_any_resume_content:
-        print(f"[RESUME-VALIDATION] ACCEPTED - Document has {field_count} resume fields or text content (supports resumes with images)")
-    # Only reject if document is completely empty or has absolutely no resume content
+    # Check if we have PERSONAL contact info (email of ONE person)
+    # This helps distinguish resumes from job descriptions
+    has_personal_contact = bool(candidate_email and parsed_resume.candidate_name)
+
+    print(f"[RESUME-VALIDATION] Validation check:")
+    print(f"  - is_doc_or_docx: {is_doc_or_docx}")
+    print(f"  - AI is_valid_resume: {parsed_resume.is_valid_resume}")
+    print(f"  - has_personal_contact: {has_personal_contact}")
+    print(f"  - has_any_resume_content: {has_any_resume_content}")
+
+    # STRICT VALIDATION - Check if AI flagged as valid
+    if parsed_resume.is_valid_resume:
+        print(f"[RESUME-VALIDATION] ✅ ACCEPTED - AI validated as resume: {file.filename}")
+    # For DOC/DOCX files with personal contact, be slightly lenient
+    # (parsing may be messy but if we have email+name it's likely a resume)
+    elif is_doc_or_docx and has_personal_contact and has_any_resume_content:
+        print(f"[RESUME-VALIDATION] ⚠️  OVERRIDE - DOC/DOCX with personal contact ({candidate_email}): {file.filename}")
+    # Otherwise, reject if AI flagged as invalid
     else:
-        print(f"[RESUME-VALIDATION] REJECTED - No resume content found: AI invalid, 0 fields, no text")
+        # Use dynamic error message based on detected document type
+        doc_type = parsed_resume.detected_document_type or 'unknown'
+        rejection_reason = parsed_resume.rejection_reason or "This document does not appear to be a valid resume"
+
+        print(f"[RESUME-VALIDATION] ❌ REJECTED - Not a valid resume: {file.filename}")
+        print(f"[RESUME-VALIDATION] Document Type: {doc_type}")
+        print(f"[RESUME-VALIDATION] Rejection Reason: {rejection_reason}")
+
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "error": "INVALID_RESUME",
-                "message": "Invalid resume - This file appears to be empty or does not contain any resume information. It may be a corrupted file, blank document, or non-resume content.",
+                "message": f"Invalid Resume - {rejection_reason}. Please upload only personal resume/CV documents.",
                 "file_name": file.filename,
-                "suggestion": "Please upload a valid resume file containing candidate information. Resumes with images are supported."
+                "document_type": doc_type,
+                "suggestion": "Make sure you're uploading your personal resume, not a job description or other document."
             }
         )
 

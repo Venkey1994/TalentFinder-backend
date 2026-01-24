@@ -126,6 +126,33 @@ class AuthService:
         )
         return result.scalar_one_or_none()
 
+    def _check_pending_payment(self, tenant: Tenant) -> bool:
+        """Check if tenant has pending payment (paid plan selected but status is not ACTIVE)"""
+        if not tenant:
+            return False
+        # Get status as string for comparison
+        tenant_status = str(tenant.status) if tenant.status else ""
+        # Handle both enum value (e.g., "PENDING_ACTIVATION") and enum repr (e.g., "TenantStatus.PENDING_ACTIVATION")
+        tenant_status_upper = tenant_status.upper()
+
+        # Check if status indicates pending/provisioning state (not yet active)
+        pending_statuses = ["PENDING", "PENDING_ACTIVATION", "PROVISIONING"]
+        is_pending = any(s in tenant_status_upper for s in pending_statuses)
+
+        if is_pending:
+            plan_id = getattr(tenant, 'plan_id', None)
+            if plan_id and plan_id > 1:
+                print(f"[LOGIN] Tenant {tenant.id} has pending payment - plan_id={plan_id}, status={tenant_status}")
+                return True
+        return False
+
+    def _get_pending_payment_redirect(self, tenant: Tenant) -> Optional[str]:
+        """Get the pending payment redirect URL for a tenant"""
+        if not tenant:
+            return None
+        plan_id = getattr(tenant, 'plan_id', None)
+        return f"/complete-payment?tenant_id={tenant.id}&plan_id={plan_id}"
+
     async def _find_tenant_by_user_email(self, email: str) -> Optional[Tenant]:
         """
         Search all tenants to find one that has a user with the given email.
@@ -696,6 +723,9 @@ class AuthService:
                         token_type="bearer",
                         expires_in=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60,
                     ),
+                    # Check for pending payment - tenant has paid plan but status is PENDING
+                    pending_payment=self._check_pending_payment(tenant),
+                    pending_payment_redirect=self._get_pending_payment_redirect(tenant) if self._check_pending_payment(tenant) else None,
                 )
         except Exception as e:
             print(f"[DEBUG] Login - Error: {e}")

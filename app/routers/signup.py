@@ -13,6 +13,7 @@ import httpx
 import logging
 
 from app.database import get_db
+from app.dependencies import get_client_ip
 from app.schemas.tenant import (
     TenantRegisterRequest,
     TenantRegisterResponse,
@@ -401,24 +402,6 @@ class CompleteRegistrationRequest(BaseModel):
     billing_interval: Optional[str] = None  # MONTHLY or ANNUAL
 
 
-def get_client_ip(request: Request) -> str:
-    """Get the real client IP address, considering proxy headers"""
-    # Check for X-Forwarded-For header (common when behind proxy/load balancer)
-    forwarded_for = request.headers.get("x-forwarded-for")
-    if forwarded_for:
-        # X-Forwarded-For can contain multiple IPs, first one is the client
-        return forwarded_for.split(",")[0].strip()
-
-    # Check for X-Real-IP header
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
-
-    # Fall back to direct client IP
-    if request.client:
-        return request.client.host
-
-    return "unknown"
 
 
 @router.post("/complete-registration")
@@ -947,44 +930,9 @@ async def process_signup_payment(
         await db.commit()
         print(f"[SIGNUP-PAYMENT] Updated tenant plan to {plan_id}, status to active")
 
-        # Update company_settings in tenant database
-        from app.tenant_db import TenantDatabaseManager
-        async with TenantDatabaseManager.get_tenant_session_with_schema(
-            database_name=database_name,
-            schema_name=schema_name,
-            database_host=database_host,
-            database_port=database_port,
-            isolation_type=isolation_type,
-        ) as tenant_db:
-            await tenant_db.execute(
-                text("""
-                    UPDATE company_settings SET
-                        current_plan_id = :plan_id,
-                        current_plan_name = :plan_name,
-                        subscription_status = 'active',
-                        status = 'active',
-                        plan_start_date = :plan_start,
-                        plan_expiry_date = :plan_end,
-                        selected_plan_id = :plan_id,
-                        selected_plan_name = :plan_name,
-                        selected_plan_price = :price,
-                        payment_status = 'success',
-                        updated_at = :now
-                """),
-                {
-                    "plan_id": plan_id,
-                    "plan_name": plan_data.get("plan_name"),
-                    "plan_start": now,
-                    "plan_end": plan_end,
-                    "price": total_amount,
-                    "now": now,
-                }
-            )
-            await tenant_db.commit()
-            print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan")
-
         # POST to Admin API to sync - THIS IS MANDATORY
         # If Admin API fails, payment should NOT be marked as successful
+        admin_api_success = False
         try:
             async with httpx.AsyncClient(timeout=30.0, verify=False) as admin_client:
                 sync_response = await admin_client.post(
@@ -1015,15 +963,44 @@ async def process_signup_payment(
                     logger.error(f"Admin API error: status={sync_response.status_code}, detail={error_detail}")
                     print(f"[SIGNUP-PAYMENT] Admin API error: {error_detail}")
 
+                    # Rollback tenant status to pending since Admin API failed
+                    await db.execute(
+                        text("""
+                            UPDATE tenants SET
+                                status = 'PROVISIONING',
+                                updated_at = :now
+                            WHERE id = :tenant_id
+                        """),
+                        {"tenant_id": tenant_id, "now": now}
+                    )
+                    await db.commit()
+                    print(f"[SIGNUP-PAYMENT] Rolled back tenant status to PROVISIONING due to Admin API failure")
+
                     raise HTTPException(
                         status_code=sync_response.status_code,
                         detail=f"Payment activation failed: {error_detail}"
                     )
+                else:
+                    admin_api_success = True
 
         except httpx.RequestError as req_err:
             # Network error, timeout, connection refused, etc.
             logger.error(f"Admin API connection error: {req_err}")
             print(f"[SIGNUP-PAYMENT] Admin API connection error: {req_err}")
+
+            # Rollback tenant status to pending since Admin API failed
+            await db.execute(
+                text("""
+                    UPDATE tenants SET
+                        status = 'PROVISIONING',
+                        updated_at = :now
+                    WHERE id = :tenant_id
+                """),
+                {"tenant_id": tenant_id, "now": now}
+            )
+            await db.commit()
+            print(f"[SIGNUP-PAYMENT] Rolled back tenant status to PROVISIONING due to Admin API connection error")
+
             raise HTTPException(
                 status_code=503,
                 detail=f"Unable to connect to payment service. Please try again later."
@@ -1032,8 +1009,45 @@ async def process_signup_payment(
             # Re-raise HTTPException from above
             raise
 
-        logger.info(f"Payment processed successfully for tenant {tenant_id}")
-        print(f"[SIGNUP-PAYMENT] Payment processed successfully!")
+        # Only update company_settings if Admin API sync was successful
+        if admin_api_success:
+            from app.tenant_db import TenantDatabaseManager
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                database_name=database_name,
+                schema_name=schema_name,
+                database_host=database_host,
+                database_port=database_port,
+                isolation_type=isolation_type,
+            ) as tenant_db:
+                await tenant_db.execute(
+                    text("""
+                        UPDATE company_settings SET
+                            current_plan_id = :plan_id,
+                            current_plan_name = :plan_name,
+                            subscription_status = 'active',
+                            status = 'active',
+                            plan_start_date = :plan_start,
+                            plan_expiry_date = :plan_end,
+                            selected_plan_id = :plan_id,
+                            selected_plan_name = :plan_name,
+                            selected_plan_price = :price,
+                            payment_status = 'success',
+                            updated_at = :now
+                    """),
+                    {
+                        "plan_id": plan_id,
+                        "plan_name": plan_data.get("plan_name"),
+                        "plan_start": now,
+                        "plan_end": plan_end,
+                        "price": total_amount,
+                        "now": now,
+                    }
+                )
+                await tenant_db.commit()
+                print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan (Admin API sync successful)")
+
+            logger.info(f"Payment processed successfully for tenant {tenant_id}")
+            print(f"[SIGNUP-PAYMENT] Payment processed successfully!")
 
         return {
             "status": "success",
