@@ -117,15 +117,18 @@ async def run_auto_migrations_for_all_tenants():
                             print(f"[STARTUP]    ⚠️  Master data seeding skipped (may already exist): {master_err}")
 
                         # 4. Add missing columns (for reserved keywords like 'references')
-                        try:
-                            from add_missing_resumes_columns import add_missing_columns_to_tenant
-                            column_success = await add_missing_columns_to_tenant(
-                                str(tenant.id), tenant.subdomain, db_name, schema_name
-                            )
-                            if column_success:
-                                print(f"[STARTUP]    ✓ Missing columns verified/added")
-                        except Exception as column_err:
-                            print(f"[STARTUP]    ⚠️  Column migration skipped: {column_err}")
+                        # NOTE: Disabled auto-migration - already completed for all tenants
+                        # To re-enable: uncomment the code below
+                        # try:
+                        #     from add_missing_resumes_columns import add_missing_columns_to_tenant
+                        #     column_success = await add_missing_columns_to_tenant(
+                        #         str(tenant.id), tenant.subdomain, db_name, schema_name
+                        #     )
+                        #     if column_success:
+                        #         print(f"[STARTUP]    ✓ Missing columns verified/added")
+                        # except Exception as column_err:
+                        #     print(f"[STARTUP]    ⚠️  Column migration skipped: {column_err}")
+                        print(f"[STARTUP]    ✓ Column migration skipped (already completed)")
 
                         migrated_count += 1
                         print(f"[STARTUP]    ✅ Migration complete for {tenant.subdomain}")
