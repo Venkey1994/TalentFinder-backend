@@ -1620,7 +1620,7 @@ class ProvisioningService:
                         "password": password_hash,  # Store hash in both columns
                         "password_hash": password_hash,  # Bcrypt hash
                         "full_name": tenant.admin_name,
-                        "role": "admin",
+                        "role": "tenant_admin",  # Full access role (not in roles table, UI-hidden)
                         "permissions": json.dumps(permissions),
                         "tenant_id": tenant.id,
                     }

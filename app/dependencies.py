@@ -739,9 +739,8 @@ async def get_current_user(
         # Map tenant role to main role format (normalize to lowercase)
         role_str = tenant_user.role if isinstance(tenant_user.role, str) else tenant_user.role.value
         role_str = role_str.lower() if role_str else "recruiter"
-        if role_str == "admin":
-            role_str = "tenant_admin"
-        elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
+        # Valid roles: tenant_admin (full access), admin, recruiter, viewer, billing_manager (RBAC-controlled)
+        if role_str not in ["tenant_admin", "admin", "recruiter", "viewer", "billing_manager"]:
             role_str = "recruiter"
 
         # DEBUG: Log what we're reading from database
@@ -758,6 +757,16 @@ async def get_current_user(
         print(f"[DEBUG AUTH]   can_create_jd = {can_create_jd_val} (type: {type(can_create_jd_val)})")
         print(f"{'='*80}\n")
 
+        # Determine if user is tenant_admin (gets full access)
+        is_tenant_admin = (role_str == "tenant_admin")
+
+        # For tenant_admin: ALL permissions = True (bypass RBAC)
+        # For other roles: Read permissions from database columns (RBAC-controlled)
+        def get_permission(attr_name: str, default: bool = False) -> bool:
+            if is_tenant_admin:
+                return True  # tenant_admin has ALL permissions
+            return getattr(tenant_user, attr_name, default)
+
         # Read permissions directly from database columns (not from JSON)
         # Use getattr with default False for safety
         current_user = CurrentUser(
@@ -766,76 +775,76 @@ async def get_current_user(
             email=tenant_user.email,
             name=tenant_user.full_name,
             role=role_str,
-            is_tenant_admin=(role_str == "tenant_admin"),
-            # Legacy permissions - read directly from database columns
-            can_create_jd=getattr(tenant_user, 'can_create_jd', False),
-            can_manage_jd=getattr(tenant_user, 'can_manage_jd', False),
-            can_upload_resumes=getattr(tenant_user, 'can_upload_resumes', False),
-            can_view_resumes=getattr(tenant_user, 'can_view_resumes', True),
-            can_access_internal_db=getattr(tenant_user, 'can_access_internal_db', False),
-            can_create_assessments=getattr(tenant_user, 'can_create_assessments', False),
-            can_view_analytics=getattr(tenant_user, 'can_view_analytics', False),
-            can_manage_settings=getattr(tenant_user, 'can_manage_settings', False),
-            can_manage_users=getattr(tenant_user, 'can_manage_users', False),
-            can_manage_roles=getattr(tenant_user, 'can_manage_roles', False),
-            # Billing permissions - read directly from database columns
-            can_view_billing=getattr(tenant_user, 'can_view_billing', False),
-            can_view_invoices=getattr(tenant_user, 'can_view_invoices', False),
-            can_view_usage=getattr(tenant_user, 'can_view_usage', False),
-            # Granular permissions - Job Descriptions (read from DB columns)
-            can_view_jd=getattr(tenant_user, 'can_view_jd', False),
-            can_update_jd=getattr(tenant_user, 'can_update_jd', False),
-            can_delete_jd=getattr(tenant_user, 'can_delete_jd', False),
-            # Granular permissions - Resumes (read from DB columns)
-            can_view_resumes_granular=getattr(tenant_user, 'can_view_resumes_granular', False),
-            can_create_resumes=getattr(tenant_user, 'can_create_resumes', False),
-            can_update_resumes=getattr(tenant_user, 'can_update_resumes', False),
-            can_delete_resumes=getattr(tenant_user, 'can_delete_resumes', False),
-            # Granular permissions - Internal Database (read from DB columns)
-            can_view_internal_db=getattr(tenant_user, 'can_view_internal_db', False),
-            can_create_internal_db=getattr(tenant_user, 'can_create_internal_db', False),
-            can_update_internal_db=getattr(tenant_user, 'can_update_internal_db', False),
-            can_delete_internal_db=getattr(tenant_user, 'can_delete_internal_db', False),
-            # Granular permissions - Assessments (read from DB columns)
-            can_view_assessments=getattr(tenant_user, 'can_view_assessments', False),
-            can_update_assessments=getattr(tenant_user, 'can_update_assessments', False),
-            can_delete_assessments=getattr(tenant_user, 'can_delete_assessments', False),
-            # Granular permissions - Analytics (read from DB columns)
-            can_view_analytics_granular=getattr(tenant_user, 'can_view_analytics_granular', False),
-            can_export_analytics=getattr(tenant_user, 'can_export_analytics', False),
-            # Granular permissions - Settings (read from DB columns)
-            can_view_settings=getattr(tenant_user, 'can_view_settings', False),
-            can_update_settings=getattr(tenant_user, 'can_update_settings', False),
-            can_delete_settings=getattr(tenant_user, 'can_delete_settings', False),
-            # Granular permissions - Users (read from DB columns)
-            can_view_users=getattr(tenant_user, 'can_view_users', False),
-            can_create_users=getattr(tenant_user, 'can_create_users', False),
-            can_update_users=getattr(tenant_user, 'can_update_users', False),
-            can_delete_users=getattr(tenant_user, 'can_delete_users', False),
-            # Granular permissions - Roles (read from DB columns)
-            can_view_roles=getattr(tenant_user, 'can_view_roles', False),
-            can_create_roles=getattr(tenant_user, 'can_create_roles', False),
-            can_update_roles=getattr(tenant_user, 'can_update_roles', False),
-            can_delete_roles=getattr(tenant_user, 'can_delete_roles', False),
-            # Granular permissions - Billing (read from DB columns)
-            can_view_billing_granular=getattr(tenant_user, 'can_view_billing_granular', False),
-            can_manage_billing=getattr(tenant_user, 'can_manage_billing', False),
-            can_update_billing=getattr(tenant_user, 'can_update_billing', False),
-            # Granular permissions - Invoices (read from DB columns)
-            can_view_invoices_granular=getattr(tenant_user, 'can_view_invoices_granular', False),
-            can_create_invoices=getattr(tenant_user, 'can_create_invoices', False),
-            can_update_invoices=getattr(tenant_user, 'can_update_invoices', False),
-            can_delete_invoices=getattr(tenant_user, 'can_delete_invoices', False),
-            # Granular permissions - Usage (read from DB columns)
-            can_view_usage_granular=getattr(tenant_user, 'can_view_usage_granular', False),
-            can_manage_usage=getattr(tenant_user, 'can_manage_usage', False),
-            # Feature flags permissions (read from DB columns)
-            can_run_scoring=getattr(tenant_user, 'can_run_scoring', False),
-            can_run_ai_interviews=getattr(tenant_user, 'can_run_ai_interviews', False),
-            can_run_ai_match=getattr(tenant_user, 'can_run_ai_match', False),
-            can_bulk_operations=getattr(tenant_user, 'can_bulk_operations', False),
-            can_export=getattr(tenant_user, 'can_export', False),
-            can_api_access=getattr(tenant_user, 'can_api_access', False),
+            is_tenant_admin=is_tenant_admin,
+            # Legacy permissions - tenant_admin gets ALL, others read from DB
+            can_create_jd=get_permission('can_create_jd'),
+            can_manage_jd=get_permission('can_manage_jd'),
+            can_upload_resumes=get_permission('can_upload_resumes'),
+            can_view_resumes=get_permission('can_view_resumes', True),
+            can_access_internal_db=get_permission('can_access_internal_db'),
+            can_create_assessments=get_permission('can_create_assessments'),
+            can_view_analytics=get_permission('can_view_analytics'),
+            can_manage_settings=get_permission('can_manage_settings'),
+            can_manage_users=get_permission('can_manage_users'),
+            can_manage_roles=get_permission('can_manage_roles'),
+            # Billing permissions - tenant_admin gets ALL, others read from DB
+            can_view_billing=get_permission('can_view_billing'),
+            can_view_invoices=get_permission('can_view_invoices'),
+            can_view_usage=get_permission('can_view_usage'),
+            # Granular permissions - Job Descriptions - tenant_admin gets ALL
+            can_view_jd=get_permission('can_view_jd'),
+            can_update_jd=get_permission('can_update_jd'),
+            can_delete_jd=get_permission('can_delete_jd'),
+            # Granular permissions - Resumes - tenant_admin gets ALL
+            can_view_resumes_granular=get_permission('can_view_resumes_granular'),
+            can_create_resumes=get_permission('can_create_resumes'),
+            can_update_resumes=get_permission('can_update_resumes'),
+            can_delete_resumes=get_permission('can_delete_resumes'),
+            # Granular permissions - Internal Database - tenant_admin gets ALL
+            can_view_internal_db=get_permission('can_view_internal_db'),
+            can_create_internal_db=get_permission('can_create_internal_db'),
+            can_update_internal_db=get_permission('can_update_internal_db'),
+            can_delete_internal_db=get_permission('can_delete_internal_db'),
+            # Granular permissions - Assessments - tenant_admin gets ALL
+            can_view_assessments=get_permission('can_view_assessments'),
+            can_update_assessments=get_permission('can_update_assessments'),
+            can_delete_assessments=get_permission('can_delete_assessments'),
+            # Granular permissions - Analytics - tenant_admin gets ALL
+            can_view_analytics_granular=get_permission('can_view_analytics_granular'),
+            can_export_analytics=get_permission('can_export_analytics'),
+            # Granular permissions - Settings - tenant_admin gets ALL
+            can_view_settings=get_permission('can_view_settings'),
+            can_update_settings=get_permission('can_update_settings'),
+            can_delete_settings=get_permission('can_delete_settings'),
+            # Granular permissions - Users - tenant_admin gets ALL
+            can_view_users=get_permission('can_view_users'),
+            can_create_users=get_permission('can_create_users'),
+            can_update_users=get_permission('can_update_users'),
+            can_delete_users=get_permission('can_delete_users'),
+            # Granular permissions - Roles - tenant_admin gets ALL
+            can_view_roles=get_permission('can_view_roles'),
+            can_create_roles=get_permission('can_create_roles'),
+            can_update_roles=get_permission('can_update_roles'),
+            can_delete_roles=get_permission('can_delete_roles'),
+            # Granular permissions - Billing - tenant_admin gets ALL
+            can_view_billing_granular=get_permission('can_view_billing_granular'),
+            can_manage_billing=get_permission('can_manage_billing'),
+            can_update_billing=get_permission('can_update_billing'),
+            # Granular permissions - Invoices - tenant_admin gets ALL
+            can_view_invoices_granular=get_permission('can_view_invoices_granular'),
+            can_create_invoices=get_permission('can_create_invoices'),
+            can_update_invoices=get_permission('can_update_invoices'),
+            can_delete_invoices=get_permission('can_delete_invoices'),
+            # Granular permissions - Usage - tenant_admin gets ALL
+            can_view_usage_granular=get_permission('can_view_usage_granular'),
+            can_manage_usage=get_permission('can_manage_usage'),
+            # Feature flags permissions - tenant_admin gets ALL
+            can_run_scoring=get_permission('can_run_scoring'),
+            can_run_ai_interviews=get_permission('can_run_ai_interviews'),
+            can_run_ai_match=get_permission('can_run_ai_match'),
+            can_bulk_operations=get_permission('can_bulk_operations'),
+            can_export=get_permission('can_export'),
+            can_api_access=get_permission('can_api_access'),
             database_name=db_name,
             database_host=db_host,
             database_port=db_port,

@@ -581,13 +581,16 @@ class AuthService:
 
                 # Map role
                 role_str = (user_role or 'recruiter').lower()
-                if role_str == "admin":
-                    role_str = "tenant_admin"
-                elif role_str not in ["tenant_admin", "recruiter", "viewer"]:
+                # Valid roles: tenant_admin (full access), admin, recruiter, viewer, billing_manager (RBAC-controlled)
+                if role_str not in ["tenant_admin", "admin", "recruiter", "viewer", "billing_manager"]:
                     role_str = "recruiter"
 
                 print(f"[LOGIN] Reading permissions from boolean columns (NOT from permissions JSONB)")
                 print(f"[LOGIN] can_view_jd={can_view_jd}, can_create_jd={can_create_jd}")
+
+                # Get display name for role (e.g., "Owner" for tenant_admin)
+                from app.utils.role_utils import get_role_display_name
+                role_display = get_role_display_name(role_str)
 
                 return LoginResponse(
                     user=UserResponse(
@@ -596,6 +599,7 @@ class AuthService:
                         email=user_email,
                         name=user_full_name or user_email,
                         role=role_str,
+                        role_display=role_display,
                         phone=user_phone,
                         avatar_url=user_avatar_url,
                         is_active=user_is_active,

@@ -54,15 +54,23 @@ from app.tenant_middleware import TenantMiddleware
 
 async def run_auto_migrations_for_all_tenants():
     """
-    Run migrations for all active tenants at startup.
-    This ensures all existing tenants have the latest table columns.
+    Run COMPREHENSIVE migrations for all active tenants at startup.
+    This ensures all existing tenants have:
+    - ALL latest tables from SQLAlchemy models
+    - ALL new columns added to existing tables
+    - ALL indexes and constraints
+    - RBAC tables (permissions, roles, user_roles, role_permissions)
+    - Audit tables
+    - All new features added to the system
     """
     from app.database import AsyncSessionLocal
     from app.models.tenant import Tenant
     from sqlalchemy import select
-    from app.routers.migrations import run_migrations
+    from app.routers.migrations import run_migrations, seed_rbac_data, seed_master_data
 
-    print("[STARTUP] Starting auto-migration for all tenants...")
+    print("\n" + "=" * 80)
+    print("[STARTUP] 🔄 COMPREHENSIVE AUTO-MIGRATION FOR ALL TENANTS")
+    print("=" * 80)
 
     try:
         async with AsyncSessionLocal() as db:
@@ -76,6 +84,7 @@ async def run_auto_migrations_for_all_tenants():
 
             migrated_count = 0
             error_count = 0
+            total_tables_created = 0
 
             for tenant in tenants:
                 try:
@@ -83,17 +92,124 @@ async def run_auto_migrations_for_all_tenants():
                     schema_name = tenant.schema_name if tenant.isolation_type == "SCHEMA" else None
 
                     if db_name:
-                        await run_migrations(db_name, schema_name)
+                        print(f"\n[STARTUP] 📊 Migrating: {tenant.subdomain} ({db_name}.{schema_name or 'public'})")
+
+                        # 1. Run comprehensive migrations - creates ALL tables
+                        table_results = await run_migrations(db_name, schema_name)
+                        tables_created = len([t for t in table_results if hasattr(t, 'status') and t.status in ['created', 'exists']])
+                        total_tables_created += tables_created
+                        print(f"[STARTUP]    ✓ {tables_created} tables verified/created")
+
+                        # 2. Seed RBAC data if needed (roles, permissions)
+                        try:
+                            rbac_results = await seed_rbac_data(db_name, schema_name)
+                            rbac_count = len([r for r in rbac_results if hasattr(r, 'status') and r.status in ['created', 'exists']])
+                            print(f"[STARTUP]    ✓ RBAC data: {rbac_count} components")
+                        except Exception as rbac_err:
+                            print(f"[STARTUP]    ⚠️  RBAC seeding skipped (may already exist): {rbac_err}")
+
+                        # 3. Seed master data if needed
+                        try:
+                            master_results = await seed_master_data(db_name, schema_name)
+                            master_count = len([m for m in master_results if hasattr(m, 'status') and m.status in ['created', 'exists']])
+                            print(f"[STARTUP]    ✓ Master data: {master_count} records")
+                        except Exception as master_err:
+                            print(f"[STARTUP]    ⚠️  Master data seeding skipped (may already exist): {master_err}")
+
+                        # 4. Add missing columns (for reserved keywords like 'references')
+                        try:
+                            from add_missing_resumes_columns import add_missing_columns_to_tenant
+                            column_success = await add_missing_columns_to_tenant(
+                                str(tenant.id), tenant.subdomain, db_name, schema_name
+                            )
+                            if column_success:
+                                print(f"[STARTUP]    ✓ Missing columns verified/added")
+                        except Exception as column_err:
+                            print(f"[STARTUP]    ⚠️  Column migration skipped: {column_err}")
+
                         migrated_count += 1
-                        print(f"[STARTUP] Migrated tenant: {tenant.subdomain} ({db_name}.{schema_name or 'public'})")
+                        print(f"[STARTUP]    ✅ Migration complete for {tenant.subdomain}")
+
                 except Exception as e:
                     error_count += 1
-                    print(f"[STARTUP] Migration failed for tenant {tenant.subdomain}: {e}")
+                    print(f"[STARTUP]    ❌ Migration failed for {tenant.subdomain}: {e}")
+                    import traceback as tb
+                    tb.print_exc()
 
-            print(f"[STARTUP] Auto-migration complete: {migrated_count} succeeded, {error_count} failed")
+            print("\n" + "=" * 80)
+            print(f"[STARTUP] ✅ COMPREHENSIVE MIGRATION COMPLETE")
+            print(f"[STARTUP]    Tenants: {migrated_count} succeeded, {error_count} failed")
+            print(f"[STARTUP]    Total tables verified/created: {total_tables_created}")
+            print("=" * 80 + "\n")
 
     except Exception as e:
-        print(f"[STARTUP] Auto-migration error: {e}")
+        print(f"\n[STARTUP] ❌ Auto-migration error: {e}")
+        traceback.print_exc()
+
+
+async def sync_role_tags_for_all_tenants():
+    """
+    Auto-sync role tags for all active tenants at startup.
+    This ensures all users have correct role tags without manual intervention.
+    """
+    from app.database import AsyncSessionLocal, get_tenant_engine
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm import sessionmaker
+
+    print("\n[STARTUP] 🔄 Auto-syncing role tags for all tenants...")
+
+    try:
+        async with AsyncSessionLocal() as db:
+            # Get all active tenants
+            result = await db.execute(
+                select(Tenant).where(Tenant.status == "ACTIVE")
+            )
+            tenants = result.scalars().all()
+
+            print(f"[STARTUP] Found {len(tenants)} active tenants")
+
+            total_synced = 0
+            tenant_count = 0
+
+            for tenant in tenants:
+                try:
+                    # Get tenant database connection
+                    engine = await get_tenant_engine(
+                        tenant.database_name,
+                        tenant.schema_name if tenant.isolation_type == "SCHEMA" else None
+                    )
+
+                    # Create session for tenant database
+                    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+                    async with async_session() as tenant_db:
+                        # Import here to avoid circular dependency
+                        from app.startup.rbac_sync import sync_all_role_tags_on_startup
+
+                        # Sync role tags for this tenant
+                        result = await sync_all_role_tags_on_startup(tenant_db)
+
+                        if result.get("success"):
+                            synced = result.get("users_synced", 0)
+                            if synced > 0:
+                                total_synced += synced
+                                tenant_count += 1
+                                print(f"[STARTUP] ✓ {tenant.subdomain}: Synced {synced} users")
+
+                    await engine.dispose()
+
+                except Exception as e:
+                    print(f"[STARTUP] ⚠️  Role tag sync failed for {tenant.subdomain}: {e}")
+
+            if total_synced > 0:
+                print(f"[STARTUP] ✅ Role tag auto-sync complete: {total_synced} users across {tenant_count} tenants")
+            else:
+                print(f"[STARTUP] ✓ All role tags already correct")
+
+    except Exception as e:
+        print(f"[STARTUP] ⚠️  Role tag auto-sync error: {e}")
         traceback.print_exc()
 
 
@@ -124,6 +240,10 @@ async def lifespan(app: FastAPI):
     # Run auto-migrations for all tenants BEFORE serving requests
     # This prevents deadlocks from concurrent migrations with user requests
     await run_auto_migrations_for_all_tenants()
+
+    # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
+    # This ensures all users have correct role tags without manual intervention
+    # TEMP DISABLED: await sync_role_tags_for_all_tenants()
 
     yield
     # Shutdown logic (if needed)

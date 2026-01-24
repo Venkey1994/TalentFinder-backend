@@ -137,6 +137,7 @@ class UserResponse(BaseModel):
     email: str
     name: str
     role: UserRole
+    role_display: Optional[str] = None  # Display name for frontend (e.g., "Owner" for tenant_admin)
     phone: Optional[str] = None
     avatar_url: Optional[str] = None
     is_active: bool

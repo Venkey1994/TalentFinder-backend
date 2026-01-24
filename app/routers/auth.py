@@ -219,12 +219,17 @@ async def get_current_user_info(
     can_upgrade_plan = current_user.is_tenant_admin or current_user.role.lower() == "admin"
     can_manage_billing_flag = current_user.is_tenant_admin or current_user.role.lower() == "admin"
 
+    # Get display name for role
+    from app.utils.role_utils import get_role_display_name
+    role_display = get_role_display_name(current_user.role)
+
     return UserResponse(
         id=current_user.id,
         tenant_id=current_user.tenant_id,
         email=current_user.email,
         name=current_user.name,
         role=current_user.role,
+        role_display=role_display,
         phone=None,  # CurrentUser doesn't have phone
         avatar_url=None,  # CurrentUser doesn't have avatar_url
         is_active=True,  # If we got here, user is active
