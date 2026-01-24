@@ -1859,7 +1859,22 @@ class AssessmentService:
                     })
 
         # Sort all activities by timestamp (newest first)
-        all_activities.sort(key=lambda x: x["timestamp"] or datetime.min, reverse=True)
+        # Handle timezone-aware/naive datetime comparison by converting to timestamp
+        def get_sort_key(activity):
+            ts = activity.get("timestamp")
+            if ts is None:
+                return (1, 0)  # None timestamps sort to end
+            # Convert to Unix timestamp for consistent comparison
+            try:
+                # Handle both timezone-aware and naive datetimes
+                if ts.tzinfo is not None:
+                    return (0, ts.timestamp())
+                else:
+                    return (0, ts.replace(tzinfo=None).timestamp() if hasattr(ts, 'timestamp') else 0)
+            except Exception:
+                return (1, 0)
+
+        all_activities.sort(key=get_sort_key, reverse=True)        
 
         # Apply search filter if provided (for lifecycle events)
         if search and category != "candidate_activity":
