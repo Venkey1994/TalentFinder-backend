@@ -185,6 +185,13 @@ class PreviousAnswer(BaseModel):
     is_locked: bool = False  # True = submitted (not editable), False = draft (editable)
 
 
+class QuestionStatus(BaseModel):
+    """Status of a question for progress tracking"""
+    question_number: int
+    has_answer: bool  # True if any answer (draft or submitted)
+    is_locked: bool  # True if submitted (locked)
+
+
 class QuestionResponse(BaseModel):
     """Current question to display - matches frontend CurrentQuestion interface"""
     question_id: str
@@ -218,6 +225,9 @@ class QuestionResponse(BaseModel):
 
     # Previous answer if resuming
     previous_answer: Optional[PreviousAnswer] = None
+
+    # All question statuses for progress tracking
+    all_question_statuses: Optional[List[QuestionStatus]] = None
 
 
 # Resolve forward reference for StartAssessmentResponse
@@ -1550,12 +1560,31 @@ async def get_generation_status(token: str, request: Request, _: None = Depends(
                 )
 
             if attempt.status == "ready" or attempt.status == "in_progress":
-                return GenerationStatusResponse(
-                    status="ready",
-                    questions_ready=True,
-                    total_questions=attempt.total_questions or 0,
-                    message="Questions are ready"
+                # IMPORTANT: Actually verify questions exist in database before saying "ready"
+                # This prevents race condition where status is "ready" but questions aren't committed yet
+                from sqlalchemy import func
+                question_count_result = await db.execute(
+                    select(func.count(AssessmentQuizAns.id))
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
                 )
+                actual_question_count = question_count_result.scalar() or 0
+
+                if actual_question_count > 0:
+                    return GenerationStatusResponse(
+                        status="ready",
+                        questions_ready=True,
+                        total_questions=actual_question_count,
+                        message="Questions are ready"
+                    )
+                else:
+                    # Status is "ready" but no questions found - still generating or commit pending
+                    print(f"[CANDIDATE] Status is ready but 0 questions found for attempt {attempt.id} - waiting for commit")
+                    return GenerationStatusResponse(
+                        status="generating",
+                        questions_ready=False,
+                        total_questions=0,
+                        message="Questions are being finalized..."
+                    )
             elif attempt.status == "generation_failed":
                 return GenerationStatusResponse(
                     status="failed",
@@ -1767,14 +1796,26 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
 
                 await db.commit()
 
-                # Get first question
-                first_q_result = await db.execute(
-                    select(AssessmentQuizAns)
-                    .where(AssessmentQuizAns.attempt_id == attempt.id)
-                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
-                    .limit(1)
-                )
-                first_q = first_q_result.scalar_one_or_none()
+                # Get first question with retry (handles race condition with background generation)
+                first_q = None
+                for retry in range(3):
+                    first_q_result = await db.execute(
+                        select(AssessmentQuizAns)
+                        .where(AssessmentQuizAns.attempt_id == attempt.id)
+                        .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                        .limit(1)
+                    )
+                    first_q = first_q_result.scalar_one_or_none()
+
+                    if first_q:
+                        break
+
+                    if retry < 2:
+                        print(f"[CANDIDATE] No questions found on attempt {retry + 1}, waiting 500ms...")
+                        await asyncio.sleep(0.5)  # Wait 500ms before retry
+
+                if not first_q:
+                    print(f"[CANDIDATE] WARNING: No questions found after 3 retries for attempt {attempt.id}")
 
                 # Build rounds info
                 rounds = []
@@ -2336,6 +2377,29 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     is_locked=question.is_locked or False,  # Include lock status
                 )
 
+            # Build all question statuses for progress tracking
+            # Get all questions if not already fetched
+            if not all_questions:
+                all_questions_result = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(AssessmentQuizAns.attempt_id == attempt.id)
+                    .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                )
+                all_questions = all_questions_result.scalars().all()
+
+            all_question_statuses = []
+            for idx, q in enumerate(all_questions):
+                has_answer = bool(
+                    q.candidate_answer_text or
+                    q.candidate_selected_options or
+                    q.candidate_code_submission
+                )
+                all_question_statuses.append(QuestionStatus(
+                    question_number=idx + 1,
+                    has_answer=has_answer,
+                    is_locked=q.is_locked or False
+                ))
+
             return QuestionResponse(
                 question_id=str(question.id),
                 question_number=overall_question_number,
@@ -2362,6 +2426,7 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     round_type=question.round_type,
                 ),
                 previous_answer=previous_answer,
+                all_question_statuses=all_question_statuses,
             )
 
     except HTTPException:
@@ -3344,6 +3409,55 @@ async def get_result(token: str, request: Request, _: None = Depends(block_authe
             assessment_result = result_query.scalar_one_or_none()
 
             if not assessment_result:
+                # Results not yet generated - check if scoring is stuck and auto-retry
+                # AUTO-RETRY LOGIC: If completed > 5 minutes ago and no result, re-trigger scoring
+                AUTO_RETRY_THRESHOLD_SECONDS = 300  # 5 minutes
+                MAX_AUTO_RETRIES = 3
+
+                should_auto_retry = False
+                time_since_completion = None
+
+                if attempt.completed_at:
+                    time_since_completion = (datetime.utcnow() - attempt.completed_at).total_seconds()
+
+                    # Check retry count (stored in attempt metadata or default to 0)
+                    current_retries = attempt.ai_generation_params.get("scoring_auto_retries", 0) if attempt.ai_generation_params else 0
+
+                    if time_since_completion > AUTO_RETRY_THRESHOLD_SECONDS and current_retries < MAX_AUTO_RETRIES:
+                        should_auto_retry = True
+                        print(f"[AUTO_RETRY] Scoring stuck for attempt {attempt.id}. Time since completion: {time_since_completion:.0f}s. Retry #{current_retries + 1}")
+
+                if should_auto_retry:
+                    # Update retry count
+                    if not attempt.ai_generation_params:
+                        attempt.ai_generation_params = {}
+                    attempt.ai_generation_params["scoring_auto_retries"] = current_retries + 1
+                    attempt.ai_generation_params["last_auto_retry_at"] = datetime.utcnow().isoformat()
+                    await db.commit()
+
+                    # Trigger background scoring
+                    print(f"[AUTO_RETRY] Auto-triggering background scoring for attempt {attempt.id}")
+                    asyncio.create_task(
+                        run_background_scoring(
+                            attempt_id=attempt.id,
+                            invitation_id=invitation.id,
+                            assessment_id=invitation.assessment_id,
+                            tenant_db_name=tenant_db_name,
+                            tenant_schema=tenant_schema,
+                            tenant_host=tenant_host,
+                            tenant_port=int(tenant_port) if tenant_port else None,
+                            isolation_type=isolation_type,
+                        )
+                    )
+
+                    # Return normal processing status - retry is silent to frontend
+                    return {
+                        "status": "processing",
+                        "message": "Results are being calculated. Please check back shortly.",
+                        "overall_score": None,
+                        "candidate_name": None,
+                    }
+
                 # Results not yet generated - return explicit null values so frontend can detect
                 return {
                     "status": "processing",

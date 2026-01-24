@@ -901,6 +901,7 @@ async def update_job_description(
     safe_print(f"[DEBUG] JD UPDATE {jd_id} - experience_min: {request.experience_min}, experience_max: {request.experience_max}")
     safe_print(f"[DEBUG] JD UPDATE {jd_id} - must_have_comments: {request.must_have_comments}")
     safe_print(f"[DEBUG] JD UPDATE {jd_id} - nice_to_have_comments: {request.nice_to_have_comments}")
+    safe_print(f"[DEBUG] JD UPDATE {jd_id} - MANDATORY FLAGS: experience={request.experience_mandatory}, education={request.education_mandatory}, industry={request.industry_mandatory}, location={request.location_mandatory}")
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
 
     try:

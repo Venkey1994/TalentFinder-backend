@@ -87,6 +87,12 @@ class JobDescription(Base):
     supported_languages = Column(JSONB, default=[])  # For coding assessment
     allow_overqualified = Column(Boolean, default=True)
 
+    # Mandatory flags - determines if criteria is Required vs Preferred in scoring
+    experience_mandatory = Column(Boolean, default=False)  # If True, experience is a Required criterion
+    education_mandatory = Column(Boolean, default=False)   # If True, education is a Required criterion
+    industry_mandatory = Column(Boolean, default=False)    # If True, industry is a Required criterion
+    location_mandatory = Column(Boolean, default=False)    # If True, location is a Required criterion
+
     # Metadata
     creation_method = Column(String(50), default="manual")
     ai_prompt = Column(Text, nullable=True)  # Original AI prompt used to generate JD

@@ -46,6 +46,11 @@ class OdooScoringService:
         education_level: str,
         industry_type: str,
         location: str,
+        # Mandatory flags from JD stage 2 - determines Required vs Preferred
+        experience_mandatory: bool = False,
+        education_mandatory: bool = False,
+        industry_mandatory: bool = False,
+        location_mandatory: bool = False,
     ) -> Dict[str, Any]:
         """
         Score a resume using Odoo-style separate evaluations run in parallel.
@@ -62,21 +67,116 @@ class OdooScoringService:
         print(f"[ODOO-SCORING] Must have skills: {must_have_skills}")
         print(f"[ODOO-SCORING] Experience level: {experience_level}")
         print(f"[ODOO-SCORING] Education level: {education_level}")
+        print(f"[ODOO-SCORING] Industry type: {industry_type}")
+        print(f"[ODOO-SCORING] Location: {location}")
         print(f"[ODOO-SCORING] ===================================")
 
-        # Run all evaluations in parallel (same as Odoo's all_function_evaluation)
-        tasks = [
-            self.evaluate_job_title(resume_text, jd_title),
-            self.evaluate_experience_level(resume_text, jd_title, experience_level),
-            self.evaluate_must_have_skills(resume_text, must_have_skills, jd_title, jd_description),
-            self.evaluate_must_have_comments(resume_text, must_have_comments),
-            self.evaluate_education(resume_text, education_level),
-            self.evaluate_job_hopping(resume_text),
-            self.evaluate_nice_to_have_skills(resume_text, nice_to_have_skills),
-            self.evaluate_nice_to_have_comments(resume_text, nice_to_have_comments),
-            self.evaluate_industry(resume_text, industry_type, jd_title),
-            self.evaluate_location(resume_text, location),
-        ]
+        # ============================================================
+        # ONLY SCORE CRITERIA WHERE DATA WAS PROVIDED IN JD STAGE 2
+        # Skip criteria with empty/missing data
+        # ============================================================
+        tasks = []
+        criterion_names = []
+
+        # Job Title - always evaluate if JD has a title
+        if jd_title and jd_title.strip():
+            tasks.append(self.evaluate_job_title(resume_text, jd_title))
+            criterion_names.append("job_title")
+            print(f"[ODOO-SCORING] Including: job_title")
+
+        # Experience Level - only evaluate if provided
+        if experience_level and experience_level.strip() and experience_level.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_experience_level(resume_text, jd_title, experience_level))
+            criterion_names.append("experience")
+            print(f"[ODOO-SCORING] Including: experience ({experience_level})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: experience (no data provided)")
+
+        # Must Have Skills - only evaluate if provided
+        if must_have_skills and len(must_have_skills) > 0:
+            tasks.append(self.evaluate_must_have_skills(resume_text, must_have_skills, jd_title, jd_description))
+            criterion_names.append("must_have_skills")
+            print(f"[ODOO-SCORING] Including: must_have_skills ({len(must_have_skills)} skills)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: must_have_skills (no data provided)")
+
+        # Must Have Comments - only evaluate if provided
+        if must_have_comments and len(must_have_comments) > 0:
+            tasks.append(self.evaluate_must_have_comments(resume_text, must_have_comments))
+            criterion_names.append("must_have_comments")
+            print(f"[ODOO-SCORING] Including: must_have_comments ({len(must_have_comments)} comments)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: must_have_comments (no data provided)")
+
+        # Education Level - only evaluate if provided
+        if education_level and education_level.strip() and education_level.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_education(resume_text, education_level))
+            criterion_names.append("education")
+            print(f"[ODOO-SCORING] Including: education ({education_level})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
+
+        # Job Hopping - always evaluate (no input required)
+        tasks.append(self.evaluate_job_hopping(resume_text))
+        criterion_names.append("job_hopping")
+        print(f"[ODOO-SCORING] Including: job_hopping")
+
+        # Nice to Have Skills - only evaluate if provided
+        if nice_to_have_skills and len(nice_to_have_skills) > 0:
+            tasks.append(self.evaluate_nice_to_have_skills(resume_text, nice_to_have_skills))
+            criterion_names.append("nice_to_have_skills")
+            print(f"[ODOO-SCORING] Including: nice_to_have_skills ({len(nice_to_have_skills)} skills)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: nice_to_have_skills (no data provided)")
+
+        # Nice to Have Comments - only evaluate if provided
+        if nice_to_have_comments and len(nice_to_have_comments) > 0:
+            tasks.append(self.evaluate_nice_to_have_comments(resume_text, nice_to_have_comments))
+            criterion_names.append("nice_to_have_comments")
+            print(f"[ODOO-SCORING] Including: nice_to_have_comments ({len(nice_to_have_comments)} comments)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: nice_to_have_comments (no data provided)")
+
+        # Industry Type - only evaluate if provided
+        if industry_type and industry_type.strip() and industry_type.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_industry(resume_text, industry_type, jd_title))
+            criterion_names.append("industry")
+            print(f"[ODOO-SCORING] Including: industry ({industry_type})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: industry (no data provided)")
+
+        # Location - only evaluate if provided
+        if location and location.strip() and location.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_location(resume_text, location))
+            criterion_names.append("location")
+            print(f"[ODOO-SCORING] Including: location ({location})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: location (no data provided)")
+
+        print(f"[ODOO-SCORING] Total criteria to evaluate: {len(tasks)} - {criterion_names}")
+        print(f"[ODOO-SCORING] Mandatory flags - Experience: {experience_mandatory}, Education: {education_mandatory}, Industry: {industry_mandatory}, Location: {location_mandatory}")
+
+        # If no tasks to run, return a default score
+        if len(tasks) == 0:
+            print(f"[ODOO-SCORING] WARNING: No criteria to evaluate!")
+            return {
+                "criteria_scores": {},
+                "score_breakdown": [],
+                "essential_score": 0,
+                "non_essential_score": 0,
+                "overall_score": 0,
+                "match_status": "no_match",
+                "required_criteria": [],
+                "preferred_criteria": [],
+                "required_sum": 0,
+                "required_max": 0,
+                "preferred_sum": 0,
+                "preferred_max": 0,
+                "evaluation_reasoning": "No criteria provided in JD to evaluate",
+                "strengths": [],
+                "gaps": [],
+                "ai_summary": "No criteria provided in JD to evaluate"
+            }
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -84,29 +184,44 @@ class OdooScoringService:
         criteria_scores = {}
         score_records = []
 
-        criterion_names = [
-            "job_title", "experience", "must_have_skills", "must_have_comments",
-            "education", "job_hopping", "nice_to_have_skills", "nice_to_have_comments",
-            "industry", "location"
-        ]
-
         # ============================================================
-        # SIMPLE SCORING FORMULA
+        # DYNAMIC SCORING FORMULA - Only count criteria that were evaluated
+        # Respects mandatory flags from JD stage 2 to determine Required vs Preferred
         # ============================================================
         # Required %  = (sum of required scores) / (num_required × 10) × 100
         # Preferred % = (sum of preferred scores) / (num_preferred × 10) × 100
         # Final Score = (Required % + Preferred %) / 2
+        # If no required criteria provided, use only preferred score
+        # If no preferred criteria provided, use only required score
         # ============================================================
 
-        # Required criteria (2 criteria)
-        essential_criteria = ["must_have_skills", "must_have_comments"]
+        # Build essential criteria list based on mandatory flags from JD stage 2
+        # Must-have skills and comments are always required if provided
+        essential_criteria_base = ["must_have_skills", "must_have_comments"]
 
-        # Preferred criteria (8 criteria)
-        non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
-                                   "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+        # Add other criteria to essential if marked as mandatory in JD
+        if experience_mandatory and "experience" in criterion_names:
+            essential_criteria_base.append("experience")
+        if education_mandatory and "education" in criterion_names:
+            essential_criteria_base.append("education")
+        if industry_mandatory and "industry" in criterion_names:
+            essential_criteria_base.append("industry")
+        if location_mandatory and "location" in criterion_names:
+            essential_criteria_base.append("location")
+
+        # Required criteria - only count if they were actually evaluated
+        essential_criteria = [c for c in essential_criteria_base if c in criterion_names]
+
+        # Preferred criteria - all others that are not essential and were evaluated
+        all_possible_criteria = ["job_title", "experience", "education", "job_hopping",
+                                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+        non_essential_criteria = [c for c in all_possible_criteria if c in criterion_names and c not in essential_criteria]
 
         num_essential = len(essential_criteria)
         num_non_essential = len(non_essential_criteria)
+
+        print(f"[ODOO-SCORING] Essential (Required) criteria: {essential_criteria}")
+        print(f"[ODOO-SCORING] Non-essential (Preferred) criteria: {non_essential_criteria}")
 
         # Track raw scores
         essential_raw_total = 0
@@ -159,19 +274,39 @@ class OdooScoringService:
         # Final = (Required % + Preferred %) / 2
 
         # Required (Essential) Score %
-        required_max = num_essential * 10  # 2 × 10 = 20
+        required_max = num_essential * 10  # num_essential × 10
         essential_score_pct = round(
             (essential_raw_total / required_max) * 100, 2
         ) if required_max > 0 else 0
 
         # Preferred (Non-Essential) Score %
-        preferred_max = num_non_essential * 10  # 8 × 10 = 80
+        preferred_max = num_non_essential * 10  # num_non_essential × 10
         non_essential_score_pct = round(
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # Final Score = (Required % + Preferred %) / 2
-        overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
+        # ============================================================
+        # Final Score Calculation - Handle missing criteria types
+        # ============================================================
+        # If both required and preferred criteria exist: average them
+        # If only required criteria exist: use required score
+        # If only preferred criteria exist: use preferred score
+        # ============================================================
+        if num_essential > 0 and num_non_essential > 0:
+            # Both types exist - average them
+            overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
+        elif num_essential > 0:
+            # Only required criteria - use required score as overall
+            overall_score = essential_score_pct
+        elif num_non_essential > 0:
+            # Only preferred criteria - use preferred score as overall
+            overall_score = non_essential_score_pct
+        else:
+            overall_score = 0
+
+        print(f"[ODOO-SCORING] Required: {essential_raw_total}/{required_max} = {essential_score_pct}%")
+        print(f"[ODOO-SCORING] Preferred: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}%")
+        print(f"[ODOO-SCORING] Overall: {overall_score}%")
 
         # ============================================================
         # CLASSIFICATION based on overall score
@@ -183,28 +318,44 @@ class OdooScoringService:
         else:
             match_status = "no_match"
 
-        # Build detailed breakdown for UI display
-        required_breakdown = [
-            {"name": "Must Have Skills", "score": criteria_scores.get("must_have_skills", {}).get("score", 0), "max": 10},
-            {"name": "Must Have Comments", "score": criteria_scores.get("must_have_comments", {}).get("score", 0), "max": 10},
-        ]
-        preferred_breakdown = [
-            {"name": "Job Title", "score": criteria_scores.get("job_title", {}).get("score", 0), "max": 10},
-            {"name": "Experience", "score": criteria_scores.get("experience", {}).get("score", 0), "max": 10},
-            {"name": "Education", "score": criteria_scores.get("education", {}).get("score", 0), "max": 10},
-            {"name": "Job Hopping", "score": criteria_scores.get("job_hopping", {}).get("score", 0), "max": 10},
-            {"name": "Nice to Have Skills", "score": criteria_scores.get("nice_to_have_skills", {}).get("score", 0), "max": 10},
-            {"name": "Nice to Have Comments", "score": criteria_scores.get("nice_to_have_comments", {}).get("score", 0), "max": 10},
-            {"name": "Industry", "score": criteria_scores.get("industry", {}).get("score", 0), "max": 10},
-            {"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10},
-        ]
+        # Build detailed breakdown for UI display - ONLY INCLUDE EVALUATED CRITERIA
+        required_breakdown = []
+        if "must_have_skills" in criterion_names:
+            required_breakdown.append({"name": "Must Have Skills", "score": criteria_scores.get("must_have_skills", {}).get("score", 0), "max": 10})
+        if "must_have_comments" in criterion_names:
+            required_breakdown.append({"name": "Must Have Comments", "score": criteria_scores.get("must_have_comments", {}).get("score", 0), "max": 10})
+
+        preferred_breakdown = []
+        if "job_title" in criterion_names:
+            preferred_breakdown.append({"name": "Job Title", "score": criteria_scores.get("job_title", {}).get("score", 0), "max": 10})
+        if "experience" in criterion_names:
+            preferred_breakdown.append({"name": "Experience", "score": criteria_scores.get("experience", {}).get("score", 0), "max": 10})
+        if "education" in criterion_names:
+            preferred_breakdown.append({"name": "Education", "score": criteria_scores.get("education", {}).get("score", 0), "max": 10})
+        if "job_hopping" in criterion_names:
+            preferred_breakdown.append({"name": "Job Hopping", "score": criteria_scores.get("job_hopping", {}).get("score", 0), "max": 10})
+        if "nice_to_have_skills" in criterion_names:
+            preferred_breakdown.append({"name": "Nice to Have Skills", "score": criteria_scores.get("nice_to_have_skills", {}).get("score", 0), "max": 10})
+        if "nice_to_have_comments" in criterion_names:
+            preferred_breakdown.append({"name": "Nice to Have Comments", "score": criteria_scores.get("nice_to_have_comments", {}).get("score", 0), "max": 10})
+        if "industry" in criterion_names:
+            preferred_breakdown.append({"name": "Industry", "score": criteria_scores.get("industry", {}).get("score", 0), "max": 10})
+        if "location" in criterion_names:
+            preferred_breakdown.append({"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10})
 
         # Build evaluation reasoning string
-        eval_reasoning = (
-            f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% | "
-            f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% | "
-            f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
-        )
+        if num_essential > 0 and num_non_essential > 0:
+            eval_reasoning = (
+                f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% | "
+                f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% | "
+                f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
+            )
+        elif num_essential > 0:
+            eval_reasoning = f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% (No preferred criteria provided)"
+        elif num_non_essential > 0:
+            eval_reasoning = f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% (No required criteria provided)"
+        else:
+            eval_reasoning = "No criteria provided to evaluate"
 
         # Generate detailed AI insights (summary, strengths, gaps)
         ai_insights = await self.generate_ai_insights(
