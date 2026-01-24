@@ -621,7 +621,7 @@ class ScoringService:
         if user_ids:
             user_query = select(User).where(User.id.in_(user_ids))
             user_result = await self.db.execute(user_query)
-            users = {str(u.id): u.name for u in user_result.scalars().all()}
+            users = {str(u.id): u.full_name for u in user_result.scalars().all()}
             for item in items:
                 if item.get("scored_by_id"):
                     item["scored_by"] = users.get(item["scored_by_id"], "System")
