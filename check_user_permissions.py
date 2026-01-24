@@ -1,129 +1,98 @@
 #!/usr/bin/env python3
-"""
-Script to check permissions for a specific user
-"""
+"""Check user permissions for tenant admin"""
 import asyncio
-import sys
-from uuid import UUID
 from sqlalchemy import text
-
-sys.path.insert(0, '/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend')
-
+from sqlalchemy.ext.asyncio import create_async_engine
 from app.config import settings
-from app.tenant_db import TenantDatabaseManager
 
+async def check_user_permissions(email: str, tenant_schema: str):
+    tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/talentflow_trail"
+    engine = create_async_engine(tenant_url, echo=False)
 
-async def check_user_permissions(tenant_db: str, schema_name: str, user_id: str):
-    """Check all permissions for a specific user"""
-    print(f"\n{'='*80}")
-    print(f"Checking permissions for user: {user_id}")
-    print(f"In database: {tenant_db}")
-    print(f"In schema: {schema_name}")
-    print(f"{'='*80}\n")
+    async with engine.begin() as conn:
+        await conn.execute(text(f'SET search_path TO {tenant_schema}, public'))
 
-    session_maker = await TenantDatabaseManager.get_session_maker(tenant_db)
+        # Get user info
+        result = await conn.execute(text("""
+            SELECT id, email, name, is_active
+            FROM users
+            WHERE email = :email
+        """), {"email": email})
+        user = result.fetchone()
 
-    async with session_maker() as session:
-        # Set the schema search path
-        await session.execute(text(f"SET search_path TO {schema_name}, public"))
-        # Get user details with all permission columns
-        result = await session.execute(
-            text("""
-                SELECT
-                    email, full_name, role, is_active,
-                    -- Legacy permissions
-                    can_create_jd, can_manage_jd, can_upload_resumes, can_view_resumes,
-                    can_access_internal_db, can_create_assessments, can_view_analytics,
-                    can_manage_settings, can_manage_users,
-                    can_view_billing, can_view_invoices, can_view_usage,
-                    -- Feature flags
-                    can_run_scoring, can_run_ai_interviews, can_run_ai_match,
-                    can_bulk_operations, can_export, can_api_access,
-                    -- Granular permissions
-                    can_manage_roles, can_view_jd, can_update_jd, can_delete_jd,
-                    can_view_billing_granular, can_update_billing, can_manage_billing,
-                    can_view_invoices_granular, can_view_usage_granular
-                FROM users
-                WHERE id = :user_id
-            """),
-            {"user_id": UUID(user_id)}
-        )
-        row = result.fetchone()
-
-        if not row:
-            print(f"[ERROR] User not found: {user_id}")
+        if not user:
+            print(f"❌ User {email} not found in schema {tenant_schema}")
             return
 
-        print(f"User: {row[1]} ({row[0]})")
-        print(f"Role: {row[2]}")
-        print(f"Active: {row[3]}")
-        print(f"\n{'='*80}")
-        print("LEGACY PERMISSIONS:")
-        print(f"{'='*80}")
-        print(f"  can_create_jd:              {row[4]}")
-        print(f"  can_manage_jd:              {row[5]}")
-        print(f"  can_upload_resumes:         {row[6]}")
-        print(f"  can_view_resumes:           {row[7]}")
-        print(f"  can_access_internal_db:     {row[8]}")
-        print(f"  can_create_assessments:     {row[9]}")
-        print(f"  can_view_analytics:         {row[10]}")
-        print(f"  can_manage_settings:        {row[11]}")
-        print(f"  can_manage_users:           {row[12]}")
-        print(f"  can_view_billing:           {row[13]} ✓ (should be TRUE for billing_manager)")
-        print(f"  can_view_invoices:          {row[14]} ✓ (should be TRUE for billing_manager)")
-        print(f"  can_view_usage:             {row[15]} ✓ (should be TRUE for billing_manager)")
+        print("\n" + "="*60)
+        print(f"USER: {user.email}")
+        print("="*60)
+        print(f"ID: {user.id}")
+        print(f"Name: {user.name}")
+        print(f"Active: {user.is_active}")
 
-        print(f"\n{'='*80}")
-        print("FEATURE FLAGS:")
-        print(f"{'='*80}")
-        print(f"  can_run_scoring:            {row[16]}")
-        print(f"  can_run_ai_interviews:      {row[17]}")
-        print(f"  can_run_ai_match:           {row[18]}")
-        print(f"  can_bulk_operations:        {row[19]}")
-        print(f"  can_export:                 {row[20]}")
-        print(f"  can_api_access:             {row[21]}")
+        # Get user's roles
+        result = await conn.execute(text("""
+            SELECT r.id, r.code, r.name, r.is_system, ur.is_active
+            FROM user_roles ur
+            JOIN roles r ON ur.role_id = r.id
+            WHERE ur.user_id = :user_id
+            ORDER BY r.priority DESC
+        """), {"user_id": user.id})
+        roles = result.fetchall()
 
-        print(f"\n{'='*80}")
-        print("GRANULAR PERMISSIONS:")
-        print(f"{'='*80}")
-        print(f"  can_manage_roles:           {row[22]}")
-        print(f"  can_view_jd:                {row[23]}")
-        print(f"  can_update_jd:              {row[24]}")
-        print(f"  can_delete_jd:              {row[25]}")
-        print(f"  can_view_billing_granular:  {row[26]}")
-        print(f"  can_update_billing:         {row[27]}")
-        print(f"  can_manage_billing:         {row[28]}")
-        print(f"  can_view_invoices_granular: {row[29]}")
-        print(f"  can_view_usage_granular:    {row[30]}")
+        print("\n" + "="*60)
+        print(f"ASSIGNED ROLES ({len(roles)})")
+        print("="*60)
+        if roles:
+            for role in roles:
+                status = "✅" if role.is_active else "❌"
+                print(f"{status} {role.code:20s} {role.name:20s} (System: {role.is_system})")
+        else:
+            print("❌ NO ROLES ASSIGNED TO THIS USER!")
+            print("\nThis is the problem! The user needs a role assigned.")
 
-        print(f"\n{'='*80}")
+        # Get user's permissions
+        result = await conn.execute(text("""
+            SELECT DISTINCT p.code, p.name, p.module, p.action
+            FROM user_roles ur
+            JOIN roles r ON ur.role_id = r.id
+            JOIN role_permissions rp ON r.id = rp.role_id
+            JOIN permissions p ON rp.permission_id = p.id
+            WHERE ur.user_id = :user_id
+            AND ur.is_active = TRUE
+            ORDER BY p.module, p.code
+        """), {"user_id": user.id})
+        permissions = result.fetchall()
 
-        # Check if billing permissions are correct
-        if row[2].lower() == "billing_manager":
-            billing_ok = row[13] and row[14] and row[15]  # Legacy billing perms
-            if billing_ok:
-                print("✓ Billing permissions are CORRECT in database")
+        print("\n" + "="*60)
+        print(f"EFFECTIVE PERMISSIONS ({len(permissions)})")
+        print("="*60)
+        if permissions:
+            current_module = None
+            for perm in permissions:
+                if perm.module != current_module:
+                    current_module = perm.module
+                    print(f"\n[{current_module.upper()}]")
+                print(f"  ✓ {perm.code:30s} - {perm.name}")
+
+            # Check for internal_db:read specifically
+            has_internal_db = any(p.code == 'internal_db:read' for p in permissions)
+            print("\n" + "="*60)
+            print("INTERNAL_DB:READ PERMISSION CHECK")
+            print("="*60)
+            if has_internal_db:
+                print("✅ User HAS internal_db:read permission")
             else:
-                print("✗ Billing permissions are INCORRECT in database")
-                print("\n  These should be TRUE for billing_manager:")
-                if not row[13]:
-                    print("  - can_view_billing")
-                if not row[14]:
-                    print("  - can_view_invoices")
-                if not row[15]:
-                    print("  - can_view_usage")
-        print(f"{'='*80}\n")
+                print("❌ User DOES NOT have internal_db:read permission")
+        else:
+            print("❌ NO PERMISSIONS - USER HAS NO ACTIVE ROLES!")
 
-
-async def main():
-    """Main function"""
-    # User from the error message
-    USER_ID = "b9bbed56-c1fc-4f7a-863d-10954d84149f"
-    TENANT_DB = "talentflow_trail"
-    SCHEMA_NAME = "tenant_e7ebab9a_37e6_4191_bd59_a2496a20da37"
-
-    await check_user_permissions(TENANT_DB, SCHEMA_NAME, USER_ID)
-
+    await engine.dispose()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    import sys
+    email = sys.argv[1] if len(sys.argv) > 1 else "admin@example.com"
+    schema = sys.argv[2] if len(sys.argv) > 2 else "tenant_e7ebab9a_37e6_4191_bd59_a2496a20da37"
+    
+    asyncio.run(check_user_permissions(email, schema))

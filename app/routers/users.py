@@ -431,12 +431,12 @@ async def check_user_limit(
 def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
     """Convert user dict to UserResponse-compatible dict - reads from boolean columns"""
 
-    # Map tenant role back to main role format (handle uppercase)
-    # Keep custom roles as-is, only normalize known roles
+    # Get role (no normalization - keep as-is)
     role_str = (user.get("role") or "recruiter").lower()
-    if role_str == "admin":
-        role_str = "tenant_admin"
-    # Don't default unknown roles to recruiter - keep custom role names
+
+    # Get display name for role
+    from app.utils.role_utils import get_role_display_name
+    role_display = get_role_display_name(role_str)
 
     # Helper function to safely get boolean value
     def get_bool(key: str) -> bool:
@@ -449,6 +449,7 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
         "email": user.get("email"),
         "name": user.get("full_name") or user.get("email"),
         "role": role_str,
+        "role_display": role_display,
         "phone": user.get("phone"),
         "avatar_url": user.get("avatar_url"),
         "is_active": user.get("is_active", True),

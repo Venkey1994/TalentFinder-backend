@@ -273,6 +273,7 @@ CREATE TABLE resumes (
     education JSONB DEFAULT '[]',
     experience_years DECIMAL(4,1),
     certifications JSONB DEFAULT '[]',
+    "references" JSONB DEFAULT '[]',  -- References (quoted because it's a SQL keyword)
     location VARCHAR(255),
     notice_period VARCHAR(50),
 

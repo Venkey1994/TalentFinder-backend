@@ -284,7 +284,58 @@ class RBACService:
                 auto_commit=True,
             )
 
+        # ✅ SYNC: Update users.role column for all users with this role
+        # This ensures role tags are up-to-date in the UI
+        await RBACService._sync_role_tags_for_role(db, role_id)
+
         return role_dict
+
+    @staticmethod
+    async def _sync_role_tags_for_role(
+        db: AsyncSession,
+        role_id: int
+    ) -> int:
+        """
+        Update users.role column for all users assigned to this role.
+        Returns count of users updated.
+        """
+        from sqlalchemy import text
+
+        # Get the role to get its code
+        role = await RBACService.get_role_by_id(db, role_id)
+        if not role:
+            return 0
+
+        # Find all users with this role as their primary (first) active role
+        result = await db.execute(
+            select(UserRole.user_id)
+            .where(and_(
+                UserRole.role_id == role_id,
+                UserRole.is_active == True
+            ))
+            .distinct()
+        )
+        user_ids = [row[0] for row in result.fetchall()]
+
+        if not user_ids:
+            return 0
+
+        # Update users.role column for each user
+        # Use their primary (first) role, which might be this role
+        count = 0
+        for user_id in user_ids:
+            user_roles = await RBACService.get_user_roles(db, user_id)
+            if user_roles and len(user_roles) > 0:
+                primary_role_code = user_roles[0].role.code
+                await db.execute(
+                    text("UPDATE users SET role = :role WHERE id = :user_id"),
+                    {"role": primary_role_code, "user_id": user_id}
+                )
+                count += 1
+
+        await db.commit()
+        print(f"[ROLE TAG SYNC] Updated role tags for {count} users with role: {role.code}")
+        return count
 
     @staticmethod
     async def delete_role(
@@ -400,6 +451,23 @@ class RBACService:
 
         await db.commit()
 
+        # ✅ AUTO-SYNC: Update users.role column immediately
+        from sqlalchemy import text
+        if new_user_roles and len(new_user_roles) > 0:
+            primary_role_code = new_user_roles[0].role.code if new_user_roles[0].role else role_ids[0]
+            # Get the role to ensure we have the code
+            if isinstance(primary_role_code, int):
+                role = await RBACService.get_role_by_id(db, primary_role_code)
+                if role:
+                    primary_role_code = role.code
+
+            await db.execute(
+                text("UPDATE users SET role = :role WHERE id = :user_id"),
+                {"role": primary_role_code, "user_id": user_id}
+            )
+            await db.commit()
+            print(f"[AUTO-SYNC] ✅ Updated role tag to '{primary_role_code}' for user {user_id}")
+
         # Create audit log using existing audit system
         if tenant_id:
             await log_audit(
@@ -439,13 +507,14 @@ class RBACService:
         # Get user's roles
         user_roles = await RBACService.get_user_roles(db, user_id)
 
-        # Update users.role column with primary role name
+        # Update users.role column with primary role CODE (not name!)
+        # IMPORTANT: Use role.code for consistency with UI lookup
         if user_roles and len(user_roles) > 0:
-            primary_role_name = user_roles[0].role.name
-            print(f"\n[SYNC PERMISSIONS] Updating role column to: {primary_role_name}")
+            primary_role_code = user_roles[0].role.code
+            print(f"\n[SYNC PERMISSIONS] Updating role column to: {primary_role_code}")
             await db.execute(
                 text("UPDATE users SET role = :role WHERE id = :user_id"),
-                {"role": primary_role_name.lower(), "user_id": user_id}
+                {"role": primary_role_code, "user_id": user_id}
             )
             await db.commit()
 
