@@ -4,6 +4,7 @@ Resume Scoring Router
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel
@@ -908,6 +909,17 @@ async def list_all_scored_resumes(
     result = await db.execute(query)
     rows = result.all()
 
+    # Collect unique scored_by user IDs for batch lookup from main_db
+    user_ids = list(set(row[0].scored_by for row in rows if row[0].scored_by))
+
+    # Fetch user names from main database (use raw SQL since column is full_name in DB)
+    user_names = {}
+    if user_ids:
+        user_query = text("SELECT id, full_name FROM users WHERE id = ANY(:ids)")
+        user_result = await main_db.execute(user_query, {"ids": user_ids})
+        for user_row in user_result.all():
+            user_names[str(user_row.id)] = user_row.full_name
+
     # Format response
     items = []
     for row in rows:
@@ -921,6 +933,10 @@ async def list_all_scored_resumes(
             computed_match_status = "Partial Match"
         else:
             computed_match_status = "No Match"
+
+        # Get scored_by_name from lookup
+        scored_by_id = str(score.scored_by) if score.scored_by else None
+        scored_by_name = user_names.get(scored_by_id, "System") if scored_by_id else "System"
 
         items.append({
             "id": str(score.id),
@@ -942,7 +958,8 @@ async def list_all_scored_resumes(
             "experience": row.experience,
             "education": row.education,
             "certifications": row.certifications or [],
-            "scored_by": str(score.scored_by) if score.scored_by else None,
+            "scored_by": scored_by_id,
+            "scored_by_name": scored_by_name,
             "created_at": score.created_at.isoformat() if score.created_at else None,
         })
 
@@ -1456,9 +1473,79 @@ async def bulk_download_scorecards(
                 if not jd:
                     continue
 
-                # Build breakdown array with ALL 10 standard criteria
-                breakdown = build_criteria_breakdown(score.scoring_details)
+                # Build breakdown using JD's mandatory flags (same logic as API response)
+                CRITERIA_NAMES = {
+                    "job_title": "Job Title",
+                    "experience": "Experience",
+                    "must_have_skills": "Must Have Skills",
+                    "education": "Education",
+                    "must_have_comments": "Must Have Comments",
+                    "nice_to_have_skills": "Nice To Have Skills",
+                    "nice_to_have_comments": "Nice To Have Comments",
+                    "industry": "Industry",
+                    "location": "Location",
+                    "job_hopping": "Job Hopping",
+                }
+
+                # Build essential criteria based on JD's mandatory flags
+                essential_criteria_keys = {"must_have_skills", "must_have_comments"}
+                if getattr(jd, 'experience_mandatory', False):
+                    essential_criteria_keys.add("experience")
+                if getattr(jd, 'education_mandatory', False):
+                    essential_criteria_keys.add("education")
+                if getattr(jd, 'industry_mandatory', False):
+                    essential_criteria_keys.add("industry")
+                if getattr(jd, 'location_mandatory', False):
+                    essential_criteria_keys.add("location")
+
                 criteria_scores = score.scoring_details or {}
+                breakdown = []
+
+                for key, data in criteria_scores.items():
+                    if key not in CRITERIA_NAMES:
+                        continue
+
+                    name = CRITERIA_NAMES[key]
+                    is_essential = key in essential_criteria_keys
+
+                    if isinstance(data, dict):
+                        score_value = data.get("score", 0) or 0
+                        reasoning = data.get("reasoning", "Not evaluated")
+                    else:
+                        score_value = 0
+                        reasoning = "Not evaluated"
+
+                    score_float = float(score_value) if score_value is not None else 0.0
+
+                    breakdown.append({
+                        "category": name,
+                        "key": key,
+                        "rating": int(score_float),
+                        "max_rating": 10,
+                        "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+                        "requirement": "Required" if is_essential else "Preferred",
+                        "score": int(score_float * 10),
+                        "reasoning": reasoning,
+                        "is_essential": is_essential
+                    })
+
+                # Sort by consistent order
+                CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
+                                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+                breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
+
+                # Calculate actual required and preferred scores
+                essential_items = [item for item in breakdown if item["is_essential"]]
+                non_essential_items = [item for item in breakdown if not item["is_essential"]]
+
+                num_essential = len(essential_items)
+                num_non_essential = len(non_essential_items)
+
+                essential_raw_total = sum(item["rating"] for item in essential_items)
+                non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
+
+                required_percentage = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+                preferred_percentage = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
                 # Generate PDF
                 pdf_bytes = pdf_scorecard_service.generate_scorecard(
@@ -1471,8 +1558,8 @@ async def bulk_download_scorecards(
                     ai_summary=score.ai_summary or "No evaluation available",
                     strengths=score.strengths or [],
                     gaps=score.weaknesses or [],
-                    required_score=65.0,
-                    preferred_score=100.0
+                    required_score=required_percentage,
+                    preferred_score=preferred_percentage
                 )
 
                 # Add PDF to ZIP with candidate name
@@ -1552,9 +1639,81 @@ async def download_scorecard_pdf(
     if not jd:
         raise HTTPException(status_code=404, detail="Job description not found")
 
-    # Build breakdown array with ALL 10 standard criteria
-    breakdown = build_criteria_breakdown(score.scoring_details)
+    # Build breakdown using JD's mandatory flags (same logic as API response)
+    CRITERIA_NAMES = {
+        "job_title": "Job Title",
+        "experience": "Experience",
+        "must_have_skills": "Must Have Skills",
+        "education": "Education",
+        "must_have_comments": "Must Have Comments",
+        "nice_to_have_skills": "Nice To Have Skills",
+        "nice_to_have_comments": "Nice To Have Comments",
+        "industry": "Industry",
+        "location": "Location",
+        "job_hopping": "Job Hopping",
+    }
+
+    # Build essential criteria based on JD's mandatory flags
+    essential_criteria_keys = {"must_have_skills", "must_have_comments"}
+    if getattr(jd, 'experience_mandatory', False):
+        essential_criteria_keys.add("experience")
+    if getattr(jd, 'education_mandatory', False):
+        essential_criteria_keys.add("education")
+    if getattr(jd, 'industry_mandatory', False):
+        essential_criteria_keys.add("industry")
+    if getattr(jd, 'location_mandatory', False):
+        essential_criteria_keys.add("location")
+
     criteria_scores = score.scoring_details or {}
+    breakdown = []
+
+    for key, data in criteria_scores.items():
+        if key not in CRITERIA_NAMES:
+            continue
+
+        name = CRITERIA_NAMES[key]
+        is_essential = key in essential_criteria_keys
+
+        if isinstance(data, dict):
+            score_value = data.get("score", 0) or 0
+            reasoning = data.get("reasoning", "Not evaluated")
+        else:
+            score_value = 0
+            reasoning = "Not evaluated"
+
+        score_float = float(score_value) if score_value is not None else 0.0
+
+        breakdown.append({
+            "category": name,
+            "key": key,
+            "rating": int(score_float),
+            "max_rating": 10,
+            "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+            "requirement": "Required" if is_essential else "Preferred",
+            "score": int(score_float * 10),
+            "reasoning": reasoning,
+            "is_essential": is_essential
+        })
+
+    # Sort by consistent order
+    CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
+                      "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+    breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
+
+    # Calculate actual required and preferred scores
+    essential_items = [item for item in breakdown if item["is_essential"]]
+    non_essential_items = [item for item in breakdown if not item["is_essential"]]
+
+    num_essential = len(essential_items)
+    num_non_essential = len(non_essential_items)
+
+    essential_raw_total = sum(item["rating"] for item in essential_items)
+    non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
+
+    # Required % = sum / (num × 10) × 100
+    required_percentage = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+    # Preferred % = sum / (num × 10) × 100
+    preferred_percentage = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
     # Generate PDF
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
@@ -1567,8 +1726,8 @@ async def download_scorecard_pdf(
         ai_summary=score.ai_summary or "No evaluation available",
         strengths=score.strengths or [],
         gaps=score.weaknesses or [],
-        required_score=65.0,
-        preferred_score=100.0
+        required_score=required_percentage,
+        preferred_score=preferred_percentage
     )
 
     # Return PDF as download

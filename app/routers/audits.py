@@ -293,7 +293,7 @@ async def get_audit_log(
         id=str(log.id),
         tenant_id=str(log.tenant_id),
         user_id=str(log.user_id) if log.user_id else None,
-        user_name=user.name if user else "System",
+        user_name=user.full_name if user else "System",
         user_email=user.email if user else None,
         action=log.action.value,
         action_label=audit_service._get_action_label(log.action),
