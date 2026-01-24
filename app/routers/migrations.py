@@ -66,9 +66,11 @@ MIGRATION_TABLES = {
     "users": """
         CREATE TABLE IF NOT EXISTS users (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
             email VARCHAR(255) NOT NULL UNIQUE,
             password VARCHAR(255),
             password_hash VARCHAR(255),
+            name VARCHAR(255),
             full_name VARCHAR(255) NOT NULL,
             avatar_url TEXT,
             phone VARCHAR(50),
@@ -291,6 +293,18 @@ MIGRATION_TABLES = {
             certifications JSONB DEFAULT '[]',
             languages JSONB DEFAULT '[]',
             experience_years DECIMAL(4,1),
+            projects JSONB DEFAULT '[]',
+            publications JSONB DEFAULT '[]',
+            awards JSONB DEFAULT '[]',
+            hobbies JSONB DEFAULT '[]',
+            "references" JSONB DEFAULT '[]',
+            volunteer_experience JSONB DEFAULT '[]',
+            achievements JSONB DEFAULT '[]',
+            linkedin_url VARCHAR(500),
+            github_url VARCHAR(500),
+            portfolio_url VARCHAR(500),
+            objective TEXT,
+            additional_info TEXT,
             file_name VARCHAR(500),
             file_path TEXT,
             file_size INTEGER,
@@ -1856,6 +1870,18 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                 if schema_name:
                     await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
 
+                # Combined ALTER statements for users table
+                alter_users_sql = """
+                    DO $$
+                    BEGIN
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID;
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS name VARCHAR(255);
+                        CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id);
+                    EXCEPTION WHEN OTHERS THEN NULL;
+                    END $$;
+                """
+                await conn.execute(text(alter_users_sql))
+
                 # Combined ALTER statements for resumes table
                 alter_resumes_sql = """
                     DO $$
@@ -1883,6 +1909,18 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS duplicate_of UUID;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_valid_resume BOOLEAN DEFAULT FALSE;
                         ALTER TABLE resumes ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS projects JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS publications JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS awards JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS hobbies JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS "references" JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS volunteer_experience JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS achievements JSONB DEFAULT '[]';
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS linkedin_url VARCHAR(500);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS github_url VARCHAR(500);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS portfolio_url VARCHAR(500);
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS objective TEXT;
+                        ALTER TABLE resumes ADD COLUMN IF NOT EXISTS additional_info TEXT;
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;
                 """
@@ -2065,22 +2103,9 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                         # Find missing columns
                         missing_columns = model_columns - db_columns
 
-                        # CRITICAL FIX: Skip landlord-specific columns for users table in tenant DBs
-                        # Tenant databases don't have tenant_id, name, or individual can_* columns
-                        LANDLORD_USER_COLUMNS = {
-                            'tenant_id',  # FK to tenants table - doesn't exist in tenant DBs
-                            'name',  # Tenant DBs use full_name instead
-                            'password_hash',  # Tenant DBs use password column
-                            'can_create_jd', 'can_manage_jd', 'can_upload_resumes',
-                            'can_view_resumes', 'can_access_internal_db', 'can_create_assessments',
-                            'can_view_analytics', 'can_manage_settings', 'can_manage_users',
-                        }
-
-                        if table_name == 'users':
-                            # Skip landlord columns for users table in tenant databases
-                            missing_columns = missing_columns - LANDLORD_USER_COLUMNS
-                            if model_columns & LANDLORD_USER_COLUMNS:
-                                print(f"[AUTO-SYNC] Skipping {len(model_columns & LANDLORD_USER_COLUMNS)} landlord-specific columns for users table in tenant DB")
+                        # NOTE: Previously we skipped certain columns for users table, but this caused
+                        # schema mismatch errors. Now we sync ALL columns from the models.
+                        # The users table in tenant DBs should match the SQLAlchemy model.
 
                         if missing_columns:
                             print(f"[AUTO-SYNC] Table '{table_name}' missing columns: {missing_columns}")

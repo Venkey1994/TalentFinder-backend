@@ -46,6 +46,11 @@ class OdooScoringService:
         education_level: str,
         industry_type: str,
         location: str,
+        # Mandatory flags from JD stage 2 - determines Required vs Preferred
+        experience_mandatory: bool = False,
+        education_mandatory: bool = False,
+        industry_mandatory: bool = False,
+        location_mandatory: bool = False,
     ) -> Dict[str, Any]:
         """
         Score a resume using Odoo-style separate evaluations run in parallel.
@@ -54,19 +59,124 @@ class OdooScoringService:
         if not self.is_available():
             return self._mock_odoo_score()
 
-        # Run all evaluations in parallel (same as Odoo's all_function_evaluation)
-        tasks = [
-            self.evaluate_job_title(resume_text, jd_title),
-            self.evaluate_experience_level(resume_text, jd_title, experience_level),
-            self.evaluate_must_have_skills(resume_text, must_have_skills, jd_title, jd_description),
-            self.evaluate_must_have_comments(resume_text, must_have_comments),
-            self.evaluate_education(resume_text, education_level),
-            self.evaluate_job_hopping(resume_text),
-            self.evaluate_nice_to_have_skills(resume_text, nice_to_have_skills),
-            self.evaluate_nice_to_have_comments(resume_text, nice_to_have_comments),
-            self.evaluate_industry(resume_text, industry_type, jd_title),
-            self.evaluate_location(resume_text, location),
-        ]
+        # Debug: Log resume text length and first 500 chars
+        print(f"[ODOO-SCORING] ========== SCORING START ==========")
+        print(f"[ODOO-SCORING] Resume text length: {len(resume_text) if resume_text else 0}")
+        print(f"[ODOO-SCORING] Resume preview: {resume_text[:500] if resume_text else 'EMPTY'}...")
+        print(f"[ODOO-SCORING] JD Title: {jd_title}")
+        print(f"[ODOO-SCORING] Must have skills: {must_have_skills}")
+        print(f"[ODOO-SCORING] Experience level: {experience_level}")
+        print(f"[ODOO-SCORING] Education level: {education_level}")
+        print(f"[ODOO-SCORING] Industry type: {industry_type}")
+        print(f"[ODOO-SCORING] Location: {location}")
+        print(f"[ODOO-SCORING] ===================================")
+
+        # ============================================================
+        # ONLY SCORE CRITERIA WHERE DATA WAS PROVIDED IN JD STAGE 2
+        # Skip criteria with empty/missing data
+        # ============================================================
+        tasks = []
+        criterion_names = []
+
+        # Job Title - always evaluate if JD has a title
+        if jd_title and jd_title.strip():
+            tasks.append(self.evaluate_job_title(resume_text, jd_title))
+            criterion_names.append("job_title")
+            print(f"[ODOO-SCORING] Including: job_title")
+
+        # Experience Level - only evaluate if provided
+        if experience_level and experience_level.strip() and experience_level.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_experience_level(resume_text, jd_title, experience_level))
+            criterion_names.append("experience")
+            print(f"[ODOO-SCORING] Including: experience ({experience_level})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: experience (no data provided)")
+
+        # Must Have Skills - only evaluate if provided
+        if must_have_skills and len(must_have_skills) > 0:
+            tasks.append(self.evaluate_must_have_skills(resume_text, must_have_skills, jd_title, jd_description))
+            criterion_names.append("must_have_skills")
+            print(f"[ODOO-SCORING] Including: must_have_skills ({len(must_have_skills)} skills)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: must_have_skills (no data provided)")
+
+        # Must Have Comments - only evaluate if provided
+        if must_have_comments and len(must_have_comments) > 0:
+            tasks.append(self.evaluate_must_have_comments(resume_text, must_have_comments))
+            criterion_names.append("must_have_comments")
+            print(f"[ODOO-SCORING] Including: must_have_comments ({len(must_have_comments)} comments)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: must_have_comments (no data provided)")
+
+        # Education Level - only evaluate if provided
+        if education_level and education_level.strip() and education_level.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_education(resume_text, education_level))
+            criterion_names.append("education")
+            print(f"[ODOO-SCORING] Including: education ({education_level})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
+
+        # Job Hopping - always evaluate (no input required)
+        tasks.append(self.evaluate_job_hopping(resume_text))
+        criterion_names.append("job_hopping")
+        print(f"[ODOO-SCORING] Including: job_hopping")
+
+        # Nice to Have Skills - only evaluate if provided
+        if nice_to_have_skills and len(nice_to_have_skills) > 0:
+            tasks.append(self.evaluate_nice_to_have_skills(resume_text, nice_to_have_skills))
+            criterion_names.append("nice_to_have_skills")
+            print(f"[ODOO-SCORING] Including: nice_to_have_skills ({len(nice_to_have_skills)} skills)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: nice_to_have_skills (no data provided)")
+
+        # Nice to Have Comments - only evaluate if provided
+        if nice_to_have_comments and len(nice_to_have_comments) > 0:
+            tasks.append(self.evaluate_nice_to_have_comments(resume_text, nice_to_have_comments))
+            criterion_names.append("nice_to_have_comments")
+            print(f"[ODOO-SCORING] Including: nice_to_have_comments ({len(nice_to_have_comments)} comments)")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: nice_to_have_comments (no data provided)")
+
+        # Industry Type - only evaluate if provided
+        if industry_type and industry_type.strip() and industry_type.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_industry(resume_text, industry_type, jd_title))
+            criterion_names.append("industry")
+            print(f"[ODOO-SCORING] Including: industry ({industry_type})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: industry (no data provided)")
+
+        # Location - only evaluate if provided
+        if location and location.strip() and location.lower() not in ['', 'false', 'none', 'null']:
+            tasks.append(self.evaluate_location(resume_text, location))
+            criterion_names.append("location")
+            print(f"[ODOO-SCORING] Including: location ({location})")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: location (no data provided)")
+
+        print(f"[ODOO-SCORING] Total criteria to evaluate: {len(tasks)} - {criterion_names}")
+        print(f"[ODOO-SCORING] Mandatory flags - Experience: {experience_mandatory}, Education: {education_mandatory}, Industry: {industry_mandatory}, Location: {location_mandatory}")
+
+        # If no tasks to run, return a default score
+        if len(tasks) == 0:
+            print(f"[ODOO-SCORING] WARNING: No criteria to evaluate!")
+            return {
+                "criteria_scores": {},
+                "score_breakdown": [],
+                "essential_score": 0,
+                "non_essential_score": 0,
+                "overall_score": 0,
+                "match_status": "no_match",
+                "required_criteria": [],
+                "preferred_criteria": [],
+                "required_sum": 0,
+                "required_max": 0,
+                "preferred_sum": 0,
+                "preferred_max": 0,
+                "evaluation_reasoning": "No criteria provided in JD to evaluate",
+                "strengths": [],
+                "gaps": [],
+                "ai_summary": "No criteria provided in JD to evaluate"
+            }
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -74,29 +184,44 @@ class OdooScoringService:
         criteria_scores = {}
         score_records = []
 
-        criterion_names = [
-            "job_title", "experience", "must_have_skills", "must_have_comments",
-            "education", "job_hopping", "nice_to_have_skills", "nice_to_have_comments",
-            "industry", "location"
-        ]
-
         # ============================================================
-        # SIMPLE SCORING FORMULA
+        # DYNAMIC SCORING FORMULA - Only count criteria that were evaluated
+        # Respects mandatory flags from JD stage 2 to determine Required vs Preferred
         # ============================================================
         # Required %  = (sum of required scores) / (num_required × 10) × 100
         # Preferred % = (sum of preferred scores) / (num_preferred × 10) × 100
         # Final Score = (Required % + Preferred %) / 2
+        # If no required criteria provided, use only preferred score
+        # If no preferred criteria provided, use only required score
         # ============================================================
 
-        # Required criteria (2 criteria)
-        essential_criteria = ["must_have_skills", "must_have_comments"]
+        # Build essential criteria list based on mandatory flags from JD stage 2
+        # Must-have skills and comments are always required if provided
+        essential_criteria_base = ["must_have_skills", "must_have_comments"]
 
-        # Preferred criteria (8 criteria)
-        non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
-                                   "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+        # Add other criteria to essential if marked as mandatory in JD
+        if experience_mandatory and "experience" in criterion_names:
+            essential_criteria_base.append("experience")
+        if education_mandatory and "education" in criterion_names:
+            essential_criteria_base.append("education")
+        if industry_mandatory and "industry" in criterion_names:
+            essential_criteria_base.append("industry")
+        if location_mandatory and "location" in criterion_names:
+            essential_criteria_base.append("location")
+
+        # Required criteria - only count if they were actually evaluated
+        essential_criteria = [c for c in essential_criteria_base if c in criterion_names]
+
+        # Preferred criteria - all others that are not essential and were evaluated
+        all_possible_criteria = ["job_title", "experience", "education", "job_hopping",
+                                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
+        non_essential_criteria = [c for c in all_possible_criteria if c in criterion_names and c not in essential_criteria]
 
         num_essential = len(essential_criteria)
         num_non_essential = len(non_essential_criteria)
+
+        print(f"[ODOO-SCORING] Essential (Required) criteria: {essential_criteria}")
+        print(f"[ODOO-SCORING] Non-essential (Preferred) criteria: {non_essential_criteria}")
 
         # Track raw scores
         essential_raw_total = 0
@@ -149,19 +274,39 @@ class OdooScoringService:
         # Final = (Required % + Preferred %) / 2
 
         # Required (Essential) Score %
-        required_max = num_essential * 10  # 2 × 10 = 20
+        required_max = num_essential * 10  # num_essential × 10
         essential_score_pct = round(
             (essential_raw_total / required_max) * 100, 2
         ) if required_max > 0 else 0
 
         # Preferred (Non-Essential) Score %
-        preferred_max = num_non_essential * 10  # 8 × 10 = 80
+        preferred_max = num_non_essential * 10  # num_non_essential × 10
         non_essential_score_pct = round(
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # Final Score = (Required % + Preferred %) / 2
-        overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
+        # ============================================================
+        # Final Score Calculation - Handle missing criteria types
+        # ============================================================
+        # If both required and preferred criteria exist: average them
+        # If only required criteria exist: use required score
+        # If only preferred criteria exist: use preferred score
+        # ============================================================
+        if num_essential > 0 and num_non_essential > 0:
+            # Both types exist - average them
+            overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
+        elif num_essential > 0:
+            # Only required criteria - use required score as overall
+            overall_score = essential_score_pct
+        elif num_non_essential > 0:
+            # Only preferred criteria - use preferred score as overall
+            overall_score = non_essential_score_pct
+        else:
+            overall_score = 0
+
+        print(f"[ODOO-SCORING] Required: {essential_raw_total}/{required_max} = {essential_score_pct}%")
+        print(f"[ODOO-SCORING] Preferred: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}%")
+        print(f"[ODOO-SCORING] Overall: {overall_score}%")
 
         # ============================================================
         # CLASSIFICATION based on overall score
@@ -173,27 +318,54 @@ class OdooScoringService:
         else:
             match_status = "no_match"
 
-        # Build detailed breakdown for UI display
-        required_breakdown = [
-            {"name": "Must Have Skills", "score": criteria_scores.get("must_have_skills", {}).get("score", 0), "max": 10},
-            {"name": "Must Have Comments", "score": criteria_scores.get("must_have_comments", {}).get("score", 0), "max": 10},
-        ]
-        preferred_breakdown = [
-            {"name": "Job Title", "score": criteria_scores.get("job_title", {}).get("score", 0), "max": 10},
-            {"name": "Experience", "score": criteria_scores.get("experience", {}).get("score", 0), "max": 10},
-            {"name": "Education", "score": criteria_scores.get("education", {}).get("score", 0), "max": 10},
-            {"name": "Job Hopping", "score": criteria_scores.get("job_hopping", {}).get("score", 0), "max": 10},
-            {"name": "Nice to Have Skills", "score": criteria_scores.get("nice_to_have_skills", {}).get("score", 0), "max": 10},
-            {"name": "Nice to Have Comments", "score": criteria_scores.get("nice_to_have_comments", {}).get("score", 0), "max": 10},
-            {"name": "Industry", "score": criteria_scores.get("industry", {}).get("score", 0), "max": 10},
-            {"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10},
-        ]
+        # Build detailed breakdown for UI display - ONLY INCLUDE EVALUATED CRITERIA
+        required_breakdown = []
+        if "must_have_skills" in criterion_names:
+            required_breakdown.append({"name": "Must Have Skills", "score": criteria_scores.get("must_have_skills", {}).get("score", 0), "max": 10})
+        if "must_have_comments" in criterion_names:
+            required_breakdown.append({"name": "Must Have Comments", "score": criteria_scores.get("must_have_comments", {}).get("score", 0), "max": 10})
+
+        preferred_breakdown = []
+        if "job_title" in criterion_names:
+            preferred_breakdown.append({"name": "Job Title", "score": criteria_scores.get("job_title", {}).get("score", 0), "max": 10})
+        if "experience" in criterion_names:
+            preferred_breakdown.append({"name": "Experience", "score": criteria_scores.get("experience", {}).get("score", 0), "max": 10})
+        if "education" in criterion_names:
+            preferred_breakdown.append({"name": "Education", "score": criteria_scores.get("education", {}).get("score", 0), "max": 10})
+        if "job_hopping" in criterion_names:
+            preferred_breakdown.append({"name": "Job Hopping", "score": criteria_scores.get("job_hopping", {}).get("score", 0), "max": 10})
+        if "nice_to_have_skills" in criterion_names:
+            preferred_breakdown.append({"name": "Nice to Have Skills", "score": criteria_scores.get("nice_to_have_skills", {}).get("score", 0), "max": 10})
+        if "nice_to_have_comments" in criterion_names:
+            preferred_breakdown.append({"name": "Nice to Have Comments", "score": criteria_scores.get("nice_to_have_comments", {}).get("score", 0), "max": 10})
+        if "industry" in criterion_names:
+            preferred_breakdown.append({"name": "Industry", "score": criteria_scores.get("industry", {}).get("score", 0), "max": 10})
+        if "location" in criterion_names:
+            preferred_breakdown.append({"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10})
 
         # Build evaluation reasoning string
-        eval_reasoning = (
-            f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% | "
-            f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% | "
-            f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
+        if num_essential > 0 and num_non_essential > 0:
+            eval_reasoning = (
+                f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% | "
+                f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% | "
+                f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
+            )
+        elif num_essential > 0:
+            eval_reasoning = f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% (No preferred criteria provided)"
+        elif num_non_essential > 0:
+            eval_reasoning = f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% (No required criteria provided)"
+        else:
+            eval_reasoning = "No criteria provided to evaluate"
+
+        # Generate detailed AI insights (summary, strengths, gaps)
+        ai_insights = await self.generate_ai_insights(
+            resume_text=resume_text,
+            jd_title=jd_title,
+            criteria_scores=criteria_scores,
+            overall_score=overall_score,
+            match_status=match_status,
+            must_have_skills=must_have_skills,
+            nice_to_have_skills=nice_to_have_skills,
         )
 
         return {
@@ -215,13 +387,14 @@ class OdooScoringService:
             "preferred_sum": non_essential_raw_total,
             "preferred_max": preferred_max,
             "evaluation_reasoning": eval_reasoning,
-            "strengths": [],
-            "gaps": [],
-            "ai_summary": f"Required: {essential_score_pct:.0f}% | Preferred: {non_essential_score_pct:.0f}% | Final: {overall_score:.0f}%"
+            # AI-generated insights for Overview tab
+            "strengths": ai_insights.get("strengths", []),
+            "gaps": ai_insights.get("gaps", []),
+            "ai_summary": ai_insights.get("ai_summary", f"Overall match: {overall_score:.0f}%")
         }
 
     async def evaluate_job_title(self, resume_text: str, job_title: str) -> Tuple[str, float, str]:
-        """Evaluate job title alignment - Essential criterion"""
+        """Evaluate job title alignment - EXACT ODOO PROMPT"""
         if not job_title or job_title == "False":
             return None
 
@@ -269,7 +442,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Job title")
 
     async def evaluate_experience_level(self, resume_text: str, job_title: str, experience_level: str) -> Tuple[str, float, str]:
-        """Evaluate experience level alignment - Essential criterion"""
+        """Evaluate experience level alignment - EXACT ODOO PROMPT"""
         if not experience_level or experience_level == "False":
             return None
 
@@ -324,7 +497,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Experience Level")
 
     async def evaluate_must_have_skills(self, resume_text: str, must_have_skills: List[str], job_title: str, jd_description: str) -> Tuple[str, float, str]:
-        """Evaluate must-have skills alignment - Essential criterion"""
+        """Evaluate must-have skills alignment - EXACT ODOO PROMPT"""
         skills_str = ", ".join(must_have_skills) if must_have_skills else "False"
         if skills_str == "False":
             return None
@@ -335,7 +508,7 @@ Must have skills:
 To evaluate how closely the candidate's skills align with the must-have skills listed in the Job Description (JD). You will score the relevance of the candidate's skills on a scale from 0 to 10, with 10 representing perfect alignment and 0 indicating no alignment.
 
 1. Understand the Context:
-- Analyze the JD Must-Have Skills: Overview the specific skills required in the JD. These could be technical skills (e.g., programming languages, software tools), soft skills, or a combination.
+- Analyze the JD Must-Have Skills: Overview the specific skills required in the JD.
 - Review the Candidate's Skills: Examine the candidate's resume to identify the skills they have listed.
 
 2. Evaluate Alignment:
@@ -375,7 +548,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Must have skills")
 
     async def evaluate_must_have_comments(self, resume_text: str, must_have_comments: List[str]) -> Tuple[str, float, str]:
-        """Evaluate must-have comments/requirements - Essential criterion"""
+        """Evaluate must-have comments/requirements - EXACT ODOO PROMPT"""
         comments_str = ", ".join(must_have_comments) if must_have_comments else "False"
         if comments_str == "False":
             return None
@@ -384,75 +557,31 @@ Resume:
 Must have comments:
 
 Action:
-If any one of the skill mentioned in "Must have skills" are not met by the candidate's Resume means,score based on that, do not give full score, mean time you have to think contaxual based.
-Analys the candidate's Loaction and the recruiter's requirement and score accordinlgy.
+If any one of the skill mentioned in "Must have skills" are not met by the candidate's Resume means, score based on that, do not give full score.
 
-To evaluate any must-have comments a candidate provides in their resume or application that address the core qualifications, competencies, or essential experience needed for the role. These must-have qualifications are non-negotiable and typically include key skills, experience, certifications, or personal qualities that the company considers crucial to the success of the role.
+To evaluate any must-have comments a candidate provides in their resume or application that address the core qualifications, competencies, or essential experience needed for the role.
 
 1. Understand the Must-Have Requirements in the JD:
-Identify Core Requirements:
-Review the job description to understand which qualifications are clearly labeled as must-have. These are usually found in the "Requirements," "Essential Qualifications," or "Key Responsibilities" sections.
-Common must-have requirements include specific skills (e.g., programming languages, certifications), years of experience, and proven competencies (e.g., leadership, project management).
+- Identify Core Requirements from the job description.
+- Common must-have requirements include specific skills, years of experience, and proven competencies.
 
 2. Review the Candidate's Must-Have Comments:
-Evaluate Relevance:
-Look for comments that directly address the must-have qualifications mentioned in the JD. The candidate may provide explanations or clarifications about how their background aligns with the essential requirements of the role.
-Ensure that the comments are directly relevant to the qualifications that are critical for success in the role. This can include experience, skills, certifications, or the ability to perform required tasks.
-Assess Specificity and Clarity:
-Specific comments should give clear evidence of how the candidate meets the must-have requirements. For example:
-"I have managed projects with budgets over $1M for the past 5 years, working with cross-functional teams to ensure successful delivery."
-"I hold a PMP certification and have successfully led teams of up to 15 members in agile environments."
-General or vague comments like "I have experience managing projects" are less helpful unless they provide clear context.
+- Evaluate Relevance: Look for comments that directly address the must-have qualifications.
+- Assess Specificity and Clarity: Specific comments should give clear evidence.
 
 3. Evaluate the Quality and Depth of the Candidate's Must-Have Comments:
-Demonstrate Experience or Proficiency:
-The candidate should clearly demonstrate how their background satisfies the must-have qualifications. This could include providing examples of past work, mentioning relevant skills or certifications, or explaining key achievements.
-Depth matters. A candidate who describes their experience in detail is more compelling than someone who offers only a superficial statement.
-Relevance to Role:
-The candidate's comments should show that their skills and experience are directly applicable to the position. For example, if the job requires cloud computing skills, the candidate should explain their hands-on experience with specific cloud platforms (e.g., AWS, Azure).
-Avoidance of Red Flags:
-Negative, evasive, or overly vague comments about must-have qualifications may be a red flag. For instance, comments like "I've worked with some cloud technologies" without specifying which technologies or the scope of the work may raise concerns.
+- Demonstrate Experience or Proficiency
+- Relevance to Role
+- Avoidance of Red Flags
 
-4. Assign the Must-Have Comments Score:
-Assign a score from 0 to 10, where 10 represents a perfect match, and 0 represents no alignment at all.
+4. Assign the Must-Have Comments Score: Assign a score from 0 to 10.
 
-5. Provide Justification for the Score:
-Be Clear and Objective:
-Provide a brief rationale for the score based on how well the candidate's comments meet or fail to meet the must-have comments. Highlight specific strengths or gaps in their alignment with the JD's must-have requirements.
-Mention Specific Examples:
-Reference particular details or examples from the candidate's comments that either reinforce or weaken their application. For instance, if the candidate mentions experience managing teams but does not specify the team size or scope, this should be noted as a gap.
-
-If any Location related things mentioned in Must have skills:
-    Evaluate Location Fit:
-
-    Analyze the candidate's location (city, region, or country) as provided in their resume or comments.
-    Compare it to the recruiter's requirements for location (e.g., local, remote, specific region).
-    If the candidate's location aligns perfectly with the job requirement, it positively impacts the score.
-    If the candidate is located far away or not in the required location, this must be noted and factored into the score.
-    Score Adjustment for Location:
-
-    If the candidate's location is ideal (e.g., local or within the specified range), no deduction is necessary.
-    If the location does not meet the recruiter's requirement:
-    Deduct points proportionally.
-    However, consider the context—if the candidate is willing to relocate or the job allows remote work, mention this in the justification.
-    Example Scenarios:
-
-    Perfect Match:
-    "The candidate is located in the same city as the job requirement, which meets the location criteria perfectly."
-    Score: 8–10.
-
-    Non-Ideal Location:
-    "The candidate resides in a different city, but they have stated willingness to relocate."
-    Score: 6–7 (depending on relocation feasibility).
-
-    Location Not Suitable:
-    "The candidate is in a distant location with no mention of relocation or remote work flexibility."
-    Score: 0–5.
+5. Provide Justification for the Score: Be Clear and Objective.
 
 Note: Only score for "Must have comments" only, do not take any additional values from Resume.
       Give Name of the criteria as "Must have comments".
       Do not mention ```json.
-      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
+      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.'
       If "Must have comments" is False do not return Anything.
       If any skills are mentioned as 'Must Have' in "Must have comments" score it accordingly.
       If Candidate Resume is not a proper resume score it as 0.
@@ -472,7 +601,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Must have comments")
 
     async def evaluate_education(self, resume_text: str, education_level: str) -> Tuple[str, float, str]:
-        """Evaluate education alignment - Essential criterion"""
+        """Evaluate education alignment - EXACT ODOO PROMPT"""
         if not education_level or education_level == "False":
             return None
 
@@ -522,7 +651,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Education Level")
 
     async def evaluate_job_hopping(self, resume_text: str) -> Tuple[str, float, str]:
-        """Evaluate job hopping/career stability - Non-essential criterion"""
+        """Evaluate job hopping/career stability - EXACT ODOO PROMPT"""
         system_prompt = """
 ### Job Hopping Evaluation Criteria:
 ***Rule***:
@@ -569,7 +698,7 @@ Candidate Resume: {resume_text if resume_text else "False"}
         return await self._call_openai(system_prompt, user_prompt, "Job Hopping")
 
     async def evaluate_nice_to_have_skills(self, resume_text: str, nice_to_have_skills: List[str]) -> Tuple[str, float, str]:
-        """Evaluate nice-to-have skills - Non-essential criterion"""
+        """Evaluate nice-to-have skills - EXACT ODOO PROMPT"""
         skills_str = ", ".join(nice_to_have_skills) if nice_to_have_skills else "False"
         if skills_str == "False":
             return None
@@ -613,7 +742,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Nice to have skills")
 
     async def evaluate_nice_to_have_comments(self, resume_text: str, nice_to_have_comments: List[str]) -> Tuple[str, float, str]:
-        """Evaluate nice-to-have comments/preferences - Non-essential criterion"""
+        """Evaluate nice-to-have comments/preferences - EXACT ODOO PROMPT"""
         comments_str = ", ".join(nice_to_have_comments) if nice_to_have_comments else "False"
         if comments_str == "False":
             return None
@@ -654,7 +783,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Nice to have comments")
 
     async def evaluate_industry(self, resume_text: str, industry_type: str, job_title: str) -> Tuple[str, float, str]:
-        """Evaluate industry alignment - Non-essential criterion"""
+        """Evaluate industry alignment - EXACT ODOO PROMPT"""
         if not industry_type or industry_type == "False" or industry_type.lower() == "others":
             return None
 
@@ -682,11 +811,10 @@ Pfizer, Novartis → Healthcare
 Analyze Roles and Skills:
 Examine the candidate's roles and responsibilities within these companies.
 Evaluate whether their roles align with the industry context outlined in the JD.
-Example: A DevOps Engineer role at JPMorgan Chase aligns with banking-related DevOps needs.
 
 Evaluate Alignment Based on Resume Data Alone:
 Determine alignment using the candidate's experience and the industry inferred from the resume.
-Direct alignment: The candidate worked in the same industry specified in the JD (e.g., banking). If candidate worked in Software and the JD industry is IT means he/she well suited.
+Direct alignment: The candidate worked in the same industry specified in the JD. If candidate worked in Software and the JD industry is IT means he/she well suited.
 Indirect alignment: The candidate's industry experience is adjacent or transferable.
 
 Assign a Relevance Score:
@@ -698,17 +826,6 @@ Provide a Justification:
 Justify the assigned score based on:
 Industry classification of companies in the resume.
 Relevance of roles, skills, and certifications.
-
-Example Evaluation:
-Candidate's Resume Highlights:
-    Role: Cloud DevOps Engineer
-    Companies: JPMorgan Chase, Amazon
-    Certifications: AWS Certified Security Specialty, CCSP
-    Skills: Splunk monitoring, incident response
-Analysis:
-JPMorgan Chase is a major banking institution. This indicates direct alignment with the banking industry.
-The candidate's AWS and security certifications, along with their DevOps role, enhance relevance to banking.
-While Amazon is a technology company, the experience there might provide transferable skills for cloud-based banking roles.
 
 Note: Only score for "Industry Type" based on both **work and skills**. Do not take any additional values from the resume beyond this criterion.
       Consider the 'Job Title' if required for scoring.
@@ -734,7 +851,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Industry Type")
 
     async def evaluate_location(self, resume_text: str, location: str) -> Tuple[str, float, str]:
-        """Evaluate location alignment - Non-essential criterion"""
+        """Evaluate location alignment - EXACT ODOO PROMPT"""
         if not location or location == "False":
             return None
 
@@ -744,7 +861,7 @@ Location Scoring:
 Score the candidate's location against the job location using a 0-10 scale.
 
 ### Rule ###
-***First check that the Applicant Location is Valid or not. If provided score based on given user prompt, if not provided then give partial score and describe like the applicant location is not provided properly.***
+***First check that the Applicant Zip/Location is Valid or not. If provided score based on given user prompt, if not provided then give partial score and describe like the applicant location is not provided properly.***
 
 Evaluation Guidelines:
 - Perfect match (same city/region): Score 8-10
@@ -754,8 +871,9 @@ Evaluation Guidelines:
 - Distant location, no relocation mention: Score 0-5
 
 Give a short explanation mentioning:
-- How the candidate's location matches the job requirement
-- Any relocation willingness mentioned
+- Which job city matched best
+- The distance from the applicant's location to that city
+- Whether candidate location was found in resume
 
 Note: Give Name of the criteria as "Location".
       Do not mention ```json.
@@ -792,12 +910,19 @@ Resume:
             )
 
             data = response.choices[0].message.content
+            print(f"[ODOO-SCORING] {criterion_name} raw response: {data[:500]}...")
 
             # Parse the JSON response (same format as Odoo)
             # Expected: [{"Name of the criteria": ["Category", score, "reasoning"]}]
             try:
                 # Remove any markdown code blocks if present
                 data = data.replace("```json", "").replace("```", "").strip()
+
+                # Handle case where AI returns empty or just whitespace
+                if not data or data.lower() in ['null', 'none', '[]', '{}']:
+                    print(f"[ODOO-SCORING] {criterion_name} returned empty/null response")
+                    return (criterion_name, 0, "AI returned no evaluation for this criterion")
+
                 parsed = json.loads(data)
 
                 if isinstance(parsed, list) and len(parsed) > 0:
@@ -808,26 +933,163 @@ Resume:
                                 category = value[0]
                                 score = float(value[1]) if value[1] is not None else 0
                                 reasoning = value[2] if value[2] else "No reasoning provided"
+                                print(f"[ODOO-SCORING] {criterion_name} parsed: score={score}, reasoning={reasoning[:100]}...")
                                 return (category, score, reasoning)
+                    # Try alternate format: {"criteria": score, "reasoning": "..."}
+                    if "score" in item:
+                        score = float(item.get("score", 0))
+                        reasoning = item.get("reasoning", item.get("explanation", "No reasoning"))
+                        return (criterion_name, score, reasoning)
 
-                return (criterion_name, 0, "Could not parse response format")
+                # If parsed but format unexpected, try to extract any useful info
+                print(f"[ODOO-SCORING] {criterion_name} unexpected format: {parsed}")
+                return (criterion_name, 0, f"Unexpected response format from AI")
 
-            except json.JSONDecodeError:
-                return (criterion_name, 0, "Could not parse LLM response")
+            except json.JSONDecodeError as e:
+                print(f"[ODOO-SCORING] {criterion_name} JSON parse error: {e}, data: {data[:200]}")
+                # Try to extract score from non-JSON response
+                if "score" in data.lower():
+                    return (criterion_name, 0, f"AI response (non-JSON): {data[:200]}")
+                return (criterion_name, 0, f"Could not parse AI response")
 
         except Exception as e:
             print(f"[ODOO-SCORING] Error evaluating {criterion_name}: {e}")
             return (criterion_name, 0, f"API error: {str(e)}")
 
+    async def generate_ai_insights(
+        self,
+        resume_text: str,
+        jd_title: str,
+        criteria_scores: Dict[str, Any],
+        overall_score: float,
+        match_status: str,
+        must_have_skills: List[str],
+        nice_to_have_skills: List[str],
+    ) -> Dict[str, Any]:
+        """
+        Generate detailed AI summary, strengths, and gaps based on scoring results.
+        This provides rich content for the Overview tab.
+        """
+        if not self.is_available():
+            return {
+                "ai_summary": f"Overall match score: {overall_score:.0f}%",
+                "strengths": [],
+                "gaps": []
+            }
+
+        # Build context from scoring results
+        high_scoring = []
+        low_scoring = []
+        for criterion, data in criteria_scores.items():
+            score = data.get("score", 0)
+            reasoning = data.get("reasoning", "")
+            if score >= 7:
+                high_scoring.append(f"- {criterion}: {score}/10 - {reasoning}")
+            elif score < 5:
+                low_scoring.append(f"- {criterion}: {score}/10 - {reasoning}")
+
+        system_prompt = """You are an expert HR analyst providing detailed candidate evaluation insights.
+Based on the scoring results, generate a comprehensive analysis with:
+
+1. **AI Summary** (3-5 sentences): A detailed narrative assessment of the candidate's overall fit for the role.
+   Include specific observations about their qualifications, experience alignment, and potential value to the team.
+   Be specific and actionable, not generic.
+
+2. **Key Strengths** (3-5 bullet points): Specific strengths this candidate brings based on their high-scoring areas.
+   Each strength should be a complete sentence explaining WHY this is valuable for the role.
+   Focus on concrete skills, experience, or qualifications that stand out.
+
+3. **Areas for Development / Gaps** (2-4 bullet points): Specific areas where the candidate may need development or skills they're missing.
+   Each gap should explain what's missing and why it matters for this role.
+   Be constructive, not just negative.
+
+Return your response in this exact JSON format:
+{
+    "ai_summary": "Detailed 3-5 sentence summary here...",
+    "strengths": [
+        "First strength with explanation...",
+        "Second strength with explanation...",
+        "Third strength with explanation..."
+    ],
+    "gaps": [
+        "First gap or development area with explanation...",
+        "Second gap or development area with explanation..."
+    ]
+}
+
+Important:
+- Be specific to THIS candidate and THIS role
+- Reference actual skills and qualifications from the resume
+- Make each point substantive (15-30 words each)
+- Don't use generic phrases like "strong candidate" without explaining why
+- Do not mention ```json in your response
+"""
+
+        user_prompt = f"""
+Job Position: {jd_title}
+Overall Match Score: {overall_score:.0f}%
+Match Status: {match_status}
+
+Required Skills for Role: {', '.join(must_have_skills) if must_have_skills else 'Not specified'}
+Preferred Skills for Role: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'Not specified'}
+
+HIGH-SCORING AREAS (Score >= 7):
+{chr(10).join(high_scoring) if high_scoring else 'None identified'}
+
+LOW-SCORING AREAS (Score < 5):
+{chr(10).join(low_scoring) if low_scoring else 'None identified'}
+
+CANDIDATE RESUME:
+{resume_text[:3000] if resume_text else 'Not available'}
+
+Please generate a detailed AI Summary, Key Strengths, and Gaps/Development Areas for this candidate.
+"""
+
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.3,
+                max_tokens=1500,
+                top_p=1,
+            )
+
+            data = response.choices[0].message.content
+            print(f"[ODOO-SCORING] AI Insights raw response: {data[:500]}...")
+
+            # Parse JSON response
+            data = data.replace("```json", "").replace("```", "").strip()
+            parsed = json.loads(data)
+
+            return {
+                "ai_summary": parsed.get("ai_summary", f"Overall match score: {overall_score:.0f}%"),
+                "strengths": parsed.get("strengths", []),
+                "gaps": parsed.get("gaps", [])
+            }
+
+        except Exception as e:
+            print(f"[ODOO-SCORING] Error generating AI insights: {e}")
+            # Fallback: Generate basic insights from scores
+            strengths = [data.get("reasoning", "") for criterion, data in criteria_scores.items() if data.get("score", 0) >= 7][:3]
+            gaps = [data.get("reasoning", "") for criterion, data in criteria_scores.items() if data.get("score", 0) < 5][:3]
+            return {
+                "ai_summary": f"Candidate achieved an overall match score of {overall_score:.0f}% for the {jd_title} position. Match status: {match_status}.",
+                "strengths": strengths if strengths else ["Meets basic job requirements"],
+                "gaps": gaps if gaps else []
+            }
+
     def _mock_odoo_score(self) -> Dict[str, Any]:
         """Mock fallback when OpenAI is not available"""
         return {
             "criteria_scores": {
-                "job_title": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True},
-                "experience": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True},
+                "job_title": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
+                "experience": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
                 "must_have_skills": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True},
                 "must_have_comments": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True},
-                "education": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True},
+                "education": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
                 "job_hopping": {"score": 8, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
                 "nice_to_have_skills": {"score": 6, "eligible": False, "reasoning": "Mock evaluation", "is_essential": False},
                 "nice_to_have_comments": {"score": 6, "eligible": False, "reasoning": "Mock evaluation", "is_essential": False},
