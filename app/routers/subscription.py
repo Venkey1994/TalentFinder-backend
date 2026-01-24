@@ -812,8 +812,24 @@ async def select_plan(
                                 )
                                 if queue_response.status_code < 400:
                                     print(f"[SELECT-PLAN] Synced queued upgrade to admin API: {queue_response.json()}")
+                                elif queue_response.status_code == 400:
+                                    # Handle validation errors (e.g., DATABASE_TO_SCHEMA blocked)
+                                    error_detail = "Plan upgrade validation failed"
+                                    try:
+                                        error_data = queue_response.json()
+                                        error_detail = error_data.get("detail", error_detail)
+                                    except Exception:
+                                        error_detail = queue_response.text or error_detail
+                                    print(f"[SELECT-PLAN] Admin API queue validation error: {error_detail}")
+                                    raise HTTPException(
+                                        status_code=status.HTTP_400_BAD_REQUEST,
+                                        detail=error_detail
+                                    )
                                 else:
                                     print(f"[SELECT-PLAN] Warning: Admin API queue sync failed: {queue_response.text}")
+                        except HTTPException:
+                            # Re-raise HTTP exceptions (validation errors)
+                            raise
                         except Exception as admin_err:
                             print(f"[SELECT-PLAN] Warning: Could not sync queue to admin API: {admin_err}")
                             # Don't fail the request if admin sync fails - local queue is enough
@@ -1116,8 +1132,24 @@ async def select_plan(
                     )
                     if response.status_code in [200, 201]:
                         print(f"[SELECT-PLAN] Successfully updated external API for tenant {tenant_id}")
+                    elif response.status_code == 400:
+                        # Handle validation errors from Admin API (e.g., DATABASE_TO_SCHEMA blocked)
+                        error_detail = "Plan selection failed"
+                        try:
+                            error_data = response.json()
+                            error_detail = error_data.get("detail", error_detail)
+                        except Exception:
+                            error_detail = response.text or error_detail
+                        print(f"[SELECT-PLAN] Admin API validation error: {error_detail}")
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=error_detail
+                        )
                     else:
                         print(f"[SELECT-PLAN] External API returned {response.status_code}: {response.text}")
+            except HTTPException:
+                # Re-raise HTTP exceptions (validation errors from Admin API)
+                raise
             except Exception as ext_err:
                 print(f"[SELECT-PLAN] Warning: Could not update external API: {ext_err}")
 
