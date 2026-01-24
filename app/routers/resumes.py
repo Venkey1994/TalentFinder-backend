@@ -1522,15 +1522,22 @@ async def download_resume(
 
     # Determine content type based on file extension
     ext = os.path.splitext(filename)[1].lower()
-    content_type = "application/pdf" if ext == ".pdf" else "application/octet-stream"
+    content_type_map = {
+        '.pdf': 'application/pdf',
+        '.doc': 'application/msword',
+        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        '.rtf': 'application/rtf',
+        '.txt': 'text/plain',
+    }
+    content_type = content_type_map.get(ext, 'application/octet-stream')
 
-    # Return file with inline disposition so it opens in browser
+    # Return file with attachment disposition to force download with original extension
     return FileResponse(
         file_path,
         filename=filename,
         media_type=content_type,
         headers={
-            "Content-Disposition": f"inline; filename=\"{filename}\"",
+            "Content-Disposition": f"attachment; filename=\"{filename}\"",
             "Content-Type": content_type,
         }
     )
