@@ -1993,6 +1993,8 @@ async def get_result_details(
 
     # Determine scoring status
     scoring_status = "pending"
+    auto_retry_triggered = False
+
     if assessment_result:
         # Check if scoring actually completed or if it was an error
         if assessment_result.pass_status == "error":
@@ -2001,6 +2003,53 @@ async def get_result_details(
             scoring_status = "completed"
     elif attempt.completed_at and not assessment_result:
         scoring_status = "processing"
+
+        # AUTO-RETRY LOGIC: If completed > 5 minutes ago and no result, re-trigger scoring
+        AUTO_RETRY_THRESHOLD_SECONDS = 300  # 5 minutes
+        MAX_AUTO_RETRIES = 3
+
+        time_since_completion = (datetime.utcnow() - attempt.completed_at).total_seconds()
+
+        # Check retry count (stored in attempt metadata or default to 0)
+        current_retries = attempt.ai_generation_params.get("scoring_auto_retries", 0) if attempt.ai_generation_params else 0
+
+        if time_since_completion > AUTO_RETRY_THRESHOLD_SECONDS and current_retries < MAX_AUTO_RETRIES:
+            print(f"[AUTO_RETRY] Scoring stuck for attempt {attempt.id}. Time: {time_since_completion:.0f}s. Retry #{current_retries + 1}")
+
+            # Update retry count
+            if not attempt.ai_generation_params:
+                attempt.ai_generation_params = {}
+            attempt.ai_generation_params["scoring_auto_retries"] = current_retries + 1
+            attempt.ai_generation_params["last_auto_retry_at"] = datetime.utcnow().isoformat()
+            await db.commit()
+
+            # Get tenant info for background scoring
+            invitation = attempt.invitation
+            tenant_id = invitation.tenant_id if invitation else None
+
+            # Trigger background scoring
+            from app.routers.candidate import run_background_scoring
+            import asyncio
+
+            # Get tenant connection info from request state or use defaults
+            tenant_db_name = db.get_bind().url.database if hasattr(db, 'get_bind') else None
+            tenant_schema = None  # Will be determined by the background task
+
+            print(f"[AUTO_RETRY] Auto-triggering background scoring for attempt {attempt.id}")
+            asyncio.create_task(
+                run_background_scoring(
+                    attempt_id=attempt.id,
+                    invitation_id=invitation.id if invitation else None,
+                    assessment_id=assessment_id,
+                    tenant_db_name=tenant_db_name or "talentflow",
+                    tenant_schema=tenant_schema,
+                    tenant_host=None,
+                    tenant_port=None,
+                    isolation_type="SCHEMA",
+                )
+            )
+            # Keep status as "processing" for frontend - retry is silent
+            auto_retry_triggered = True
 
     # Determine passed status - check multiple sources
     # Priority: 1) attempt.passed, 2) assessment_result.pass_status, 3) calculate from score
@@ -2131,16 +2180,30 @@ async def get_result_details(
     # Get proctoring violation stats
     proctoring_stats = {
         "tab_switch_count": attempt.tab_switch_count or 0,
-        "copy_paste_count": attempt.copy_paste_count or 0,
+        "copy_count": 0,
+        "paste_count": 0,
         "window_blur_count": 0,
         "video_violation_count": 0,
         "voice_violation_count": 0,
+        "fullscreen_exit_count": 0,
+        "other_violation_count": 0,
         "total_violations": 0,
         "integrity_status": "clean",
         "proctoring_score": None,
     }
 
     # Count violations from ProctoringEvent table for more detailed stats
+    # Event types from frontend: tab_switch, window_blur, copy_attempt, paste_attempt,
+    # voice_detected, multiple_voices, camera_disabled, microphone_disabled,
+    # camera_obstructed, screenshot_attempt, screen_recording_attempt
+    # Define all known event types for proper categorization
+    known_event_types = [
+        'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
+        'camera_disabled', 'camera_obstructed', 'microphone_disabled',
+        'voice_detected', 'multiple_voices',
+        'fullscreen_exit', 'screenshot_attempt', 'screen_recording_attempt'
+    ]
+
     try:
         violation_counts = await db.execute(
             select(
@@ -2148,11 +2211,14 @@ async def get_result_details(
                 func.count().filter(ProctoringEvent.event_type == 'copy_attempt').label('copy_attempts'),
                 func.count().filter(ProctoringEvent.event_type == 'paste_attempt').label('paste_attempts'),
                 func.count().filter(ProctoringEvent.event_type == 'window_blur').label('window_blurs'),
-                func.count().filter(ProctoringEvent.event_type == 'camera_disabled').label('video_violations'),
-                func.count().filter(ProctoringEvent.event_type == 'face_not_detected').label('face_violations'),
-                func.count().filter(ProctoringEvent.event_type == 'multiple_faces').label('multiple_faces'),
-                func.count().filter(ProctoringEvent.event_type == 'voice_detected').label('voice_violations'),
-                func.count().filter(ProctoringEvent.event_type == 'fullscreen_exit').label('fullscreen_exits'),
+                # Video violations: camera_disabled, camera_obstructed, microphone_disabled
+                func.count().filter(ProctoringEvent.event_type.in_(['camera_disabled', 'camera_obstructed', 'microphone_disabled'])).label('video_violations'),
+                # Voice violations: voice_detected, multiple_voices
+                func.count().filter(ProctoringEvent.event_type.in_(['voice_detected', 'multiple_voices'])).label('voice_violations'),
+                # Fullscreen/screenshot attempts
+                func.count().filter(ProctoringEvent.event_type.in_(['fullscreen_exit', 'screenshot_attempt', 'screen_recording_attempt'])).label('fullscreen_exits'),
+                # Other uncategorized events (helps debug missing event types)
+                func.count().filter(~ProctoringEvent.event_type.in_(known_event_types)).label('other_violations'),
                 func.count().label('total'),
             )
             .where(ProctoringEvent.attempt_id == result_id)
@@ -2163,10 +2229,21 @@ async def get_result_details(
         proctoring_stats["copy_count"] = v_counts.copy_attempts or 0
         proctoring_stats["paste_count"] = v_counts.paste_attempts or 0
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
-        proctoring_stats["video_violation_count"] = (v_counts.video_violations or 0) + (v_counts.face_violations or 0) + (v_counts.multiple_faces or 0)
+        proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
         proctoring_stats["fullscreen_exit_count"] = v_counts.fullscreen_exits or 0
-        proctoring_stats["total_violations"] = v_counts.total or 0
+        proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
+        # Calculate total as sum of all violations (including other/unknown types)
+        proctoring_stats["total_violations"] = (
+            proctoring_stats["tab_switch_count"] +
+            proctoring_stats["copy_count"] +
+            proctoring_stats["paste_count"] +
+            proctoring_stats["window_blur_count"] +
+            proctoring_stats["video_violation_count"] +
+            proctoring_stats["voice_violation_count"] +
+            proctoring_stats["fullscreen_exit_count"] +
+            proctoring_stats["other_violation_count"]
+        )
 
         # Get integrity status and proctoring score from result if available
         if assessment_result:
@@ -2201,7 +2278,7 @@ async def get_result_details(
     }
 
 
-# DELETE: Delete a specific result/attempt
+# DELETE: Delete a specific result/attempt or pending invitation
 @router.delete("/{assessment_id}/results/{result_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_assessment_result(
     assessment_id: UUID,
@@ -2210,19 +2287,21 @@ async def delete_assessment_result(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Delete a specific assessment result/attempt.
+    Delete a specific assessment result/attempt or pending invitation.
+
+    The result_id can be either:
+    - An attempt_id (for completed/in-progress candidates)
+    - An invitation_id (for pending candidates who haven't started)
 
     This will:
-    - Delete the attempt record
-    - Delete associated quiz answers
-    - Delete associated result record
-    - Delete proctoring events
+    - Delete the attempt record and all associated data (quiz answers, results, proctoring events)
+    - OR delete the invitation if it's a pending invitation without an attempt
 
     Note: This does NOT refund consumed units.
     """
     from sqlalchemy import delete as sql_delete
 
-    # Verify the attempt exists and belongs to this assessment
+    # First, try to find an attempt with this ID
     result = await db.execute(
         select(AssessmentAttempt)
         .where(
@@ -2232,35 +2311,82 @@ async def delete_assessment_result(
     )
     attempt = result.scalar_one_or_none()
 
-    if not attempt:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Result not found",
+    if attempt:
+        # Check if attempt is in progress (actively being taken by candidate)
+        # Block deletion only for active in-progress attempts
+        is_in_progress = (
+            attempt.status == "in_progress" or
+            (attempt.started_at and not attempt.completed_at and attempt.status not in ["abandoned", "completed"])
+        )
+        if is_in_progress:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot delete in-progress assessment. Wait for the candidate to complete or abandon the assessment.",
+            )
+
+        # Found a completed/under-review/abandoned attempt - delete it and all associated data
+        # Delete associated quiz answers
+        await db.execute(
+            sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
         )
 
-    # Delete associated quiz answers
-    await db.execute(
-        sql_delete(AssessmentQuizAns).where(AssessmentQuizAns.attempt_id == result_id)
+        # Delete associated result record
+        await db.execute(
+            sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
+        )
+
+        # Delete proctoring events
+        await db.execute(
+            sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
+        )
+
+        # Delete the attempt itself
+        await db.execute(
+            sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
+        )
+
+        await db.commit()
+        return None
+
+    # Not an attempt_id - check if it's an invitation_id (for pending invitations)
+    inv_result = await db.execute(
+        select(AssessmentInvitation)
+        .where(
+            AssessmentInvitation.id == result_id,
+            AssessmentInvitation.assessment_id == assessment_id,
+        )
     )
+    invitation = inv_result.scalar_one_or_none()
 
-    # Delete associated result record
-    await db.execute(
-        sql_delete(AssessmentResult).where(AssessmentResult.attempt_id == result_id)
+    if invitation:
+        # Check if this invitation has any attempts
+        attempt_check = await db.execute(
+            select(AssessmentAttempt.id)
+            .where(AssessmentAttempt.invitation_id == result_id)
+            .limit(1)
+        )
+        has_attempts = attempt_check.scalar_one_or_none()
+
+        if has_attempts:
+            # Invitation has attempts - should delete via attempt_id instead
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This invitation has attempts. Delete using the attempt ID instead.",
+            )
+
+        # No attempts - safe to delete the pending invitation
+        await db.execute(
+            sql_delete(AssessmentInvitation).where(AssessmentInvitation.id == result_id)
+        )
+
+        await db.commit()
+        return None
+
+    # Neither attempt nor invitation found
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Result not found",
     )
-
-    # Delete proctoring events
-    await db.execute(
-        sql_delete(ProctoringEvent).where(ProctoringEvent.attempt_id == result_id)
-    )
-
-    # Delete the attempt itself
-    await db.execute(
-        sql_delete(AssessmentAttempt).where(AssessmentAttempt.id == result_id)
-    )
-
-    await db.commit()
-
-    return None
 
 
 # RE-SCORE: Retry scoring for a failed attempt
