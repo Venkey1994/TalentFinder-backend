@@ -12,6 +12,7 @@ from sqlalchemy.orm import selectinload
 from app.models.resume_score import ResumeScore, BulkScoringJob, BulkScoringItem
 from app.models.job_description import JobDescription
 from app.models.resume import Resume
+from app.models.user import User
 
 
 class ScoringService:
@@ -392,26 +393,25 @@ class ScoringService:
                 match_status_val = "no_match"
 
             # ============================================================
-            # Build breakdown array with ALL 10 standard evaluation criteria
+            # Build breakdown array ONLY for criteria that were evaluated
+            # Only show criteria that exist in scoring_details (had data in JD Stage 2)
             # Required/Preferred is determined by JD's mandatory flags
-            # must_have_skills and must_have_comments are ALWAYS required
-            # experience, education, industry, location can be required if JD says so
             # ============================================================
-            STANDARD_CRITERIA = [
-                {"key": "job_title", "name": "Job Title"},
-                {"key": "experience", "name": "Experience"},
-                {"key": "must_have_skills", "name": "Must Have Skills"},
-                {"key": "education", "name": "Education"},
-                {"key": "must_have_comments", "name": "Must Have Comments"},
-                {"key": "nice_to_have_skills", "name": "Nice To Have Skills"},
-                {"key": "nice_to_have_comments", "name": "Nice To Have Comments"},
-                {"key": "industry", "name": "Industry"},
-                {"key": "location", "name": "Location"},
-                {"key": "job_hopping", "name": "Job Hopping"},
-            ]
+            CRITERIA_NAMES = {
+                "job_title": "Job Title",
+                "experience": "Experience",
+                "must_have_skills": "Must Have Skills",
+                "education": "Education",
+                "must_have_comments": "Must Have Comments",
+                "nice_to_have_skills": "Nice To Have Skills",
+                "nice_to_have_comments": "Nice To Have Comments",
+                "industry": "Industry",
+                "location": "Location",
+                "job_hopping": "Job Hopping",
+            }
 
             # Build set of essential criteria based on JD's current mandatory flags
-            essential_criteria_keys = {"must_have_skills", "must_have_comments"}  # Always required
+            essential_criteria_keys = {"must_have_skills", "must_have_comments"}  # Always required if present
             if experience_mandatory:
                 essential_criteria_keys.add("experience")
             if education_mandatory:
@@ -424,15 +424,13 @@ class ScoringService:
             breakdown = []
             criteria_scores = score.scoring_details or {}
 
-            for criterion in STANDARD_CRITERIA:
-                key = criterion["key"]
-                name = criterion["name"]
+            # Only include criteria that were actually evaluated (exist in scoring_details)
+            for key, data in criteria_scores.items():
+                if key not in CRITERIA_NAMES:
+                    continue  # Skip unknown criteria
 
-                # Determine if this criterion is essential based on JD's mandatory flags
+                name = CRITERIA_NAMES[key]
                 is_essential = key in essential_criteria_keys
-
-                # Get data for this criterion from stored scores
-                data = criteria_scores.get(key, {})
 
                 if isinstance(data, dict):
                     score_value = data.get("score", 0) or 0
@@ -454,6 +452,11 @@ class ScoringService:
                     "reasoning": reasoning,
                     "is_essential": is_essential
                 })
+
+            # Sort breakdown by a consistent order
+            CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
+                              "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+            breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
             # ============================================================
             # SIMPLE SCORING FORMULA
@@ -608,7 +611,22 @@ class ScoringService:
                     }
                 },
                 "created_at": score.created_at.isoformat() if score.created_at else None,
+                # Scored by user name - lookup from User table
+                "scored_by": None,  # Will be populated below
+                "scored_by_id": str(score.scored_by) if score.scored_by else None,
             })
+
+        # Batch lookup user names for scored_by field
+        user_ids = [UUID(item["scored_by_id"]) for item in items if item.get("scored_by_id")]
+        if user_ids:
+            user_query = select(User).where(User.id.in_(user_ids))
+            user_result = await self.db.execute(user_query)
+            users = {str(u.id): u.full_name for u in user_result.scalars().all()}
+            for item in items:
+                if item.get("scored_by_id"):
+                    item["scored_by"] = users.get(item["scored_by_id"], "System")
+                else:
+                    item["scored_by"] = "System"
 
         total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 

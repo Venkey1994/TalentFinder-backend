@@ -47,7 +47,7 @@ class UserService:
         if search:
             search_filter = f"%{search}%"
             query = query.where(
-                (User.name.ilike(search_filter)) | (User.email.ilike(search_filter))
+                (User.full_name.ilike(search_filter)) | (User.email.ilike(search_filter))
             )
 
         # Paginate

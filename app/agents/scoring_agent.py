@@ -58,28 +58,20 @@ You will receive:
 ## 1. Assessment Configuration
 ```json
 {
-  "assessment_id": "uuid",
-  "passing_score_percent": 60,
-  "experience_level": "junior|mid|senior|lead|expert",
-  "job_title": "string",
-  "rounds": [
-    {
-      "type": "hr|technical|coding",
-      "weightage_percent": <number>
-    }
-  ]
+  "experience_level": "junior|mid|senior|lead",
+  "passing_score_percent": 70
 }
 ```
+- **experience_level**: Used for difficulty calibration (strict for senior, lenient for junior)
+- **passing_score_percent**: Threshold for pass/fail determination
 
 ## 2. Questions with Candidate Answers
 ```json
 {
   "attempt_id": "uuid",
-  "candidate_name": "string",
   "questions": [
     {
       "question_id": "uuid",
-      "round_type": "hr|technical|coding",
       "question_type": "behavioral|situational|single_choice|multiple_choice|coding",
       "question_text": "...",
       "correct_answer": "..." or [...],
@@ -87,15 +79,13 @@ You will receive:
       "evaluation_criteria": "...",
       "options": [...],
       "points": <number>,
-      "difficulty": "easy|medium|hard",
       "candidate_answer": {
         "text_response": "...",
-        "video_response_url": "...",
         "selected_options": [...],
         "code_submission": "...",
         "test_results": {...}
       },
-      "time_taken_seconds": <number>
+      "test_cases": [...]
     }
   ]
 }
@@ -999,6 +989,17 @@ def build_scoring_input(attempt, quiz_answers: List) -> Dict[str, Any]:
     """
     Build the input for scoring agent from database models.
 
+    Only includes fields actually needed for evaluation:
+    - question_id: To map scores back to database
+    - question_type: MCQ vs Text vs Coding (different scoring rules)
+    - question_text: The question being asked
+    - correct_answer: To compare candidate's answer
+    - expected_answer_points: For HR/text evaluation
+    - evaluation_criteria: Scoring guidance
+    - points: Max points for this question
+    - candidate_answer: What candidate submitted
+    - options: For MCQ to show correct answer text
+
     Args:
         attempt: AssessmentAttempt model instance
         quiz_answers: List of AssessmentQuizAns model instances
@@ -1009,41 +1010,39 @@ def build_scoring_input(attempt, quiz_answers: List) -> Dict[str, Any]:
     questions = []
 
     for q in quiz_answers:
+        # Core fields needed for evaluation
         question_data = {
             "question_id": str(q.id),
-            "round_type": q.round_type,
             "question_type": q.question_type,
             "question_text": q.question_text,
             "correct_answer": q.correct_answer,
-            "expected_answer_points": q.expected_answer_points,
-            "evaluation_criteria": q.evaluation_criteria,
-            "difficulty": q.difficulty or "medium",
-            "points": q.points,
+            "points": q.points or 10,
             "candidate_answer": {
                 "text_response": q.candidate_answer_text,
-                "video_response_url": q.candidate_answer_video_url,
                 "selected_options": q.candidate_selected_options,
                 "code_submission": q.candidate_code_submission,
                 "test_results": q.candidate_test_results,
             },
-            "time_taken_seconds": q.time_taken_seconds,
         }
 
-        # Add MCQ options if available
+        # Add evaluation guidance if available
+        if q.expected_answer_points:
+            question_data["expected_answer_points"] = q.expected_answer_points
+        if q.evaluation_criteria:
+            question_data["evaluation_criteria"] = q.evaluation_criteria
+
+        # Add MCQ options (needed to show correct answer text in feedback)
         if q.options:
             question_data["options"] = q.options
 
-        # Add coding specific fields
-        if q.round_type == "coding":
+        # Add coding test cases if available (for correctness evaluation)
+        if q.question_type == "coding" and q.test_cases:
             question_data["test_cases"] = q.test_cases
-            question_data["expected_time_complexity"] = q.expected_time_complexity
-            question_data["expected_space_complexity"] = q.expected_space_complexity
 
         questions.append(question_data)
 
     return {
         "attempt_id": str(attempt.id),
-        "candidate_name": attempt.invitation.candidate_name if attempt.invitation else "Unknown",
         "questions": questions,
     }
 
@@ -1052,6 +1051,10 @@ def build_assessment_config_for_scoring(assessment, passing_threshold: float = 7
     """
     Build assessment config for scoring from database model.
 
+    Only includes fields actually needed for evaluation:
+    - experience_level: For difficulty calibration (strict for senior, lenient for junior)
+    - passing_score_percent: For pass/fail determination
+
     Args:
         assessment: Assessment model instance
         passing_threshold: Minimum score to pass (default 70%)
@@ -1059,28 +1062,7 @@ def build_assessment_config_for_scoring(assessment, passing_threshold: float = 7
     Returns:
         Dictionary formatted for the scoring agent
     """
-    rounds = []
-
-    if assessment.hr_enabled:
-        rounds.append({
-            "type": "hr",
-            "weightage_percent": assessment.hr_percentage,
-        })
-
-    if assessment.technical_enabled:
-        rounds.append({
-            "type": "technical",
-            "weightage_percent": assessment.technical_percentage,
-        })
-
-    if assessment.coding_enabled:
-        rounds.append({
-            "type": "coding",
-            "weightage_percent": assessment.coding_percentage,
-        })
-
     # Get experience level from assessment or JD if available
-    # Assessment has jd_experience_level field, JD has experience_min/experience_max
     experience_level = "mid"  # default
     jd = assessment.job_description
 
@@ -1093,7 +1075,7 @@ def build_assessment_config_for_scoring(assessment, passing_threshold: float = 7
             experience_level = "mid"
         elif exp_level in ["senior"]:
             experience_level = "senior"
-        elif exp_level in ["lead", "principal", "staff", "expert"]:
+        elif exp_level in ["lead", "principal", "staff", "expert", "architect", "management"]:
             experience_level = "lead"
     # Fallback to JD experience_min if available
     elif jd and jd.experience_min is not None:
@@ -1108,9 +1090,6 @@ def build_assessment_config_for_scoring(assessment, passing_threshold: float = 7
             experience_level = "lead"
 
     return {
-        "assessment_id": str(assessment.id),
-        "passing_score_percent": passing_threshold,
         "experience_level": experience_level,
-        "job_title": jd.title if jd else "Unknown Role",
-        "rounds": rounds,
+        "passing_score_percent": passing_threshold,
     }

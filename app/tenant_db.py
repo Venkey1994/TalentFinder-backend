@@ -971,6 +971,58 @@ class TenantDatabaseManager:
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] Assessment sequence_number population warning: {e}")
 
+                # DATA MIGRATION: Fix any duplicate sequence_numbers in assessments
+                try:
+                    # Check for duplicates
+                    dup_result = await conn.execute(text("""
+                        SELECT sequence_number, COUNT(*) as cnt
+                        FROM assessments
+                        WHERE sequence_number IS NOT NULL
+                        GROUP BY sequence_number
+                        HAVING COUNT(*) > 1
+                    """))
+                    duplicates = dup_result.fetchall()
+
+                    if duplicates:
+                        print(f"[AUTO-MIGRATION] Found {len(duplicates)} duplicate sequence_numbers, fixing...")
+                        # Renumber all assessments by created_at to ensure unique sequence
+                        await conn.execute(text("""
+                            WITH renumbered AS (
+                                SELECT id,
+                                       ROW_NUMBER() OVER (ORDER BY created_at ASC) as new_seq
+                                FROM assessments
+                            )
+                            UPDATE assessments
+                            SET sequence_number = renumbered.new_seq
+                            FROM renumbered
+                            WHERE assessments.id = renumbered.id
+                        """))
+                        print(f"[AUTO-MIGRATION] Fixed duplicate sequence_numbers by renumbering all assessments")
+                except Exception as e:
+                    print(f"[AUTO-MIGRATION] Duplicate sequence_number fix warning: {e}")
+
+                # DATA MIGRATION: Add unique constraint on (tenant_id, sequence_number) if not exists
+                try:
+                    # Check if unique constraint exists
+                    constraint_check = await conn.execute(text("""
+                        SELECT 1 FROM pg_constraint
+                        WHERE conname = 'uq_assessments_tenant_sequence'
+                    """))
+                    if not constraint_check.fetchone():
+                        # Drop old non-unique index if exists
+                        await conn.execute(text("""
+                            DROP INDEX IF EXISTS ix_assessments_tenant_sequence
+                        """))
+                        # Add unique constraint
+                        await conn.execute(text("""
+                            ALTER TABLE assessments
+                            ADD CONSTRAINT uq_assessments_tenant_sequence
+                            UNIQUE (tenant_id, sequence_number)
+                        """))
+                        print(f"[AUTO-MIGRATION] Added unique constraint on assessments(tenant_id, sequence_number)")
+                except Exception as e:
+                    print(f"[AUTO-MIGRATION] Unique constraint warning: {e}")
+
                 # CRITICAL: Drop ALL problematic FK constraints
                 # These FKs fail in multi-tenant isolation because:
                 # 1. *_user_id/*_created_by/*_invited_by references users table, but user may not exist in tenant DB

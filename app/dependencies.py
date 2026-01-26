@@ -905,7 +905,7 @@ async def get_current_user(
             id=user.id,
             tenant_id=user.tenant_id,
             email=user.email,
-            name=user.name,
+            name=user.full_name,
             role=user.role,
             is_tenant_admin=(user_role in ["tenant_admin", "admin"]),
             can_create_jd=user.can_create_jd,
