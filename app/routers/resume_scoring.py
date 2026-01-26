@@ -909,14 +909,14 @@ async def list_all_scored_resumes(
     result = await db.execute(query)
     rows = result.all()
 
-    # Collect unique scored_by user IDs for batch lookup from main_db
+    # Collect unique scored_by user IDs for batch lookup from tenant database
     user_ids = list(set(row[0].scored_by for row in rows if row[0].scored_by))
 
-    # Fetch user names from main database (use raw SQL since column is full_name in DB)
+    # Fetch user names from tenant database (users table is in tenant schema, not main db)
     user_names = {}
     if user_ids:
         user_query = text("SELECT id, full_name FROM users WHERE id = ANY(:ids)")
-        user_result = await main_db.execute(user_query, {"ids": user_ids})
+        user_result = await db.execute(user_query, {"ids": user_ids})
         for user_row in user_result.all():
             user_names[str(user_row.id)] = user_row.full_name
 

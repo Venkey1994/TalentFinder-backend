@@ -4,7 +4,7 @@ Assessment Router
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text
+from sqlalchemy import select, text, func
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
