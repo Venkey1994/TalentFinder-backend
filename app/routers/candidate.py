@@ -2499,10 +2499,6 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             if question.attempt_id != attempt.id:
                 raise HTTPException(status_code=403, detail="Question does not belong to this attempt")
 
-            # Check if the answer is already locked (submitted) - cannot edit
-            if question.is_locked:
-                raise HTTPException(status_code=403, detail="This answer has been submitted and cannot be edited")
-
             # Check if this is a new answer or editing a previous one
             is_editing_previous = question.status == "answered"
 
@@ -2510,16 +2506,22 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             # is_draft=True (default) means draft (editable), is_draft=False means locked (submitted)
             should_lock = not answer.is_draft if answer.is_draft is not None else False
 
-            # Update question with answer (use helper methods for alternate field names)
-            question.candidate_answer_text = answer.text_response
-            question.candidate_answer_video_url = answer.get_video_url()
-            question.candidate_selected_options = answer.selected_options
-            question.candidate_code_submission = answer.code_submission
-            question.candidate_code_language = answer.get_code_language()
-            question.time_taken_seconds = answer.time_taken_seconds or 0
-            question.answered_at = datetime.utcnow()
-            question.status = "answered"
-            question.is_locked = should_lock  # Lock answer if is_draft=False
+            # If answer is already locked, make this operation idempotent
+            # This handles duplicate submissions (double-click, network retry, race conditions)
+            # We skip updating the answer content but still return the next question
+            answer_was_already_locked = question.is_locked
+
+            if not answer_was_already_locked:
+                # Only update answer content if not already locked
+                question.candidate_answer_text = answer.text_response
+                question.candidate_answer_video_url = answer.get_video_url()
+                question.candidate_selected_options = answer.selected_options
+                question.candidate_code_submission = answer.code_submission
+                question.candidate_code_language = answer.get_code_language()
+                question.time_taken_seconds = answer.time_taken_seconds or 0
+                question.answered_at = datetime.utcnow()
+                question.status = "answered"
+                question.is_locked = should_lock  # Lock answer if is_draft=False
 
             attempt.auto_saved_at = datetime.utcnow()
 
