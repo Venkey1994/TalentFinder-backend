@@ -917,35 +917,46 @@ async def list_users(
             role_ids = [row[0] for row in user_role.fetchall()]
             print(f"[DEBUG] User's role_ids: {role_ids}")
 
-            # ⚠️ DISABLED: Auto-sync removed - permissions managed manually
-            # Roles are just labels, admins control permissions through Edit User page
+            # Fetch custom role from user_roles table for display
+            custom_role_code = None
+            custom_role_name = None
             if role_ids:
-                # Just update the role name in users table for display
-                role_code_result = await db.execute(
-                    text("SELECT code FROM roles WHERE id = :role_id"),
+                # Get role code and name from roles table
+                role_info_result = await db.execute(
+                    text("SELECT code, name FROM roles WHERE id = :role_id"),
                     {"role_id": role_ids[0]}
                 )
-                role_code_row = role_code_result.fetchone()
-                rbac_role_code = role_code_row[0] if role_code_row else None
+                role_info_row = role_info_result.fetchone()
+                if role_info_row:
+                    custom_role_code = role_info_row[0]
+                    custom_role_name = role_info_row[1]
+                    print(f"[LIST USERS] User {user.get('email')} has custom role: {custom_role_code} ({custom_role_name})")
 
-                # Only update role column, don't touch permissions
-                current_role = user.get('role', '').lower()
-                if rbac_role_code and current_role != rbac_role_code.lower():
-                    print(f"[UPDATE ROLE] Updating role column for {user.get('email')}: {current_role} → {rbac_role_code}")
-                    try:
-                        await db.execute(
-                            text("UPDATE users SET role = :role WHERE id = :user_id"),
-                            {"role": rbac_role_code, "user_id": user['id']}
-                        )
-                        await db.commit()
+                    # Override the role in the response (don't modify database)
+                    # Check if this is a system role or custom role
+                    system_roles = ['tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user']
+                    if custom_role_code not in system_roles:
+                        # Custom role - show it in the response
+                        user['role'] = custom_role_code
+                        print(f"[LIST USERS] Showing custom role '{custom_role_code}' in response for {user.get('email')}")
+                    else:
+                        # System role - ensure database is in sync
+                        current_role = user.get('role', '').lower()
+                        if current_role != custom_role_code.lower() and custom_role_code != 'standard_user':
+                            # Update database to match RBAC role (only for system roles)
+                            print(f"[LIST USERS] Syncing system role: {current_role} → {custom_role_code}")
+                            try:
+                                await db.execute(
+                                    text("UPDATE users SET role = :role WHERE id = :user_id"),
+                                    {"role": custom_role_code, "user_id": user['id']}
+                                )
+                                await db.commit()
+                                user['role'] = custom_role_code
+                            except Exception as e:
+                                print(f"[LIST USERS] Failed to sync system role: {e}")
 
-                        # Reload user to get updated role
-                        updated_user = await user_service.get_user_by_id(user['id'])
-                        if updated_user:
-                            user = updated_user
-                            user_response = dict_to_response(user, current_user.tenant_id)
-                    except Exception as e:
-                        print(f"[UPDATE ROLE] ⚠️  Failed: {e}")
+                    # Recreate user_response with updated role
+                    user_response = dict_to_response(user, current_user.tenant_id)
 
             # Check role_permissions
             if role_ids:
@@ -1063,8 +1074,7 @@ async def get_user(
             detail="User not found",
         )
 
-    # ⚠️ DISABLED: Auto-sync removed - permissions managed manually
-    # Just update role column if needed
+    # Fetch custom role from user_roles table for display
     try:
         role_check = await db.execute(
             text("SELECT role_id FROM user_roles WHERE user_id = :user_id AND is_active = true"),
@@ -1073,24 +1083,36 @@ async def get_user(
         role_ids = [row[0] for row in role_check.fetchall()]
 
         if role_ids:
-            role_code_result = await db.execute(
-                text("SELECT code FROM roles WHERE id = :role_id"),
+            # Get role code and name
+            role_info_result = await db.execute(
+                text("SELECT code, name FROM roles WHERE id = :role_id"),
                 {"role_id": role_ids[0]}
             )
-            role_code_row = role_code_result.fetchone()
-            rbac_role_code = role_code_row[0] if role_code_row else None
+            role_info_row = role_info_result.fetchone()
+            if role_info_row:
+                custom_role_code = role_info_row[0]
+                custom_role_name = role_info_row[1]
+                print(f"[GET USER] User has custom role: {custom_role_code} ({custom_role_name})")
 
-            current_role = user.get('role', '').lower()
-            if rbac_role_code and current_role != rbac_role_code.lower():
-                print(f"[GET USER] Updating role column: {current_role} → {rbac_role_code}")
-                await db.execute(
-                    text("UPDATE users SET role = :role WHERE id = :user_id"),
-                    {"role": rbac_role_code, "user_id": user_id}
-                )
-                await db.commit()
-                user = await user_service.get_user_by_id(user_id=user_id)
+                # Check if this is a system role or custom role
+                system_roles = ['tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user']
+                if custom_role_code not in system_roles:
+                    # Custom role - show it in the response (don't modify database)
+                    user['role'] = custom_role_code
+                    print(f"[GET USER] Showing custom role '{custom_role_code}' in response")
+                else:
+                    # System role - ensure database is in sync
+                    current_role = user.get('role', '').lower()
+                    if current_role != custom_role_code.lower() and custom_role_code != 'standard_user':
+                        print(f"[GET USER] Syncing system role: {current_role} → {custom_role_code}")
+                        await db.execute(
+                            text("UPDATE users SET role = :role WHERE id = :user_id"),
+                            {"role": custom_role_code, "user_id": user_id}
+                        )
+                        await db.commit()
+                        user = await user_service.get_user_by_id(user_id=user_id)
     except Exception as role_check_error:
-        print(f"[GET USER] ⚠️  Failed to update role: {role_check_error}")
+        print(f"[GET USER] ⚠️  Failed to fetch/update role: {role_check_error}")
 
     # Fetch user's assigned permission IDs from user_permissions table
     print(f"[GET USER] Fetching permission_ids for user: {user_id}")
@@ -1277,10 +1299,21 @@ async def create_user(
                 )
                 role_row = result.fetchone()
                 if role_row:
-                    request.role = role_row[0]
-                    print(f"[DEBUG] Set role to '{request.role}' from role_id {request.role_id}")
+                    role_code = role_row[0]
+
+                    # Check if this is a system role (enum value) or custom role
+                    system_roles = ['tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user']
+                    if role_code in system_roles:
+                        # System role - use it directly
+                        request.role = role_code
+                        print(f"[DEBUG] Set role to system role '{request.role}' from role_id {request.role_id}")
+                    else:
+                        # Custom role - use standard_user as base, store custom role in user_roles table
+                        request.role = 'standard_user'
+                        print(f"[DEBUG] Custom role '{role_code}' detected, set base role to 'standard_user', will store role_id {request.role_id} in user_roles")
                 else:
-                    print(f"[DEBUG] Role with id {request.role_id} not found, defaulting to 'recruiter'")
+                    print(f"[DEBUG] Role with id {request.role_id} not found, defaulting to 'standard_user'")
+                    request.role = 'standard_user'
             # If role is provided but role_id is not, lookup role_id from role code
             elif request.role:
                 result = await db.execute(
@@ -1784,10 +1817,21 @@ async def update_user(
                 )
                 role_row = result.fetchone()
                 if role_row:
-                    request.role = role_row[0]
-                    print(f"[DEBUG] Set role to '{request.role}' from role_id {request.role_id}")
+                    role_code = role_row[0]
+
+                    # Check if this is a system role (enum value) or custom role
+                    system_roles = ['tenant_admin', 'recruiter', 'viewer', 'billing_manager', 'standard_user']
+                    if role_code in system_roles:
+                        # System role - use it directly
+                        request.role = role_code
+                        print(f"[DEBUG] Set role to system role '{request.role}' from role_id {request.role_id}")
+                    else:
+                        # Custom role - use standard_user as base, store custom role in user_roles table
+                        request.role = 'standard_user'
+                        print(f"[DEBUG] Custom role '{role_code}' detected, set base role to 'standard_user', will store role_id {request.role_id} in user_roles")
                 else:
                     print(f"[DEBUG] Role with id {request.role_id} not found")
+                    request.role = 'standard_user'
             # If role is provided but role_id is not, lookup role_id from role code
             elif request.role:
                 # Handle enum or string

@@ -224,7 +224,19 @@ class User(Base):
     sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
 
     def set_permissions_for_role(self):
-        """Set default permissions based on role - includes granular permissions"""
+        """
+        Set default permissions based on role.
+
+        IMPORTANT BEHAVIOR:
+        - tenant_admin: Gets ALL permissions (full access bypass)
+        - All other roles (recruiter, viewer, billing_manager, standard_user):
+          NO AUTOMATIC PERMISSIONS - must be explicitly assigned
+
+        This ensures:
+        1. Tenant admin always has full access
+        2. Non-admin users ONLY get permissions explicitly granted to them
+        3. Frontend receives EXACTLY what was assigned, no role-based defaults
+        """
         role_str = self.role.lower() if isinstance(self.role, str) else self.role.value
 
         if role_str == "tenant_admin":
@@ -301,229 +313,13 @@ class User(Base):
             self.can_export = True
             self.can_api_access = True
 
-        elif role_str == "recruiter":
-            # Recruiter - Full operational access, no admin/billing
-            # Legacy permissions
-            self.can_create_jd = True
-            self.can_manage_jd = True
-            self.can_upload_resumes = True
-            self.can_view_resumes = True
-            self.can_access_internal_db = True
-            self.can_create_assessments = True
-            self.can_view_analytics = True
-            self.can_manage_settings = False
-            self.can_manage_users = False
-            self.can_manage_roles = False
-            self.can_view_billing = False
-            self.can_view_invoices = False
-            self.can_view_usage = False
-            # Granular permissions
-            # Job Descriptions
-            self.can_view_jd = True
-            self.can_update_jd = True
-            self.can_delete_jd = True
-            # Resumes
-            self.can_view_resumes_granular = True
-            self.can_create_resumes = True
-            self.can_update_resumes = True
-            self.can_delete_resumes = True
-            # Internal Database
-            self.can_view_internal_db = True
-            self.can_create_internal_db = True
-            self.can_update_internal_db = True
-            self.can_delete_internal_db = True
-            # Assessments
-            self.can_view_assessments = True
-            self.can_update_assessments = True
-            self.can_delete_assessments = True
-            # Analytics
-            self.can_view_analytics_granular = True
-            self.can_export_analytics = True
-            # Settings
-            self.can_view_settings = False
-            self.can_update_settings = False
-            self.can_delete_settings = False
-            # Users
-            self.can_view_users = False
-            self.can_create_users = False
-            self.can_update_users = False
-            self.can_delete_users = False
-            # Roles
-            self.can_view_roles = False
-            self.can_create_roles = False
-            self.can_update_roles = False
-            self.can_delete_roles = False
-            # Billing
-            self.can_view_billing_granular = False
-            self.can_manage_billing = False
-            self.can_update_billing = False
-            # Invoices
-            self.can_view_invoices_granular = False
-            self.can_create_invoices = False
-            self.can_update_invoices = False
-            self.can_delete_invoices = False
-            # Usage
-            self.can_view_usage_granular = False
-            self.can_manage_usage = False
-
-            # Feature Flags - Operational features only
-            self.can_run_scoring = True
-            self.can_run_ai_interviews = True
-            self.can_run_ai_match = True
-            self.can_bulk_operations = True
-            self.can_export = True
-            self.can_api_access = False  # No API access by default
-
-        elif role_str == "billing_manager":
-            # Billing Manager - Read-only billing access, analytics
-            # Legacy permissions
-            self.can_create_jd = False
-            self.can_manage_jd = False
-            self.can_upload_resumes = False
-            self.can_view_resumes = False
-            self.can_access_internal_db = False
-            self.can_create_assessments = False
-            self.can_view_analytics = True
-            self.can_manage_settings = False
-            self.can_manage_users = False
-            self.can_manage_roles = False
-            self.can_view_billing = True
-            self.can_view_invoices = True
-            self.can_view_usage = True
-            # Granular permissions
-            # Job Descriptions
-            self.can_view_jd = False
-            self.can_update_jd = False
-            self.can_delete_jd = False
-            # Resumes
-            self.can_view_resumes_granular = False
-            self.can_create_resumes = False
-            self.can_update_resumes = False
-            self.can_delete_resumes = False
-            # Internal Database
-            self.can_view_internal_db = False
-            self.can_create_internal_db = False
-            self.can_update_internal_db = False
-            self.can_delete_internal_db = False
-            # Assessments
-            self.can_view_assessments = False
-            self.can_update_assessments = False
-            self.can_delete_assessments = False
-            # Analytics
-            self.can_view_analytics_granular = True
-            self.can_export_analytics = True
-            # Settings
-            self.can_view_settings = False
-            self.can_update_settings = False
-            self.can_delete_settings = False
-            # Users
-            self.can_view_users = False
-            self.can_create_users = False
-            self.can_update_users = False
-            self.can_delete_users = False
-            # Roles
-            self.can_view_roles = False
-            self.can_create_roles = False
-            self.can_update_roles = False
-            self.can_delete_roles = False
-            # Billing
-            self.can_view_billing_granular = True
-            self.can_manage_billing = False  # Can view but not manage
-            self.can_update_billing = False
-            # Invoices
-            self.can_view_invoices_granular = True
-            self.can_create_invoices = False
-            self.can_update_invoices = False
-            self.can_delete_invoices = False
-            # Usage
-            self.can_view_usage_granular = True
-            self.can_manage_usage = False
-
-            # Feature Flags - Analytics/reporting features only
-            self.can_run_scoring = False
-            self.can_run_ai_interviews = False
-            self.can_run_ai_match = False
-            self.can_bulk_operations = False
-            self.can_export = True  # Can export reports
-            self.can_api_access = False
-
-        elif role_str == "standard_user":
-            # Standard User - ZERO implicit permissions
-            # All permissions must be explicitly granted
+        else:
+            # All other roles (recruiter, viewer, billing_manager, standard_user):
+            # NO AUTOMATIC PERMISSIONS - must be explicitly assigned
+            # This ensures the frontend shows ONLY what was explicitly granted
+            # Users with these roles start with zero permissions
+            # Permissions must be assigned via User Management UI or API
             self._set_all_permissions_false()
-
-        else:  # viewer
-            # Viewer - Read-only access to core features
-            # Legacy permissions
-            self.can_create_jd = False
-            self.can_manage_jd = False
-            self.can_upload_resumes = False
-            self.can_view_resumes = True
-            self.can_access_internal_db = False
-            self.can_create_assessments = False
-            self.can_view_analytics = True
-            self.can_manage_settings = False
-            self.can_manage_users = False
-            self.can_manage_roles = False
-            self.can_view_billing = False
-            self.can_view_invoices = False
-            self.can_view_usage = False
-            # Granular permissions
-            # Job Descriptions
-            self.can_view_jd = True
-            self.can_update_jd = False
-            self.can_delete_jd = False
-            # Resumes
-            self.can_view_resumes_granular = True
-            self.can_create_resumes = False
-            self.can_update_resumes = False
-            self.can_delete_resumes = False
-            # Internal Database
-            self.can_view_internal_db = False
-            self.can_create_internal_db = False
-            self.can_update_internal_db = False
-            self.can_delete_internal_db = False
-            # Assessments
-            self.can_view_assessments = True
-            self.can_update_assessments = False
-            self.can_delete_assessments = False
-            # Analytics
-            self.can_view_analytics_granular = True
-            self.can_export_analytics = False
-            # Settings
-            self.can_view_settings = False
-            self.can_update_settings = False
-            self.can_delete_settings = False
-            # Users
-            self.can_view_users = False
-            self.can_create_users = False
-            self.can_update_users = False
-            self.can_delete_users = False
-            # Roles
-            self.can_view_roles = False
-            self.can_create_roles = False
-            self.can_update_roles = False
-            self.can_delete_roles = False
-            # Billing
-            self.can_view_billing_granular = False
-            self.can_manage_billing = False
-            self.can_update_billing = False
-            # Invoices
-            self.can_view_invoices_granular = False
-            self.can_create_invoices = False
-            self.can_update_invoices = False
-            self.can_delete_invoices = False
-            # Usage
-            self.can_view_usage_granular = False
-            self.can_manage_usage = False
-
-            # Feature Flags - Read-only features
-            self.can_run_scoring = False
-            self.can_run_ai_interviews = False
-            self.can_run_ai_match = False
-            self.can_bulk_operations = False
-            self.can_export = False
-            self.can_api_access = False
 
     def _set_all_permissions_false(self):
         """Helper method to set ALL permissions to False"""
