@@ -1875,7 +1875,7 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
                     DO $$
                     BEGIN
                         ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id UUID;
-                        ALTER TABLE users ADD COLUMN IF NOT EXISTS name VARCHAR(255);
+                        ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(255);
                         CREATE INDEX IF NOT EXISTS ix_users_tenant_id ON users(tenant_id);
                     EXCEPTION WHEN OTHERS THEN NULL;
                     END $$;

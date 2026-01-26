@@ -30,20 +30,21 @@ depends_on: Union[str, Sequence[str], None] = None
 def column_exists(table_name: str, column_name: str) -> bool:
     """Check if a column exists in a table (schema-aware)"""
     conn = op.get_bind()
-    # Get current search_path to determine schema
-    result = conn.execute(sa.text("SHOW search_path")).fetchone()
-    search_path = result[0] if result else 'public'
-    schema = search_path.split(',')[0].strip().strip('"')
-
+    # Check if column exists in ANY schema that contains this table
+    # This is more robust than relying on search_path parsing
     result = conn.execute(sa.text("""
         SELECT EXISTS (
             SELECT 1
-            FROM information_schema.columns
-            WHERE table_schema = :schema
-            AND table_name = :table
-            AND column_name = :column
+            FROM information_schema.columns c
+            WHERE c.table_name = :table
+            AND c.column_name = :column
+            AND EXISTS (
+                SELECT 1 FROM information_schema.tables t
+                WHERE t.table_schema = c.table_schema
+                AND t.table_name = c.table_name
+            )
         )
-    """), {"schema": schema, "table": table_name, "column": column_name})
+    """), {"table": table_name, "column": column_name})
     return result.scalar()
 
 

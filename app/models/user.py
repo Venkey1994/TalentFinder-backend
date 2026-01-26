@@ -33,7 +33,7 @@ class User(Base):
     tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)
     email = Column(String(255), nullable=False)
     password_hash = Column(String(255), nullable=False)
-    name = Column(String(255), nullable=False)
+    full_name = Column(String(255), nullable=False)
     # Use PostgreSQL enum type matching database
     role = Column(user_role_enum, nullable=False, default='viewer')
     phone = Column(String(50))
