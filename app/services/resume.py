@@ -165,6 +165,7 @@ class ResumeService:
         parse_resume: bool = True,
         generate_embedding: bool = True,
         database_name: Optional[str] = None,
+        parsed_data: Optional[Any] = None,  # Pre-parsed data to avoid double parsing
     ) -> tuple[Dict[str, Any], UUID]:
         """
         Upload and process a resume file with duplicate detection.
@@ -178,10 +179,12 @@ class ResumeService:
         # Compute file hash for duplicate detection
         file_hash = self._compute_file_hash(file_content)
 
-        # Parse resume first to get email for duplicate check
-        parsed = None
+        # Use pre-parsed data if provided, otherwise parse now
+        parsed = parsed_data
         candidate_email = None
-        if parse_resume:
+        if parsed:
+            candidate_email = parsed.email.lower() if parsed.email else None
+        elif parse_resume:
             try:
                 parser = get_resume_parser()
                 parsed = await parser.parse_resume(file_content, file_name)

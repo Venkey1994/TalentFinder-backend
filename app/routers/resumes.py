@@ -2,7 +2,10 @@
 Resume Router
 """
 import hashlib
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form, Request, Body
+
+logger = logging.getLogger(__name__)
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
@@ -298,6 +301,9 @@ async def get_resume(
     """
     Get a specific resume by ID.
     """
+    from sqlalchemy import select
+    from app.models.tenant_user import TenantUser
+
     resume_service = ResumeService(db)
     resume = await resume_service.get_resume(
         resume_id=resume_id,
@@ -311,7 +317,25 @@ async def get_resume(
             detail="Resume not found",
         )
 
-    return resume
+    # Fetch uploaded_by_name from users table
+    uploaded_by_name = "Unknown"
+    if hasattr(resume, 'uploaded_by') and resume.uploaded_by:
+        try:
+            user_query = select(TenantUser.full_name).where(
+                TenantUser.id == resume.uploaded_by
+            )
+            user_result = await db.execute(user_query)
+            user_row = user_result.first()
+            if user_row and user_row.full_name:
+                uploaded_by_name = user_row.full_name
+        except Exception as e:
+            logger.warning(f"Failed to fetch uploaded_by_name: {e}")
+
+    # Convert to dict and add uploaded_by_name
+    resume_dict = {c.name: getattr(resume, c.name) for c in resume.__table__.columns}
+    resume_dict["uploaded_by_name"] = uploaded_by_name
+
+    return resume_dict
 
 
 @router.get("/eligibility/check")
@@ -381,7 +405,7 @@ async def check_ai_match_eligibility(
     return result.to_dict()
 
 
-@router.post("/upload", response_model=UploadBatchResponse)
+@router.post("/upload")
 async def upload_single_resume(
     request: Request,
     file: UploadFile = File(...),
@@ -391,35 +415,21 @@ async def upload_single_resume(
     main_db: AsyncSession = Depends(get_main_db),
 ):
     """
-    Upload a single resume file using async Celery processing.
+    Upload a single resume file with SYNCHRONOUS processing.
 
     **File Count:** Exactly 1 file only (use bulk upload for multiple files)
     **Supported Formats:** PDF, DOC, DOCX, RTF, TXT
     **Maximum File Size:** 3 MB
     **Consumes:** 1 Resume Upload Unit (RU)
 
-    **Processing:** File is queued to Celery for async processing. Use the returned batch_id
-    to poll for status via GET /resumes/upload/batch/{batch_id}
+    **Processing:** File is processed synchronously for fast response.
+    Duplicate/version detection returns 409 with existing resume details.
 
-    **AC1:** Maximum file size enforcement (3 MB)
-    **AC2:** Supported file formats (PDF, DOC, DOCX, RTF, TXT)
-    **AC3:** Single upload validation (only 1 file accepted)
-    **AC4:** Pre-processing validation
-    **AC6:** Clear error messaging
-    **AC7:** Audit logging
-    **AC8:** Tenant status enforcement (handled by require_permission)
-
-    **Note:** If you need to upload multiple resumes, use the POST /upload/bulk endpoint instead.
-
-    **Returns:** UploadBatchResponse with batch_id for polling status.
+    **Returns:** Resume object on success, 409 on duplicate/version detection.
     """
-    import os
-    import aiofiles
-    from uuid import uuid4
-    from app.config import settings
-    from app.models.resume import ResumeUploadItem
-    from app.tasks.resume_tasks import process_resume_task
-    # AC4: Pre-processing validation - validate BEFORE quota check or any processing
+    from app.services.usage_tracking import check_quota_external, track_resume_upload
+
+    # AC4: Pre-processing validation
     validation_result = await validate_single_upload(file)
 
     # Initialize audit service for logging
@@ -427,7 +437,6 @@ async def upload_single_resume(
 
     # AC6: Provide clear error messaging if validation failed
     if not validation_result.is_valid:
-        # AC7: Log rejected upload attempt
         await audit_service.log_validation_result(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
@@ -435,30 +444,25 @@ async def upload_single_resume(
             user_name=current_user.name,
             upload_type="SINGLE",
             validation_result=validation_result,
-            tenant_status="ACTIVE",  # If we reached here, tenant is active
+            tenant_status="ACTIVE",
             request=request,
         )
         await db.commit()
 
-        # AC6: Return user-friendly error with file name and specific reason
-        error_detail = {
-            "error": "FILE_VALIDATION_FAILED",
-            "message": f"File upload failed: {validation_result.error.error_message}",
-            "file_name": validation_result.file_name,
-            "file_size_mb": round(validation_result.file_size / (1024 * 1024), 2),
-            "max_file_size_mb": MAX_FILE_SIZE_MB,
-            "validation_type": validation_result.error.error_type,
-            "supported_formats": "PDF, DOC, DOCX, RTF, TXT"
-        }
-
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=error_detail
+            detail={
+                "error": "FILE_VALIDATION_FAILED",
+                "message": f"File upload failed: {validation_result.error.error_message}",
+                "file_name": validation_result.file_name,
+                "file_size_mb": round(validation_result.file_size / (1024 * 1024), 2),
+                "max_file_size_mb": MAX_FILE_SIZE_MB,
+                "validation_type": validation_result.error.error_type,
+                "supported_formats": "PDF, DOC, DOCX, RTF, TXT"
+            }
         )
 
     # Check quota before upload
-    from app.services.usage_tracking import check_quota_external
-
     quota_check = await check_quota_external(
         tenant_id=str(current_user.tenant_id),
         quota_type="RU",
@@ -475,18 +479,12 @@ async def upload_single_resume(
                 "used": quota_check.get('used', 0),
                 "limit": quota_check.get('limit', 0),
                 "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
             }
         )
 
     # Read file content
     file_content = await file.read()
-    file_size_kb = len(file_content) // 1024
 
-    # Quick check for empty file
     if not file_content or len(file_content) == 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -499,69 +497,161 @@ async def upload_single_resume(
 
     resume_service = ResumeService(db)
 
-    # Create batch for single upload
-    batch = await resume_service.create_upload_batch(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        file_count=1,
-    )
+    # SYNCHRONOUS DUPLICATE/VERSION CHECK
+    # Parse resume and check for duplicates BEFORE creating record
+    parsed_data = None  # Store parsed data to avoid double parsing
+    try:
+        print(f"[DUPLICATE-CHECK] Starting for file: {file.filename}")
+        parser = get_resume_parser()
+        parsed_data = await parser.parse_resume(file_content, file.filename)
+        candidate_email = parsed_data.email.lower() if parsed_data.email else None
+        print(f"[DUPLICATE-CHECK] Extracted email: {candidate_email}, name: {parsed_data.candidate_name}")
 
-    # Ensure upload directory exists
-    upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
-    os.makedirs(upload_dir, exist_ok=True)
+        if candidate_email:
+            # Compute file hash for exact duplicate check
+            file_hash = hashlib.sha256(file_content).hexdigest()
+            print(f"[DUPLICATE-CHECK] File hash: {file_hash[:16]}...")
 
-    # Save file to disk
-    file_ext = os.path.splitext(file.filename)[1]
-    unique_name = f"{uuid4()}{file_ext}"
-    file_path = os.path.join(upload_dir, unique_name)
+            # Check for existing resume with this email
+            existing = await resume_service.check_duplicate_by_email(
+                tenant_id=current_user.tenant_id,
+                email=candidate_email
+            )
+            print(f"[DUPLICATE-CHECK] Existing resume found: {existing is not None}")
 
-    async with aiofiles.open(file_path, "wb") as f:
-        await f.write(file_content)
+            if existing:
+                print(f"[DUPLICATE-CHECK] Found existing: {existing.candidate_name}, hash: {existing.file_hash[:16] if existing.file_hash else 'None'}...")
+                # Check if it's an exact duplicate (same content)
+                is_exact_duplicate = existing.file_hash == file_hash
 
-    # Create batch item with "pending" status
-    batch_item = ResumeUploadItem(
-        batch_id=batch.id,
-        file_name=file.filename,
-        status="pending",
-    )
-    db.add(batch_item)
-    await db.flush()
+                # Fetch folder info for the existing resume (with error handling)
+                folder_name = None
+                folder_path = "My Resumes"
+                try:
+                    if existing.folder_id:
+                        folder_service = FolderService(db)
+                        folder = await folder_service.get_folder(existing.folder_id, current_user.tenant_id)
+                        if folder:
+                            folder_name = folder.name
+                            folder_path = f"My Resumes / {folder.name}"
+                except Exception as folder_err:
+                    print(f"[DUPLICATE-CHECK] Folder lookup error (ignoring): {folder_err}")
 
-    # Queue Celery task for async processing
-    from app.config import settings as app_settings
-    process_resume_task.delay(
-        batch_id=str(batch.id),
-        batch_item_id=str(batch_item.id),
-        tenant_id=str(current_user.tenant_id),
-        user_id=str(current_user.id),
-        file_path=file_path,
-        file_name=file.filename,
-        folder_id=str(folder_id) if folder_id else None,
-        database_name=current_user.database_name,
-        schema_name=current_user.schema_name if hasattr(current_user, 'schema_name') else None,
-        store_in_internal_db=True,
-    )
+                # Return 409 with existing resume details for frontend popup
+                print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": "DUPLICATE_RESUME",
+                        "message": f"A resume for {existing.candidate_name or candidate_email} already exists.",
+                        "is_exact_duplicate": is_exact_duplicate,
+                        "existing_resume": {
+                            "id": str(existing.id),
+                            "candidate_name": existing.candidate_name,
+                            "email": existing.candidate_email,
+                            "file_name": existing.file_name,
+                            "file_size": existing.file_size,
+                            "folder_id": str(existing.folder_id) if existing.folder_id else None,
+                            "folder_name": folder_name,
+                            "folder_path": folder_path,
+                            "upload_date": existing.created_at.isoformat() if existing.created_at else None,
+                            "version": existing.version or 1,
+                            "current_title": existing.current_title,
+                            "skills": existing.skills or [],
+                        },
+                        "content_differences": [] if is_exact_duplicate else [
+                            "Resume content has been updated",
+                            "Upload as new version to keep both copies"
+                        ],
+                    }
+                )
+    except HTTPException:
+        # Re-raise HTTP exceptions (including 409)
+        raise
+    except Exception as e:
+        logger.warning(f"Duplicate pre-check failed for {file.filename}: {e}")
 
-    await db.commit()
+    # NO DUPLICATE - Process resume synchronously
+    try:
+        resume_dict, resume_id = await resume_service.upload_resume(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_name=file.filename,
+            file_content=file_content,
+            folder_id=folder_id,
+            parse_resume=True,
+            generate_embedding=True,
+            database_name=current_user.database_name,
+            parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
+        )
 
-    # Return batch response for frontend polling
-    batch_dict = {
-        "id": str(batch.id),
-        "total_files": 1,
-        "completed": 0,
-        "pending": 1,
-        "duplicates": 0,
-        "versions": 0,
-        "errors": 0,
-        "status": "processing",
-        "items": [{
-            "file_name": file.filename,
-            "status": "pending",
-        }],
-        "created_at": batch.created_at.isoformat() if batch.created_at else None,
-    }
+        # Track usage
+        await track_resume_upload(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            resume_id=str(resume_id),
+            user_id=current_user.id,
+            file_size_kb=len(file_content) // 1024,
+        )
 
-    return batch_dict
+        # Log activity
+        log_resume_uploaded(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            resume_id=str(resume_id),
+            candidate_name=resume_dict.get("candidate_name", file.filename),
+            file_name=file.filename,
+        )
+
+        await db.commit()
+
+        # Return batch-like response with completed status (no polling needed)
+        return {
+            "id": str(resume_id),
+            "total_files": 1,
+            "completed": 1,
+            "pending": 0,
+            "duplicates": 0,
+            "versions": 0,
+            "errors": 0,
+            "status": "completed",
+            "items": [{
+                "file_name": file.filename,
+                "status": "completed",
+                "resume_id": str(resume_id),
+                "candidate_name": resume_dict.get("candidate_name"),
+            }],
+        }
+
+    except ValueError as e:
+        error_msg = str(e)
+        # Check if it's a duplicate error from service
+        if error_msg.startswith("DUPLICATE:"):
+            parts = error_msg.split("|")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "DUPLICATE_RESUME",
+                    "message": parts[0].replace("DUPLICATE:", "") if parts else "Duplicate resume",
+                    "existing_resume_id": parts[1] if len(parts) > 1 else None,
+                    "candidate_name": parts[2] if len(parts) > 2 else None,
+                }
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "UPLOAD_FAILED", "message": error_msg}
+        )
+    except Exception as e:
+        import traceback
+        error_details = traceback.format_exc()
+        print(f"[UPLOAD-ERROR] Resume upload failed: {e}")
+        print(f"[UPLOAD-ERROR] Traceback: {error_details}")
+        logger.error(f"Resume upload failed: {e}\n{error_details}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error": "UPLOAD_FAILED", "message": str(e)}
+        )
 
 
 @router.post("/upload/bulk", response_model=UploadBatchResponse)
@@ -1222,11 +1312,55 @@ async def get_resume_versions(
     """
     Get all versions of a resume.
     """
+    from sqlalchemy import select
+    from app.models.tenant_user import TenantUser
+
     resume_service = ResumeService(db)
-    return await resume_service.get_resume_versions(
+    versions = await resume_service.get_resume_versions(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
     )
+
+    # Fetch user names for uploaded_by field
+    user_ids = list(set(v.uploaded_by for v in versions if hasattr(v, 'uploaded_by') and v.uploaded_by))
+    user_names = {}
+    if user_ids:
+        try:
+            user_query = select(TenantUser.id, TenantUser.full_name).where(
+                TenantUser.id.in_(user_ids)
+            )
+            user_result = await db.execute(user_query)
+            for row in user_result.fetchall():
+                full_name = row.full_name or "Unknown"
+                user_names[row.id] = full_name
+        except Exception as e:
+            logger.warning(f"Failed to fetch user names for versions: {e}")
+
+    # Convert to response with uploaded_by_name
+    response_versions = []
+    for v in versions:
+        # Calculate file_size_kb from file_size (bytes)
+        file_size_kb = None
+        if hasattr(v, 'file_size') and v.file_size:
+            file_size_kb = round(v.file_size / 1024, 1)
+
+        # Get uploaded_by_name
+        uploaded_by_name = "Unknown"
+        if hasattr(v, 'uploaded_by') and v.uploaded_by:
+            uploaded_by_name = user_names.get(v.uploaded_by, "Unknown")
+
+        version_dict = {
+            "id": v.id,
+            "version": v.version,
+            "file_name": v.file_name,
+            "created_at": v.created_at,
+            "uploaded_by": v.uploaded_by if hasattr(v, 'uploaded_by') else None,
+            "uploaded_by_name": uploaded_by_name,
+            "file_size_kb": file_size_kb,
+        }
+        response_versions.append(version_dict)
+
+    return response_versions
 
 
 @router.get("/{resume_id}/download")
