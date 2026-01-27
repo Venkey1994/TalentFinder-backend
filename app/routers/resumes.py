@@ -499,12 +499,13 @@ async def upload_single_resume(
 
     # SYNCHRONOUS DUPLICATE/VERSION CHECK
     # Parse resume and check for duplicates BEFORE creating record
+    parsed_data = None  # Store parsed data to avoid double parsing
     try:
         print(f"[DUPLICATE-CHECK] Starting for file: {file.filename}")
         parser = get_resume_parser()
-        parsed = await parser.parse_resume(file_content, file.filename)
-        candidate_email = parsed.email.lower() if parsed.email else None
-        print(f"[DUPLICATE-CHECK] Extracted email: {candidate_email}, name: {parsed.candidate_name}")
+        parsed_data = await parser.parse_resume(file_content, file.filename)
+        candidate_email = parsed_data.email.lower() if parsed_data.email else None
+        print(f"[DUPLICATE-CHECK] Extracted email: {candidate_email}, name: {parsed_data.candidate_name}")
 
         if candidate_email:
             # Compute file hash for exact duplicate check
@@ -581,6 +582,7 @@ async def upload_single_resume(
             parse_resume=True,
             generate_embedding=True,
             database_name=current_user.database_name,
+            parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
         )
 
         # Track usage
