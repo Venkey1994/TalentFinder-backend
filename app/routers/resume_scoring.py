@@ -62,7 +62,8 @@ def build_criteria_breakdown(scoring_details: Dict[str, Any]) -> List[Dict[str, 
         if isinstance(data, dict):
             score_value = data.get("score", 0) or 0
             reasoning = data.get("reasoning", "Not evaluated")
-            eligible = data.get("eligible", score_value >= 7)
+            # Score 7+ is always eligible regardless of AI response
+            eligible = score_value >= 7
             skill_breakdown = data.get("skill_breakdown", {})
         else:
             # Criterion not found - use defaults
@@ -834,6 +835,7 @@ async def list_all_scored_resumes(
             Resume.current_title,
             Resume.current_company,
             Resume.location,
+            Resume.version.label("resume_version"),
             JobDescription.title.label("jd_title"),
             JobDescription.id.label("jd_id"),
         )
@@ -951,6 +953,7 @@ async def list_all_scored_resumes(
             "location": row.location,
             "overall_score": overall,
             "match_status": computed_match_status,
+            "resume_version": row.resume_version or 1,
             "ai_summary": score.ai_summary,
             "strengths": score.strengths or [],
             "gaps": score.weaknesses or [],

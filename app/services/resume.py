@@ -100,7 +100,8 @@ class ResumeService:
     ) -> tuple[List[Resume], int]:
         query = select(Resume).where(
             Resume.tenant_id == tenant_id,
-            Resume.is_active == True
+            Resume.is_active == True,
+            Resume.is_latest_version == True  # Only show latest version of each resume
         )
 
         if source == "my-resumes" and user_id:
@@ -296,7 +297,9 @@ class ResumeService:
                 resume.experience_years = parsed.total_experience_years
                 resume.notice_period = parsed.notice_period
                 resume.is_valid_resume = parsed.is_valid_resume
-                resume.extracted_text = parser.extract_text(file_content, file_name)
+                # Get parser for extract_text (may not be defined if pre-parsed data was used)
+                text_parser = get_resume_parser()
+                resume.extracted_text = text_parser.extract_text(file_content, file_name)
                 resume.status = "parsed"
 
         # Generate embedding if enabled
@@ -411,6 +414,16 @@ class ResumeService:
         # Compute file hash
         file_hash = self._compute_file_hash(file_content)
 
+        # Mark ALL previous versions as not latest (by email, not just parent)
+        if parent.candidate_email:
+            await self.db.execute(
+                update(Resume).where(
+                    Resume.tenant_id == tenant_id,
+                    Resume.candidate_email == parent.candidate_email,
+                    Resume.is_active == True
+                ).values(is_latest_version=False)
+            )
+
         # Create resume record with version info
         resume = Resume(
             tenant_id=tenant_id,
@@ -425,6 +438,7 @@ class ResumeService:
             version=new_version,
             parent_resume_id=parent_resume_id,
             is_duplicate=False,
+            is_latest_version=True,  # This is the latest version
         )
         self.db.add(resume)
         await self.db.flush()
@@ -519,6 +533,185 @@ class ResumeService:
             print(f"[ERROR] Failed to add resume version to knowledge base: {e}")
 
         return resume_dict, stored_resume_id
+
+    async def update_resume_content(
+        self,
+        resume_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        file_name: str,
+        file_content: bytes,
+        folder_id: Optional[UUID] = None,
+        parse_resume: bool = True,
+        generate_embedding: bool = True,
+        database_name: Optional[str] = None,
+    ) -> tuple[Dict[str, Any], UUID]:
+        """
+        Update an existing resume with new file content (overwrite in-place).
+
+        This keeps the SAME resume ID but updates:
+        - File content (new file saved, old file deleted)
+        - Version number (incremented)
+        - All parsed data
+        - updated_at timestamp
+
+        This is used for "overwrite" action - same row, updated content.
+        """
+        # Get the existing resume
+        resume = await self.get_resume_by_id(resume_id, tenant_id)
+        if not resume:
+            raise ValueError("Resume not found")
+
+        # Delete old file if it exists
+        old_file_path = resume.file_path
+        if old_file_path and os.path.exists(old_file_path):
+            try:
+                os.remove(old_file_path)
+                print(f"[RESUME-UPDATE] Deleted old file: {old_file_path}")
+            except Exception as e:
+                print(f"[RESUME-UPDATE] Could not delete old file: {e}")
+
+        # Generate unique file path for new file
+        file_ext = os.path.splitext(file_name)[1]
+        unique_name = f"{uuid4()}{file_ext}"
+
+        # Create tenant-specific directory
+        tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(tenant_id))
+        os.makedirs(tenant_upload_dir, exist_ok=True)
+
+        # Full file path
+        file_path = os.path.join(tenant_upload_dir, unique_name)
+
+        # Save new file
+        async with aiofiles.open(file_path, "wb") as f:
+            await f.write(file_content)
+
+        # Compute file hash
+        file_hash = self._compute_file_hash(file_content)
+
+        # Increment version
+        new_version = (resume.version or 1) + 1
+
+        # Update resume record with new file info
+        resume.file_name = file_name
+        resume.file_path = file_path
+        resume.file_size = len(file_content)
+        resume.file_type = file_ext.lstrip(".")
+        resume.file_hash = file_hash
+        resume.version = new_version
+        resume.updated_at = datetime.utcnow()
+        resume.status = "processing"
+
+        # Update folder if provided
+        if folder_id is not None:
+            old_folder_id = resume.folder_id
+            resume.folder_id = folder_id
+            # Update folder counts if changed
+            if old_folder_id != folder_id:
+                if old_folder_id:
+                    await self._update_folder_count(old_folder_id)
+                if folder_id:
+                    await self._update_folder_count(folder_id)
+
+        # Parse resume if enabled
+        if parse_resume:
+            try:
+                parser = get_resume_parser()
+                parsed = await parser.parse_resume(file_content, file_name)
+
+                resume.candidate_name = parsed.candidate_name or resume.candidate_name
+                resume.candidate_email = parsed.email or resume.candidate_email
+                resume.phone = parsed.phone or resume.phone
+                resume.location = parsed.location or resume.location
+                resume.current_title = parsed.current_title
+                resume.current_company = parsed.current_company
+                resume.previous_company = parsed.previous_company
+                resume.professional_summary = parsed.professional_summary
+                resume.skills = parsed.skills or []
+                resume.technical_skills = parsed.technical_skills or []
+                resume.soft_skills = parsed.soft_skills or []
+                resume.experience = parsed.experience or []
+                resume.education = parsed.education or []
+                resume.certifications = parsed.certifications or []
+                resume.languages = parsed.languages or []
+                resume.experience_years = parsed.total_experience_years
+                resume.notice_period = parsed.notice_period
+                resume.is_valid_resume = parsed.is_valid_resume
+                resume.extracted_text = parser.extract_text(file_content, file_name)
+
+                # Additional sections
+                resume.projects = parsed.projects or []
+                resume.publications = parsed.publications or []
+                resume.awards = parsed.awards or []
+                resume.hobbies = parsed.hobbies or []
+                resume.references = parsed.references or []
+                resume.volunteer_experience = parsed.volunteer_experience or []
+                resume.achievements = parsed.achievements or []
+                resume.linkedin_url = parsed.linkedin
+                resume.github_url = parsed.github
+                resume.portfolio_url = parsed.portfolio
+                resume.objective = parsed.objective
+                resume.additional_info = parsed.additional_info
+
+                resume.status = "parsed"
+
+            except Exception as e:
+                print(f"[RESUME-UPDATE] Error parsing resume: {e}")
+                resume.status = "error"
+
+        # Generate embedding if enabled
+        if generate_embedding and resume.status == "parsed":
+            try:
+                parsed_data = {
+                    "candidate_name": resume.candidate_name,
+                    "current_title": resume.current_title,
+                    "professional_summary": resume.professional_summary,
+                    "skills": resume.skills,
+                    "technical_skills": resume.technical_skills,
+                    "soft_skills": resume.soft_skills,
+                    "experience": resume.experience,
+                    "education": resume.education,
+                    "certifications": resume.certifications,
+                    "languages": resume.languages,
+                    "location": resume.location,
+                }
+                text_for_embedding = embedding_service.prepare_resume_text_for_embedding(parsed_data)
+                embedding = await embedding_service.generate_embedding(text_for_embedding)
+                if embedding:
+                    resume.embedding = embedding
+                    resume.status = "ready"
+
+            except Exception as e:
+                print(f"[RESUME-UPDATE] Error generating embedding: {e}")
+
+        # Convert to dict before commit
+        resume_dict = self._resume_to_dict(resume)
+
+        # Prepare KB metadata
+        kb_metadata = {
+            "resume_id": str(resume_id),
+            "candidate_name": resume.candidate_name,
+            "candidate_email": resume.candidate_email,
+            "current_title": resume.current_title,
+            "location": resume.location,
+            "skills": resume.skills,
+            "experience_years": float(resume.experience_years) if resume.experience_years else None,
+            "version": new_version,
+        }
+
+        await self.db.commit()
+
+        # Update in knowledge base
+        try:
+            kb_service = get_knowledge_base_service(str(tenant_id), database_name=database_name)
+            if kb_service:
+                kb_service.add_resume_file(file_path, metadata=kb_metadata)
+                print(f"[RESUME-UPDATE] Updated in knowledge base: {file_path} (version {new_version})")
+        except Exception as e:
+            print(f"[RESUME-UPDATE] Failed to update knowledge base: {e}")
+
+        print(f"[RESUME-UPDATE] Resume {resume_id} updated to version {new_version}")
+        return resume_dict, resume_id
 
     async def _update_folder_count(self, folder_id: UUID):
         """Update resume count in folder"""

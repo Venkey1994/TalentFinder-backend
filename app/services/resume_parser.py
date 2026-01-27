@@ -1054,7 +1054,25 @@ You will receive text extracted from a document file (PDF, DOC, DOCX).
 The text may have formatting issues, noise, or special characters due to file conversion.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-CRITICAL: EXTRACT ALL CONTENT - EVERY SECTION
+CRITICAL EXTRACTION RULES - FOLLOW EXACTLY
+━━━━━━━━━━━━━━━━━━━━━━
+1. READ THE RESUME COMPLETELY from start to end before extracting.
+2. IDENTIFY ALL DISTINCT SECTIONS present in the resume - do not skip any section.
+3. FOR EACH SECTION:
+   - Assign a meaningful section name based on its actual content
+   - Extract ALL information EXACTLY as written - word for word
+   - Preserve the original phrasing, don't paraphrase
+4. DO NOT MERGE SECTIONS unless they clearly belong together.
+   - Keep "Projects" separate from "Work Experience"
+   - Keep "Awards" separate from "Certifications"
+   - Keep "Volunteer Experience" separate from "Work Experience"
+5. DO NOT INVENT OR INFER MISSING INFORMATION.
+   - If a field is not in the resume, use null or empty array
+   - Never assume or guess values like experience years, proficiency levels, etc.
+   - Only extract what is explicitly written
+
+━━━━━━━━━━━━━━━━━━━━━━
+EXTRACT ALL CONTENT - EVERY SECTION
 ━━━━━━━━━━━━━━━━━━━━━━
 You MUST extract ALL information from the resume completely. Extract EVERY section:
 
@@ -1064,17 +1082,17 @@ REQUIRED - Extract with FULL details:
 - Education (ALL degrees with complete details)
 - Skills (ALL technical AND soft skills mentioned)
 - Certifications (ALL with issuer and dates)
-- Languages (ALL with proficiency levels from resume, not assumed)
+- Languages (ALL with proficiency levels EXACTLY as written in resume, not assumed)
 
-ALSO EXTRACT THESE IF PRESENT:
+ALSO EXTRACT THESE IF PRESENT (as SEPARATE sections):
 - Projects (ALL projects with name, description, technologies used, URLs)
 - Publications (ALL papers, articles, books with full details)
 - Awards & Honors (ALL awards with issuer and description)
 - Hobbies & Interests (ALL mentioned)
-- Volunteer Experience (ALL with details)
+- Volunteer Experience (ALL with details - keep separate from work experience)
 - References (if listed)
 - LinkedIn, GitHub, Portfolio URLs
-- Any other sections in the resume
+- Any other sections in the resume (use additional_info for unlisted sections)
 
 DO NOT summarize or truncate ANY content. Extract EXACTLY as written in the resume.
 If a section exists in the resume, it MUST appear in your output.
@@ -1279,11 +1297,14 @@ Return JSON with ALL sections found in the resume:
 }
 
 CRITICAL RULES:
-1. Extract EVERY section that exists in the resume
-2. DO NOT truncate or summarize - include COMPLETE text
-3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
-4. If a section exists in resume but not in schema, put it in additional_info
-5. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
+1. READ the resume COMPLETELY before extracting - don't skip any part
+2. IDENTIFY ALL DISTINCT SECTIONS - each section in the resume must be captured
+3. Extract EVERY section EXACTLY as written - word for word, no paraphrasing
+4. DO NOT MERGE SECTIONS - keep Projects, Awards, Volunteer separate from other sections
+5. DO NOT INVENT OR INFER - if data is missing, use null/empty, never guess
+6. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
+7. If a section exists in resume but not in schema, put it in additional_info
+8. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
    - If JOB DESCRIPTION/POSTING → is_valid_resume = false, detected_document_type = "job_description", rejection_reason = "This appears to be a job posting or job description, not a personal resume"
    - If SCORECARD → is_valid_resume = false, detected_document_type = "scorecard", rejection_reason = "This appears to be an interview scorecard or assessment form"
    - If INVOICE/FINANCIAL → is_valid_resume = false, detected_document_type = "invoice", rejection_reason = "This appears to be an invoice or financial document"
@@ -1415,7 +1436,25 @@ You will receive text extracted from a document file (PDF, DOC, DOCX).
 The text may have formatting issues, noise, or special characters due to file conversion.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-CRITICAL: EXTRACT ALL CONTENT - EVERY SECTION
+CRITICAL EXTRACTION RULES - FOLLOW EXACTLY
+━━━━━━━━━━━━━━━━━━━━━━
+1. READ THE RESUME COMPLETELY from start to end before extracting.
+2. IDENTIFY ALL DISTINCT SECTIONS present in the resume - do not skip any section.
+3. FOR EACH SECTION:
+   - Assign a meaningful section name based on its actual content
+   - Extract ALL information EXACTLY as written - word for word
+   - Preserve the original phrasing, don't paraphrase
+4. DO NOT MERGE SECTIONS unless they clearly belong together.
+   - Keep "Projects" separate from "Work Experience"
+   - Keep "Awards" separate from "Certifications"
+   - Keep "Volunteer Experience" separate from "Work Experience"
+5. DO NOT INVENT OR INFER MISSING INFORMATION.
+   - If a field is not in the resume, use null or empty array
+   - Never assume or guess values like experience years, proficiency levels, etc.
+   - Only extract what is explicitly written
+
+━━━━━━━━━━━━━━━━━━━━━━
+EXTRACT ALL CONTENT - EVERY SECTION
 ━━━━━━━━━━━━━━━━━━━━━━
 You MUST extract ALL information from the resume completely. Extract EVERY section:
 
@@ -1425,17 +1464,17 @@ REQUIRED - Extract with FULL details:
 - Education (ALL degrees with complete details)
 - Skills (ALL technical AND soft skills mentioned)
 - Certifications (ALL with issuer and dates)
-- Languages (ALL with proficiency levels from resume, not assumed)
+- Languages (ALL with proficiency levels EXACTLY as written in resume, not assumed)
 
-ALSO EXTRACT THESE IF PRESENT:
+ALSO EXTRACT THESE IF PRESENT (as SEPARATE sections):
 - Projects (ALL projects with name, description, technologies used, URLs)
 - Publications (ALL papers, articles, books with full details)
 - Awards & Honors (ALL awards with issuer and description)
 - Hobbies & Interests (ALL mentioned)
-- Volunteer Experience (ALL with details)
+- Volunteer Experience (ALL with details - keep separate from work experience)
 - References (if listed)
 - LinkedIn, GitHub, Portfolio URLs
-- Any other sections in the resume
+- Any other sections in the resume (use additional_info for unlisted sections)
 
 DO NOT summarize or truncate ANY content. Extract EXACTLY as written in the resume.
 If a section exists in the resume, it MUST appear in your output.
@@ -1640,11 +1679,14 @@ Return JSON with ALL sections found in the resume:
 }
 
 CRITICAL RULES:
-1. Extract EVERY section that exists in the resume
-2. DO NOT truncate or summarize - include COMPLETE text
-3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
-4. If a section exists in resume but not in schema, put it in additional_info
-5. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
+1. READ the resume COMPLETELY before extracting - don't skip any part
+2. IDENTIFY ALL DISTINCT SECTIONS - each section in the resume must be captured
+3. Extract EVERY section EXACTLY as written - word for word, no paraphrasing
+4. DO NOT MERGE SECTIONS - keep Projects, Awards, Volunteer separate from other sections
+5. DO NOT INVENT OR INFER - if data is missing, use null/empty, never guess
+6. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
+7. If a section exists in resume but not in schema, put it in additional_info
+8. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
    - If JOB DESCRIPTION/POSTING → is_valid_resume = false, detected_document_type = "job_description", rejection_reason = "This appears to be a job posting or job description, not a personal resume"
    - If SCORECARD → is_valid_resume = false, detected_document_type = "scorecard", rejection_reason = "This appears to be an interview scorecard or assessment form"
    - If INVOICE/FINANCIAL → is_valid_resume = false, detected_document_type = "invoice", rejection_reason = "This appears to be an invoice or financial document"
