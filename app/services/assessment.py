@@ -734,11 +734,15 @@ class AssessmentService:
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         assessment_title = assessment.title if assessment else "Assessment"
 
+        # Remove "- Version X" from title for email display
+        import re
+        assessment_title_for_email = re.sub(r' - Version \d+$', '', assessment_title)
+
         # Send invitation email first
         success, message = send_assessment_invitation_email(
             to_email=candidate_email,
             candidate_name=candidate_name,
-            assessment_title=assessment_title,
+            assessment_title=assessment_title_for_email,
             invitation_link=invitation_link,
             expires_at=expires_at,
         )

@@ -773,17 +773,47 @@ async def get_assessment(
     )
     passed_count = passed_count_result.scalar() or 0
 
-    # Calculate average score from all results for this assessment
-    avg_score_result = await db.execute(
-        select(func.avg(AssessmentResult.overall_score))
-        .join(AssessmentAttempt, AssessmentResult.attempt_id == AssessmentAttempt.id)
+    # Calculate average score dynamically from section scores
+    # Get all completed attempts for this assessment
+    attempts_result = await db.execute(
+        select(AssessmentAttempt)
         .join(AssessmentInvitation, AssessmentAttempt.invitation_id == AssessmentInvitation.id)
-        .where(AssessmentInvitation.assessment_id == assessment_id)
+        .where(
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentAttempt.completed_at.isnot(None)
+        )
     )
-    average_score = avg_score_result.scalar()
-    # Round to 1 decimal place if not None
-    if average_score is not None:
-        average_score = round(float(average_score), 1)
+    attempts = attempts_result.scalars().all()
+
+    # Calculate overall score for each attempt from section scores
+    calculated_scores = []
+    for attempt in attempts:
+        section_contribution = 0.0
+        total_weightage = 0.0
+
+        if assessment.hr_enabled and assessment.hr_percentage:
+            hr_score = float(attempt.hr_score) if attempt.hr_score is not None else 0
+            section_contribution += (hr_score * assessment.hr_percentage) / 100
+            total_weightage += assessment.hr_percentage
+
+        if assessment.technical_enabled and assessment.technical_percentage:
+            tech_score = float(attempt.technical_score) if attempt.technical_score is not None else 0
+            section_contribution += (tech_score * assessment.technical_percentage) / 100
+            total_weightage += assessment.technical_percentage
+
+        if assessment.coding_enabled and assessment.coding_percentage:
+            coding_score = float(attempt.coding_score) if attempt.coding_score is not None else 0
+            section_contribution += (coding_score * assessment.coding_percentage) / 100
+            total_weightage += assessment.coding_percentage
+
+        # Use calculated score if we have valid section data
+        if total_weightage > 0:
+            calculated_scores.append(section_contribution)
+
+    # Calculate average from calculated scores
+    average_score = None
+    if calculated_scores:
+        average_score = round(sum(calculated_scores) / len(calculated_scores), 1)
 
     # Calculate pass rate (passed / completed * 100)
     pass_rate = None
@@ -1791,8 +1821,38 @@ async def list_assessment_results(
             if status_filter and attempt_status != status_filter:
                 continue
 
-            # Use overall_score_value if we computed it, otherwise fall back to attempt
-            final_overall_score = overall_score_value if overall_score_value is not None else (attempt.overall_score if attempt else None)
+            # Calculate overall_score dynamically from section scores and weightages
+            calculated_overall_score = None
+            if attempt and attempt.completed_at:
+                # Calculate from section scores and their weightages
+                section_contribution = 0.0
+                total_weightage = 0.0
+
+                if assessment.hr_enabled and assessment.hr_percentage:
+                    hr_score = float(attempt.hr_score) if attempt.hr_score is not None else 0
+                    section_contribution += (hr_score * assessment.hr_percentage) / 100
+                    total_weightage += assessment.hr_percentage
+
+                if assessment.technical_enabled and assessment.technical_percentage:
+                    tech_score = float(attempt.technical_score) if attempt.technical_score is not None else 0
+                    section_contribution += (tech_score * assessment.technical_percentage) / 100
+                    total_weightage += assessment.technical_percentage
+
+                if assessment.coding_enabled and assessment.coding_percentage:
+                    coding_score = float(attempt.coding_score) if attempt.coding_score is not None else 0
+                    section_contribution += (coding_score * assessment.coding_percentage) / 100
+                    total_weightage += assessment.coding_percentage
+
+                # Use calculated score if we have valid section data
+                if total_weightage > 0:
+                    calculated_overall_score = section_contribution
+
+            # Priority: calculated > stored in assessment_result > stored in attempt
+            final_overall_score = (
+                calculated_overall_score if calculated_overall_score is not None
+                else (overall_score_value if overall_score_value is not None
+                else (attempt.overall_score if attempt else None))
+            )
 
             items.append(AssessmentAttemptResponse(
                 id=attempt.id if attempt else None,
@@ -2144,37 +2204,46 @@ async def get_result_details(
             hr_questions = [q for q in questions if q.round_type == "hr"]
             hr_total = sum(q.points or 10 for q in hr_questions)
             hr_earned = sum(q.score or 0 for q in hr_questions)
+            hr_raw_score = (hr_earned / hr_total * 100) if hr_total > 0 else 0
+            hr_weightage = assessment.hr_percentage or 0
+            hr_weighted_score = (hr_raw_score * hr_weightage) / 100
             round_scores.append({
                 "round_type": "hr",
                 "questions_total": len(hr_questions),
                 "questions_correct": sum(1 for q in hr_questions if q.score and q.score >= (q.points or 10) * 0.7),
-                "raw_score": (hr_earned / hr_total * 100) if hr_total > 0 else 0,
-                "weighted_score": float(attempt.hr_score or 0),
-                "weightage_percent": assessment.hr_percentage or 0,
+                "raw_score": hr_raw_score,
+                "weighted_score": hr_weighted_score,
+                "weightage_percent": hr_weightage,
             })
         if assessment.technical_enabled:
             tech_questions = [q for q in questions if q.round_type == "technical"]
             tech_total = sum(q.points or 10 for q in tech_questions)
             tech_earned = sum(q.score or 0 for q in tech_questions)
+            tech_raw_score = (tech_earned / tech_total * 100) if tech_total > 0 else 0
+            tech_weightage = assessment.technical_percentage or 0
+            tech_weighted_score = (tech_raw_score * tech_weightage) / 100
             round_scores.append({
                 "round_type": "technical",
                 "questions_total": len(tech_questions),
                 "questions_correct": sum(1 for q in tech_questions if q.score and q.score >= (q.points or 10) * 0.7),
-                "raw_score": (tech_earned / tech_total * 100) if tech_total > 0 else 0,
-                "weighted_score": float(attempt.technical_score or 0),
-                "weightage_percent": assessment.technical_percentage or 0,
+                "raw_score": tech_raw_score,
+                "weighted_score": tech_weighted_score,
+                "weightage_percent": tech_weightage,
             })
         if assessment.coding_enabled:
             coding_questions = [q for q in questions if q.round_type == "coding"]
             coding_total = sum(q.points or 10 for q in coding_questions)
             coding_earned = sum(q.score or 0 for q in coding_questions)
+            coding_raw_score = (coding_earned / coding_total * 100) if coding_total > 0 else 0
+            coding_weightage = assessment.coding_percentage or 0
+            coding_weighted_score = (coding_raw_score * coding_weightage) / 100
             round_scores.append({
                 "round_type": "coding",
                 "questions_total": len(coding_questions),
                 "questions_correct": sum(1 for q in coding_questions if q.score and q.score >= (q.points or 10) * 0.7),
-                "raw_score": (coding_earned / coding_total * 100) if coding_total > 0 else 0,
-                "weighted_score": float(attempt.coding_score or 0),
-                "weightage_percent": assessment.coding_percentage or 0,
+                "raw_score": coding_raw_score,
+                "weighted_score": coding_weighted_score,
+                "weightage_percent": coding_weightage,
             })
 
     # Get proctoring violation stats
@@ -2255,6 +2324,22 @@ async def get_result_details(
         # Use attempt-level counts as fallback
         proctoring_stats["total_violations"] = (attempt.tab_switch_count or 0) + (attempt.copy_paste_count or 0)
 
+    # Calculate overall_score from weighted section scores for consistency
+    # This ensures the overall score matches the sum of weighted scores displayed in frontend
+    calculated_overall_score = sum(round_score.get("weighted_score", 0) for round_score in round_scores)
+
+    # Use calculated score if available, otherwise fallback to stored score
+    final_overall_score = calculated_overall_score if calculated_overall_score > 0 else (
+        float(assessment_result.overall_score) if assessment_result and assessment_result.overall_score is not None
+        else (float(attempt.overall_score) if attempt.overall_score else 0)
+    )
+
+    print(f"[DEBUG-RESULTS] Overall Score Calculation:")
+    print(f"[DEBUG-RESULTS]   - Calculated from weighted scores: {calculated_overall_score}")
+    print(f"[DEBUG-RESULTS]   - Stored in assessment_result: {assessment_result.overall_score if assessment_result else None}")
+    print(f"[DEBUG-RESULTS]   - Stored in attempt: {attempt.overall_score}")
+    print(f"[DEBUG-RESULTS]   - Final used: {final_overall_score}")
+
     return {
         "id": str(attempt.id),
         "assessment_id": str(assessment_id),
@@ -2267,7 +2352,7 @@ async def get_result_details(
         "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
         "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else None,
         "time_spent_seconds": attempt.time_spent_seconds,
-        "overall_score": float(assessment_result.overall_score) if assessment_result and assessment_result.overall_score is not None else (float(attempt.overall_score) if attempt.overall_score else None),
+        "overall_score": round(final_overall_score, 1),  # Use calculated/consistent overall score
         "passed": passed_value,
         "scoring_status": scoring_status,  # "pending", "processing", or "completed"
         "round_scores": round_scores,
