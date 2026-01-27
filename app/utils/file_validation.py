@@ -89,7 +89,7 @@ class FileValidationResult:
 
 def validate_file_size(file_size: int, file_name: str) -> Tuple[bool, Optional[FileValidationError]]:
     """
-    AC1: Validate file size does not exceed 10 MB.
+    AC1: Validate file size does not exceed 3 MB.
 
     Args:
         file_size: File size in bytes
