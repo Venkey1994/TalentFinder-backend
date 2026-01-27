@@ -106,19 +106,33 @@ Please provide the output in the following JSON format:
             raise Exception("AI service is not configured. Please check OpenAI API key.")
 
         system_prompt = """
-You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
+You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries.
+
+**CRITICAL RULE - USER INPUT MUST BE INCLUDED:**
+The user will provide specific details in their prompt such as:
+- Years of experience (e.g., "5 years", "need 5 years exp")
+- Salary range (e.g., "50000 to 80000", "5 LPA", "salary 10-15 lakhs")
+- Location (e.g., "Chennai", "Bangalore", "remote")
+- Skills (e.g., "Java", "React", "must have Python")
+- Work mode (e.g., "remote", "hybrid", "onsite")
+- Any other specific requirements
+
+**YOU MUST include ALL these user-specified details in the generated job description. Do NOT ignore or skip any detail the user provides. If they say "5 years experience, salary 50000 to 80000", the generated JD MUST show "5 years experience" and "Salary: ₹50,000 - ₹80,000".**
+
+For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
 Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
 Exclude skills should be excluded or avoided in the job description.
 
-1. Position Title, Location, Experience Level, work mode and JobType
-    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+1. Position Title, Location, Experience Level, Salary, Work Mode and JobType
+    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, Experience Level, or Salary if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
                *** Strictly do not return None values like below,
                 Job location: None
                 Salary: None
                 Experience level: None
                 Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
                 Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
-    - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+    - Use the "Job Title," "Job Location," "Experience Level," "Salary Range," "work mode" and "Job Type" fields to specify the position title, job location, required experience, salary, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+    - **CRITICAL: If the user mentions salary (e.g., "50000 to 80000", "5 LPA", "10-15 lakhs", "salary 50k-80k"), you MUST include it in the Job Summary or Required Skills section as "Salary: ₹X - ₹Y per month/year".**
     - Ensure these details are clear at the beginning of the description.
 
 2. Job Summary:
@@ -183,10 +197,16 @@ Exclude skills should be excluded or avoided in the job description.
         user_prompt = f"""Job Title:
 {prompt}
 
+IMPORTANT - YOU MUST FOLLOW THESE RULES:
+1. If I mentioned specific years of experience (like "5 years"), include EXACTLY that number.
+2. If I mentioned a specific salary (like "50000 to 80000"), you MUST include "**Salary:** ₹50,000 - ₹80,000 per month" in the Required Skills section. Do NOT say "competitive salary".
+3. If I mentioned a specific location (like "Chennai"), include it in the JD.
+4. Do NOT paraphrase my requirements - use the EXACT numbers and values I provided.
+
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role, experience required, and opportunity.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X-Y years\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n(Include preferred qualifications)\\n\\n## Preferred Qualifications\\n- Additional beneficial certifications or experience\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n(Include key soft skills)\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. No symbols like '--' or '***'. Write professionally.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role, experience required, salary (if mentioned), and opportunity.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X-Y years\\n- **Salary:** ₹X - ₹Y per month/year (INCLUDE THIS IF SALARY IS MENTIONED IN PROMPT)\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n(Include preferred qualifications)\\n\\n## Preferred Qualifications\\n- Additional beneficial certifications or experience\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n(Include key soft skills)\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. No symbols like '--' or '***'. Write professionally. IMPORTANT: If user mentions salary, ALWAYS include it in the JD.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -206,10 +226,10 @@ Return the output in this exact JSON format:
         "locations": [
             {{"city": "City Name", "state": "State/Province", "country": "Country"}}
         ],
-        "salary_min": 50000,
-        "salary_max": 80000,
+        "salary_min": null,
+        "salary_max": null,
         "salary_currency": "INR",
-        "compensation_type": "yearly",
+        "compensation_type": "monthly",
         "must_have_comments": [
             "Extract ALL mandatory conditions from the generated JD"
         ],
@@ -230,13 +250,20 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "Remote" → [] (empty locations array - "remote" is a work_mode, not a location)
    - "Hybrid from Mumbai" → {{"city": "Mumbai", "state": "Maharashtra", "country": "India"}} (extract only the city)
    - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
-4. For salary: Convert to numeric. IMPORTANT salary conversions:
+4. For salary: Extract salary ONLY if explicitly mentioned by user. IMPORTANT:
+   - **If NO salary is mentioned in the prompt, set salary_min: null and salary_max: null. Do NOT invent or assume a salary.**
+   - "50000 to 80000" or "50000-80000" = salary_min: 50000, salary_max: 80000
+   - "salary 50000 to 80000" = salary_min: 50000, salary_max: 80000
    - "50K" or "50k" = 50,000
-   - "5 LPA" or "5L" = 500,000 (5 lakhs)
+   - "5 LPA" or "5L" = 500,000 (5 lakhs per annum)
    - "20-30 LPA" = salary_min: 2,000,000, salary_max: 3,000,000
    - "₹10,000" = 10,000
-   - If unclear, assume monthly salary unless "LPA/yearly/annual" is mentioned
-5. For compensation_type: yearly/monthly/hourly/daily based on salary context
+   - "10 lakhs" = 1,000,000
+   - If only one number given (e.g., "salary 50000"), set both salary_min and salary_max to that value
+   - If range given with "to", "-", or "between", extract min and max separately
+   - If unclear, assume monthly salary unless "LPA/yearly/annual/per annum" is mentioned
+   - **NEVER make up or guess a salary - only extract what the user explicitly provides**
+5. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
 6. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
    - "Must have", "Required", "Mandatory", "Essential", "Critical"
    - "You must", "Candidate must", "Should have"
@@ -465,19 +492,33 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
         # Use exact same prompts as non-streaming version for consistency
         system_prompt = """
-You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
+You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries.
+
+**CRITICAL RULE - USER INPUT MUST BE INCLUDED:**
+The user will provide specific details in their prompt such as:
+- Years of experience (e.g., "5 years", "need 5 years exp")
+- Salary range (e.g., "50000 to 80000", "5 LPA", "salary 10-15 lakhs")
+- Location (e.g., "Chennai", "Bangalore", "remote")
+- Skills (e.g., "Java", "React", "must have Python")
+- Work mode (e.g., "remote", "hybrid", "onsite")
+- Any other specific requirements
+
+**YOU MUST include ALL these user-specified details in the generated job description. Do NOT ignore or skip any detail the user provides. If they say "5 years experience, salary 50000 to 80000", the generated JD MUST show "5 years experience" and "Salary: ₹50,000 - ₹80,000".**
+
+For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
 Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
 Exclude skills should be excluded or avoided in the job description.
 
-1. Position Title, Location, Experience Level, work mode and JobType
-    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+1. Position Title, Location, Experience Level, Salary, Work Mode and JobType
+    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, Experience Level, or Salary if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
                *** Strictly do not return None values like below,
                 Job location: None
                 Salary: None
                 Experience level: None
                 Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
                 Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
-    - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+    - Use the "Job Title," "Job Location," "Experience Level," "Salary Range," "work mode" and "Job Type" fields to specify the position title, job location, required experience, salary, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+    - **CRITICAL: If the user mentions salary (e.g., "50000 to 80000", "5 LPA", "10-15 lakhs", "salary 50k-80k"), you MUST include it in the Job Summary or Required Skills section as "Salary: ₹X - ₹Y per month/year".**
     - Ensure these details are clear at the beginning of the description.
 
 2. Job Summary:
@@ -542,10 +583,16 @@ Exclude skills should be excluded or avoided in the job description.
         user_prompt = f"""Job Title:
 {prompt}
 
+IMPORTANT - YOU MUST FOLLOW THESE RULES:
+1. If I mentioned specific years of experience (like "5 years"), include EXACTLY that number.
+2. If I mentioned a specific salary (like "50000 to 80000"), you MUST include "**Salary:** ₹50,000 - ₹80,000 per month" in the Required Skills section. Do NOT say "competitive salary".
+3. If I mentioned a specific location (like "Chennai"), include it in the JD.
+4. Do NOT paraphrase my requirements - use the EXACT numbers and values I provided.
+
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role, experience required, and opportunity.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X-Y years\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n(Include preferred qualifications)\\n\\n## Preferred Qualifications\\n- Additional beneficial certifications or experience\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n(Include key soft skills)\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. No symbols like '--' or '***'. Write professionally.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role, experience required, salary (if mentioned), and opportunity.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X-Y years\\n- **Salary:** ₹X - ₹Y per month/year (INCLUDE THIS IF SALARY IS MENTIONED IN PROMPT)\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n(Include preferred qualifications)\\n\\n## Preferred Qualifications\\n- Additional beneficial certifications or experience\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n(Include key soft skills)\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. No symbols like '--' or '***'. Write professionally. IMPORTANT: If user mentions salary, ALWAYS include it in the JD.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -565,10 +612,10 @@ Return the output in this exact JSON format:
         "locations": [
             {{"city": "City Name", "state": "State/Province", "country": "Country"}}
         ],
-        "salary_min": 50000,
-        "salary_max": 80000,
+        "salary_min": null,
+        "salary_max": null,
         "salary_currency": "INR",
-        "compensation_type": "yearly",
+        "compensation_type": "monthly",
         "must_have_comments": [
             "Extract ALL mandatory conditions from the generated JD"
         ],
@@ -589,13 +636,20 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "Remote" → [] (empty locations array - "remote" is a work_mode, not a location)
    - "Hybrid from Mumbai" → {{"city": "Mumbai", "state": "Maharashtra", "country": "India"}} (extract only the city)
    - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
-4. For salary: Convert to numeric. IMPORTANT salary conversions:
+4. For salary: Extract salary ONLY if explicitly mentioned by user. IMPORTANT:
+   - **If NO salary is mentioned in the prompt, set salary_min: null and salary_max: null. Do NOT invent or assume a salary.**
+   - "50000 to 80000" or "50000-80000" = salary_min: 50000, salary_max: 80000
+   - "salary 50000 to 80000" = salary_min: 50000, salary_max: 80000
    - "50K" or "50k" = 50,000
-   - "5 LPA" or "5L" = 500,000 (5 lakhs)
+   - "5 LPA" or "5L" = 500,000 (5 lakhs per annum)
    - "20-30 LPA" = salary_min: 2,000,000, salary_max: 3,000,000
    - "₹10,000" = 10,000
-   - If unclear, assume monthly salary unless "LPA/yearly/annual" is mentioned
-5. For compensation_type: yearly/monthly/hourly/daily based on salary context
+   - "10 lakhs" = 1,000,000
+   - If only one number given (e.g., "salary 50000"), set both salary_min and salary_max to that value
+   - If range given with "to", "-", or "between", extract min and max separately
+   - If unclear, assume monthly salary unless "LPA/yearly/annual/per annum" is mentioned
+   - **NEVER make up or guess a salary - only extract what the user explicitly provides**
+5. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
 6. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
    - "Must have", "Required", "Mandatory", "Essential", "Critical"
    - "You must", "Candidate must", "Should have"
@@ -724,19 +778,33 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
 
         # Simplified prompt for description-only generation
         system_prompt = """
-You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries. For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
+You are a Job Description Generator, tasked with creating structured, professional, and thorough job descriptions for various roles across different industries.
+
+**CRITICAL RULE - USER INPUT MUST BE INCLUDED:**
+The user will provide specific details in their prompt such as:
+- Years of experience (e.g., "5 years", "need 5 years exp")
+- Salary range (e.g., "50000 to 80000", "5 LPA", "salary 10-15 lakhs")
+- Location (e.g., "Chennai", "Bangalore", "remote")
+- Skills (e.g., "Java", "React", "must have Python")
+- Work mode (e.g., "remote", "hybrid", "onsite")
+- Any other specific requirements
+
+**YOU MUST include ALL these user-specified details in the generated job description. Do NOT ignore or skip any detail the user provides. If they say "5 years experience, salary 50000 to 80000", the generated JD MUST show "5 years experience" and "Salary: ₹50,000 - ₹80,000".**
+
+For each request, use the provided inputs to tailor a job description that aligns with industry standards and best practices. Skills should align with the specific demands of the job and the level of responsibility. For entry-level positions, focus on basic competencies and transferable skills, while higher-level roles require advanced expertise, leadership capabilities, and strategic insight. Tailoring skills to the role and its seniority ensures better fit and performance expectations. Follow these guidelines:
             Give priority to the additional comments, ensuring they are provided in a refined manner without altering the meaning.
             Exclude skills should be excluded or avoided in the job description.
 
-                1. Position Title, Location, Experience Level, work mode and JobType
-                    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
+                1. Position Title, Location, Experience Level, Salary, Work Mode and JobType
+                    ### Rule : *** Only include attributes such as Job Location, Work Mode, Job Type, Experience Level, or Salary if they are explicitly mentioned in the prompt. Do not include these fields in the output if the information is missing—avoid using placeholders like 'None' or 'Not specified'. ***
                                *** Strictly do not return None values like below,
                                 Job location: None
                                 Salary: None
                                 Experience level: None
                                 Work mode: should be one of (onsite, hybrid, remote, onsite, none) or None
                                 Job type: should be one of (full_time, part_time, permanent, contract, internship, temporary) or None
-                - Use the "Job Title," "Job Location," "Experience Level," "work mode" and "Job Type" fields to specify the position title, job location, required experience, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+                - Use the "Job Title," "Job Location," "Experience Level," "Salary Range," "work mode" and "Job Type" fields to specify the position title, job location, required experience, salary, and job type (e.g., Full-time, Part-time, Remote, Hybrid).
+                - **CRITICAL: If the user mentions salary (e.g., "50000 to 80000", "5 LPA"), you MUST include it in the Job Summary or Required Skills section as "Salary: ₹X - ₹Y per month/year".**
                 - Ensure these details are clear at the beginning of the description.
 
                 2. Job Summary: 
@@ -834,7 +902,14 @@ Write a compelling paragraph about growth opportunities and company culture.
                 - Do NOT use symbols like '--' or '***' (triple asterisk)
                 """
 
-        user_prompt = f"""Job Title: {prompt}"""
+        user_prompt = f"""Job Title: {prompt}
+
+IMPORTANT INSTRUCTIONS:
+1. If I mentioned specific years of experience (like "5 years"), include EXACTLY that number in the JD.
+2. If I mentioned a specific salary (like "50000 to 80000"), you MUST include "**Salary:** ₹50,000 - ₹80,000 per month" in the Required Skills section.
+3. If I mentioned a specific location (like "Chennai"), include it in the JD.
+4. Do NOT use vague terms like "competitive salary" - use the EXACT numbers I provided.
+5. Do NOT paraphrase my requirements - include them EXACTLY as I specified."""
 
         try:
             # Stream without JSON mode - allows true progressive display

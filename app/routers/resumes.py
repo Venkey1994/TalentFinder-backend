@@ -162,6 +162,26 @@ async def list_resumes(
         except Exception as e:
             print(f"[RESUME-LIST] Error fetching user names: {e}")
 
+    # Calculate version_count for each resume by counting resumes with same email
+    version_counts = {}
+    emails = list(set(item.candidate_email for item in items if hasattr(item, 'candidate_email') and item.candidate_email))
+    if emails:
+        try:
+            from sqlalchemy import func as sql_func
+            from app.models.resume import Resume as ResumeModel
+            version_query = select(
+                ResumeModel.candidate_email,
+                sql_func.count(ResumeModel.id).label('count')
+            ).where(
+                ResumeModel.tenant_id == current_user.tenant_id,
+                ResumeModel.candidate_email.in_(emails),
+                ResumeModel.is_active == True
+            ).group_by(ResumeModel.candidate_email)
+            version_result = await db.execute(version_query)
+            version_counts = {row[0]: row[1] for row in version_result.fetchall()}
+        except Exception as e:
+            print(f"[RESUME-LIST] Error calculating version counts: {e}")
+
     # Add actions metadata if requested
     response_items = []
     if include_actions:
@@ -242,7 +262,8 @@ async def list_resumes(
                 "file_hash": item.file_hash,
                 "status": item.status,
                 "source": item.source,
-                "version": item.version,
+                "version": item.version or 1,
+                "version_count": version_counts.get(item.candidate_email, 1) if item.candidate_email else 1,
                 "is_duplicate": item.is_duplicate,
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
@@ -1148,15 +1169,9 @@ async def resolve_duplicate_and_upload(
     file_size_kb = len(file_content) // 1024
 
     if action == 'overwrite':
-        # Delete existing resume
-        await resume_service.delete_resume(
+        # Update existing resume in-place (same row, new content, incremented version)
+        resume_data, resume_id = await resume_service.update_resume_content(
             resume_id=existing_resume_id,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-        )
-
-        # Upload new resume
-        resume_data, resume_id = await resume_service.upload_resume(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             file_name=file.filename,
