@@ -1,7 +1,7 @@
 """
 Authentication Schemas
 """
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, Union
 from uuid import UUID
 from datetime import datetime
@@ -65,6 +65,7 @@ class PermissionsResponse(BaseModel):
     can_view_usage: Optional[bool] = False
 
     # Granular permissions - Job Descriptions
+    can_read_jd: Optional[bool] = False  # Frontend expects this (maps to can_view_jd)
     can_view_jd: Optional[bool] = False
     can_update_jd: Optional[bool] = False
     can_delete_jd: Optional[bool] = False
@@ -136,7 +137,7 @@ class UserResponse(BaseModel):
     tenant_id: UUID
     email: str
     name: str
-    role: UserRole
+    role: str  # Changed from UserRole to str to support custom roles from RBAC
     role_display: Optional[str] = None  # Display name for frontend (e.g., "Owner" for tenant_admin)
     phone: Optional[str] = None
     avatar_url: Optional[str] = None
@@ -155,6 +156,14 @@ class UserResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+    @field_validator('role', mode='before')
+    @classmethod
+    def normalize_role(cls, v):
+        """Convert UserRole enum to string if needed, to support both system and custom roles"""
+        if hasattr(v, 'value'):
+            return v.value
+        return str(v) if v else "standard_user"
 
 
 class LoginResponse(BaseModel):

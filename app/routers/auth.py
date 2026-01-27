@@ -221,19 +221,48 @@ async def get_current_user_info(
 
     # Get display name for role
     from app.utils.role_utils import get_role_display_name
-    role_display = get_role_display_name(current_user.role)
 
+    # Check if user has a custom role assigned in user_roles table
+    custom_role_name = None
+    custom_role_code = None
+    try:
+        # Query user_roles to find custom role
+        result = await db.execute(
+            text("""
+                SELECT r.code, r.name
+                FROM user_roles ur
+                JOIN roles r ON ur.role_id = r.id
+                WHERE ur.user_id = :user_id AND ur.is_active = true
+                ORDER BY ur.assigned_at DESC
+                LIMIT 1
+            """),
+            {"user_id": str(current_user.id)}
+        )
+        role_row = result.fetchone()
+        if role_row:
+            custom_role_code = role_row[0]
+            custom_role_name = role_row[1]
+            print(f"[AUTH] User has custom role: {custom_role_code} ({custom_role_name})")
+    except Exception as e:
+        print(f"[AUTH] Error fetching custom role: {e}")
+
+    # Use custom role if available, otherwise use base role
+    final_role = custom_role_code if custom_role_code else current_user.role
+    role_display = custom_role_name if custom_role_name else get_role_display_name(current_user.role)
+
+    # Build full permissions response with ALL granular permissions
     return UserResponse(
         id=current_user.id,
         tenant_id=current_user.tenant_id,
         email=current_user.email,
         name=current_user.name,
-        role=current_user.role,
+        role=final_role,  # Use custom role if available
         role_display=role_display,
         phone=None,  # CurrentUser doesn't have phone
         avatar_url=None,  # CurrentUser doesn't have avatar_url
         is_active=True,  # If we got here, user is active
         permissions=PermissionsResponse(
+            # Legacy permissions
             can_create_jd=current_user.can_create_jd,
             can_manage_jd=current_user.can_manage_jd,
             can_upload_resumes=current_user.can_upload_resumes,
@@ -243,6 +272,65 @@ async def get_current_user_info(
             can_view_analytics=current_user.can_view_analytics,
             can_manage_settings=current_user.can_manage_settings,
             can_manage_users=current_user.can_manage_users,
+            can_manage_roles=getattr(current_user, 'can_manage_roles', False),
+            can_view_billing=getattr(current_user, 'can_view_billing', False),
+            can_view_invoices=getattr(current_user, 'can_view_invoices', False),
+            can_view_usage=getattr(current_user, 'can_view_usage', False),
+            # Granular permissions - Job Descriptions
+            can_read_jd=getattr(current_user, 'can_view_jd', False),  # Frontend expects can_read_jd
+            can_view_jd=getattr(current_user, 'can_view_jd', False),
+            can_update_jd=getattr(current_user, 'can_update_jd', False),
+            can_delete_jd=getattr(current_user, 'can_delete_jd', False),
+            # Granular permissions - Resumes
+            can_view_resumes_granular=getattr(current_user, 'can_view_resumes_granular', False),
+            can_create_resumes=getattr(current_user, 'can_create_resumes', False),
+            can_update_resumes=getattr(current_user, 'can_update_resumes', False),
+            can_delete_resumes=getattr(current_user, 'can_delete_resumes', False),
+            # Granular permissions - Internal Database
+            can_view_internal_db=getattr(current_user, 'can_view_internal_db', False),
+            can_create_internal_db=getattr(current_user, 'can_create_internal_db', False),
+            can_update_internal_db=getattr(current_user, 'can_update_internal_db', False),
+            can_delete_internal_db=getattr(current_user, 'can_delete_internal_db', False),
+            # Granular permissions - Assessments
+            can_view_assessments=getattr(current_user, 'can_view_assessments', False),
+            can_update_assessments=getattr(current_user, 'can_update_assessments', False),
+            can_delete_assessments=getattr(current_user, 'can_delete_assessments', False),
+            # Granular permissions - Analytics
+            can_view_analytics_granular=getattr(current_user, 'can_view_analytics_granular', False),
+            can_export_analytics=getattr(current_user, 'can_export_analytics', False),
+            # Granular permissions - Settings
+            can_view_settings=getattr(current_user, 'can_view_settings', False),
+            can_update_settings=getattr(current_user, 'can_update_settings', False),
+            can_delete_settings=getattr(current_user, 'can_delete_settings', False),
+            # Granular permissions - Users
+            can_view_users=getattr(current_user, 'can_view_users', False),
+            can_create_users=getattr(current_user, 'can_create_users', False),
+            can_update_users=getattr(current_user, 'can_update_users', False),
+            can_delete_users=getattr(current_user, 'can_delete_users', False),
+            # Granular permissions - Roles
+            can_view_roles=getattr(current_user, 'can_view_roles', False),
+            can_create_roles=getattr(current_user, 'can_create_roles', False),
+            can_update_roles=getattr(current_user, 'can_update_roles', False),
+            can_delete_roles=getattr(current_user, 'can_delete_roles', False),
+            # Granular permissions - Billing
+            can_view_billing_granular=getattr(current_user, 'can_view_billing_granular', False),
+            can_manage_billing=getattr(current_user, 'can_manage_billing', False),
+            can_update_billing=getattr(current_user, 'can_update_billing', False),
+            # Granular permissions - Invoices
+            can_view_invoices_granular=getattr(current_user, 'can_view_invoices_granular', False),
+            can_create_invoices=getattr(current_user, 'can_create_invoices', False),
+            can_update_invoices=getattr(current_user, 'can_update_invoices', False),
+            can_delete_invoices=getattr(current_user, 'can_delete_invoices', False),
+            # Granular permissions - Usage
+            can_view_usage_granular=getattr(current_user, 'can_view_usage_granular', False),
+            can_manage_usage=getattr(current_user, 'can_manage_usage', False),
+            # Feature flags permissions
+            can_run_scoring=getattr(current_user, 'can_run_scoring', False),
+            can_run_ai_interviews=getattr(current_user, 'can_run_ai_interviews', False),
+            can_run_ai_match=getattr(current_user, 'can_run_ai_match', False),
+            can_bulk_operations=getattr(current_user, 'can_bulk_operations', False),
+            can_export=getattr(current_user, 'can_export', False),
+            can_api_access=getattr(current_user, 'can_api_access', False),
         ),
         last_login=None,  # CurrentUser doesn't track this
         created_at=datetime.utcnow(),  # Placeholder
