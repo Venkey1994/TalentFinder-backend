@@ -24,6 +24,32 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     """Fix duplicate sequence_numbers and add unique constraint."""
 
+    # Check if the sequence_number column exists; if not, add it first
+    # (handles case where add_seq_num_assessments migration was recorded but column is missing)
+    conn = op.get_bind()
+    result = conn.execute(sa.text("""
+        SELECT column_name FROM information_schema.columns
+        WHERE table_name = 'assessments' AND column_name = 'sequence_number'
+    """))
+    if result.fetchone() is None:
+        # Column doesn't exist yet - add it and backfill
+        op.add_column(
+            'assessments',
+            sa.Column('sequence_number', sa.Integer(), nullable=True)
+        )
+        op.execute("""
+            WITH numbered AS (
+                SELECT id, tenant_id,
+                       ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY created_at ASC) as seq
+                FROM assessments
+                WHERE sequence_number IS NULL
+            )
+            UPDATE assessments
+            SET sequence_number = numbered.seq
+            FROM numbered
+            WHERE assessments.id = numbered.id
+        """)
+
     # Step 1: Fix any existing duplicates by reassigning sequence numbers
     # Find all duplicates and reassign them new sequence numbers
     op.execute("""

@@ -448,6 +448,7 @@ class TenantDatabaseManager:
                 tenant_id UUID NOT NULL,
                 user_id UUID,
                 action VARCHAR(100) NOT NULL,
+                category VARCHAR(50) NOT NULL DEFAULT 'DATA_ACCESS',
                 entity_type VARCHAR(50),
                 entity_id UUID,
                 details JSONB DEFAULT '{}',
@@ -672,6 +673,8 @@ class TenantDatabaseManager:
 
         # ALTER TABLE statements to ensure all required columns exist
         ALTER_STATEMENTS = [
+            # audit_logs table - add category column for existing tenants
+            "ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS category VARCHAR(50) NOT NULL DEFAULT 'DATA_ACCESS'",
             # jd_locations table - add radius_km for existing tenants
             "ALTER TABLE jd_locations ADD COLUMN IF NOT EXISTS radius_km INTEGER",
             # jd_versions table
@@ -1456,6 +1459,7 @@ class TenantDatabaseManager:
                 tenant_id UUID NOT NULL,
                 user_id UUID,
                 action VARCHAR(100) NOT NULL,
+                category VARCHAR(50) NOT NULL DEFAULT 'DATA_ACCESS',
                 entity_type VARCHAR(50),
                 entity_id UUID,
                 details JSONB DEFAULT '{{}}',
@@ -1835,6 +1839,8 @@ class TenantDatabaseManager:
 
         # ALTER statements to add missing columns to existing tables
         ALTER_STATEMENTS = [
+            # audit_logs table - add category column for existing tenants
+            f'ALTER TABLE "{schema_name}".audit_logs ADD COLUMN IF NOT EXISTS category VARCHAR(50) NOT NULL DEFAULT \'DATA_ACCESS\'',
             # jd_locations table - add radius_km for existing tenants
             f'ALTER TABLE "{schema_name}".jd_locations ADD COLUMN IF NOT EXISTS radius_km INTEGER',
             # jd_versions table

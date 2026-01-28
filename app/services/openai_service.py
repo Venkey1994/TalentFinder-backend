@@ -192,6 +192,7 @@ Exclude skills should be excluded or avoided in the job description.
 
 9. Why Join Us:
 - Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
+- **CRITICAL: Do NOT mention salary, compensation, remuneration, or pay in this section. Do NOT use phrases like "competitive salary", "attractive compensation", "excellent pay" or any salary-related benefits unless the user explicitly provided a salary amount in their prompt.**
 """
 
         user_prompt = f"""Job Title:
@@ -202,6 +203,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 2. If I mentioned a specific salary (like "50000 to 80000"), you MUST include "**Salary:** ₹50,000 - ₹80,000 per month" in the Required Skills section. Do NOT say "competitive salary".
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
 4. Do NOT paraphrase my requirements - use the EXACT numbers and values I provided.
+5. **CRITICAL: If NO salary is mentioned in my prompt, do NOT include any salary-related content anywhere in the JD. Do NOT add "competitive salary", "attractive compensation", or any salary/pay mentions in the "Why Join Us" or benefits sections.**
 
 Return the output in this exact JSON format:
 {{
@@ -578,6 +580,7 @@ Exclude skills should be excluded or avoided in the job description.
 
 9. Why Join Us:
 - Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
+- **CRITICAL: Do NOT mention salary, compensation, remuneration, or pay in this section. Do NOT use phrases like "competitive salary", "attractive compensation", "excellent pay" or any salary-related benefits unless the user explicitly provided a salary amount in their prompt.**
 """
 
         user_prompt = f"""Job Title:
@@ -588,6 +591,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 2. If I mentioned a specific salary (like "50000 to 80000"), you MUST include "**Salary:** ₹50,000 - ₹80,000 per month" in the Required Skills section. Do NOT say "competitive salary".
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
 4. Do NOT paraphrase my requirements - use the EXACT numbers and values I provided.
+5. **CRITICAL: If NO salary is mentioned in my prompt, do NOT include any salary-related content anywhere in the JD. Do NOT add "competitive salary", "attractive compensation", or any salary/pay mentions in the "Why Join Us" or benefits sections.**
 
 Return the output in this exact JSON format:
 {{
@@ -858,8 +862,9 @@ For each request, use the provided inputs to tailor a job description that align
                     - Format the result as "[number] positions available"
                     - If not explicitly stated, return None.
                     
-                9. Why Join Us: 
+                9. Why Join Us:
                 - Highlight aspects of the organization, growth opportunities, and benefits, focusing on what makes the role and company unique within the provided industry.
+                - **CRITICAL: Do NOT mention salary, compensation, remuneration, or pay in this section. Do NOT use phrases like "competitive salary", "attractive compensation", "excellent pay" or any salary-related benefits unless the user explicitly provided a salary amount in their prompt.**
 
                 Example output format (USE MARKDOWN):
                     ### Rule : Only include attributes such as Job Location, Work Mode, Job Type, or Experience Level if they are explicitly mentioned in the prompt. Do not include these fields if missing.
@@ -909,7 +914,8 @@ IMPORTANT INSTRUCTIONS:
 2. If I mentioned a specific salary (like "50000 to 80000"), you MUST include "**Salary:** ₹50,000 - ₹80,000 per month" in the Required Skills section.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
 4. Do NOT use vague terms like "competitive salary" - use the EXACT numbers I provided.
-5. Do NOT paraphrase my requirements - include them EXACTLY as I specified."""
+5. Do NOT paraphrase my requirements - include them EXACTLY as I specified.
+6. **CRITICAL: If NO salary is mentioned in my prompt, do NOT include any salary-related content anywhere in the JD. Do NOT add "competitive salary", "attractive compensation", or any salary/pay mentions in the "Why Join Us" or benefits sections.**"""
 
         try:
             # Stream without JSON mode - allows true progressive display
@@ -1012,7 +1018,7 @@ We are looking for a talented **{title}** to join our growing team. In this role
 
 ## What We Offer
 
-- **Competitive salary** and comprehensive benefits package
+- Comprehensive benefits package
 - **Remote work flexibility** with occasional team meetups
 - Professional development opportunities and learning budget
 - Collaborative and inclusive team environment
@@ -2136,7 +2142,7 @@ Extract in JSON format:
             "experience_max": 5,
             "education_requirements": {"degree": "Bachelor's", "field": "Related Field"},
             "responsibilities": ["Collaborate with team", "Deliver quality work"],
-            "benefits": ["Competitive salary", "Health insurance", "Remote work options"]
+            "benefits": ["Health insurance", "Remote work options", "Professional development"]
         }
 
     def _mock_extract_params(self) -> Dict:
