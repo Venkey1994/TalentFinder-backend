@@ -267,9 +267,16 @@ class ResumeService:
         self.db.add(resume)
         await self.db.flush()
 
-        # If this is a new version, mark previous version as not latest
-        if is_new_version and existing_by_email:
-            existing_by_email.is_latest_version = False
+        # If this is a new version, mark ALL previous versions as not latest
+        if is_new_version and candidate_email:
+            await self.db.execute(
+                update(Resume).where(
+                    Resume.tenant_id == tenant_id,
+                    Resume.candidate_email == candidate_email,
+                    Resume.id != resume.id,
+                    Resume.is_active == True,
+                ).values(is_latest_version=False)
+            )
 
         # Store the resume ID immediately after flush (before any commit expires the object)
         stored_resume_id = resume.id
@@ -928,12 +935,31 @@ class ResumeService:
         """Check for duplicate resume by email address - returns latest version"""
         if not email:
             return None
+
+        # First try to get the resume marked as latest version
         result = await self.db.execute(
             select(Resume).where(
                 Resume.tenant_id == tenant_id,
                 Resume.candidate_email == email.lower(),
                 Resume.is_active == True,
-            ).order_by(Resume.version.desc()).limit(1)
+                Resume.is_latest_version == True,
+            ).limit(1)
+        )
+        latest = result.scalars().first()
+
+        if latest:
+            return latest
+
+        # Fallback: If no resume is marked as latest, get by highest version and most recent created_at
+        result = await self.db.execute(
+            select(Resume).where(
+                Resume.tenant_id == tenant_id,
+                Resume.candidate_email == email.lower(),
+                Resume.is_active == True,
+            ).order_by(
+                Resume.version.desc().nullslast(),
+                Resume.created_at.desc()
+            ).limit(1)
         )
         return result.scalars().first()
 
