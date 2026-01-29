@@ -1,0 +1,125 @@
+"""Add embedding metadata fields to resumes table
+
+This migration adds metadata columns for embedding model versioning.
+These fields enable future model upgrades without breaking existing embeddings.
+
+Columns added to resumes:
+- embedding_model_name: Model identifier (e.g., "bge-small-en-v1.5")
+- embedding_model_version: Model version (e.g., "1.5")
+- embedding_dimension: Embedding vector dimension (e.g., 384)
+- embedding_created_at: When embedding was generated
+
+Revision ID: add_embedding_metadata
+Revises: schema_sync_complete
+Create Date: 2026-01-29
+
+"""
+from typing import Sequence, Union
+from alembic import op
+import sqlalchemy as sa
+
+
+# revision identifiers, used by Alembic.
+revision: str = 'add_embedding_metadata'
+down_revision: Union[str, None] = 'schema_sync_complete'
+branch_labels: Union[str, Sequence[str], None] = None
+depends_on: Union[str, Sequence[str], None] = None
+
+
+def column_exists(table_name: str, column_name: str) -> bool:
+    """Check if a column exists in a table (schema-aware)"""
+    conn = op.get_bind()
+    result = conn.execute(sa.text("""
+        SELECT EXISTS (
+            SELECT 1
+            FROM information_schema.columns c
+            WHERE c.table_name = :table
+            AND c.column_name = :column
+            AND EXISTS (
+                SELECT 1 FROM information_schema.tables t
+                WHERE t.table_schema = c.table_schema
+                AND t.table_name = c.table_name
+            )
+        )
+    """), {"table": table_name, "column": column_name})
+    return result.scalar()
+
+
+def upgrade() -> None:
+    """Add embedding metadata columns to resumes table."""
+
+    # ============================================================
+    # EMBEDDING METADATA COLUMNS
+    # These fields enable future model upgrades and versioned indexes
+    # ============================================================
+
+    # embedding_model_name: Model identifier (e.g., "bge-small-en-v1.5")
+    if not column_exists('resumes', 'embedding_model_name'):
+        op.add_column('resumes', sa.Column(
+            'embedding_model_name',
+            sa.String(100),
+            nullable=True,
+            server_default='bge-small-en-v1.5'
+        ))
+        print("[MIGRATION] Added resumes.embedding_model_name column")
+
+    # embedding_model_version: Model version (e.g., "1.5")
+    if not column_exists('resumes', 'embedding_model_version'):
+        op.add_column('resumes', sa.Column(
+            'embedding_model_version',
+            sa.String(20),
+            nullable=True,
+            server_default='1.5'
+        ))
+        print("[MIGRATION] Added resumes.embedding_model_version column")
+
+    # embedding_dimension: Vector dimension (e.g., 384)
+    if not column_exists('resumes', 'embedding_dimension'):
+        op.add_column('resumes', sa.Column(
+            'embedding_dimension',
+            sa.Integer(),
+            nullable=True,
+            server_default='384'
+        ))
+        print("[MIGRATION] Added resumes.embedding_dimension column")
+
+    # embedding_created_at: When embedding was generated
+    if not column_exists('resumes', 'embedding_created_at'):
+        op.add_column('resumes', sa.Column(
+            'embedding_created_at',
+            sa.DateTime(),
+            nullable=True
+        ))
+        print("[MIGRATION] Added resumes.embedding_created_at column")
+
+    # ============================================================
+    # BACKFILL EXISTING EMBEDDINGS
+    # Set metadata for any resumes that already have embeddings
+    # ============================================================
+    conn = op.get_bind()
+    conn.execute(sa.text("""
+        UPDATE resumes
+        SET embedding_model_name = 'bge-small-en-v1.5',
+            embedding_model_version = '1.5',
+            embedding_dimension = 384,
+            embedding_created_at = COALESCE(updated_at, created_at)
+        WHERE embedding IS NOT NULL
+        AND embedding_model_name IS NULL
+    """))
+    print("[MIGRATION] Backfilled embedding metadata for existing embeddings")
+
+
+def downgrade() -> None:
+    """Remove embedding metadata columns from resumes table."""
+
+    columns = [
+        'embedding_model_name',
+        'embedding_model_version',
+        'embedding_dimension',
+        'embedding_created_at'
+    ]
+
+    for col_name in columns:
+        if column_exists('resumes', col_name):
+            op.drop_column('resumes', col_name)
+            print(f"[MIGRATION] Dropped resumes.{col_name} column")

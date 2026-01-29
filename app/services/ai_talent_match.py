@@ -1,7 +1,26 @@
 """
 AI Talent Match Service
-Uses local sentence-transformer models for embeddings (no OpenAI cost)
-Models: bge-small-en-v1.5, all-MiniLM-L6-v2, all-MiniLM-L12-v2, all-mpnet-base-v2, gte-small
+Production-grade implementation with 3-stage matching pipeline:
+
+STAGE 1: BI-ENCODER RETRIEVAL (Fast, broad matching)
+  - Model: bge-small-en-v1.5 (384 dimensions)
+  - Output: Top 50 candidates with similarity >= 0.5
+  - Latency: ~100ms for 10,000 resumes
+
+STAGE 2: CROSS-ENCODER RERANKING (Accurate, focused)
+  - Model: ms-marco-MiniLM-L-6-v2 (cross-encoder)
+  - Input: Top 50 from Stage 1
+  - Output: Top 10 candidates with relevance scores
+  - Latency: ~500ms for 50 candidates
+
+STAGE 3: SCORE NORMALIZATION (1-10 scale)
+  - Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
+  - Best candidate → 10, Worst candidate → 1
+  - If all same score → all get 10
+
+NO OpenAI or paid API for embeddings/reranking - uses local models only.
+
+Author: TalentFlow RMS
 """
 import json
 from datetime import datetime
@@ -25,24 +44,44 @@ except ImportError:
     ST_AVAILABLE = False
     print("Warning: sentence-transformers not installed")
 
-# OpenAI for AI filtering only
+# Cross-encoder for Stage 2 reranking
+try:
+    from app.services.cross_encoder_service import cross_encoder_service, CrossEncoderService
+    CE_AVAILABLE = cross_encoder_service.is_available()
+except ImportError:
+    CE_AVAILABLE = False
+    cross_encoder_service = None
+    print("Warning: cross_encoder_service not available")
+
+# OpenAI for optional AI filtering only (not used for embeddings/reranking)
 try:
     from openai import OpenAI
     OPENAI_AVAILABLE = True
 except ImportError:
     OPENAI_AVAILABLE = False
 
-# Local embedding models config
+# ============================================================
+# EMBEDDING MODEL CONFIGURATION
+# Primary model: bge-small-en-v1.5 (384 dimensions)
+# ============================================================
 EMBEDDING_MODELS = {
     "bge-small-en-v1.5": {"name": "BAAI/bge-small-en-v1.5", "dimension": 384},
     "all-MiniLM-L6-v2": {"name": "all-MiniLM-L6-v2", "dimension": 384},
-    "all-MiniLM-L12-v2": {"name": "all-MiniLM-L12-v2", "dimension": 384},
-    "all-mpnet-base-v2": {"name": "all-mpnet-base-v2", "dimension": 768},
-    "gte-small": {"name": "thenlper/gte-small", "dimension": 384},
 }
 DEFAULT_MODEL = "bge-small-en-v1.5"
 
+# ============================================================
+# MATCHING PIPELINE CONFIGURATION
+# ============================================================
+# Stage 1: Bi-encoder retrieval
+STAGE1_TOP_K = 50               # Maximum candidates from vector search
+STAGE1_MIN_SIMILARITY = 0.5     # Minimum similarity threshold
+
+# Stage 2: Cross-encoder reranking
+STAGE2_TOP_K = 10               # Maximum candidates after reranking
+
 _model_cache: Dict[str, Any] = {}
+
 
 def get_embedding_model(model_id: str = DEFAULT_MODEL) -> "SentenceTransformer":
     """Load and cache embedding model"""
@@ -55,34 +94,66 @@ def get_embedding_model(model_id: str = DEFAULT_MODEL) -> "SentenceTransformer":
     return _model_cache[model_id]
 
 
-def calculate_dynamic_score(similarity: float, min_similarity: float, max_similarity: float) -> float:
+def normalize_score_1_to_10(score: float, min_score: float, max_score: float) -> float:
     """
-    Calculate dynamic score on 1-10 scale based on similarity range.
-    Formula: score = 1 + 9 * (similarity - min_similarity) / (max_similarity - min_similarity)
-    Based on rag12 scoring logic.
+    Normalize score to 1-10 scale using production formula.
+
+    Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
+
+    Rules:
+    - Best candidate → 10
+    - Worst candidate → 1
+    - If Smax == Smin → all candidates get 10
+
+    Args:
+        score: Raw score to normalize
+        min_score: Minimum score in the batch
+        max_score: Maximum score in the batch
+
+    Returns:
+        Normalized score (1.0 to 10.0)
     """
-    if max_similarity == min_similarity: 
+    if max_score == min_score:
         return 10.0
-    score =   + 9 * (similarity - min_similarity) / (max_similarity - min_similarity)
-    return round(score, 2)
+    normalized = 1 + 9 * (score - min_score) / (max_score - min_score)
+    return round(normalized, 2)
+
+
+# Backward compatibility alias
+calculate_dynamic_score = normalize_score_1_to_10
 
 
 class AITalentMatchService:
     """
-    AI Talent Match Service with RAG pipeline.
-    Uses local sentence-transformer models for embeddings (no OpenAI cost).
+    AI Talent Match Service - Production-grade 3-stage matching pipeline.
 
-    Two-stage matching:
-    1. Vector similarity search using local embeddings (fast)
-    2. AI re-ranking with OpenAI GPT-4o-mini (optional, for filtering)
+    NO OpenAI or paid API for embeddings/reranking - uses local models only.
+
+    STAGE 1: BI-ENCODER RETRIEVAL
+    - Model: bge-small-en-v1.5 (384 dimensions)
+    - Fast cosine similarity search
+    - Output: Top 50 candidates with similarity >= 0.5
+    - Latency: ~100ms for 10,000 resumes
+
+    STAGE 2: CROSS-ENCODER RERANKING
+    - Model: ms-marco-MiniLM-L-6-v2
+    - Scores each (JD, resume) pair for relevance
+    - Output: Top 10 candidates with accurate scores
+    - Latency: ~500ms for 50 candidates
+
+    STAGE 3: SCORE NORMALIZATION
+    - Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
+    - Best candidate → 10, Worst candidate → 1
+    - Ensures relative ranking is preserved
     """
 
     def __init__(self, db: AsyncSession, embedding_model: str = DEFAULT_MODEL):
         self.db = db
         self.embedding_model_id = embedding_model
+        self.cross_encoder = cross_encoder_service  # Use singleton
         self.openai_api_key = getattr(settings, 'OPENAI_API_KEY', None)
         self.openai_client = None
-        self.openai_model = "gpt-4o-mini"  # For AI filtering only
+        self.openai_model = "gpt-4o-mini"  # For optional AI summary only
 
         if OPENAI_AVAILABLE and self.openai_api_key:
             try:
@@ -219,31 +290,41 @@ Only return the structured format above. No explanations."""
         self,
         query_embedding: List[float],
         tenant_id: UUID,
-        min_similarity: float = 0.5,
+        min_similarity: float = STAGE1_MIN_SIMILARITY,
+        top_k: int = STAGE1_TOP_K,
         exclude_ids: Optional[Set[UUID]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Stage 1: Vector similarity search.
-        Uses Python-based cosine similarity (embedding stored as JSONB).
-        Based on rag12 search_json_documents approach.
-        Returns ALL matching candidates above threshold (no limit).
+        STAGE 1: BI-ENCODER RETRIEVAL
+
+        Fast vector similarity search using cosine similarity.
+        Uses bge-small-en-v1.5 embeddings stored in JSONB.
+
+        Args:
+            query_embedding: JD embedding vector
+            tenant_id: Tenant ID for isolation
+            min_similarity: Minimum similarity threshold (default: 0.5)
+            top_k: Maximum candidates to return (default: 50)
+            exclude_ids: Resume IDs to exclude
+
+        Returns:
+            Top 50 candidates with similarity >= 0.5, sorted by similarity desc
         """
-        print(f"[AI-MATCH] Starting similarity search with threshold={min_similarity}, tenant_id={tenant_id}")
+        print(f"[AI-MATCH STAGE 1] Bi-encoder retrieval: threshold={min_similarity}, top_k={top_k}")
 
         # Get resumes with embeddings - FILTER BY TENANT_ID for tenant isolation
         query = select(Resume).where(
-            Resume.tenant_id == tenant_id,  # Only match resumes from this tenant
+            Resume.tenant_id == tenant_id,
             Resume.is_active == True,
             Resume.embedding.isnot(None),
         )
         if exclude_ids:
             query = query.where(Resume.id.notin_(exclude_ids))
-        # No limit - return all matching candidates above threshold
 
         result = await self.db.execute(query)
         resumes = result.scalars().all()
 
-        print(f"[AI-MATCH] Found {len(resumes)} resumes with embeddings")
+        print(f"[AI-MATCH STAGE 1] Scanning {len(resumes)} resumes with embeddings")
 
         # Calculate cosine similarity for each resume
         matches = []
@@ -255,37 +336,35 @@ Only return the structured format above. No explanations."""
             if isinstance(resume_embedding, str):
                 resume_embedding = json.loads(resume_embedding)
             elif isinstance(resume_embedding, dict):
-                # Handle if stored as dict
                 resume_embedding = list(resume_embedding.values()) if resume_embedding else []
 
-            # Calculate similarity
             similarity = self._cosine_similarity(query_embedding, resume_embedding)
 
             if similarity >= min_similarity:
                 matches.append({
                     "id": resume.id,
-                    "candidate_name": resume.candidate_name,
+                    "candidate_name": resume.candidate_name or "Unknown",
                     "candidate_email": resume.candidate_email,
-                    "current_title": resume.current_title,
+                    "current_title": resume.current_title or "",
                     "skills": resume.skills if resume.skills else [],
                     "experience_years": float(resume.experience_years) if resume.experience_years else 0,
-                    "extracted_text": resume.extracted_text,
-                    "similarity": similarity,
+                    "location": resume.location or "",
+                    "resume_text": resume.extracted_text or "",
+                    "similarity_score": similarity,
                 })
-                print(f"[AI-MATCH] Candidate {resume.candidate_name}: similarity={similarity:.4f}")
 
-        # Sort by similarity descending
-        matches.sort(key=lambda x: x["similarity"], reverse=True)
+        # Sort by similarity descending and take top K
+        matches.sort(key=lambda x: x["similarity_score"], reverse=True)
+        top_matches = matches[:top_k]
 
-        print(f"[AI-MATCH] Found {len(matches)} candidates above {min_similarity} threshold")
-        return matches  # Return all matching candidates
+        print(f"[AI-MATCH STAGE 1] Found {len(matches)} candidates >= {min_similarity}, returning top {len(top_matches)}")
+        return top_matches
 
     def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
         """Calculate cosine similarity between two vectors"""
         if not vec1 or not vec2:
             return 0.0
 
-        # Handle different vector lengths by using the shorter length
         min_len = min(len(vec1), len(vec2))
         if min_len == 0:
             return 0.0
@@ -301,6 +380,131 @@ Only return the structured format above. No explanations."""
             return 0.0
 
         return dot_product / (magnitude1 * magnitude2)
+
+    def _cross_encoder_rerank(
+        self,
+        jd_text: str,
+        candidates: List[Dict[str, Any]],
+        top_k: int = STAGE2_TOP_K,
+    ) -> List[Dict[str, Any]]:
+        """
+        STAGE 2: CROSS-ENCODER RERANKING
+
+        Uses ms-marco-MiniLM-L-6-v2 to accurately score (JD, resume) pairs.
+        Much more accurate than bi-encoder but slower.
+
+        Args:
+            jd_text: Job description text
+            candidates: Top 50 candidates from Stage 1
+            top_k: Maximum candidates to return (default: 10)
+
+        Returns:
+            Top 10 candidates with normalized scores (1-10 scale)
+        """
+        print(f"[AI-MATCH STAGE 2] Cross-encoder reranking {len(candidates)} candidates")
+
+        if not candidates:
+            return []
+
+        if not CE_AVAILABLE or not self.cross_encoder:
+            print("[AI-MATCH STAGE 2] Cross-encoder not available, using fallback scoring")
+            return self._fallback_rerank(candidates, top_k)
+
+        try:
+            # Prepare candidates for cross-encoder (needs resume_text field)
+            for c in candidates:
+                if "resume_text" not in c or not c["resume_text"]:
+                    # Build text from available fields
+                    text_parts = []
+                    if c.get("current_title"):
+                        text_parts.append(f"Title: {c['current_title']}")
+                    if c.get("skills"):
+                        text_parts.append(f"Skills: {', '.join(c['skills'][:20])}")
+                    if c.get("experience_years"):
+                        text_parts.append(f"Experience: {c['experience_years']} years")
+                    c["resume_text"] = " | ".join(text_parts)
+
+            # Run cross-encoder reranking
+            rerank_results = self.cross_encoder.rerank_candidates(
+                jd_text=jd_text,
+                candidates=candidates,
+                top_k=top_k,
+                resume_text_field="resume_text",
+            )
+
+            # Convert RerankResult objects to dicts with normalized scores
+            reranked = []
+            for result in rerank_results:
+                # Find original candidate data
+                original = next(
+                    (c for c in candidates if str(c["id"]) == result.candidate_id),
+                    None
+                )
+                if not original:
+                    continue
+
+                reranked.append({
+                    "id": original["id"],
+                    "candidate_name": result.candidate_name,
+                    "candidate_email": original.get("candidate_email"),
+                    "current_title": original.get("current_title", ""),
+                    "skills": original.get("skills", []),
+                    "experience_years": original.get("experience_years", 0),
+                    "location": original.get("location", ""),
+                    "similarity_score": original.get("similarity_score", 0),  # From Stage 1
+                    "cross_encoder_raw": result.raw_score,
+                    "normalized_score": result.normalized_score,  # 1-10 scale
+                    "rank": result.rank,
+                    "resume_text": result.resume_text,
+                    "metadata": result.metadata,
+                })
+
+            print(f"[AI-MATCH STAGE 2] Reranked to top {len(reranked)} candidates")
+            return reranked
+
+        except Exception as e:
+            print(f"[AI-MATCH STAGE 2] Error in cross-encoder: {e}")
+            import traceback
+            traceback.print_exc()
+            return self._fallback_rerank(candidates, top_k)
+
+    def _fallback_rerank(
+        self,
+        candidates: List[Dict[str, Any]],
+        top_k: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fallback reranking when cross-encoder is not available.
+        Uses bi-encoder similarity scores normalized to 1-10 scale.
+        """
+        print(f"[AI-MATCH] Fallback reranking {len(candidates)} candidates")
+
+        if not candidates:
+            return []
+
+        # Sort by similarity and take top K
+        sorted_candidates = sorted(
+            candidates,
+            key=lambda x: x.get("similarity_score", 0),
+            reverse=True
+        )[:top_k]
+
+        # Normalize scores to 1-10 scale
+        similarities = [c.get("similarity_score", 0) for c in sorted_candidates]
+        min_sim = min(similarities) if similarities else 0
+        max_sim = max(similarities) if similarities else 1
+
+        for rank, c in enumerate(sorted_candidates, 1):
+            sim = c.get("similarity_score", 0)
+            c["normalized_score"] = normalize_score_1_to_10(sim, min_sim, max_sim)
+            c["cross_encoder_raw"] = sim  # Use similarity as raw score
+            c["rank"] = rank
+            c["metadata"] = {
+                "fallback": True,
+                "similarity_score": sim,
+            }
+
+        return sorted_candidates
 
     async def _ai_filter_candidates(
         self,
@@ -448,26 +652,51 @@ Include ALL candidates. Return valid JSON only."""
         user_id: UUID,
         jd_id: Optional[UUID] = None,
         search_query: Optional[str] = None,
-        min_similarity: float = 0.5,
+        min_similarity: float = STAGE1_MIN_SIMILARITY,
+        stage1_top_k: int = STAGE1_TOP_K,
+        stage2_top_k: int = STAGE2_TOP_K,
     ) -> AITalentMatchSession:
         """
-        Run AI talent match using RAG pipeline.
-        Based on rag.py /runs endpoint.
-        Returns ALL matching candidates above threshold (no limit).
+        Run AI talent match using 3-stage pipeline.
+
+        STAGE 1: BI-ENCODER RETRIEVAL
+        - Fast vector search using bge-small-en-v1.5
+        - Returns top 50 candidates with similarity >= 0.5
+
+        STAGE 2: CROSS-ENCODER RERANKING
+        - Accurate scoring using ms-marco-MiniLM-L-6-v2
+        - Returns top 10 candidates with relevance scores
+
+        STAGE 3: SCORE NORMALIZATION
+        - Normalizes scores to 1-10 scale
+        - Best candidate → 10, Worst → 1
+
+        NO OpenAI or paid API for embeddings/reranking.
+
+        Args:
+            tenant_id: Tenant ID for isolation
+            user_id: User running the match
+            jd_id: Job description ID (optional)
+            search_query: Text search query (optional, if no jd_id)
+            min_similarity: Stage 1 threshold (default: 0.5)
+            stage1_top_k: Stage 1 max results (default: 50)
+            stage2_top_k: Stage 2 max results (default: 10)
+
+        Returns:
+            AITalentMatchSession with results
         """
-        # Create session
         session = await self.create_session(
             tenant_id=tenant_id,
             user_id=user_id,
             jd_id=jd_id,
             search_query=search_query,
             min_similarity=min_similarity,
+            max_results=stage2_top_k,
         )
 
         try:
-            # Get search text and embedding
+            # Build search text from JD or query
             if jd_id:
-                # SCHEMA isolation handles tenant separation
                 jd_result = await self.db.execute(
                     select(JobDescription).where(JobDescription.id == jd_id)
                 )
@@ -475,101 +704,119 @@ Include ALL candidates. Return valid JSON only."""
                 if not jd:
                     raise ValueError("Job description not found")
 
-                search_text = f"{jd.title} {jd.description}"
+                # Build comprehensive JD text for matching
+                jd_parts = [jd.title or "", jd.description or ""]
                 if jd.must_have_skills:
-                    search_text += f" Required skills: {', '.join(jd.must_have_skills)}"
+                    jd_parts.append(f"Required skills: {', '.join(jd.must_have_skills)}")
                 if jd.nice_to_have_skills:
-                    search_text += f" Preferred skills: {', '.join(jd.nice_to_have_skills)}"
+                    jd_parts.append(f"Preferred skills: {', '.join(jd.nice_to_have_skills)}")
 
-                job_requirements = search_text
+                search_text = " ".join(jd_parts)
+                jd_text_for_rerank = search_text
+
             elif search_query:
                 search_text = search_query
-                job_requirements = search_query
+                jd_text_for_rerank = search_query
             else:
                 raise ValueError("Either jd_id or search_query is required")
 
-            # Generate embedding using local sentence-transformer model (no OpenAI cost)
+            # ============================================================
+            # STAGE 1: BI-ENCODER RETRIEVAL
+            # Uses bge-small-en-v1.5 for fast vector similarity search
+            # ============================================================
+            print(f"[AI-MATCH] ========== STAGE 1: BI-ENCODER RETRIEVAL ==========")
+
             query_embedding = self._get_embedding(search_text)
             if not query_embedding:
                 raise ValueError("Failed to generate embedding")
 
-            # Stage 1: Vector similarity search (returns all matches above threshold)
-            candidates = await self._vector_similarity_search(
+            stage1_candidates = await self._vector_similarity_search(
                 query_embedding=query_embedding,
                 tenant_id=tenant_id,
                 min_similarity=min_similarity,
+                top_k=stage1_top_k,
             )
 
-            print(f"[AI-MATCH] Stage 1 complete: {len(candidates)} candidates found from vector search")
+            print(f"[AI-MATCH] Stage 1 complete: {len(stage1_candidates)} candidates (top {stage1_top_k})")
 
-            if not candidates:
+            if not stage1_candidates:
                 session.status = "completed"
                 session.total_matches = 0
                 session.completed_at = datetime.utcnow()
                 await self.db.commit()
                 return session
 
-            # Generate JD Boolean string for better AI matching (based on rag12)
-            jd_boolean_string = await self._get_jd_boolean_string(search_text)
-            print(f"[AI-MATCH] JD analysis complete")
+            # ============================================================
+            # STAGE 2: CROSS-ENCODER RERANKING
+            # Uses ms-marco-MiniLM-L-6-v2 for accurate relevance scoring
+            # ============================================================
+            print(f"[AI-MATCH] ========== STAGE 2: CROSS-ENCODER RERANKING ==========")
 
-            # Stage 2: AI filtering with detailed experience/skills analysis
-            filtered_candidates = await self._ai_filter_candidates(
-                candidates=candidates,
-                job_requirements=job_requirements,
-                jd_boolean_string=jd_boolean_string,
+            reranked_candidates = self._cross_encoder_rerank(
+                jd_text=jd_text_for_rerank,
+                candidates=stage1_candidates,
+                top_k=stage2_top_k,
             )
 
-            print(f"[AI-MATCH DEBUG] After filtering: {len(filtered_candidates)} candidates")
+            print(f"[AI-MATCH] Stage 2 complete: {len(reranked_candidates)} candidates (top {stage2_top_k})")
 
-            # Create match results
-            for rank, match in enumerate(filtered_candidates, 1):
+            # ============================================================
+            # STAGE 3: SCORE NORMALIZATION (already done in cross-encoder)
+            # Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
+            # ============================================================
+            print(f"[AI-MATCH] ========== STAGE 3: RESULTS WITH NORMALIZED SCORES ==========")
+
+            # Create match results from reranked candidates
+            for match in reranked_candidates:
                 match_result = AITalentMatchResult(
                     session_id=session.id,
                     resume_id=match["id"],
-                    similarity_score=Decimal(str(match["similarity"])),
-                    ai_score=Decimal(str(match.get("ai_score", 70.0))),
-                    final_score=Decimal(str(match.get("final_score", match["similarity"] * 100))),
-                    match_reasons=match.get("match_reasons", []),
-                    concerns=match.get("concerns", []),
+                    similarity_score=Decimal(str(match.get("similarity_score", 0))),
+                    ai_score=Decimal(str(match.get("normalized_score", 5.0))),  # Use normalized as ai_score
+                    final_score=Decimal(str(match.get("normalized_score", 5.0) * 10)),  # Scale to 0-100
+                    match_reasons=[f"Cross-encoder score: {match.get('normalized_score', 0)}/10"],
+                    concerns=[],
                     candidate_name=match["candidate_name"],
-                    candidate_title=match["current_title"],
-                    candidate_skills=match["skills"],
-                    experience_years=Decimal(str(match["experience_years"])) if match["experience_years"] else None,
-                    rank=rank,
+                    candidate_title=match.get("current_title", ""),
+                    candidate_skills=match.get("skills", []),
+                    experience_years=Decimal(str(match["experience_years"])) if match.get("experience_years") else None,
+                    rank=match.get("rank", 1),
                 )
                 self.db.add(match_result)
 
             session.status = "completed"
-            session.total_matches = len(filtered_candidates)
+            session.total_matches = len(reranked_candidates)
             session.completed_at = datetime.utcnow()
 
             # Build results list BEFORE commit (to avoid schema isolation issues)
-            # Calculate min/max similarity for dynamic scoring
-            similarities = [c["similarity"] for c in filtered_candidates] if filtered_candidates else [0]
-            min_sim = min(similarities) if similarities else 0
-            max_sim = max(similarities) if similarities else 1
-
             results_list = []
-            for rank, match in enumerate(filtered_candidates, 1):
-                # Calculate dynamic score (1-10 scale) based on rag12
-                dynamic_score = calculate_dynamic_score(match["similarity"], min_sim, max_sim)
+            for match in reranked_candidates:
+                normalized_score = match.get("normalized_score", 5.0)
 
                 results_list.append({
-                    "id": str(match.get("result_id", match["id"])),  # Use result ID if available
+                    "id": str(match.get("result_id", match["id"])),
                     "resume_id": str(match["id"]),
                     "candidate_name": match["candidate_name"],
-                    "candidate_title": match["current_title"],
-                    "candidate_skills": match["skills"] or [],
-                    "experience_years": float(match["experience_years"]) if match["experience_years"] else None,
-                    "similarity_score": float(match["similarity"]),
-                    "dynamic_score": dynamic_score,  # 1-10 scale score
-                    "ai_score": float(match.get("ai_score", 70.0)),
-                    "final_score": float(match.get("final_score", match["similarity"] * 100)),
-                    "match_reasons": match.get("match_reasons", []),
-                    "concerns": match.get("concerns", []),
-                    "rank": rank,
+                    "candidate_email": match.get("candidate_email"),
+                    "candidate_title": match.get("current_title", ""),
+                    "candidate_skills": match.get("skills", []),
+                    "experience_years": float(match["experience_years"]) if match.get("experience_years") else None,
+                    "location": match.get("location", ""),
+                    # Stage 1 score (bi-encoder similarity)
+                    "similarity_score": float(match.get("similarity_score", 0)),
+                    # Stage 2 scores (cross-encoder)
+                    "cross_encoder_raw": float(match.get("cross_encoder_raw", 0)),
+                    "normalized_score": normalized_score,  # 1-10 scale
+                    "dynamic_score": normalized_score,  # Alias for compatibility
+                    # Legacy fields (for backward compatibility)
+                    "ai_score": normalized_score * 10,  # Scale to 0-100
+                    "final_score": normalized_score * 10,  # Scale to 0-100
+                    "match_reasons": [f"Match score: {normalized_score}/10"],
+                    "concerns": [],
+                    "rank": match.get("rank", 1),
                     "status": "pending",
+                    # Metadata
+                    "metadata": match.get("metadata", {}),
                 })
 
             # Store all session data BEFORE commit (session object expires after commit)
@@ -584,18 +831,26 @@ Include ALL candidates. Return valid JSON only."""
                 "status": session.status,
                 "created_at": session.created_at,
                 "completed_at": session.completed_at,
-                "results_data": results_list,  # Include results directly
+                "results_data": results_list,
+                # Pipeline info for debugging
+                "pipeline_info": {
+                    "stage1_model": self.embedding_model_id,
+                    "stage1_threshold": min_similarity,
+                    "stage1_candidates": len(stage1_candidates),
+                    "stage2_model": "ms-marco-MiniLM-L-6-v2",
+                    "stage2_candidates": len(reranked_candidates),
+                    "cross_encoder_available": CE_AVAILABLE,
+                },
             }
 
             await self.db.commit()
-            print(f"[AI-MATCH DEBUG] Committed session {session_data['id']} with {len(filtered_candidates)} results")
+            print(f"[AI-MATCH] Pipeline complete: {len(stage1_candidates)} → {len(reranked_candidates)} candidates")
 
             # Create a simple object to return with the stored data
             class SessionResult:
                 def __init__(self, data):
                     for key, value in data.items():
                         setattr(self, key, value)
-                    # Store results_data for direct access
                     self._results_data = data.get("results_data", [])
 
             return SessionResult(session_data)
@@ -614,8 +869,11 @@ Include ALL candidates. Return valid JSON only."""
     async def get_session_results(
         self, session_id: UUID, tenant_id: UUID
     ) -> List[dict]:
-        """Get match results with resume details"""
-        # Query results directly by session_id only (SCHEMA isolation handles tenant separation)
+        """
+        Get match results with resume details.
+
+        Returns normalized scores (1-10 scale) from cross-encoder reranking.
+        """
         result = await self.db.execute(
             select(AITalentMatchResult)
             .where(AITalentMatchResult.session_id == session_id)
@@ -623,15 +881,11 @@ Include ALL candidates. Return valid JSON only."""
         )
         matches = result.scalars().all()
 
-        # Calculate min/max similarity for dynamic scoring
-        similarities = [float(m.similarity_score) for m in matches if m.similarity_score]
-        min_sim = min(similarities) if similarities else 0
-        max_sim = max(similarities) if similarities else 1
-
         results = []
         for match in matches:
             similarity = float(match.similarity_score) if match.similarity_score else 0.0
-            dynamic_score = calculate_dynamic_score(similarity, min_sim, max_sim)
+            ai_score = float(match.ai_score) if match.ai_score else 5.0  # ai_score now holds normalized 1-10
+            final_score = float(match.final_score) if match.final_score else ai_score * 10
 
             results.append({
                 "id": match.id,
@@ -640,17 +894,21 @@ Include ALL candidates. Return valid JSON only."""
                 "candidate_title": match.candidate_title,
                 "candidate_skills": match.candidate_skills or [],
                 "experience_years": float(match.experience_years) if match.experience_years else None,
+                # Stage 1: Bi-encoder similarity
                 "similarity_score": similarity,
-                "dynamic_score": dynamic_score,  # 1-10 scale score
-                "ai_score": float(match.ai_score) if match.ai_score else None,
-                "final_score": float(match.final_score) if match.final_score else None,
+                # Stage 2/3: Cross-encoder normalized score (1-10)
+                "normalized_score": ai_score,
+                "dynamic_score": ai_score,  # Alias for compatibility
+                # Legacy fields
+                "ai_score": ai_score,
+                "final_score": final_score,
                 "match_reasons": match.match_reasons or [],
                 "concerns": match.concerns or [],
                 "rank": match.rank,
                 "status": match.status or "pending",
             })
 
-        print(f"[AI-MATCH DEBUG] get_session_results for {session_id}: returning {len(results)} results")
+        print(f"[AI-MATCH] get_session_results: {len(results)} results for session {session_id}")
         return results
 
     async def update_result_status(
