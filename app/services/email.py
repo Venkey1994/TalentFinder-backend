@@ -1,6 +1,7 @@
 """
 Email Service for sending verification emails
 """
+import os
 import smtplib
 import random
 import string
@@ -2259,3 +2260,218 @@ The TalentFlow Team
     except Exception as e:
         logger.error(f"Failed to send user limit approaching email: {e}")
         return False, f"Failed to send user limit approaching email: {str(e)}"
+
+
+async def send_resume_share_email(
+    to_email: str,
+    from_name: str,
+    from_email: str,
+    candidate_name: str,
+    candidate_title: str,
+    candidate_experience: str,
+    candidate_location: str,
+    candidate_skills: list,
+    resume_link: str,
+    custom_message: str = "",
+    resume_file_path: Optional[str] = None,
+    resume_file_name: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Send a resume share email to a recipient with resume attachment.
+
+    Args:
+        to_email: Recipient email address
+        from_name: Sender's name (tenant user)
+        from_email: Sender's email (shown as From)
+        candidate_name: Name of the candidate
+        candidate_title: Job title of candidate
+        candidate_experience: Experience of candidate
+        candidate_location: Location of candidate
+        candidate_skills: List of skills
+        resume_link: Link to view the resume
+        custom_message: Optional custom message from sender
+        resume_file_path: Path to resume file to attach
+        resume_file_name: Original filename of resume
+
+    Returns:
+        Tuple of (success, message)
+    """
+    try:
+        skills_str = ", ".join(candidate_skills[:10]) if candidate_skills else "N/A"
+
+        # Plain text content
+        text_content = f"""
+Resume Shared by {from_name}
+
+{custom_message if custom_message else f"I'm sharing the resume of {candidate_name} for your review."}
+
+Candidate Details:
+------------------
+Name: {candidate_name}
+Title: {candidate_title}
+Experience: {candidate_experience}
+Location: {candidate_location}
+Skills: {skills_str}
+
+View Resume: {resume_link}
+
+---
+This email was sent via TalentFlow
+Reply to: {from_email}
+"""
+
+        # HTML content
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f5f5f5;">
+    <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f5f5f5; padding: 40px 20px;">
+        <tr>
+            <td align="center">
+                <table width="600" cellpadding="0" cellspacing="0" style="background-color: #ffffff; border-radius: 12px; box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);">
+                    <!-- Header -->
+                    <tr>
+                        <td style="background: linear-gradient(135deg, #1e3a5f 0%, #2d5a87 100%); padding: 30px; border-radius: 12px 12px 0 0;">
+                            <h1 style="color: #ffffff; margin: 0; font-size: 24px; font-weight: 600;">Resume Shared</h1>
+                            <p style="color: #b8d4e8; margin: 8px 0 0 0; font-size: 14px;">from {from_name}</p>
+                        </td>
+                    </tr>
+
+                    <!-- Content -->
+                    <tr>
+                        <td style="padding: 40px 30px;">
+                            <!-- Custom Message -->
+                            <p style="color: #333333; font-size: 16px; line-height: 1.6; margin: 0 0 30px 0;">
+                                {custom_message if custom_message else f"I'm sharing the resume of <strong>{candidate_name}</strong> for your review."}
+                            </p>
+
+                            <!-- Candidate Card -->
+                            <table width="100%" cellpadding="0" cellspacing="0" style="background-color: #f8fafc; border-radius: 8px; border: 1px solid #e2e8f0;">
+                                <tr>
+                                    <td style="padding: 24px;">
+                                        <h2 style="color: #1e3a5f; margin: 0 0 20px 0; font-size: 20px;">{candidate_name}</h2>
+
+                                        <table width="100%" cellpadding="0" cellspacing="0">
+                                            <tr>
+                                                <td width="30%" style="padding: 8px 0; color: #64748b; font-size: 14px;">Title:</td>
+                                                <td style="padding: 8px 0; color: #334155; font-size: 14px; font-weight: 500;">{candidate_title}</td>
+                                            </tr>
+                                            <tr>
+                                                <td style="padding: 8px 0; color: #64748b; font-size: 14px;">Experience:</td>
+                                                <td style="padding: 8px 0; color: #334155; font-size: 14px; font-weight: 500;">{candidate_experience}</td>
+                                            </tr>
+                                            <tr>
+                                                <td style="padding: 8px 0; color: #64748b; font-size: 14px;">Location:</td>
+                                                <td style="padding: 8px 0; color: #334155; font-size: 14px; font-weight: 500;">{candidate_location}</td>
+                                            </tr>
+                                            <tr>
+                                                <td style="padding: 8px 0; color: #64748b; font-size: 14px; vertical-align: top;">Skills:</td>
+                                                <td style="padding: 8px 0; color: #334155; font-size: 14px;">{skills_str}</td>
+                                            </tr>
+                                        </table>
+                                    </td>
+                                </tr>
+                            </table>
+
+                            <!-- CTA Button -->
+                            <table width="100%" cellpadding="0" cellspacing="0" style="margin-top: 30px;">
+                                <tr>
+                                    <td align="center">
+                                        <a href="{resume_link}" style="display: inline-block; background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%); color: #ffffff; text-decoration: none; padding: 14px 32px; border-radius: 8px; font-size: 16px; font-weight: 600;">View Full Resume</a>
+                                    </td>
+                                </tr>
+                            </table>
+                        </td>
+                    </tr>
+
+                    <!-- Footer -->
+                    <tr>
+                        <td style="padding: 24px 30px; background-color: #f8fafc; border-radius: 0 0 12px 12px; border-top: 1px solid #e2e8f0;">
+                            <p style="color: #64748b; font-size: 12px; margin: 0; text-align: center;">
+                                Sent via <strong>TalentFlow</strong> | Reply to: <a href="mailto:{from_email}" style="color: #2563eb;">{from_email}</a>
+                            </p>
+                        </td>
+                    </tr>
+                </table>
+            </td>
+        </tr>
+    </table>
+</body>
+</html>
+"""
+
+        # Create message with mixed type to support attachments
+        msg = MIMEMultipart('mixed')
+        msg['Subject'] = f"Resume Shared: {candidate_name} - {candidate_title}"
+        msg['From'] = f"{from_name} <{from_email}>"
+        msg['To'] = to_email
+        msg['Reply-To'] = from_email
+        msg['Sender'] = settings.SMTP_FROM_EMAIL  # Actual sender for SMTP auth
+
+        # Create alternative part for text/html
+        msg_alternative = MIMEMultipart('alternative')
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg_alternative.attach(part1)
+        msg_alternative.attach(part2)
+        msg.attach(msg_alternative)
+
+        # Attach resume file if provided
+        if resume_file_path and os.path.exists(resume_file_path):
+            try:
+                with open(resume_file_path, 'rb') as f:
+                    file_data = f.read()
+
+                # Determine MIME type
+                file_ext = os.path.splitext(resume_file_path)[1].lower()
+                mime_types = {
+                    '.pdf': 'application/pdf',
+                    '.doc': 'application/msword',
+                    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    '.rtf': 'application/rtf',
+                    '.txt': 'text/plain',
+                }
+                mime_type = mime_types.get(file_ext, 'application/octet-stream')
+                main_type, sub_type = mime_type.split('/')
+
+                from email.mime.base import MIMEBase
+                from email import encoders
+
+                attachment = MIMEBase(main_type, sub_type)
+                attachment.set_payload(file_data)
+                encoders.encode_base64(attachment)
+
+                # Use original filename or generate one
+                attach_filename = resume_file_name or os.path.basename(resume_file_path)
+                attachment.add_header(
+                    'Content-Disposition',
+                    'attachment',
+                    filename=attach_filename
+                )
+                msg.attach(attachment)
+                logger.info(f"Attached resume file: {attach_filename}")
+            except Exception as e:
+                logger.warning(f"Failed to attach resume file: {e}")
+
+        # Send email
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        logger.info(f"Resume share email sent to {to_email} for candidate {candidate_name}")
+        return True, "Resume shared successfully"
+
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(f"SMTP authentication failed: {e}")
+        return False, "Email service configuration error"
+    except smtplib.SMTPException as e:
+        logger.error(f"SMTP error sending resume share: {e}")
+        return False, f"Failed to send email: {str(e)}"
+    except Exception as e:
+        logger.error(f"Failed to send resume share email: {e}")
+        return False, f"Failed to send email: {str(e)}"

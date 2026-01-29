@@ -18,13 +18,22 @@ from app.models.audit import AuditAction
 router = APIRouter()
 
 
+# Available local embedding models (no OpenAI)
+EMBEDDING_MODELS = [
+    "bge-small-en-v1.5",      # Default - optimized for retrieval
+    "all-MiniLM-L6-v2",       # Fast, good quality
+    "all-MiniLM-L12-v2",      # Balanced
+    "all-mpnet-base-v2",      # Best quality
+    "gte-small",              # Very good quality
+]
+
 # Request/Response Models
 class AIMatchRunRequest(BaseModel):
     """Request to run AI Talent Match"""
     jd_id: Optional[UUID] = Field(None, description="Job Description ID to match against")
     search_query: Optional[str] = Field(None, description="Custom search query (alternative to JD)")
     min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
-    limit: int = Field(9, ge=1, le=200, description="Maximum number of results")
+    embedding_model: str = Field("bge-small-en-v1.5", description="Local embedding model to use")
 
 
 class AIMatchResultItem(BaseModel):
@@ -97,7 +106,7 @@ async def run_ai_talent_match(
             detail="Either jd_id or search_query is required",
         )
 
-    ai_match_service = AITalentMatchService(db)
+    ai_match_service = AITalentMatchService(db, embedding_model=request.embedding_model)
 
     try:
         session = await ai_match_service.run_match(
@@ -106,7 +115,6 @@ async def run_ai_talent_match(
             jd_id=request.jd_id,
             search_query=request.search_query,
             min_similarity=request.min_similarity,
-            limit=request.limit,
         )
 
         # Get results from session object (already built before commit)
