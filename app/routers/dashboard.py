@@ -59,9 +59,11 @@ class UnitAvailability(BaseModel):
 
 class SubscriptionUnits(BaseModel):
     """JD02A: Available subscription units for dashboard"""
+    RU: UnitAvailability = UnitAvailability()  # Resume Upload
     RS: UnitAvailability = UnitAvailability()  # Resume Scoring
     AS: UnitAvailability = UnitAvailability()  # Assessment
     AIU: UnitAvailability = UnitAvailability()  # AI Interview
+    max_seats: UnitAvailability = UnitAvailability()  # Max Users
 
 
 class JDActivity(BaseModel):
@@ -289,6 +291,10 @@ async def get_dashboard(
     # ==========================================
     subscription_units = None
     try:
+        ru_quota = await check_quota_external(
+            tenant_id=str(tenant_id),
+            quota_type="RU",
+        )
         rs_quota = await check_quota_external(
             tenant_id=str(tenant_id),
             quota_type="RS",
@@ -300,6 +306,10 @@ async def get_dashboard(
         aiu_quota = await check_quota_external(
             tenant_id=str(tenant_id),
             quota_type="AIU",
+        )
+        max_seats_quota = await check_quota_external(
+            tenant_id=str(tenant_id),
+            quota_type="max_seats",
         )
 
         def build_unit_availability(quota_data: dict) -> UnitAvailability:
@@ -328,9 +338,11 @@ async def get_dashboard(
                 )
 
         subscription_units = SubscriptionUnits(
+            RU=build_unit_availability(ru_quota),
             RS=build_unit_availability(rs_quota),
             AS=build_unit_availability(as_quota),
             AIU=build_unit_availability(aiu_quota),
+            max_seats=build_unit_availability(max_seats_quota),
         )
     except Exception as e:
         print(f"[JD02A] Error fetching subscription units: {e}")

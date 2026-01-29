@@ -729,12 +729,17 @@ async def get_current_user(
                     tenant_user = TenantUser()
                     # Map all columns from row to object
                     # Skip properties that don't have setters (like 'name' which is a @property)
+                    # Also skip computed properties that aren't actual database columns
+                    readonly_properties = {'name', 'permissions_dict'}  # Known read-only properties
                     for key in row._mapping.keys():
+                        if key in readonly_properties:
+                            continue  # Skip known read-only properties
                         try:
                             setattr(tenant_user, key, row._mapping[key])
                         except AttributeError as e:
-                            # Skip read-only properties
-                            if 'has no setter' in str(e):
+                            # Skip read-only properties (catch both error message formats)
+                            error_msg = str(e).lower()
+                            if 'has no setter' in error_msg or "can't set attribute" in error_msg:
                                 print(f"[AUTH] Skipping read-only property: {key}")
                             else:
                                 raise
