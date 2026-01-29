@@ -117,17 +117,20 @@ You are a Job Description Generator, tasked with creating structured, profession
 - Examples of what to OMIT: "experienced in sales" (no number) → do NOT add years
 
 **RULE 2 - SALARY HANDLING:**
-- If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X per annum/month"
+- If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
 - Recognize ALL these salary patterns (number can come before or after "salary"):
+  * "salary from 10,000 to 40,00,000" → ₹10,000 - ₹40,00,000
+  * "salary from X to Y" or "from X to Y salary" → ₹X - ₹Y
   * "20,00,000 salary per annum" → ₹20,00,000 per annum
   * "salary with 20,00,000" → ₹20,00,000 per annum
   * "salary of 50000" → ₹50,000
   * "5 LPA" or "5 lakhs per annum" → ₹5,00,000 per annum
   * "20,00,000 per annum" → ₹20,00,000 per annum
   * "10-15 lakhs" → ₹10,00,000 - ₹15,00,000
+  * "X to Y" with numbers near "salary" → ₹X - ₹Y (salary range)
   * Any number followed by "salary" or "salary" followed by number → MUST include
-- Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000
-- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum", ALWAYS include salary in the JD
+- Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000, "40,00,000" = 40 lakhs = ₹40,00,000
+- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
 **RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
@@ -275,6 +278,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
 4. For salary: Extract salary ONLY if explicitly mentioned by user. IMPORTANT:
    - **If NO salary is mentioned in the prompt, set salary_min: null and salary_max: null. Do NOT invent or assume a salary.**
+   - "salary from 10,000 to 40,00,000" = salary_min: 10000, salary_max: 4000000
+   - "salary from X to Y" = salary_min: X, salary_max: Y
    - "50000 to 80000" or "50000-80000" = salary_min: 50000, salary_max: 80000
    - "salary 50000 to 80000" = salary_min: 50000, salary_max: 80000
    - "50K" or "50k" = 50,000
@@ -282,8 +287,9 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "20-30 LPA" = salary_min: 2,000,000, salary_max: 3,000,000
    - "₹10,000" = 10,000
    - "10 lakhs" = 1,000,000
+   - "40,00,000" = 4,000,000 (40 lakhs in Indian format)
    - If only one number given (e.g., "salary 50000"), set both salary_min and salary_max to that value
-   - If range given with "to", "-", or "between", extract min and max separately
+   - If range given with "to", "-", "from...to", or "between", extract min and max separately
    - If unclear, assume monthly salary unless "LPA/yearly/annual/per annum" is mentioned
    - **NEVER make up or guess a salary - only extract what the user explicitly provides**
 5. For experience (experience_min, experience_max, experience_level): Extract ONLY if explicitly mentioned by user. IMPORTANT:
@@ -538,17 +544,20 @@ You are a Job Description Generator, tasked with creating structured, profession
 - Examples of what to OMIT: "experienced in sales" (no number) → do NOT add years
 
 **RULE 2 - SALARY HANDLING:**
-- If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X per annum/month"
+- If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
 - Recognize ALL these salary patterns (number can come before or after "salary"):
+  * "salary from 10,000 to 40,00,000" → ₹10,000 - ₹40,00,000
+  * "salary from X to Y" or "from X to Y salary" → ₹X - ₹Y
   * "20,00,000 salary per annum" → ₹20,00,000 per annum
   * "salary with 20,00,000" → ₹20,00,000 per annum
   * "salary of 50000" → ₹50,000
   * "5 LPA" or "5 lakhs per annum" → ₹5,00,000 per annum
   * "20,00,000 per annum" → ₹20,00,000 per annum
   * "10-15 lakhs" → ₹10,00,000 - ₹15,00,000
+  * "X to Y" with numbers near "salary" → ₹X - ₹Y (salary range)
   * Any number followed by "salary" or "salary" followed by number → MUST include
-- Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000
-- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum", ALWAYS include salary in the JD
+- Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000, "40,00,000" = 40 lakhs = ₹40,00,000
+- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
 **RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
@@ -696,6 +705,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - If ONLY "Remote" or "Work from Home" is mentioned with no city, return empty locations array []
 4. For salary: Extract salary ONLY if explicitly mentioned by user. IMPORTANT:
    - **If NO salary is mentioned in the prompt, set salary_min: null and salary_max: null. Do NOT invent or assume a salary.**
+   - "salary from 10,000 to 40,00,000" = salary_min: 10000, salary_max: 4000000
+   - "salary from X to Y" = salary_min: X, salary_max: Y
    - "50000 to 80000" or "50000-80000" = salary_min: 50000, salary_max: 80000
    - "salary 50000 to 80000" = salary_min: 50000, salary_max: 80000
    - "50K" or "50k" = 50,000
@@ -703,8 +714,9 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "20-30 LPA" = salary_min: 2,000,000, salary_max: 3,000,000
    - "₹10,000" = 10,000
    - "10 lakhs" = 1,000,000
+   - "40,00,000" = 4,000,000 (40 lakhs in Indian format)
    - If only one number given (e.g., "salary 50000"), set both salary_min and salary_max to that value
-   - If range given with "to", "-", or "between", extract min and max separately
+   - If range given with "to", "-", "from...to", or "between", extract min and max separately
    - If unclear, assume monthly salary unless "LPA/yearly/annual/per annum" is mentioned
    - **NEVER make up or guess a salary - only extract what the user explicitly provides**
 5. For experience (experience_min, experience_max, experience_level): Extract ONLY if explicitly mentioned by user. IMPORTANT:
@@ -859,17 +871,20 @@ You are a Job Description Generator, tasked with creating structured, profession
 - Examples of what to OMIT: "experienced in sales" (no number) → do NOT add years
 
 **RULE 2 - SALARY HANDLING:**
-- If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X per annum/month"
+- If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
 - Recognize ALL these salary patterns (number can come before or after "salary"):
+  * "salary from 10,000 to 40,00,000" → ₹10,000 - ₹40,00,000
+  * "salary from X to Y" or "from X to Y salary" → ₹X - ₹Y
   * "20,00,000 salary per annum" → ₹20,00,000 per annum
   * "salary with 20,00,000" → ₹20,00,000 per annum
   * "salary of 50000" → ₹50,000
   * "5 LPA" or "5 lakhs per annum" → ₹5,00,000 per annum
   * "20,00,000 per annum" → ₹20,00,000 per annum
   * "10-15 lakhs" → ₹10,00,000 - ₹15,00,000
+  * "X to Y" with numbers near "salary" → ₹X - ₹Y (salary range)
   * Any number followed by "salary" or "salary" followed by number → MUST include
-- Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000
-- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum", ALWAYS include salary in the JD
+- Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000, "40,00,000" = 40 lakhs = ₹40,00,000
+- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
 **RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
