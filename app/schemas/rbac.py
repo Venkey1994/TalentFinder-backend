@@ -78,6 +78,7 @@ class RoleResponse(BaseModel):
     priority: int
     parent_role_id: Optional[int]
     parent_role_name: Optional[str] = None
+    created_by: Optional[UUID] = None  # NULL = seeded role, UUID = custom role
     permissions: List[RolePermissionResponse] = []
     user_count: int = 0
     created_at: Optional[datetime] = None
@@ -97,6 +98,7 @@ class RoleListItem(BaseModel):
     priority: int
     parent_role_id: Optional[int]
     parent_role_name: Optional[str] = None
+    created_by: Optional[UUID] = None  # NULL = seeded role (visible to all), UUID = custom role (owner-specific)
     permission_count: int = 0
     user_count: int = 0
 

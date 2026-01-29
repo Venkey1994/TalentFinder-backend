@@ -2328,11 +2328,17 @@ async def get_result_details(
     # This ensures the overall score matches the sum of weighted scores displayed in frontend
     calculated_overall_score = sum(round_score.get("weighted_score", 0) for round_score in round_scores)
 
-    # Use calculated score if available, otherwise fallback to stored score
-    final_overall_score = calculated_overall_score if calculated_overall_score > 0 else (
-        float(assessment_result.overall_score) if assessment_result and assessment_result.overall_score is not None
-        else (float(attempt.overall_score) if attempt.overall_score else 0)
-    )
+    # ALWAYS use calculated score (even if 0, which is valid!)
+    # Only fallback to stored scores if calculation data is missing (e.g., no round_scores available)
+    if round_scores:
+        # We have round scores - use the calculated value (can be 0, which is valid)
+        final_overall_score = calculated_overall_score
+    else:
+        # No round scores available - fallback to stored scores
+        final_overall_score = (
+            float(assessment_result.overall_score) if assessment_result and assessment_result.overall_score is not None
+            else (float(attempt.overall_score) if attempt.overall_score else 0)
+        )
 
     print(f"[DEBUG-RESULTS] Overall Score Calculation:")
     print(f"[DEBUG-RESULTS]   - Calculated from weighted scores: {calculated_overall_score}")
