@@ -43,7 +43,10 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 # Data plane uses separate version table to avoid conflicts with control plane
-VERSION_TABLE = "alembic_version_dataplane"
+# Value must be set in .env via ALEMBIC_VERSION_TABLE
+VERSION_TABLE = settings.ALEMBIC_VERSION_TABLE
+if not VERSION_TABLE:
+    raise ValueError("ALEMBIC_VERSION_TABLE not set in .env. Required for data plane migrations.")
 
 
 def get_database_url_sync() -> str:
