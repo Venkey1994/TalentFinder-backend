@@ -1,113 +1,106 @@
 """
 Embedding Service for Vector Generation
-Based on rag.py reference implementation
+Uses local sentence-transformer models (no OpenAI cost)
+Same models as AI Talent Match for compatibility
 """
-import json
 from typing import Optional, List, Dict, Any
-from openai import AsyncOpenAI, OpenAI
-from app.config import settings
+
+# Local sentence-transformer models
+try:
+    from sentence_transformers import SentenceTransformer
+    ST_AVAILABLE = True
+except ImportError:
+    ST_AVAILABLE = False
+    print("Warning: sentence-transformers not installed. Run: pip install sentence-transformers")
+
+# ---- Local Embedding Models (same as ai_talent_match.py) ----
+EMBEDDING_MODELS = {
+    "all-MiniLM-L6-v2": {"name": "all-MiniLM-L6-v2", "dimension": 384},
+    "all-MiniLM-L12-v2": {"name": "all-MiniLM-L12-v2", "dimension": 384},
+    "all-mpnet-base-v2": {"name": "all-mpnet-base-v2", "dimension": 768},
+    "bge-small-en-v1.5": {"name": "BAAI/bge-small-en-v1.5", "dimension": 384},
+    "gte-small": {"name": "thenlper/gte-small", "dimension": 384},
+}
+DEFAULT_MODEL = "bge-small-en-v1.5"
+
+# Cache loaded models
+_model_cache: Dict[str, Any] = {}
+
+
+def get_embedding_model(model_id: str = DEFAULT_MODEL) -> "SentenceTransformer":
+    """Load and cache embedding model"""
+    if not ST_AVAILABLE:
+        raise ValueError("sentence-transformers not installed")
+
+    if model_id not in _model_cache:
+        config = EMBEDDING_MODELS.get(model_id, EMBEDDING_MODELS[DEFAULT_MODEL])
+        print(f"[EMBEDDING] Loading model: {config['name']}")
+        _model_cache[model_id] = SentenceTransformer(config["name"])
+
+    return _model_cache[model_id]
 
 
 class EmbeddingService:
-    """Service for generating text embeddings using OpenAI"""
+    """
+    Service for generating text embeddings using local sentence-transformer models.
+    No OpenAI API cost - runs locally.
+    """
 
-    def __init__(self):
-        self.api_key = settings.OPENAI_API_KEY
-        if self.api_key:
-            self.client = AsyncOpenAI(api_key=self.api_key)
-            self.sync_client = OpenAI(api_key=self.api_key)
-        else:
-            self.client = None
-            self.sync_client = None
+    def __init__(self, model_id: str = DEFAULT_MODEL):
+        self.model_id = model_id
+        self.model_config = EMBEDDING_MODELS.get(model_id, EMBEDDING_MODELS[DEFAULT_MODEL])
+        self.dimensions = self.model_config["dimension"]
+        self._model = None
 
-        # Using text-embedding-3-large for better quality (1536 dimensions)
-        self.model = "text-embedding-3-large"
-        self.dimensions = 1536
+    def _get_model(self) -> "SentenceTransformer":
+        """Lazy load the model"""
+        if self._model is None:
+            self._model = get_embedding_model(self.model_id)
+        return self._model
 
     def is_available(self) -> bool:
         """Check if embedding service is available"""
-        return self.api_key is not None and len(self.api_key) > 0
+        return ST_AVAILABLE
 
     async def generate_embedding(self, text: str) -> Optional[List[float]]:
-        """
-        Generate embedding vector for text using OpenAI.
-        Based on rag.py get_openai_embedding function.
-        """
+        """Generate embedding using local sentence-transformer."""
         if not self.is_available() or not text or not text.strip():
             return None
 
         try:
-            # Clean and truncate text (8000 chars max for optimal results)
             clean_text = text.replace("\n", " ").strip()[:8000]
-
-            response = await self.client.embeddings.create(
-                model=self.model,
-                input=clean_text
-            )
-
-            embedding = response.data[0].embedding
-
-            # Ensure correct dimensions
-            if len(embedding) < self.dimensions:
-                embedding.extend([0.0] * (self.dimensions - len(embedding)))
-            elif len(embedding) > self.dimensions:
-                embedding = embedding[:self.dimensions]
-
-            return embedding
-
+            model = self._get_model()
+            embedding = model.encode(clean_text, convert_to_numpy=True)
+            return embedding.tolist()
         except Exception as e:
             print(f"Error generating embedding: {e}")
             return None
 
     def generate_embedding_sync(self, text: str) -> Optional[List[float]]:
-        """
-        Synchronous version of generate_embedding for Celery tasks.
-        """
-        if not self.is_available() or not self.sync_client or not text or not text.strip():
+        """Synchronous version for Celery tasks."""
+        if not self.is_available() or not text or not text.strip():
             return None
 
         try:
-            # Clean and truncate text
             clean_text = text.replace("\n", " ").strip()[:8000]
-
-            response = self.sync_client.embeddings.create(
-                model=self.model,
-                input=clean_text
-            )
-
-            embedding = response.data[0].embedding
-
-            # Ensure correct dimensions
-            if len(embedding) < self.dimensions:
-                embedding.extend([0.0] * (self.dimensions - len(embedding)))
-            elif len(embedding) > self.dimensions:
-                embedding = embedding[:self.dimensions]
-
-            return embedding
-
+            model = self._get_model()
+            embedding = model.encode(clean_text, convert_to_numpy=True)
+            return embedding.tolist()
         except Exception as e:
             print(f"Error generating embedding (sync): {e}")
             return None
 
     def prepare_resume_text_for_embedding(self, parsed_data: Dict[str, Any]) -> str:
-        """
-        Prepare resume text for embedding generation.
-        Combines key resume fields into a searchable text.
-        """
+        """Prepare resume text for embedding generation."""
         parts = []
 
-        # Add candidate name and title
         if parsed_data.get('candidate_name'):
             parts.append(f"Name: {parsed_data['candidate_name']}")
-
         if parsed_data.get('current_title'):
             parts.append(f"Title: {parsed_data['current_title']}")
-
-        # Add professional summary
         if parsed_data.get('professional_summary'):
             parts.append(f"Summary: {parsed_data['professional_summary']}")
 
-        # Add all skills
         all_skills = []
         if parsed_data.get('skills'):
             all_skills.extend(parsed_data['skills'])
@@ -115,109 +108,50 @@ class EmbeddingService:
             all_skills.extend(parsed_data['technical_skills'])
         if parsed_data.get('soft_skills'):
             all_skills.extend(parsed_data['soft_skills'])
-
         if all_skills:
             parts.append(f"Skills: {', '.join(all_skills)}")
 
-        # Add experience
-        experience = parsed_data.get('experience', [])
-        if experience:
-            for exp in experience:
-                if isinstance(exp, dict):
-                    exp_text = []
-                    if exp.get('job_title'):
-                        exp_text.append(exp['job_title'])
-                    if exp.get('company'):
-                        exp_text.append(f"at {exp['company']}")
-                    if exp.get('description'):
-                        exp_text.append(f"- {exp['description']}")
-                    if exp_text:
-                        parts.append(f"Experience: {' '.join(exp_text)}")
+        for exp in parsed_data.get('experience', []):
+            if isinstance(exp, dict):
+                exp_text = []
+                if exp.get('job_title'):
+                    exp_text.append(exp['job_title'])
+                if exp.get('company'):
+                    exp_text.append(f"at {exp['company']}")
+                if exp_text:
+                    parts.append(f"Experience: {' '.join(exp_text)}")
 
-        # Add education
-        education = parsed_data.get('education', [])
-        if education:
-            for edu in education:
-                if isinstance(edu, dict):
-                    edu_text = []
-                    if edu.get('degree'):
-                        edu_text.append(edu['degree'])
-                    if edu.get('institution'):
-                        edu_text.append(f"from {edu['institution']}")
-                    if edu_text:
-                        parts.append(f"Education: {' '.join(edu_text)}")
+        for edu in parsed_data.get('education', []):
+            if isinstance(edu, dict):
+                edu_text = []
+                if edu.get('degree'):
+                    edu_text.append(edu['degree'])
+                if edu.get('institution'):
+                    edu_text.append(f"from {edu['institution']}")
+                if edu_text:
+                    parts.append(f"Education: {' '.join(edu_text)}")
 
-        # Add certifications
-        certifications = parsed_data.get('certifications', [])
-        if certifications:
-            cert_names = []
-            for cert in certifications:
-                if isinstance(cert, dict) and cert.get('name'):
-                    cert_names.append(cert['name'])
-                elif isinstance(cert, str):
-                    cert_names.append(cert)
-            if cert_names:
-                parts.append(f"Certifications: {', '.join(cert_names)}")
-
-        # Add location
         if parsed_data.get('location'):
             parts.append(f"Location: {parsed_data['location']}")
 
         return "\n".join(parts)
 
     def prepare_jd_text_for_embedding(self, jd_data: Dict[str, Any]) -> str:
-        """
-        Prepare job description text for embedding generation.
-        Combines key JD fields into a searchable text.
-        """
+        """Prepare job description text for embedding generation."""
         parts = []
 
-        # Add job title
         if jd_data.get('title'):
             parts.append(f"Job Title: {jd_data['title']}")
-
-        # Add description
         if jd_data.get('description'):
             parts.append(f"Description: {jd_data['description']}")
 
-        # Add required skills
-        must_have = jd_data.get('must_have_skills', [])
-        if must_have:
-            parts.append(f"Required Skills: {', '.join(must_have)}")
-
-        # Add nice-to-have skills
-        nice_to_have = jd_data.get('nice_to_have_skills', [])
-        if nice_to_have:
-            parts.append(f"Preferred Skills: {', '.join(nice_to_have)}")
-
-        # Add experience requirements
-        exp_min = jd_data.get('experience_min')
-        exp_max = jd_data.get('experience_max')
-        if exp_min is not None or exp_max is not None:
-            exp_text = f"Experience: {exp_min or 0} - {exp_max or 'any'} years"
-            parts.append(exp_text)
-
-        # Add education
-        edu_req = jd_data.get('education_requirements', {})
-        if edu_req:
-            if isinstance(edu_req, dict):
-                edu_parts = []
-                if edu_req.get('degree'):
-                    edu_parts.append(edu_req['degree'])
-                if edu_req.get('field'):
-                    edu_parts.append(f"in {edu_req['field']}")
-                if edu_parts:
-                    parts.append(f"Education: {' '.join(edu_parts)}")
-            elif isinstance(edu_req, str):
-                parts.append(f"Education: {edu_req}")
-
-        # Add responsibilities
-        responsibilities = jd_data.get('responsibilities', [])
-        if responsibilities:
-            parts.append(f"Responsibilities: {', '.join(responsibilities)}")
+        if jd_data.get('must_have_skills'):
+            parts.append(f"Required Skills: {', '.join(jd_data['must_have_skills'])}")
+        if jd_data.get('nice_to_have_skills'):
+            parts.append(f"Preferred Skills: {', '.join(jd_data['nice_to_have_skills'])}")
 
         return "\n".join(parts)
 
 
-# Singleton instance
+# Singleton instance (uses default model)
 embedding_service = EmbeddingService()

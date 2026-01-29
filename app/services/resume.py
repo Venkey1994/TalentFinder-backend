@@ -37,6 +37,7 @@ class ResumeService:
             "folder_name": getattr(resume, 'folder_name', None),
             "candidate_name": resume.candidate_name,
             "email": resume.candidate_email,  # Use 'email' to match Pydantic field name
+            "candidate_email": resume.candidate_email,  # Also include with DB column name
             "phone": resume.phone,
             "current_title": resume.current_title,
             "current_company": resume.current_company,
@@ -52,6 +53,21 @@ class ResumeService:
             "professional_summary": resume.professional_summary,
             "location": resume.location,
             "notice_period": resume.notice_period,
+            # Additional sections
+            "projects": resume.projects or [],
+            "publications": resume.publications or [],
+            "awards": resume.awards or [],
+            "hobbies": resume.hobbies or [],
+            "volunteer_experience": resume.volunteer_experience or [],
+            "achievements": resume.achievements or [],
+            # Social/Portfolio Links
+            "linkedin_url": resume.linkedin_url,
+            "github_url": resume.github_url,
+            "portfolio_url": resume.portfolio_url,
+            # Additional content
+            "objective": resume.objective,
+            "additional_info": resume.additional_info,
+            # File info
             "file_name": resume.file_name,
             "file_size": resume.file_size,
             "file_type": resume.file_type,
@@ -297,6 +313,24 @@ class ResumeService:
                 resume.experience_years = parsed.total_experience_years
                 resume.notice_period = parsed.notice_period
                 resume.is_valid_resume = parsed.is_valid_resume
+
+                # Additional sections - MUST save these!
+                resume.projects = parsed.projects or []
+                resume.publications = parsed.publications or []
+                resume.awards = parsed.awards or []
+                resume.hobbies = parsed.hobbies or []
+                resume.volunteer_experience = parsed.volunteer_experience or []
+                resume.achievements = parsed.achievements or []
+
+                # Social/Portfolio Links (parser returns linkedin, github, portfolio - DB uses _url suffix)
+                resume.linkedin_url = parsed.linkedin
+                resume.github_url = parsed.github
+                resume.portfolio_url = parsed.portfolio
+
+                # Additional content
+                resume.objective = parsed.objective
+                resume.additional_info = parsed.additional_info
+
                 # Get parser for extract_text (may not be defined if pre-parsed data was used)
                 text_parser = get_resume_parser()
                 resume.extracted_text = text_parser.extract_text(file_content, file_name)

@@ -1,7 +1,7 @@
 """
 AI Talent Match Service
-With RAG pipeline based on rag12 reference implementation
-Uses OpenAI for embeddings (text-embedding-3-large) and pgvector SQL for similarity search
+Uses local sentence-transformer models for embeddings (no OpenAI cost)
+Models: bge-small-en-v1.5, all-MiniLM-L6-v2, all-MiniLM-L12-v2, all-mpnet-base-v2, gte-small
 """
 import json
 from datetime import datetime
@@ -17,13 +17,42 @@ from app.models.job_description import JobDescription
 from app.models.resume import Resume
 from app.config import settings
 
-# Use OpenAI for embeddings and AI filtering (like rag12)
+# Local sentence-transformer models for embeddings
+try:
+    from sentence_transformers import SentenceTransformer
+    ST_AVAILABLE = True
+except ImportError:
+    ST_AVAILABLE = False
+    print("Warning: sentence-transformers not installed")
+
+# OpenAI for AI filtering only
 try:
     from openai import OpenAI
     OPENAI_AVAILABLE = True
 except ImportError:
     OPENAI_AVAILABLE = False
-    print("Warning: openai not installed. AI filtering disabled.")
+
+# Local embedding models config
+EMBEDDING_MODELS = {
+    "bge-small-en-v1.5": {"name": "BAAI/bge-small-en-v1.5", "dimension": 384},
+    "all-MiniLM-L6-v2": {"name": "all-MiniLM-L6-v2", "dimension": 384},
+    "all-MiniLM-L12-v2": {"name": "all-MiniLM-L12-v2", "dimension": 384},
+    "all-mpnet-base-v2": {"name": "all-mpnet-base-v2", "dimension": 768},
+    "gte-small": {"name": "thenlper/gte-small", "dimension": 384},
+}
+DEFAULT_MODEL = "bge-small-en-v1.5"
+
+_model_cache: Dict[str, Any] = {}
+
+def get_embedding_model(model_id: str = DEFAULT_MODEL) -> "SentenceTransformer":
+    """Load and cache embedding model"""
+    if not ST_AVAILABLE:
+        raise ValueError("sentence-transformers not installed")
+    if model_id not in _model_cache:
+        config = EMBEDDING_MODELS.get(model_id, EMBEDDING_MODELS[DEFAULT_MODEL])
+        print(f"[AI-MATCH] Loading model: {config['name']}")
+        _model_cache[model_id] = SentenceTransformer(config["name"])
+    return _model_cache[model_id]
 
 
 def calculate_dynamic_score(similarity: float, min_similarity: float, max_similarity: float) -> float:
@@ -41,19 +70,19 @@ def calculate_dynamic_score(similarity: float, min_similarity: float, max_simila
 class AITalentMatchService:
     """
     AI Talent Match Service with RAG pipeline.
-    Based on rag.py reference implementation.
+    Uses local sentence-transformer models for embeddings (no OpenAI cost).
 
     Two-stage matching:
-    1. Vector similarity search (fast, broad)
-    2. AI re-ranking with OpenAI (accurate, filtered)
+    1. Vector similarity search using local embeddings (fast)
+    2. AI re-ranking with OpenAI GPT-4o-mini (optional, for filtering)
     """
 
-    def __init__(self, db: AsyncSession):
+    def __init__(self, db: AsyncSession, embedding_model: str = DEFAULT_MODEL):
         self.db = db
+        self.embedding_model_id = embedding_model
         self.openai_api_key = getattr(settings, 'OPENAI_API_KEY', None)
         self.openai_client = None
-        self.openai_model = "gpt-4o-mini"  # Fast and cost-effective
-        self.embedding_model = "text-embedding-3-large"  # Same as rag12
+        self.openai_model = "gpt-4o-mini"  # For AI filtering only
 
         if OPENAI_AVAILABLE and self.openai_api_key:
             try:
@@ -62,33 +91,20 @@ class AITalentMatchService:
                 print(f"Warning: Failed to initialize OpenAI client: {e}")
                 self.openai_client = None
 
-    async def _get_openai_embedding(self, text: str) -> List[float]:
+    def _get_embedding(self, text: str) -> List[float]:
         """
-        Generate embedding using OpenAI text-embedding-3-large (like rag12).
-        Returns 1536-dimension vector.
+        Generate embedding using local sentence-transformer model.
+        No OpenAI API cost!
         """
-        if not self.openai_client:
-            raise ValueError("OpenAI client not available")
+        if not ST_AVAILABLE:
+            raise ValueError("sentence-transformers not installed. Run: pip install sentence-transformers")
 
-        try:
-            response = self.openai_client.embeddings.create(
-                model=self.embedding_model,
-                input=text,
-            )
-            embedding = response.data[0].embedding
+        model = get_embedding_model(self.embedding_model_id)
+        embedding = model.encode(text, convert_to_numpy=True)
+        embedding_list = embedding.tolist()
 
-            # Normalize to 1536 dimensions (like rag12)
-            if len(embedding) < 1536:
-                embedding.extend([0.0] * (1536 - len(embedding)))
-            elif len(embedding) > 1536:
-                embedding = embedding[:1536]
-
-            print(f"[AI-MATCH] Generated embedding with {len(embedding)} dimensions")
-            return embedding
-
-        except Exception as e:
-            print(f"[AI-MATCH] Error generating embedding: {e}")
-            raise
+        print(f"[AI-MATCH] Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id}")
+        return embedding_list
 
     async def _get_jd_boolean_string(self, jd_text: str) -> str:
         """
@@ -204,15 +220,15 @@ Only return the structured format above. No explanations."""
         query_embedding: List[float],
         tenant_id: UUID,
         min_similarity: float = 0.5,
-        limit: int = 9,
         exclude_ids: Optional[Set[UUID]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Stage 1: Vector similarity search.
         Uses Python-based cosine similarity (embedding stored as JSONB).
         Based on rag12 search_json_documents approach.
+        Returns ALL matching candidates above threshold (no limit).
         """
-        print(f"[AI-MATCH] Starting similarity search with threshold={min_similarity}, limit={limit}, tenant_id={tenant_id}")
+        print(f"[AI-MATCH] Starting similarity search with threshold={min_similarity}, tenant_id={tenant_id}")
 
         # Get resumes with embeddings - FILTER BY TENANT_ID for tenant isolation
         query = select(Resume).where(
@@ -222,7 +238,7 @@ Only return the structured format above. No explanations."""
         )
         if exclude_ids:
             query = query.where(Resume.id.notin_(exclude_ids))
-        query = query.limit(limit * 2)  # Get more to filter by similarity
+        # No limit - return all matching candidates above threshold
 
         result = await self.db.execute(query)
         resumes = result.scalars().all()
@@ -262,7 +278,7 @@ Only return the structured format above. No explanations."""
         matches.sort(key=lambda x: x["similarity"], reverse=True)
 
         print(f"[AI-MATCH] Found {len(matches)} candidates above {min_similarity} threshold")
-        return matches[:limit]
+        return matches  # Return all matching candidates
 
     def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
         """Calculate cosine similarity between two vectors"""
@@ -433,11 +449,11 @@ Include ALL candidates. Return valid JSON only."""
         jd_id: Optional[UUID] = None,
         search_query: Optional[str] = None,
         min_similarity: float = 0.5,
-        limit: int = 9,
     ) -> AITalentMatchSession:
         """
         Run AI talent match using RAG pipeline.
         Based on rag.py /runs endpoint.
+        Returns ALL matching candidates above threshold (no limit).
         """
         # Create session
         session = await self.create_session(
@@ -446,7 +462,6 @@ Include ALL candidates. Return valid JSON only."""
             jd_id=jd_id,
             search_query=search_query,
             min_similarity=min_similarity,
-            max_results=limit,
         )
 
         try:
@@ -473,17 +488,16 @@ Include ALL candidates. Return valid JSON only."""
             else:
                 raise ValueError("Either jd_id or search_query is required")
 
-            # Generate embedding using OpenAI text-embedding-3-large (like rag12)
-            query_embedding = await self._get_openai_embedding(search_text)
+            # Generate embedding using local sentence-transformer model (no OpenAI cost)
+            query_embedding = self._get_embedding(search_text)
             if not query_embedding:
                 raise ValueError("Failed to generate embedding")
 
-            # Stage 1: Vector similarity search
+            # Stage 1: Vector similarity search (returns all matches above threshold)
             candidates = await self._vector_similarity_search(
                 query_embedding=query_embedding,
                 tenant_id=tenant_id,
                 min_similarity=min_similarity,
-                limit=limit,
             )
 
             print(f"[AI-MATCH] Stage 1 complete: {len(candidates)} candidates found from vector search")
