@@ -19,6 +19,7 @@ try:
     from sentence_transformers import SentenceTransformer
     ST_AVAILABLE = True
 except ImportError:
+    SentenceTransformer = None  # type: ignore
     ST_AVAILABLE = False
     print("Warning: sentence-transformers not installed. Run: pip install sentence-transformers")
 
