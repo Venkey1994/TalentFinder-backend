@@ -31,7 +31,25 @@ from app.services.email import send_password_reset_otp, verify_password_reset_ot
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, CurrentUser
-from app.services.activity_logging import log_login, log_logout
+from app.services.activity_logging import log_login, log_logout, log_activity_async
+
+
+def log_login_failed(email: str, reason: str, error_message: str, ip_address: str = None):
+    """Log failed login attempt to control plane (fire-and-forget)"""
+    # For failed logins, we don't have tenant_id - use a placeholder UUID
+    from uuid import UUID
+    placeholder_tenant = UUID("00000000-0000-0000-0000-000000000000")
+    log_activity_async(
+        tenant_id=placeholder_tenant,
+        user_id=None,
+        user_email=email,
+        activity_type="USER_LOGIN_FAILED",
+        metadata={
+            "reason": reason,
+            "error_message": error_message,
+        },
+        ip_address=ip_address,
+    )
 from app.models.user import User
 import re
 
@@ -72,6 +90,14 @@ async def login(
             )
         except Exception:
             pass  # Don't fail login on audit error
+
+        # Log failed login to control plane (fire-and-forget)
+        log_login_failed(
+            email=request.email,
+            reason=result.code.value,
+            error_message=result.message,
+            ip_address=req.client.host if req.client else None,
+        )
 
         # Return user-friendly error message based on error code
         raise HTTPException(
