@@ -118,19 +118,21 @@ You are a Job Description Generator, tasked with creating structured, profession
 
 **RULE 2 - SALARY HANDLING:**
 - If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
-- Recognize ALL these salary patterns (number can come before or after "salary"):
+- Recognize ALL these salary patterns (number can come before or after "salary" or "sal"):
   * "salary from 10,000 to 40,00,000" → ₹10,000 - ₹40,00,000
   * "salary from X to Y" or "from X to Y salary" → ₹X - ₹Y
+  * "sal X to Y" or "sal from X to Y" → ₹X - ₹Y (sal is abbreviation for salary)
+  * "sal 90000 to 80000000" → ₹90,000 - ₹8,00,00,000
   * "20,00,000 salary per annum" → ₹20,00,000 per annum
   * "salary with 20,00,000" → ₹20,00,000 per annum
   * "salary of 50000" → ₹50,000
   * "5 LPA" or "5 lakhs per annum" → ₹5,00,000 per annum
   * "20,00,000 per annum" → ₹20,00,000 per annum
   * "10-15 lakhs" → ₹10,00,000 - ₹15,00,000
-  * "X to Y" with numbers near "salary" → ₹X - ₹Y (salary range)
-  * Any number followed by "salary" or "salary" followed by number → MUST include
+  * "X to Y" with numbers near "salary" or "sal" → ₹X - ₹Y (salary range)
+  * Any number followed by "salary"/"sal" or "salary"/"sal" followed by number → MUST include
 - Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000, "40,00,000" = 40 lakhs = ₹40,00,000
-- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
+- **IMPORTANT:** If you see ANY number near the word "salary" or "sal" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
 **RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
@@ -223,7 +225,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
 2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "20 lakhs"), you MUST include it in the JD.
    - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
-   - Any number with "salary", "LPA", "lakhs", or "per annum" nearby → MUST include salary
+   - Any number with "salary", "sal", "LPA", "lakhs", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
    - If NO salary numbers in my prompt, do NOT include any salary line.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
@@ -241,6 +243,7 @@ Return the output in this exact JSON format:
             "field": "Relevant field"
         }},
         "experience_level": null,
+        "experience_mandatory": false,
         "certifications": ["cert1", "cert2"],
         "experience_min": null,
         "experience_max": null,
@@ -280,6 +283,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - **If NO salary is mentioned in the prompt, set salary_min: null and salary_max: null. Do NOT invent or assume a salary.**
    - "salary from 10,000 to 40,00,000" = salary_min: 10000, salary_max: 4000000
    - "salary from X to Y" = salary_min: X, salary_max: Y
+   - "sal X to Y" or "sal from X to Y" = salary_min: X, salary_max: Y (sal is abbreviation for salary)
+   - "sal 90000 to 80000000" = salary_min: 90000, salary_max: 80000000
    - "50000 to 80000" or "50000-80000" = salary_min: 50000, salary_max: 80000
    - "salary 50000 to 80000" = salary_min: 50000, salary_max: 80000
    - "50K" or "50k" = 50,000
@@ -294,7 +299,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - **NEVER make up or guess a salary - only extract what the user explicitly provides**
 5. For experience (experience_min, experience_max, experience_level): Extract ONLY if explicitly mentioned by user. IMPORTANT:
    - **If NO experience/years is mentioned in the prompt, set experience_min: null, experience_max: null, and experience_level: null. Do NOT invent or assume experience.**
-   - "5 years" or "5 yrs" = experience_min: 5, experience_max: 5
+   - "5 years" or "5 yrs" or "7 years" = experience_min: X, experience_max: X
+   - "need 7 years" or "require 5 years" = experience_min: X, experience_max: X
    - "3-5 years" or "3 to 5 years" = experience_min: 3, experience_max: 5
    - "minimum 3 years" = experience_min: 3, experience_max: null
    - "at least 5 years" = experience_min: 5, experience_max: null
@@ -304,6 +310,14 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "senior" (without specific years) = experience_level: "senior", experience_min: null, experience_max: null
    - **NEVER make up or guess experience - only extract what the user explicitly provides**
    - **If user only mentions job title without experience, DO NOT assume any default experience values**
+   - **experience_mandatory**: Set to TRUE if experience is required/mandatory. Look for these keywords:
+     * "need X years" = experience_mandatory: true
+     * "require X years" = experience_mandatory: true
+     * "must have X years" = experience_mandatory: true
+     * "minimum X years required" = experience_mandatory: true
+     * "X years mandatory" = experience_mandatory: true
+     * If user specifies exact years without optional language = experience_mandatory: true
+     * "preferred X years" or "ideally X years" = experience_mandatory: false
 6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
 7. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
    - "Must have", "Required", "Mandatory", "Essential", "Critical"
@@ -545,19 +559,21 @@ You are a Job Description Generator, tasked with creating structured, profession
 
 **RULE 2 - SALARY HANDLING:**
 - If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
-- Recognize ALL these salary patterns (number can come before or after "salary"):
+- Recognize ALL these salary patterns (number can come before or after "salary" or "sal"):
   * "salary from 10,000 to 40,00,000" → ₹10,000 - ₹40,00,000
   * "salary from X to Y" or "from X to Y salary" → ₹X - ₹Y
+  * "sal X to Y" or "sal from X to Y" → ₹X - ₹Y (sal is abbreviation for salary)
+  * "sal 90000 to 80000000" → ₹90,000 - ₹8,00,00,000
   * "20,00,000 salary per annum" → ₹20,00,000 per annum
   * "salary with 20,00,000" → ₹20,00,000 per annum
   * "salary of 50000" → ₹50,000
   * "5 LPA" or "5 lakhs per annum" → ₹5,00,000 per annum
   * "20,00,000 per annum" → ₹20,00,000 per annum
   * "10-15 lakhs" → ₹10,00,000 - ₹15,00,000
-  * "X to Y" with numbers near "salary" → ₹X - ₹Y (salary range)
-  * Any number followed by "salary" or "salary" followed by number → MUST include
+  * "X to Y" with numbers near "salary" or "sal" → ₹X - ₹Y (salary range)
+  * Any number followed by "salary"/"sal" or "salary"/"sal" followed by number → MUST include
 - Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000, "40,00,000" = 40 lakhs = ₹40,00,000
-- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
+- **IMPORTANT:** If you see ANY number near the word "salary" or "sal" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
 **RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
@@ -650,7 +666,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
 2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "20 lakhs"), you MUST include it in the JD.
    - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
-   - Any number with "salary", "LPA", "lakhs", or "per annum" nearby → MUST include salary
+   - Any number with "salary", "sal", "LPA", "lakhs", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
    - If NO salary numbers in my prompt, do NOT include any salary line.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
@@ -668,6 +684,7 @@ Return the output in this exact JSON format:
             "field": "Relevant field"
         }},
         "experience_level": null,
+        "experience_mandatory": false,
         "certifications": ["cert1", "cert2"],
         "experience_min": null,
         "experience_max": null,
@@ -707,6 +724,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - **If NO salary is mentioned in the prompt, set salary_min: null and salary_max: null. Do NOT invent or assume a salary.**
    - "salary from 10,000 to 40,00,000" = salary_min: 10000, salary_max: 4000000
    - "salary from X to Y" = salary_min: X, salary_max: Y
+   - "sal X to Y" or "sal from X to Y" = salary_min: X, salary_max: Y (sal is abbreviation for salary)
+   - "sal 90000 to 80000000" = salary_min: 90000, salary_max: 80000000
    - "50000 to 80000" or "50000-80000" = salary_min: 50000, salary_max: 80000
    - "salary 50000 to 80000" = salary_min: 50000, salary_max: 80000
    - "50K" or "50k" = 50,000
@@ -721,7 +740,8 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - **NEVER make up or guess a salary - only extract what the user explicitly provides**
 5. For experience (experience_min, experience_max, experience_level): Extract ONLY if explicitly mentioned by user. IMPORTANT:
    - **If NO experience/years is mentioned in the prompt, set experience_min: null, experience_max: null, and experience_level: null. Do NOT invent or assume experience.**
-   - "5 years" or "5 yrs" = experience_min: 5, experience_max: 5
+   - "5 years" or "5 yrs" or "7 years" = experience_min: X, experience_max: X
+   - "need 7 years" or "require 5 years" = experience_min: X, experience_max: X
    - "3-5 years" or "3 to 5 years" = experience_min: 3, experience_max: 5
    - "minimum 3 years" = experience_min: 3, experience_max: null
    - "at least 5 years" = experience_min: 5, experience_max: null
@@ -731,6 +751,14 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
    - "senior" (without specific years) = experience_level: "senior", experience_min: null, experience_max: null
    - **NEVER make up or guess experience - only extract what the user explicitly provides**
    - **If user only mentions job title without experience, DO NOT assume any default experience values**
+   - **experience_mandatory**: Set to TRUE if experience is required/mandatory. Look for these keywords:
+     * "need X years" = experience_mandatory: true
+     * "require X years" = experience_mandatory: true
+     * "must have X years" = experience_mandatory: true
+     * "minimum X years required" = experience_mandatory: true
+     * "X years mandatory" = experience_mandatory: true
+     * If user specifies exact years without optional language = experience_mandatory: true
+     * "preferred X years" or "ideally X years" = experience_mandatory: false
 6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
 7. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
    - "Must have", "Required", "Mandatory", "Essential", "Critical"
@@ -872,19 +900,21 @@ You are a Job Description Generator, tasked with creating structured, profession
 
 **RULE 2 - SALARY HANDLING:**
 - If user provides SPECIFIC SALARY NUMBERS, you MUST include it in the JD with "**Salary:** ₹X - ₹Y per annum/month"
-- Recognize ALL these salary patterns (number can come before or after "salary"):
+- Recognize ALL these salary patterns (number can come before or after "salary" or "sal"):
   * "salary from 10,000 to 40,00,000" → ₹10,000 - ₹40,00,000
   * "salary from X to Y" or "from X to Y salary" → ₹X - ₹Y
+  * "sal X to Y" or "sal from X to Y" → ₹X - ₹Y (sal is abbreviation for salary)
+  * "sal 90000 to 80000000" → ₹90,000 - ₹8,00,00,000
   * "20,00,000 salary per annum" → ₹20,00,000 per annum
   * "salary with 20,00,000" → ₹20,00,000 per annum
   * "salary of 50000" → ₹50,000
   * "5 LPA" or "5 lakhs per annum" → ₹5,00,000 per annum
   * "20,00,000 per annum" → ₹20,00,000 per annum
   * "10-15 lakhs" → ₹10,00,000 - ₹15,00,000
-  * "X to Y" with numbers near "salary" → ₹X - ₹Y (salary range)
-  * Any number followed by "salary" or "salary" followed by number → MUST include
+  * "X to Y" with numbers near "salary" or "sal" → ₹X - ₹Y (salary range)
+  * Any number followed by "salary"/"sal" or "salary"/"sal" followed by number → MUST include
 - Parse Indian number formats: "20,00,000" = 20 lakhs = ₹20,00,000, "40,00,000" = 40 lakhs = ₹40,00,000
-- **IMPORTANT:** If you see ANY number near the word "salary" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
+- **IMPORTANT:** If you see ANY number near the word "salary" or "sal" or "LPA" or "lakhs" or "per annum" or "from X to Y", ALWAYS include salary in the JD
 - If NO salary numbers are mentioned at all, do NOT include any salary line
 
 **RULE 3 - MUST INCLUDE USER-PROVIDED VALUES:**
@@ -1011,7 +1041,7 @@ IMPORTANT INSTRUCTIONS:
    - If I only said "experienced" WITHOUT any number, do NOT add any year count.
 2. **SALARY:** If I mentioned SPECIFIC SALARY NUMBERS (like "20,00,000 salary per annum", "salary with 20,00,000", "5 LPA", "20 lakhs"), you MUST include it in the JD.
    - "20,00,000 salary per annum" → include "**Salary:** ₹20,00,000 per annum"
-   - Any number with "salary", "LPA", "lakhs", or "per annum" nearby → MUST include salary
+   - Any number with "salary", "sal", "LPA", "lakhs", or "per annum" nearby → MUST include salary
    - Parse Indian formats: "20,00,000" = ₹20,00,000 (20 lakhs)
    - If NO salary numbers in my prompt, do NOT include any salary line.
 3. If I mentioned a specific location (like "Chennai"), include it in the JD.
@@ -1615,47 +1645,156 @@ KEEP THE SAME WRITING STYLE - natural, flowing sentences like the original.
 **Original Job Description (PRESERVE THIS STYLE):**
 {current_description}
 
-**Skills and Comments to INCORPORATE into the description:**
-- Must-Have Skills: {', '.join(must_have_skills) if must_have_skills else 'None'}
-- Nice-to-Have Skills: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
-- Must-Have Comments: {', '.join(must_have_comments) if must_have_comments else 'None'}
-- Nice-to-Have Comments: {', '.join(nice_to_have_comments) if nice_to_have_comments else 'None'}
+**MUST-HAVE SKILLS (ALL must appear in Required Skills section):**
+{chr(10).join(['  ✓ ' + skill for skill in must_have_skills]) if must_have_skills else '  None'}
 
-**INSTRUCTIONS:**
-1. Keep the EXACT SAME structure and sections as the original
-2. Keep the SAME natural writing style - flowing sentences, not robotic bullet points
-3. Incorporate ALL Must-Have Skills into the Required Skills section naturally
-4. Incorporate ALL Nice-to-Have Skills into the Preferred Skills section naturally
-5. Incorporate ALL Must-Have Comments into Required Skills section
-6. Incorporate ALL Nice-to-Have Comments into Preferred Skills section
-7. DO NOT change the tone or make it more robotic
-8. DO NOT use "Proficiency in X" format - use natural sentences like "Strong experience with X" or "Solid background in X"
+**NICE-TO-HAVE SKILLS (ALL must appear in Preferred Skills section):**
+{chr(10).join(['  ✓ ' + skill for skill in nice_to_have_skills]) if nice_to_have_skills else '  None'}
 
-**CRITICAL:** Every skill listed above MUST appear somewhere in the output. Write them naturally, like:
-- "Extensive experience with C#, ASP.NET, and SQL Server, along with solid knowledge of MongoDB and PostgreSQL for database management"
-- NOT like: "Proficiency in C#", "Proficiency in ASP.NET" (too robotic)
+**MUST-HAVE COMMENTS (EACH as SEPARATE bullet in Required Skills):**
+{chr(10).join(['  ✓ ' + comment for comment in must_have_comments]) if must_have_comments else '  None'}
+
+**NICE-TO-HAVE COMMENTS (EACH as SEPARATE bullet in Preferred Skills):**
+{chr(10).join(['  ✓ ' + comment for comment in nice_to_have_comments]) if nice_to_have_comments else '  None'}
+
+**CRITICAL INSTRUCTIONS - YOU MUST FOLLOW ALL:**
+
+1. **MANDATORY SKILL INCLUSION:**
+   - EVERY skill marked with ✓ above MUST appear in the output
+   - Count: {len(must_have_skills)} must-have skills, {len(nice_to_have_skills)} nice-to-have skills
+   - DO NOT skip any skill - if "pydantic" is listed, "pydantic" MUST appear in output
+   - If a skill is a single word (e.g., "pytorch", "pydantic", "fastapi"), write it as: "Experience with [skill]" or "Knowledge of [skill]"
+
+2. **COMMENT FORMATTING:**
+   - Each Must-Have Comment = ONE separate bullet point in Required Skills
+   - Each Nice-to-Have Comment = ONE separate bullet point in Preferred Skills
+   - DO NOT merge multiple comments into one sentence
+
+3. **WRITING STYLE:**
+   - Keep natural flowing sentences, not robotic
+   - Use "Strong experience with X" or "Solid background in X"
+   - NOT "Proficiency in X" (too robotic)
+
+4. **VERIFICATION CHECKLIST:**
+   Before returning, verify EACH skill appears:
+   Must-Have: {', '.join(must_have_skills) if must_have_skills else 'None'}
+   Nice-to-Have: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
+   Must-Have Comments: {', '.join(must_have_comments) if must_have_comments else 'None'}
+   Nice-to-Have Comments: {', '.join(nice_to_have_comments) if nice_to_have_comments else 'None'}
 
 Return ONLY the updated job description, keeping the same format as the original:"""
 
         safe_print(f"[REFORMAT] Will check for missing skills after AI response")
 
         try:
+            safe_print(f"[REFORMAT] Calling OpenAI with nice_to_have_skills: {nice_to_have_skills}")
             safe_print(f"[REFORMAT] Calling OpenAI with nice_to_have_comments: {nice_to_have_comments}")
+            safe_print(f"[REFORMAT] Calling OpenAI with must_have_comments: {must_have_comments}")
             response = await self.async_client.chat.completions.create(
                 model=settings.LLM_MODEL,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                temperature=0.7,
+                temperature=0.5,  # Lower temperature for more consistent output
             )
             formatted_description = response.choices[0].message.content.strip()
             safe_print(f"[REFORMAT] OpenAI success, description length: {len(formatted_description)}")
+
+            # Validate and fix missing skills/comments
+            formatted_description = self._validate_and_fix_missing_items(
+                formatted_description,
+                must_have_skills,
+                nice_to_have_skills,
+                must_have_comments,
+                nice_to_have_comments
+            )
+
             return formatted_description
         except Exception as e:
             safe_print(f"[REFORMAT] OpenAI error: {e}")
             safe_print(f"[REFORMAT] Falling back to mock description")
             return self._mock_reformat_description(jd_data)
+
+    def _validate_and_fix_missing_items(
+        self,
+        description: str,
+        must_have_skills: List[str],
+        nice_to_have_skills: List[str],
+        must_have_comments: List[str],
+        nice_to_have_comments: List[str]
+    ) -> str:
+        """
+        Validate that all skills and comments appear in the description.
+        If any are missing, append them to the appropriate section.
+        """
+        description_lower = description.lower()
+
+        # Check for missing must-have skills
+        missing_must_have_skills = []
+        for skill in must_have_skills:
+            # Extract key terms from skill (handle phrases like "Proficiency in Python")
+            skill_lower = skill.lower()
+            key_terms = [term.strip() for term in skill_lower.replace('(', ',').replace(')', ',').split(',') if len(term.strip()) > 2]
+            # Check if any key term appears
+            found = any(term in description_lower for term in key_terms) or skill_lower in description_lower
+            if not found:
+                missing_must_have_skills.append(skill)
+                safe_print(f"[REFORMAT] Missing must-have skill: {skill}")
+
+        # Check for missing nice-to-have skills
+        missing_nice_to_have_skills = []
+        for skill in nice_to_have_skills:
+            skill_lower = skill.lower()
+            key_terms = [term.strip() for term in skill_lower.replace('(', ',').replace(')', ',').split(',') if len(term.strip()) > 2]
+            found = any(term in description_lower for term in key_terms) or skill_lower in description_lower
+            if not found:
+                missing_nice_to_have_skills.append(skill)
+                safe_print(f"[REFORMAT] Missing nice-to-have skill: {skill}")
+
+        # Check for missing must-have comments
+        missing_must_have_comments = []
+        for comment in must_have_comments:
+            comment_lower = comment.lower()
+            # Check for key words from comment
+            key_words = [word for word in comment_lower.split() if len(word) > 3]
+            found = any(word in description_lower for word in key_words[:3]) or comment_lower in description_lower
+            if not found:
+                missing_must_have_comments.append(comment)
+                safe_print(f"[REFORMAT] Missing must-have comment: {comment}")
+
+        # Check for missing nice-to-have comments
+        missing_nice_to_have_comments = []
+        for comment in nice_to_have_comments:
+            comment_lower = comment.lower()
+            key_words = [word for word in comment_lower.split() if len(word) > 3]
+            found = any(word in description_lower for word in key_words[:3]) or comment_lower in description_lower
+            if not found:
+                missing_nice_to_have_comments.append(comment)
+                safe_print(f"[REFORMAT] Missing nice-to-have comment: {comment}")
+
+        # Append missing items to description
+        additions = []
+
+        if missing_must_have_skills or missing_must_have_comments:
+            additions.append("\n\n## Additional Required Qualifications")
+            for skill in missing_must_have_skills:
+                additions.append(f"- {skill}")
+            for comment in missing_must_have_comments:
+                additions.append(f"- {comment}")
+
+        if missing_nice_to_have_skills or missing_nice_to_have_comments:
+            additions.append("\n\n## Additional Preferred Qualifications")
+            for skill in missing_nice_to_have_skills:
+                additions.append(f"- {skill}")
+            for comment in missing_nice_to_have_comments:
+                additions.append(f"- {comment}")
+
+        if additions:
+            safe_print(f"[REFORMAT] Appending {len(additions)} missing items to description")
+            description = description + "\n".join(additions)
+
+        return description
 
     def _mock_reformat_description(self, jd_data: Dict[str, Any]) -> str:
         """Mock fallback for JD reformatting"""
