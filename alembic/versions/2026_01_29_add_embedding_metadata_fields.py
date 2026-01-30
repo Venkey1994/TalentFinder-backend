@@ -27,21 +27,21 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def column_exists(table_name: str, column_name: str) -> bool:
-    """Check if a column exists in a table (schema-aware)"""
+    """Check if a column exists in a table (respects current search_path)"""
     conn = op.get_bind()
+    # Get current schema from search_path
+    result = conn.execute(sa.text("SELECT current_schema()"))
+    current_schema = result.scalar()
+
     result = conn.execute(sa.text("""
         SELECT EXISTS (
             SELECT 1
-            FROM information_schema.columns c
-            WHERE c.table_name = :table
-            AND c.column_name = :column
-            AND EXISTS (
-                SELECT 1 FROM information_schema.tables t
-                WHERE t.table_schema = c.table_schema
-                AND t.table_name = c.table_name
-            )
+            FROM information_schema.columns
+            WHERE table_schema = :schema
+            AND table_name = :table
+            AND column_name = :column
         )
-    """), {"table": table_name, "column": column_name})
+    """), {"schema": current_schema, "table": table_name, "column": column_name})
     return result.scalar()
 
 

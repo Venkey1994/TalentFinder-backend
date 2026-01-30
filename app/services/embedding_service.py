@@ -15,12 +15,7 @@ from datetime import datetime
 from dataclasses import dataclass
 
 # Local sentence-transformer models
-try:
-    from sentence_transformers import SentenceTransformer
-    ST_AVAILABLE = True
-except ImportError:
-    ST_AVAILABLE = False
-    print("Warning: sentence-transformers not installed. Run: pip install sentence-transformers")
+from sentence_transformers import SentenceTransformer
 
 
 # ============================================================
@@ -77,9 +72,6 @@ _model_cache: Dict[str, SentenceTransformer] = {}
 
 def get_embedding_model(model_id: str = DEFAULT_MODEL_ID) -> "SentenceTransformer":
     """Load and cache embedding model"""
-    if not ST_AVAILABLE:
-        raise ValueError("sentence-transformers not installed. Run: pip install sentence-transformers")
-
     if model_id not in _model_cache:
         config = EMBEDDING_MODELS.get(model_id)
         if not config:
@@ -165,7 +157,7 @@ class EmbeddingService:
 
     def is_available(self) -> bool:
         """Check if embedding service is available"""
-        return ST_AVAILABLE
+        return True
 
     def get_index_name(self, content_type: str = "resume") -> str:
         """
