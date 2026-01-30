@@ -119,8 +119,8 @@ async def create_folder(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             user_email=current_user.email,
-            folder_id=str(folder.id),
-            folder_name=folder.name,
+            folder_id=str(folder["id"]),
+            folder_name=folder["name"],
         )
 
         return folder
