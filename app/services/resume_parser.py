@@ -11,8 +11,8 @@ import subprocess
 import platform
 import shutil
 from io import BytesIO
-from typing import Optional, List, Dict, Any
-from pydantic import BaseModel
+from typing import Optional, List, Dict, Any, Union
+from pydantic import BaseModel, field_validator
 from openai import AsyncOpenAI, OpenAI
 
 # Try to import optional dependencies
@@ -325,6 +325,17 @@ class ParsedResume(BaseModel):
     is_valid_resume: bool = False
     detected_document_type: Optional[str] = None  # Type of document if not a resume
     rejection_reason: Optional[str] = None  # Detailed reason for rejection
+
+    @field_validator('additional_info', mode='before')
+    @classmethod
+    def convert_additional_info_to_string(cls, v):
+        """Convert list to string if OpenAI returns a list instead of string"""
+        if v is None:
+            return None
+        if isinstance(v, list):
+            # Join list items with newlines
+            return '\n'.join(str(item) for item in v)
+        return str(v)
 
 
 class ResumeParserService:
@@ -1043,8 +1054,13 @@ class ResumeParserService:
         Parse resume text using OpenAI.
         Based on location.py Validate_resume_content and resume_parsing_function.
         """
-        if not self.client or not text.strip():
-            return ParsedResume(is_valid_resume=False)
+        if not self.client:
+            print("[RESUME-PARSER] ERROR: OpenAI client not initialized. Check OPENAI_API_KEY in .env")
+            return ParsedResume(is_valid_resume=False, rejection_reason="OpenAI API key not configured")
+
+        if not text.strip():
+            print("[RESUME-PARSER] ERROR: No text extracted from resume file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         try:
             # Comprehensive parsing prompt with strict document classification
@@ -1411,14 +1427,27 @@ CRITICAL RULES:
 
     async def parse_resume(self, file_content: bytes, filename: str) -> ParsedResume:
         """Main method to extract text and parse resume"""
+        print(f"[RESUME-PARSER] Starting parse for: {filename}")
+        print(f"[RESUME-PARSER] File size: {len(file_content)} bytes")
+
         # Extract text
-        text = self.extract_text(file_content, filename)
+        try:
+            text = self.extract_text(file_content, filename)
+            print(f"[RESUME-PARSER] Text extracted: {len(text) if text else 0} chars")
+            if text:
+                print(f"[RESUME-PARSER] Text preview: {text[:200]}...")
+        except Exception as e:
+            print(f"[RESUME-PARSER] ERROR during text extraction: {e}")
+            return ParsedResume(is_valid_resume=False, rejection_reason=f"Text extraction failed: {str(e)}")
 
         if not text:
-            return ParsedResume(is_valid_resume=False)
+            print("[RESUME-PARSER] ERROR: No text extracted from file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         # Parse with AI
+        print("[RESUME-PARSER] Calling OpenAI for parsing...")
         parsed = await self.parse_resume_with_ai(text)
+        print(f"[RESUME-PARSER] Parse complete. candidate_name: {parsed.candidate_name}, is_valid: {parsed.is_valid_resume}")
 
         return parsed
 
@@ -1426,8 +1455,13 @@ CRITICAL RULES:
         """
         Synchronous version of parse_resume_with_ai for Celery tasks.
         """
-        if not self.sync_client or not text.strip():
-            return ParsedResume(is_valid_resume=False)
+        if not self.sync_client:
+            print("[RESUME-PARSER-SYNC] ERROR: OpenAI client not initialized. Check OPENAI_API_KEY in .env")
+            return ParsedResume(is_valid_resume=False, rejection_reason="OpenAI API key not configured")
+
+        if not text.strip():
+            print("[RESUME-PARSER-SYNC] ERROR: No text extracted from resume file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         try:
             system_prompt = """You are an expert resume parser and information extractor.
