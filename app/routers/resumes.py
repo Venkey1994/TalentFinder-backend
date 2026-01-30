@@ -1344,7 +1344,7 @@ async def move_resume_to_folder(
     folder_name = None
     if folder_id:
         folder_service = FolderService(db)
-        folder = await folder_service.get_folder(folder_id, current_user.tenant_id)
+        folder = await folder_service.get_folder_by_id(folder_id, current_user.tenant_id)
         folder_name = folder.name if folder else None
 
     success = await resume_service.move_resume(
@@ -1371,6 +1371,38 @@ async def move_resume_to_folder(
     )
 
     return {"message": "Resume moved successfully"}
+
+
+@router.put("/{resume_id}/archive")
+async def archive_resume(
+    resume_id: UUID,
+    is_archived: bool = Body(..., embed=True),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Archive or unarchive a resume.
+    Pass is_archived=true to archive, false to unarchive.
+    """
+    from datetime import datetime
+
+    resume_service = ResumeService(db)
+
+    # Get resume
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    # Update archive status
+    resume.is_archived = is_archived
+    resume.archived_at = datetime.utcnow() if is_archived else None
+    await db.commit()
+
+    action = "archived" if is_archived else "unarchived"
+    return {"message": f"Resume {action} successfully", "is_archived": is_archived}
 
 
 @router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)

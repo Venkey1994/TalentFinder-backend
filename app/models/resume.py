@@ -122,6 +122,8 @@ class Resume(Base):
     duplicate_of = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
     is_valid_resume = Column(Boolean, default=False)
 
+    is_archived = Column(Boolean, default=False)
+    archived_at = Column(DateTime, nullable=True)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

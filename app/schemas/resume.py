@@ -95,6 +95,8 @@ class ResumeResponse(BaseModel):
     version: int = 1
     version_count: int = 1  # Total number of versions for this candidate
     is_duplicate: bool = False
+    is_archived: bool = False
+    archived_at: Optional[datetime] = None
 
     created_at: datetime
     updated_at: datetime
