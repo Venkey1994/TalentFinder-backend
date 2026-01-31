@@ -491,7 +491,7 @@ class AssessmentService:
             return 'low'
 
     async def update_assessment(
-        self, assessment_id: UUID, tenant_id: UUID, data, is_admin: bool = False
+        self, assessment_id: UUID, tenant_id: UUID, data, is_admin: bool = False, user_id: UUID = None
     ) -> Optional[Assessment]:
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
@@ -519,26 +519,45 @@ class AssessmentService:
 
         # Handle both dict and Pydantic model
         update_data = data.model_dump(exclude_unset=True) if hasattr(data, 'model_dump') else data
+
+        # Track changes for version history
+        from app.models.assessment import AssessmentVersionHistory
+        changes = []
         for key, value in update_data.items():
             if hasattr(assessment, key) and value is not None:
+                old_value = getattr(assessment, key)
+                if old_value != value:
+                    changes.append(f"{key}: {old_value} → {value}")
                 setattr(assessment, key, value)
 
-        # Increment version and update title with new version
+        # Increment version
         current_version = getattr(assessment, 'version', 1) or 1
         new_version = current_version + 1
         assessment.version = new_version
 
-        # Update title to reflect new version (replace old version number if present)
-        import re
-        title = assessment.title
-        # Check if title already has version pattern
-        version_pattern = r' - Version \d+$'
-        if re.search(version_pattern, title):
-            # Replace existing version
-            assessment.title = re.sub(version_pattern, f' - Version {new_version}', title)
-        else:
-            # Append version if not present
-            assessment.title = f"{title} - Version {new_version}"
+        # Don't modify title with version suffix - keep original title clean
+        # Version is tracked in the version field only
+
+        # Create version history record
+        version_record = AssessmentVersionHistory(
+            assessment_id=assessment.id,
+            version=new_version,
+            title=assessment.title,
+            description=assessment.description,
+            hr_enabled=assessment.hr_enabled,
+            hr_percentage=assessment.hr_percentage,
+            hr_topics=assessment.hr_topics,
+            technical_enabled=assessment.technical_enabled,
+            technical_percentage=assessment.technical_percentage,
+            technical_topics=assessment.technical_topics,
+            coding_enabled=assessment.coding_enabled,
+            coding_percentage=assessment.coding_percentage,
+            coding_topics=assessment.coding_topics,
+            coding_languages=assessment.coding_languages,
+            changed_by=user_id or assessment.created_by,
+            change_summary=" | ".join(changes) if changes else "Assessment updated"
+        )
+        self.db.add(version_record)
 
         await self.db.commit()
         return assessment
@@ -630,6 +649,74 @@ class AssessmentService:
         await self.db.commit()
         return assessment
 
+    async def archive_assessment(
+        self, assessment_id: UUID, tenant_id: UUID
+    ) -> Optional[Assessment]:
+        """
+        Archive an assessment.
+        Can archive assessments in any status (draft, published, closed).
+        Archived assessments are hidden from main list but can be restored.
+        """
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not assessment:
+            return None
+
+        # Check if already archived
+        if assessment.status == "archived":
+            raise ValueError("Assessment is already archived")
+
+        assessment.status = "archived"
+        await self.db.commit()
+        return assessment
+
+    async def unarchive_assessment(
+        self, assessment_id: UUID, tenant_id: UUID
+    ) -> Optional[Assessment]:
+        """
+        Unarchive an assessment.
+        Restores archived assessment to 'closed' status.
+        """
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not assessment:
+            return None
+
+        # Only archived assessments can be unarchived
+        if assessment.status != "archived":
+            raise ValueError(
+                f"Only archived assessments can be restored. "
+                f"Current status: {assessment.status}"
+            )
+
+        # Restore to closed status (safe default)
+        assessment.status = "closed"
+        await self.db.commit()
+        return assessment
+
+    async def move_to_draft(
+        self, assessment_id: UUID, tenant_id: UUID
+    ) -> Optional[Assessment]:
+        """
+        Move an assessment back to draft status (unpublish).
+        Can move published or closed assessments back to draft.
+        """
+        assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
+        if not assessment:
+            return None
+
+        # Check if already in draft
+        if assessment.status == "draft":
+            raise ValueError("Assessment is already in draft status")
+
+        # Don't allow moving archived assessments to draft directly
+        if assessment.status == "archived":
+            raise ValueError("Cannot move archived assessment to draft. Unarchive it first.")
+
+        # Move to draft and clear published_at timestamp
+        assessment.status = "draft"
+        assessment.published_at = None
+        await self.db.commit()
+        return assessment
+
     async def delete_assessment(
         self, assessment_id: UUID, tenant_id: UUID, deleted_by: Optional[UUID] = None
     ) -> bool:
@@ -694,6 +781,7 @@ class AssessmentService:
         resume_id: Optional[UUID] = None,
         invited_by: Optional[UUID] = None,
         allow_duplicate: bool = False,
+        frontend_url: Optional[str] = None,
     ) -> AssessmentInvitation:
         from app.services.email import send_assessment_invitation_email
 
@@ -745,6 +833,7 @@ class AssessmentService:
             assessment_title=assessment_title_for_email,
             invitation_link=invitation_link,
             expires_at=expires_at,
+            frontend_url=frontend_url,
         )
 
         # Create invitation with all fields set at once
@@ -779,6 +868,7 @@ class AssessmentService:
         tenant_id: UUID,
         candidates: List[dict],
         invited_by: Optional[UUID] = None,
+        frontend_url: Optional[str] = None,
     ) -> List[AssessmentInvitation]:
         invitations = []
         for candidate in candidates:
@@ -789,6 +879,7 @@ class AssessmentService:
                 candidate_email=candidate.get("candidate_email"),
                 resume_id=candidate.get("resume_id"),
                 invited_by=invited_by,
+                frontend_url=frontend_url,
             )
             invitations.append(invitation)
         return invitations
@@ -817,6 +908,7 @@ class AssessmentService:
         tenant_id: UUID,
         user_id: UUID,
         candidates: List[dict],
+        frontend_url: Optional[str] = None,
     ) -> List[AssessmentInvitation]:
         """Create bulk invitations - alias for bulk_invite (used by router)."""
         return await self.bulk_invite(
@@ -831,6 +923,7 @@ class AssessmentService:
                 for c in candidates
             ],
             invited_by=user_id,
+            frontend_url=frontend_url,
         )
 
     async def get_invitation_by_token(
@@ -1224,12 +1317,26 @@ class AssessmentService:
             invitation_stats = invitation_result.first()
 
             # Attempt stats (passed/failed/avg score)
+            # Calculate average score dynamically from section scores and weightages
             attempt_query = select(
                 func.count(AssessmentAttempt.id).label('total_tested'),
                 func.sum(case((AssessmentAttempt.passed == True, 1), else_=0)).label('passed'),
                 func.sum(case((AssessmentAttempt.passed == False, 1), else_=0)).label('failed'),
-                func.avg(AssessmentAttempt.overall_score).label('avg_score'),
-            ).join(AssessmentInvitation).where(AssessmentAttempt.completed_at.isnot(None))
+                func.avg(
+                    func.coalesce(
+                        case((Assessment.hr_enabled == True,
+                              func.coalesce(AssessmentAttempt.hr_score, 0) * func.coalesce(Assessment.hr_percentage, 0) / 100.0),
+                             else_=0) +
+                        case((Assessment.technical_enabled == True,
+                              func.coalesce(AssessmentAttempt.technical_score, 0) * func.coalesce(Assessment.technical_percentage, 0) / 100.0),
+                             else_=0) +
+                        case((Assessment.coding_enabled == True,
+                              func.coalesce(AssessmentAttempt.coding_score, 0) * func.coalesce(Assessment.coding_percentage, 0) / 100.0),
+                             else_=0),
+                        0
+                    )
+                ).label('avg_score'),
+            ).join(AssessmentInvitation).join(Assessment, AssessmentInvitation.assessment_id == Assessment.id).where(AssessmentAttempt.completed_at.isnot(None))
 
             if not self.skip_tenant_filter:
                 attempt_query = attempt_query.where(AssessmentInvitation.tenant_id == tenant_id)
@@ -1289,7 +1396,7 @@ class AssessmentService:
                 "closed_assessments": assessment_stats.closed or 0,
                 "archived_assessments": assessment_stats.archived or 0,
                 "total_invitations": invitation_stats.total_invitations or 0,
-                "total_candidates_tested": total_tested,
+                "total_candidates_completed": total_tested,
                 "total_passed": total_passed,
                 "total_failed": attempt_stats.failed or 0,
                 "average_pass_rate": round(avg_pass_rate, 1) if avg_pass_rate else None,
@@ -1309,7 +1416,7 @@ class AssessmentService:
                 "closed_assessments": 0,
                 "archived_assessments": 0,
                 "total_invitations": 0,
-                "total_candidates_tested": 0,
+                "total_candidates_completed": 0,
                 "total_passed": 0,
                 "total_failed": 0,
                 "average_pass_rate": None,

@@ -609,6 +609,36 @@ async def run_background_scoring_legacy(scoring_info: dict):
             await db.commit()
             print(f"[SCORING] Results stored successfully for attempt {attempt_id}")
 
+            # Generate AI-powered candidate insights (Tech & Coding only)
+            try:
+                from app.agents.candidate_insights_agent import CandidateInsightsAgent
+                from app.config import settings
+
+                if settings.OPENAI_API_KEY:
+                    print(f"[INSIGHTS] Generating AI-powered candidate insights...")
+
+                    # Get the result ID
+                    result_query = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
+                    )
+                    result = result_query.scalar_one_or_none()
+
+                    if result:
+                        insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights = await insights_agent.generate_insights(
+                            db=db,
+                            attempt_id=str(attempt.id),
+                            result_id=str(result.id)
+                        )
+                        print(f"[INSIGHTS] AI insights generated successfully")
+                    else:
+                        print(f"[INSIGHTS] Warning: Could not find result to attach insights")
+                else:
+                    print(f"[INSIGHTS] Skipping - OpenAI API key not configured")
+            except Exception as insights_error:
+                print(f"[INSIGHTS] Error generating insights: {insights_error}")
+                # Don't fail the entire process if insights generation fails
+
             # UN04: Consume 1 AS unit after successful scoring via Admin API
             tenant_id = scoring_info.get('tenant_id')
             if tenant_id:
@@ -3033,6 +3063,36 @@ async def run_background_scoring(
 
             await db.commit()
             print(f"[BACKGROUND_SCORING] [OK] Scoring results stored for attempt {attempt_id}")
+
+            # Generate AI-powered candidate insights (Tech & Coding only)
+            try:
+                from app.agents.candidate_insights_agent import CandidateInsightsAgent
+                from app.config import settings
+
+                if settings.OPENAI_API_KEY:
+                    print(f"[BACKGROUND_INSIGHTS] Generating AI-powered candidate insights...")
+
+                    # Get the result ID
+                    result_query = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    result = result_query.scalar_one_or_none()
+
+                    if result:
+                        insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights = await insights_agent.generate_insights(
+                            db=db,
+                            attempt_id=str(attempt_id),
+                            result_id=str(result.id)
+                        )
+                        print(f"[BACKGROUND_INSIGHTS] AI insights generated successfully")
+                    else:
+                        print(f"[BACKGROUND_INSIGHTS] Warning: Could not find result to attach insights")
+                else:
+                    print(f"[BACKGROUND_INSIGHTS] Skipping - OpenAI API key not configured")
+            except Exception as insights_error:
+                print(f"[BACKGROUND_INSIGHTS] Error generating insights: {insights_error}")
+                # Don't fail the entire process if insights generation fails
 
     except Exception as scoring_error:
         print(f"[BACKGROUND_SCORING] [ERROR] Scoring failed: {scoring_error}")

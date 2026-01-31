@@ -678,13 +678,15 @@ def send_assessment_invitation_email(
     invitation_link: str,
     expires_at: datetime,
     company_name: str = "TalentFlow",
+    frontend_url: Optional[str] = None,
 ) -> Tuple[bool, str]:
     """
     Send assessment invitation email to candidate.
     Returns (success, message)
     """
     # Build full invitation URL
-    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    # Priority: 1) Dynamically passed frontend_url from request, 2) FRONTEND_URL from settings, 3) localhost fallback
+    base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
     full_link = f"{base_url}{invitation_link}"
 
     # Format expiry date

@@ -9,6 +9,9 @@ from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 import io
+import logging
+
+logger = logging.getLogger(__name__)
 
 from app.database import get_db
 from app.services.audit import log_audit
@@ -49,6 +52,9 @@ from app.schemas.assessment import (
     AssessmentUnitsValidation,
     AssessmentUnitAvailability,
     AssessmentQuotaValidation,
+    # Version History
+    AssessmentVersionHistoryResponse,
+    AssessmentVersionHistoryListResponse,
 )
 from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
@@ -57,6 +63,65 @@ from app.models.user import User
 from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns
 
 router = APIRouter()
+
+
+# ==========================================
+# HELPER FUNCTION: Calculate scores from questions
+# ==========================================
+
+async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, assessment: Assessment):
+    """
+    Calculate section scores by summing up points from actual questions.
+    This is the CORRECT way to calculate scores - always use question-level data.
+
+    Returns: dict with hr_score, technical_score, coding_score (all as percentages 0-100)
+    """
+    # Get all questions for this attempt
+    questions_result = await db.execute(
+        select(AssessmentQuizAns)
+        .where(AssessmentQuizAns.attempt_id == attempt_id)
+    )
+    questions = questions_result.scalars().all()
+
+    scores = {
+        'hr_score': None,
+        'technical_score': None,
+        'coding_score': None
+    }
+
+    if not questions:
+        logger.warning(f"[SCORE_CALC] No questions found for attempt {attempt_id}")
+        return scores
+
+    # Calculate HR score
+    if assessment.hr_enabled:
+        hr_questions = [q for q in questions if q.round_type == "hr"]
+        if hr_questions:
+            hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
+            hr_earned = sum(float(q.score) if q.score else 0.0 for q in hr_questions)
+            scores['hr_score'] = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
+            logger.info(f"[SCORE_CALC] Attempt {attempt_id} HR: {hr_earned}/{hr_total} = {scores['hr_score']:.2f}%")
+
+    # Calculate Technical score
+    if assessment.technical_enabled:
+        tech_questions = [q for q in questions if q.round_type == "technical"]
+        if tech_questions:
+            tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
+            tech_earned = sum(float(q.score) if q.score else 0.0 for q in tech_questions)
+            scores['technical_score'] = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
+            logger.info(f"[SCORE_CALC] Attempt {attempt_id} Tech: {tech_earned}/{tech_total} = {scores['technical_score']:.2f}%")
+
+    # Calculate Coding score
+    if assessment.coding_enabled:
+        coding_questions = [q for q in questions if q.round_type == "coding"]
+        if coding_questions:
+            coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
+            coding_earned = sum(float(q.score) if q.score else 0.0 for q in coding_questions)
+            scores['coding_score'] = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
+            logger.info(f"[SCORE_CALC] Attempt {attempt_id} Coding: {coding_earned}/{coding_total} = {scores['coding_score']:.2f}%")
+
+    logger.info(f"[SCORE_CALC] Final scores for attempt {attempt_id}: {scores}")
+    return scores
 
 
 # ==========================================
@@ -761,6 +826,26 @@ async def get_assessment(
     )
     completed_count = completed_count_result.scalar() or 0
 
+    # Count in-progress invitations
+    in_progress_count_result = await db.execute(
+        select(func.count(AssessmentInvitation.id))
+        .where(
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.status == "IN_PROGRESS"
+        )
+    )
+    in_progress_count = in_progress_count_result.scalar() or 0
+
+    # Count pending invitations
+    pending_count_result = await db.execute(
+        select(func.count(AssessmentInvitation.id))
+        .where(
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.status == "PENDING"
+        )
+    )
+    pending_count = pending_count_result.scalar() or 0
+
     # Count passed assessments and calculate average score (from results table)
     passed_count_result = await db.execute(
         select(func.count(AssessmentResult.id))
@@ -774,6 +859,8 @@ async def get_assessment(
     passed_count = passed_count_result.scalar() or 0
 
     # Calculate average score dynamically from section scores
+    # CORRECT METHOD: Calculate scores from actual questions (AssessmentQuizAns table)
+
     # Get all completed attempts for this assessment
     attempts_result = await db.execute(
         select(AssessmentAttempt)
@@ -785,32 +872,58 @@ async def get_assessment(
     )
     attempts = attempts_result.scalars().all()
 
-    # Calculate overall score for each attempt from section scores
+    # Calculate average section scores from actual questions
+    hr_scores = []
+    technical_scores = []
+    coding_scores = []
+    time_taken_list = []
     calculated_scores = []
+
     for attempt in attempts:
+        # Calculate scores from questions - this is the CORRECT method
+        scores = await calculate_scores_from_questions(db, attempt.id, assessment)
+
+        hr_score = scores['hr_score']
+        tech_score = scores['technical_score']
+        coding_score = scores['coding_score']
+
+        # Add to score lists for averaging (only if not None)
+        if hr_score is not None:
+            hr_scores.append(hr_score)
+        if tech_score is not None:
+            technical_scores.append(tech_score)
+        if coding_score is not None:
+            coding_scores.append(coding_score)
+
+        # Calculate overall score for this attempt from section scores
+        # Don't use 0 as fallback - only use actual scores
         section_contribution = 0.0
         total_weightage = 0.0
 
-        if assessment.hr_enabled and assessment.hr_percentage:
-            hr_score = float(attempt.hr_score) if attempt.hr_score is not None else 0
-            section_contribution += (hr_score * assessment.hr_percentage) / 100
-            total_weightage += assessment.hr_percentage
+        if assessment.hr_enabled and assessment.hr_percentage and hr_score is not None:
+            hr_pct = float(assessment.hr_percentage)
+            section_contribution += (hr_score * hr_pct) / 100
+            total_weightage += hr_pct
 
-        if assessment.technical_enabled and assessment.technical_percentage:
-            tech_score = float(attempt.technical_score) if attempt.technical_score is not None else 0
-            section_contribution += (tech_score * assessment.technical_percentage) / 100
-            total_weightage += assessment.technical_percentage
+        if assessment.technical_enabled and assessment.technical_percentage and tech_score is not None:
+            tech_pct = float(assessment.technical_percentage)
+            section_contribution += (tech_score * tech_pct) / 100
+            total_weightage += tech_pct
 
-        if assessment.coding_enabled and assessment.coding_percentage:
-            coding_score = float(attempt.coding_score) if attempt.coding_score is not None else 0
-            section_contribution += (coding_score * assessment.coding_percentage) / 100
-            total_weightage += assessment.coding_percentage
+        if assessment.coding_enabled and assessment.coding_percentage and coding_score is not None:
+            coding_pct = float(assessment.coding_percentage)
+            section_contribution += (coding_score * coding_pct) / 100
+            total_weightage += coding_pct
 
         # Use calculated score if we have valid section data
         if total_weightage > 0:
             calculated_scores.append(section_contribution)
 
-    # Calculate average from calculated scores
+        # Time tracking
+        if attempt.time_spent_seconds is not None:
+            time_taken_list.append(attempt.time_spent_seconds)
+
+    # Calculate averages
     average_score = None
     if calculated_scores:
         average_score = round(sum(calculated_scores) / len(calculated_scores), 1)
@@ -819,6 +932,11 @@ async def get_assessment(
     pass_rate = None
     if completed_count > 0:
         pass_rate = round((passed_count / completed_count) * 100, 1)
+
+    avg_hr_score = round(sum(hr_scores) / len(hr_scores), 1) if hr_scores else None
+    avg_technical_score = round(sum(technical_scores) / len(technical_scores), 1) if technical_scores else None
+    avg_coding_score = round(sum(coding_scores) / len(coding_scores), 1) if coding_scores else None
+    avg_time_seconds = round(sum(time_taken_list) / len(time_taken_list)) if time_taken_list else None
 
     return AssessmentResponse(
         id=assessment.id,
@@ -846,9 +964,15 @@ async def get_assessment(
         published_at=assessment.published_at,
         invitations_count=invitations_count,
         completed_count=completed_count,
+        in_progress_count=in_progress_count,
+        pending_count=pending_count,
         passed_count=passed_count,
         average_score=average_score,
         pass_rate=pass_rate,
+        hr_score=avg_hr_score,
+        technical_score=avg_technical_score,
+        coding_score=avg_coding_score,
+        average_time_seconds=avg_time_seconds,
         candidates=invitations_count,  # Alias for frontend compatibility
         created_at=assessment.created_at,
         updated_at=assessment.updated_at,
@@ -928,6 +1052,39 @@ async def create_assessment(
         title=assessment.title,
     )
 
+    # Create Version 1 in version history
+    try:
+        from app.models.assessment import AssessmentVersionHistory
+        import uuid
+
+        version_history = AssessmentVersionHistory(
+            id=uuid.uuid4(),
+            assessment_id=assessment.id,
+            version=1,
+            title=assessment.title,
+            description=assessment.description,
+            hr_enabled=assessment.hr_enabled,
+            hr_percentage=assessment.hr_percentage,
+            hr_topics=assessment.hr_topics,
+            technical_enabled=assessment.technical_enabled,
+            technical_percentage=assessment.technical_percentage,
+            technical_topics=assessment.technical_topics,
+            coding_enabled=assessment.coding_enabled,
+            coding_percentage=assessment.coding_percentage,
+            coding_topics=assessment.coding_topics,
+            coding_languages=assessment.coding_languages,
+            changed_by=current_user.id,
+            changed_by_name=current_user.name,
+            change_summary="Initial assessment created and published",
+            created_at=assessment.created_at,
+        )
+        db.add(version_history)
+        await db.commit()
+        print(f"[VERSION_HISTORY] Created Version 1 for assessment {assessment.id}")
+    except Exception as e:
+        print(f"[VERSION_HISTORY] Failed to create version history: {e}")
+        # Don't fail the request if version history fails
+
     return AssessmentResponse(
         id=assessment.id,
         tenant_id=assessment.tenant_id,
@@ -984,6 +1141,7 @@ async def update_assessment(
             tenant_id=current_user.tenant_id,
             data=request,
             is_admin=current_user.is_tenant_admin,
+            user_id=current_user.id,
         )
     except ValueError as e:
         # AS-07: Handle attempt to edit published assessment (non-admin)
@@ -1027,6 +1185,62 @@ async def update_assessment(
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment update: {e}")
+
+    # Create new version in version history
+    try:
+        from app.models.assessment import AssessmentVersionHistory
+        import uuid
+        from sqlalchemy import func
+
+        # Get the latest version number
+        latest_version_result = await db.execute(
+            select(func.max(AssessmentVersionHistory.version))
+            .where(AssessmentVersionHistory.assessment_id == assessment.id)
+        )
+        latest_version = latest_version_result.scalar() or 0
+        new_version = latest_version + 1
+
+        # Build change summary
+        changes = []
+        if request.title and request.title != assessment.title:
+            changes.append(f"title updated")
+        if request.description:
+            changes.append(f"description updated")
+        if request.hr_percentage is not None:
+            changes.append(f"HR percentage changed to {request.hr_percentage}%")
+        if request.technical_percentage is not None:
+            changes.append(f"Technical percentage changed to {request.technical_percentage}%")
+        if request.coding_percentage is not None:
+            changes.append(f"Coding percentage changed to {request.coding_percentage}%")
+
+        change_summary = ", ".join(changes) if changes else "Assessment configuration updated"
+
+        version_history = AssessmentVersionHistory(
+            id=uuid.uuid4(),
+            assessment_id=assessment.id,
+            version=new_version,
+            title=assessment.title,
+            description=assessment.description,
+            hr_enabled=assessment.hr_enabled,
+            hr_percentage=assessment.hr_percentage,
+            hr_topics=assessment.hr_topics,
+            technical_enabled=assessment.technical_enabled,
+            technical_percentage=assessment.technical_percentage,
+            technical_topics=assessment.technical_topics,
+            coding_enabled=assessment.coding_enabled,
+            coding_percentage=assessment.coding_percentage,
+            coding_topics=assessment.coding_topics,
+            coding_languages=assessment.coding_languages,
+            changed_by=current_user.id,
+            changed_by_name=current_user.name,
+            change_summary=change_summary,
+        )
+        db.add(version_history)
+        await db.commit()
+        print(f"[VERSION_HISTORY] Created Version {new_version} for assessment {assessment.id}")
+    except Exception as e:
+        print(f"[VERSION_HISTORY] Failed to create version history: {e}")
+        # Don't fail the request if version history fails
 
     return AssessmentResponse(
         id=assessment.id,
@@ -1226,6 +1440,291 @@ async def close_assessment(
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment close: {e}")
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.post("/{assessment_id}/archive", response_model=AssessmentResponse)
+async def archive_assessment(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Archive an assessment.
+    Archived assessments are hidden from main list but can be restored later.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        assessment = await assessment_service.archive_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "ARCHIVE_FAILED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    # Log to audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_UPDATE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "action": "archived",
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment archive: {e}")
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.post("/{assessment_id}/unarchive", response_model=AssessmentResponse)
+async def unarchive_assessment(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Restore an archived assessment.
+    Moves the assessment back to 'closed' status.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        assessment = await assessment_service.unarchive_assessment(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "UNARCHIVE_FAILED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    # Log to audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_UPDATE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "action": "unarchived",
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment unarchive: {e}")
+
+    return AssessmentResponse(
+        id=assessment.id,
+        tenant_id=assessment.tenant_id,
+        jd_id=assessment.jd_id,
+        jd_title=jd_title,
+        created_by=assessment.created_by,
+        created_by_name=None,
+        title=assessment.title,
+        description=assessment.description,
+        version=getattr(assessment, 'version', 1) or 1,
+        duration_minutes=assessment.duration_minutes,
+        hr_enabled=assessment.hr_enabled,
+        hr_percentage=assessment.hr_percentage,
+        hr_topics=assessment.hr_topics or [],
+        technical_enabled=assessment.technical_enabled,
+        technical_percentage=assessment.technical_percentage,
+        technical_topics=assessment.technical_topics or [],
+        coding_enabled=assessment.coding_enabled,
+        coding_percentage=assessment.coding_percentage,
+        coding_topics=assessment.coding_topics or [],
+        coding_languages=assessment.coding_languages or [],
+        proctoring_enabled=getattr(assessment, 'proctoring_enabled', True),
+        status=assessment.status,
+        published_at=assessment.published_at,
+        invitations_count=0,
+        completed_count=0,
+        passed_count=0,
+        average_score=None,
+        pass_rate=None,
+        candidates=0,
+        created_at=assessment.created_at,
+        updated_at=assessment.updated_at,
+    )
+
+
+@router.post("/{assessment_id}/move-to-draft", response_model=AssessmentResponse)
+async def move_to_draft(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Move an assessment back to draft status (unpublish).
+    Can move published or closed assessments back to draft for editing.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    try:
+        assessment = await assessment_service.move_to_draft(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+        )
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "MOVE_TO_DRAFT_FAILED",
+                "message": str(e),
+                "assessment_id": str(assessment_id),
+            }
+        )
+
+    if not assessment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment not found",
+        )
+
+    # Fetch JD title for response
+    from app.models.job_description import JobDescription
+    jd_result = await db.execute(
+        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+    )
+    jd_title = jd_result.scalar() or "Unknown"
+
+    # Log to audit trail
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_UPDATE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "title": assessment.title,
+                "action": "moved_to_draft",
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+            },
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment move to draft: {e}")
 
     return AssessmentResponse(
         id=assessment.id,
@@ -1511,6 +2010,7 @@ async def bulk_invite_candidates(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         candidates=request.candidates,
+        frontend_url=request.frontend_url,
     )
 
     # Build proper responses with assessment_title
@@ -1573,6 +2073,7 @@ async def list_invitations(
     invitation_ids = [inv.id for inv in invitations]
     attempts_map = {}
     answered_counts_map = {}
+    results_map = {}  # Map of attempt_id -> AssessmentResult
     if invitation_ids:
         attempts_result = await db.execute(
             select(AssessmentAttempt).where(AssessmentAttempt.invitation_id.in_(invitation_ids))
@@ -1584,6 +2085,8 @@ async def list_invitations(
         attempt_ids = [a.id for a in attempts]
         if attempt_ids:
             from sqlalchemy import func as sql_func, or_
+            # AssessmentResult is already imported at the top of the file
+
             answered_result = await db.execute(
                 select(
                     AssessmentQuizAns.attempt_id,
@@ -1602,6 +2105,13 @@ async def list_invitations(
             for row in answered_result.fetchall():
                 answered_counts_map[row[0]] = row[1]
 
+            # Fetch AssessmentResult for all attempts to get section scores
+            results_result = await db.execute(
+                select(AssessmentResult).where(AssessmentResult.attempt_id.in_(attempt_ids))
+            )
+            results = results_result.scalars().all()
+            results_map = {r.attempt_id: r for r in results}
+
     # Build response items with progress data
     items = []
     for inv in invitations:
@@ -1613,6 +2123,8 @@ async def list_invitations(
         total_questions = None
         time_spent_minutes = None
         overall_score = None
+        technical_score = None
+        coding_score = None
         passed = None
 
         if attempt:
@@ -1629,10 +2141,45 @@ async def list_invitations(
             if attempt.time_spent_seconds:
                 time_spent_minutes = attempt.time_spent_seconds // 60
 
-            if attempt.overall_score is not None:
-                overall_score = float(attempt.overall_score)
+            # Get section scores - CORRECT METHOD: Calculate from questions
+            hr_score = None
 
+            # Only calculate scores for completed attempts
+            if attempt.completed_at:
+                # Calculate scores from actual questions
+                scores = await calculate_scores_from_questions(db, attempt.id, assessment)
+                hr_score = scores['hr_score']
+                technical_score = scores['technical_score']
+                coding_score = scores['coding_score']
+
+                # Calculate overall score from section scores
+                if technical_score is not None or coding_score is not None or hr_score is not None:
+                    section_contribution = 0.0
+                    total_weightage = 0.0
+
+                    if assessment.hr_enabled and assessment.hr_percentage and hr_score is not None:
+                        hr_pct = float(assessment.hr_percentage)
+                        section_contribution += (hr_score * hr_pct) / 100
+                        total_weightage += hr_pct
+
+                    if assessment.technical_enabled and assessment.technical_percentage and technical_score is not None:
+                        tech_pct = float(assessment.technical_percentage)
+                        section_contribution += (technical_score * tech_pct) / 100
+                        total_weightage += tech_pct
+
+                    if assessment.coding_enabled and assessment.coding_percentage and coding_score is not None:
+                        coding_pct = float(assessment.coding_percentage)
+                        section_contribution += (coding_score * coding_pct) / 100
+                        total_weightage += coding_pct
+
+                    if total_weightage > 0:
+                        overall_score = section_contribution
+
+            # Get passed status from attempt or calculate from score
             passed = attempt.passed
+            if passed is None and overall_score is not None:
+                passing_threshold = assessment.passing_threshold if hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 60
+                passed = overall_score >= passing_threshold
 
         items.append(
             InvitationResponse(
@@ -1658,6 +2205,9 @@ async def list_invitations(
                 total_questions=total_questions,
                 time_spent_minutes=time_spent_minutes,
                 overall_score=overall_score,
+                hr_score=hr_score,
+                technical_score=technical_score,
+                coding_score=coding_score,
                 passed=passed,
             )
         )
@@ -1667,6 +2217,70 @@ async def list_invitations(
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.get("/{assessment_id}/version-history", response_model=AssessmentVersionHistoryListResponse)
+async def get_assessment_version_history(
+    assessment_id: UUID,
+    current_user: CurrentUser = Depends(require_assessment_access),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get version history for an assessment.
+    Shows all versions with changes made in each version.
+    """
+    from app.models.assessment import AssessmentVersionHistory
+    from app.models.user import User
+
+    # Verify assessment exists and user has access
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    # Get version history
+    result = await db.execute(
+        select(AssessmentVersionHistory)
+        .where(AssessmentVersionHistory.assessment_id == assessment_id)
+        .order_by(AssessmentVersionHistory.version.desc())
+    )
+    versions = result.scalars().all()
+
+    # Get user names for changed_by
+    user_ids = list(set([v.changed_by for v in versions]))
+    users_result = await db.execute(
+        select(User.id, User.full_name).where(User.id.in_(user_ids))
+    )
+    users_map = {user_id: name for user_id, name in users_result.fetchall()}
+
+    items = []
+    for version in versions:
+        items.append(AssessmentVersionHistoryResponse(
+            id=version.id,
+            assessment_id=version.assessment_id,
+            version=version.version,
+            title=version.title,
+            description=version.description,
+            hr_enabled=version.hr_enabled,
+            hr_percentage=version.hr_percentage,
+            hr_topics=version.hr_topics or [],
+            technical_enabled=version.technical_enabled,
+            technical_percentage=version.technical_percentage,
+            technical_topics=version.technical_topics or [],
+            coding_enabled=version.coding_enabled,
+            coding_percentage=version.coding_percentage,
+            coding_topics=version.coding_topics or [],
+            coding_languages=version.coding_languages or [],
+            changed_by=version.changed_by,
+            changed_by_name=users_map.get(version.changed_by, "Unknown"),
+            change_summary=version.change_summary,
+            created_at=version.created_at,
+        ))
+
+    return AssessmentVersionHistoryListResponse(
+        items=items,
+        total=len(items),
     )
 
 
@@ -1747,7 +2361,7 @@ async def list_assessment_results(
         assessment_results_map = {}  # Use str(uuid) as key to avoid type mismatches
 
         if attempt_ids:
-            from app.models.assessment import AssessmentResult
+            # AssessmentResult is already imported at the top of the file
             result_query = await db.execute(
                 select(AssessmentResult).where(AssessmentResult.attempt_id.in_(attempt_ids))
             )
@@ -1760,9 +2374,18 @@ async def list_assessment_results(
             invitation = row[0]  # AssessmentInvitation
             attempt = row[1]  # AssessmentAttempt or None
 
-            # Determine status based on attempt state
-            passed_value = None
+            # Get AssessmentResult if available (has the authoritative scoring data)
+            # Use string key to match how we stored it in the map
+            assessment_result = assessment_results_map.get(str(attempt.id)) if attempt else None
+
+            # Initialize score variables
+            hr_score_value = None
+            technical_score_value = None
+            coding_score_value = None
             overall_score_value = None
+            passed_value = None
+
+            # Determine status based on attempt state
             if attempt is None:
                 # No attempt - candidate hasn't started yet
                 attempt_status = "pending"
@@ -1770,34 +2393,57 @@ async def list_assessment_results(
             elif attempt.completed_at:
                 attempt_status = "completed"
 
-                # Get AssessmentResult if available (has the authoritative scoring data)
-                # Use string key to match how we stored it in the map
-                assessment_result = assessment_results_map.get(str(attempt.id))
+                # STEP 1: Calculate section scores from actual questions (CORRECT METHOD)
+                question_scores = await calculate_scores_from_questions(db, attempt.id, assessment)
+                hr_score_value = question_scores['hr_score']
+                technical_score_value = question_scores['technical_score']
+                coding_score_value = question_scores['coding_score']
 
-                # Determine passed status - Priority:
-                # 1) AssessmentResult.pass_status if available (most accurate)
-                # 2) attempt.passed if set
-                # 3) Calculate from score and threshold
-                if assessment_result:
-                    # Use AssessmentResult data (most accurate)
+                # STEP 2: Calculate overall score from section scores
+                if technical_score_value is not None or coding_score_value is not None or hr_score_value is not None:
+                    section_contribution = 0.0
+                    total_weightage = 0.0
+
+                    if assessment.hr_enabled and assessment.hr_percentage and hr_score_value is not None:
+                        hr_pct = float(assessment.hr_percentage)
+                        contribution = (hr_score_value * hr_pct) / 100
+                        section_contribution += contribution
+                        total_weightage += hr_pct
+                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} HR contribution: {hr_score_value}% * {hr_pct}% = {contribution}")
+
+                    if assessment.technical_enabled and assessment.technical_percentage and technical_score_value is not None:
+                        tech_pct = float(assessment.technical_percentage)
+                        contribution = (technical_score_value * tech_pct) / 100
+                        section_contribution += contribution
+                        total_weightage += tech_pct
+                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Tech contribution: {technical_score_value}% * {tech_pct}% = {contribution}")
+
+                    if assessment.coding_enabled and assessment.coding_percentage and coding_score_value is not None:
+                        coding_pct = float(assessment.coding_percentage)
+                        contribution = (coding_score_value * coding_pct) / 100
+                        section_contribution += contribution
+                        total_weightage += coding_pct
+                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Coding contribution: {coding_score_value}% * {coding_pct}% = {contribution}")
+
+                    if total_weightage > 0:
+                        overall_score_value = section_contribution
+                        logger.info(f"[OVERALL_CALC] Attempt {attempt.id} Overall score: {overall_score_value} (total weightage: {total_weightage})")
+
+                # STEP 3: Determine passed status
+                # Priority: 1) AssessmentResult.pass_status, 2) attempt.passed, 3) Calculate from score
+                if assessment_result and assessment_result.pass_status:
                     if assessment_result.pass_status == "passed":
                         passed_value = True
                     elif assessment_result.pass_status == "failed":
                         passed_value = False
                     elif assessment_result.pass_status == "error":
-                        # Scoring failed - treat as failed (0% score)
                         passed_value = False
-                    # Get overall score from AssessmentResult
-                    if assessment_result.overall_score is not None:
-                        overall_score_value = float(assessment_result.overall_score)
 
-                # Fallback to attempt data if no AssessmentResult
-                if passed_value is None:
+                # Fallback to attempt.passed
+                if passed_value is None and attempt.passed is not None:
                     passed_value = attempt.passed
-                if overall_score_value is None and attempt.overall_score is not None:
-                    overall_score_value = float(attempt.overall_score)
 
-                # If still None, calculate from score
+                # Calculate from score if still None
                 if passed_value is None and overall_score_value is not None:
                     passed_value = overall_score_value >= passing_threshold
 
@@ -1806,10 +2452,11 @@ async def list_assessment_results(
                     passed_count += 1
                 elif passed_value is False:
                     failed_count += 1
-                # If passed_value is still None (no score yet), don't count either way
 
+                # Add to scores list for average calculation
                 if overall_score_value is not None:
                     scores.append(overall_score_value)
+
             elif attempt.started_at:
                 attempt_status = "in_progress"
                 in_progress_count += 1
@@ -1820,39 +2467,6 @@ async def list_assessment_results(
             # Apply status filter if provided
             if status_filter and attempt_status != status_filter:
                 continue
-
-            # Calculate overall_score dynamically from section scores and weightages
-            calculated_overall_score = None
-            if attempt and attempt.completed_at:
-                # Calculate from section scores and their weightages
-                section_contribution = 0.0
-                total_weightage = 0.0
-
-                if assessment.hr_enabled and assessment.hr_percentage:
-                    hr_score = float(attempt.hr_score) if attempt.hr_score is not None else 0
-                    section_contribution += (hr_score * assessment.hr_percentage) / 100
-                    total_weightage += assessment.hr_percentage
-
-                if assessment.technical_enabled and assessment.technical_percentage:
-                    tech_score = float(attempt.technical_score) if attempt.technical_score is not None else 0
-                    section_contribution += (tech_score * assessment.technical_percentage) / 100
-                    total_weightage += assessment.technical_percentage
-
-                if assessment.coding_enabled and assessment.coding_percentage:
-                    coding_score = float(attempt.coding_score) if attempt.coding_score is not None else 0
-                    section_contribution += (coding_score * assessment.coding_percentage) / 100
-                    total_weightage += assessment.coding_percentage
-
-                # Use calculated score if we have valid section data
-                if total_weightage > 0:
-                    calculated_overall_score = section_contribution
-
-            # Priority: calculated > stored in assessment_result > stored in attempt
-            final_overall_score = (
-                calculated_overall_score if calculated_overall_score is not None
-                else (overall_score_value if overall_score_value is not None
-                else (attempt.overall_score if attempt else None))
-            )
 
             items.append(AssessmentAttemptResponse(
                 id=attempt.id if attempt else None,
@@ -1868,11 +2482,11 @@ async def list_assessment_results(
                 started_at=attempt.started_at if attempt else None,
                 completed_at=attempt.completed_at if attempt else None,
                 time_spent_seconds=attempt.time_spent_seconds if attempt else None,
-                hr_score=attempt.hr_score if attempt else None,
-                technical_score=attempt.technical_score if attempt else None,
-                coding_score=attempt.coding_score if attempt else None,
-                overall_score=final_overall_score,
-                passed=passed_value,  # Use calculated passed_value from AssessmentResult or attempt
+                hr_score=hr_score_value,
+                technical_score=technical_score_value,
+                coding_score=coding_score_value,
+                overall_score=overall_score_value,
+                passed=passed_value,
                 status=attempt_status,
             ))
 
@@ -2139,6 +2753,12 @@ async def get_result_details(
     question_evaluations = []
     import json
     for q in questions:
+        # FIX: Ensure coding questions have correct round_type
+        # If question_type is "coding" or has code submission, it should be in "coding" round
+        if q.question_type == "coding" or q.candidate_code_submission:
+            if q.round_type != "coding":
+                # Correct the round_type for this question
+                q.round_type = "coding"
         # Parse feedback JSON to extract ideal_answer, summary, strengths, improvements
         feedback_text = q.feedback
         ideal_answer = None
@@ -2189,9 +2809,9 @@ async def get_result_details(
             "options": q.options,
             "correct_answer": correct_answer_display,
             "ideal_answer": ideal_answer,  # Model answer for text questions
-            "points_possible": q.points or 10,
-            "points_earned": float(q.score) if q.score is not None else 0,
-            "is_correct": q.is_correct if q.is_correct is not None else (q.score is not None and float(q.score) >= (q.points or 10) * 0.7),
+            "points_possible": float(q.points) if q.points else 10.0,
+            "points_earned": float(q.score) if q.score is not None else 0.0,
+            "is_correct": q.is_correct if q.is_correct is not None else (q.score is not None and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
             "feedback": feedback_text,
             "strengths": feedback_strengths,
             "areas_for_improvement": feedback_improvements,
@@ -2202,49 +2822,55 @@ async def get_result_details(
     if assessment:
         if assessment.hr_enabled:
             hr_questions = [q for q in questions if q.round_type == "hr"]
-            hr_total = sum(q.points or 10 for q in hr_questions)
-            hr_earned = sum(q.score or 0 for q in hr_questions)
-            hr_raw_score = (hr_earned / hr_total * 100) if hr_total > 0 else 0
-            hr_weightage = assessment.hr_percentage or 0
-            hr_weighted_score = (hr_raw_score * hr_weightage) / 100
-            round_scores.append({
-                "round_type": "hr",
-                "questions_total": len(hr_questions),
-                "questions_correct": sum(1 for q in hr_questions if q.score and q.score >= (q.points or 10) * 0.7),
-                "raw_score": hr_raw_score,
-                "weighted_score": hr_weighted_score,
-                "weightage_percent": hr_weightage,
-            })
+            # Only show round if it has questions
+            if len(hr_questions) > 0:
+                hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
+                hr_earned = sum(float(q.score) if q.score else 0.0 for q in hr_questions)
+                hr_raw_score = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
+                hr_weightage = float(assessment.hr_percentage) if assessment.hr_percentage else 0.0
+                hr_weighted_score = (hr_raw_score * hr_weightage) / 100
+                round_scores.append({
+                    "round_type": "hr",
+                    "questions_total": len(hr_questions),
+                    "questions_correct": sum(1 for q in hr_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "raw_score": hr_raw_score,
+                    "weighted_score": hr_weighted_score,
+                    "weightage_percent": hr_weightage,
+                })
         if assessment.technical_enabled:
             tech_questions = [q for q in questions if q.round_type == "technical"]
-            tech_total = sum(q.points or 10 for q in tech_questions)
-            tech_earned = sum(q.score or 0 for q in tech_questions)
-            tech_raw_score = (tech_earned / tech_total * 100) if tech_total > 0 else 0
-            tech_weightage = assessment.technical_percentage or 0
-            tech_weighted_score = (tech_raw_score * tech_weightage) / 100
-            round_scores.append({
-                "round_type": "technical",
-                "questions_total": len(tech_questions),
-                "questions_correct": sum(1 for q in tech_questions if q.score and q.score >= (q.points or 10) * 0.7),
-                "raw_score": tech_raw_score,
-                "weighted_score": tech_weighted_score,
-                "weightage_percent": tech_weightage,
-            })
+            # Only show round if it has questions
+            if len(tech_questions) > 0:
+                tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
+                tech_earned = sum(float(q.score) if q.score else 0.0 for q in tech_questions)
+                tech_raw_score = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
+                tech_weightage = float(assessment.technical_percentage) if assessment.technical_percentage else 0.0
+                tech_weighted_score = (tech_raw_score * tech_weightage) / 100
+                round_scores.append({
+                    "round_type": "technical",
+                    "questions_total": len(tech_questions),
+                    "questions_correct": sum(1 for q in tech_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "raw_score": tech_raw_score,
+                    "weighted_score": tech_weighted_score,
+                    "weightage_percent": tech_weightage,
+                })
         if assessment.coding_enabled:
             coding_questions = [q for q in questions if q.round_type == "coding"]
-            coding_total = sum(q.points or 10 for q in coding_questions)
-            coding_earned = sum(q.score or 0 for q in coding_questions)
-            coding_raw_score = (coding_earned / coding_total * 100) if coding_total > 0 else 0
-            coding_weightage = assessment.coding_percentage or 0
-            coding_weighted_score = (coding_raw_score * coding_weightage) / 100
-            round_scores.append({
-                "round_type": "coding",
-                "questions_total": len(coding_questions),
-                "questions_correct": sum(1 for q in coding_questions if q.score and q.score >= (q.points or 10) * 0.7),
-                "raw_score": coding_raw_score,
-                "weighted_score": coding_weighted_score,
-                "weightage_percent": coding_weightage,
-            })
+            # Only show round if it has questions
+            if len(coding_questions) > 0:
+                coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
+                coding_earned = sum(float(q.score) if q.score else 0.0 for q in coding_questions)
+                coding_raw_score = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
+                coding_weightage = float(assessment.coding_percentage) if assessment.coding_percentage else 0.0
+                coding_weighted_score = (coding_raw_score * coding_weightage) / 100
+                round_scores.append({
+                    "round_type": "coding",
+                    "questions_total": len(coding_questions),
+                    "questions_correct": sum(1 for q in coding_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "raw_score": coding_raw_score,
+                    "weighted_score": coding_weighted_score,
+                    "weightage_percent": coding_weightage,
+                })
 
     # Get proctoring violation stats
     proctoring_stats = {
@@ -2584,6 +3210,93 @@ async def rescore_assessment_result(
         "message": "Re-scoring started. Results will be updated shortly.",
         "attempt_id": str(result_id),
     }
+
+
+# Generate Candidate Insights using AI
+@router.post("/{assessment_id}/results/{result_id}/generate-insights")
+async def generate_candidate_insights(
+    assessment_id: UUID,
+    result_id: UUID,
+    current_user: CurrentUser = Depends(require_permission("can_view_assessments")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Generate AI-powered candidate insights from Technical and Coding rounds only.
+
+    Uses OpenAI GPT-4o-mini to analyze candidate responses and generate:
+    - Interview Strengths
+    - Interview Weaknesses
+    - Training Modules Needed
+    - Suggested Courses
+
+    Only analyzes Tech and Coding rounds (HR round is excluded).
+    """
+    from app.agents.candidate_insights_agent import CandidateInsightsAgent
+    from app.config import settings
+
+    # Check if OpenAI API key is configured
+    if not settings.OPENAI_API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="OpenAI API key not configured. Cannot generate insights."
+        )
+
+    # Verify attempt exists (result_id is actually attempt_id in the URL)
+    attempt = await db.execute(
+        select(AssessmentAttempt)
+        .where(
+            AssessmentAttempt.id == result_id,
+            AssessmentAttempt.assessment_id == assessment_id
+        )
+    )
+    attempt = attempt.scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment attempt not found"
+        )
+
+    # Get the associated result
+    assessment_result = await db.execute(
+        select(AssessmentResult)
+        .where(AssessmentResult.attempt_id == result_id)
+    )
+    assessment_result = assessment_result.scalar_one_or_none()
+
+    if not assessment_result:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment result not found. Please ensure the assessment has been scored."
+        )
+
+    # Initialize agent and generate insights
+    try:
+        agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+        insights = await agent.generate_insights(
+            db=db,
+            attempt_id=str(result_id),  # result_id is the attempt_id
+            result_id=str(assessment_result.id)
+        )
+
+        # Explicit commit and refresh to ensure persistence
+        await db.commit()
+        await db.refresh(assessment_result)
+
+        logger.info(f"Insights persisted successfully for result {assessment_result.id}")
+
+        return {
+            "success": True,
+            "message": "Candidate insights generated successfully",
+            "insights": insights
+        }
+
+    except Exception as e:
+        logger.error(f"Failed to generate insights: {str(e)}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate insights: {str(e)}"
+        )
 
 
 # 2. Clone Assessment API

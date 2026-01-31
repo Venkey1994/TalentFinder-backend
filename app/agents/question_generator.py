@@ -1060,19 +1060,42 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
     rounds = []
 
     if assessment_model.hr_enabled:
+        # Use provided topics OR generate generic HR topics from JD
+        hr_topics = assessment_model.hr_topics
+        if not hr_topics:
+            # Default HR topics when none provided
+            hr_topics = [
+                "Communication Skills",
+                "Team Collaboration",
+                "Problem Solving",
+                "Work Ethics and Culture Fit"
+            ]
+
         rounds.append({
             "type": "hr",
             "enabled": True,
             "weightage_percent": assessment_model.hr_percentage,
-            "suggested_topics": assessment_model.hr_topics or [],
+            "suggested_topics": hr_topics,
         })
 
     if assessment_model.technical_enabled:
+        # Use provided topics OR use skills from JD
+        tech_topics = assessment_model.technical_topics
+        if not tech_topics and jd_model:
+            # Use required skills from JD as technical topics
+            tech_topics = jd_model.required_skills or []
+            if not tech_topics and jd_model.preferred_skills:
+                tech_topics = jd_model.preferred_skills
+
+        # If still empty, provide generic topics
+        if not tech_topics:
+            tech_topics = ["Technical Knowledge", "System Design", "Best Practices"]
+
         rounds.append({
             "type": "technical",
             "enabled": True,
             "weightage_percent": assessment_model.technical_percentage,
-            "suggested_topics": assessment_model.technical_topics or [],
+            "suggested_topics": tech_topics,
         })
 
     # Include coding round info - let the agent decide if it's truly needed
@@ -1082,11 +1105,29 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             detected_languages.extend(jd_model.supported_languages)
 
         languages = assessment_model.coding_languages or detected_languages or []
+
+        # Use provided topics OR generate generic coding topics
+        coding_topics = assessment_model.coding_topics
+        if not coding_topics:
+            # Generate coding topics based on languages
+            if languages:
+                # Use language-specific topics
+                coding_topics = [f"{lang} Programming" for lang in languages]
+                coding_topics.extend(["Data Structures", "Algorithms"])
+            else:
+                # Generic coding topics
+                coding_topics = [
+                    "Data Structures",
+                    "Algorithms",
+                    "Problem Solving",
+                    "Code Optimization"
+                ]
+
         rounds.append({
             "type": "coding",
             "enabled": True,
             "weightage_percent": assessment_model.coding_percentage,
-            "suggested_topics": assessment_model.coding_topics or [],
+            "suggested_topics": coding_topics,
             "suggested_languages": list(set(languages)) if languages else [],
         })
 
