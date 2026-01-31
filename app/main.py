@@ -30,6 +30,7 @@ from app.routers import (
     audits,
     subscription,
     support_tickets,
+    internal_tickets,
     usage,
     addons,
     dashboard,
@@ -48,6 +49,9 @@ from app.routers import (
     consent,
     agreement,
     compliance,
+    chat,
+    notifications,
+    websocket,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -393,6 +397,8 @@ app.include_router(audits.router, prefix="/api/v1/audits", tags=["Audits & Trail
 app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Subscription & Usage"])
 app.include_router(subscription.router, prefix="/api/v1/subscriptions", tags=["Subscription & Usage"])  # Plural alias
 app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tags=["Support Tickets"])
+app.include_router(internal_tickets.router, prefix="/api/v1/internal-tickets", tags=["Internal Support Tickets"])
+app.include_router(websocket.router, tags=["WebSocket"])  # Real-time notifications
 app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
 app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=["External Usage (API Key Auth)"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
@@ -410,6 +416,8 @@ app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
 app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
 app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
 app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
+app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])
+app.include_router(notifications.router, prefix="/api/v1", tags=["Notifications"])
 
 
 # ---------------------------

@@ -1,5 +1,6 @@
 """
 Team Management Router
+Teams are stored in tenant schemas (not landlord database)
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,13 +9,9 @@ from typing import List, Optional, Dict
 from uuid import UUID
 from datetime import datetime
 
-from app.database import get_db
 from app.dependencies import get_current_user, CurrentUser, get_tenant_db
-from app.models.team import Team, team_members
-from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.services.tenant_admin import TenantAdminService
 from pydantic import BaseModel, Field
 
 router = APIRouter()
@@ -83,6 +80,8 @@ class AddMembersRequest(BaseModel):
 
 def get_user_initials(name: str) -> str:
     """Generate initials from user name"""
+    if not name:
+        return "NA"
     parts = name.split()
     if len(parts) >= 2:
         return f"{parts[0][0]}{parts[1][0]}".upper()
@@ -91,14 +90,10 @@ def get_user_initials(name: str) -> str:
     return "NA"
 
 
-async def fetch_users_by_ids(tenant_db: AsyncSession, user_ids: List[UUID]) -> Dict[UUID, dict]:
-    """Fetch users from tenant database by IDs using raw SQL with actual tenant schema columns"""
+async def fetch_users_by_ids(db: AsyncSession, user_ids: List[UUID]) -> Dict[UUID, dict]:
+    """Fetch users from tenant database by IDs"""
     if not user_ids:
         return {}
-
-    # Use text() to query only columns that exist in tenant DB
-    # Tenant schema uses: full_name (not name), and permissions JSONB (not individual boolean columns)
-    from sqlalchemy import text
 
     user_ids_str = ','.join([f"'{str(uid)}'" for uid in user_ids])
     query = text(f"""
@@ -108,22 +103,21 @@ async def fetch_users_by_ids(tenant_db: AsyncSession, user_ids: List[UUID]) -> D
         WHERE id IN ({user_ids_str})
     """)
 
-    result = await tenant_db.execute(query)
+    result = await db.execute(query)
     rows = result.fetchall()
 
-    # Convert rows to dict
     users_dict = {}
     for row in rows:
         users_dict[row.id] = {
             'id': row.id,
             'email': row.email,
-            'name': row.full_name,  # Map full_name to name for consistency
+            'name': row.full_name,
             'role': row.role,
             'phone': row.phone,
             'avatar_url': row.avatar_url,
             'is_active': row.is_active,
             'last_login': row.last_login,
-            'permissions': row.permissions,  # JSONB permissions object
+            'permissions': row.permissions,
             'created_at': row.created_at,
             'updated_at': row.updated_at,
         }
@@ -131,29 +125,29 @@ async def fetch_users_by_ids(tenant_db: AsyncSession, user_ids: List[UUID]) -> D
     return users_dict
 
 
-async def get_team_member_ids(landlord_db: AsyncSession, team_id: UUID) -> List[UUID]:
+async def get_team_member_ids(db: AsyncSession, team_id: UUID) -> List[UUID]:
     """Get all member IDs for a team from team_members table"""
-    query = select(team_members.c.user_id).where(team_members.c.team_id == team_id)
-    result = await landlord_db.execute(query)
+    result = await db.execute(
+        text("SELECT user_id FROM team_members WHERE team_id = :team_id"),
+        {"team_id": team_id}
+    )
     return [row[0] for row in result.fetchall()]
 
 
-async def format_team_response(
-    team: Team,
-    landlord_db: AsyncSession,
-    tenant_db: AsyncSession
-) -> dict:
-    """Format team object to response dict by manually fetching users"""
-    # Get member IDs from team_members table
-    member_ids = await get_team_member_ids(landlord_db, team.id)
+async def format_team_response(team_row: dict, db: AsyncSession) -> dict:
+    """Format team row to response dict"""
+    team_id = team_row['id']
 
-    # Collect all user IDs we need to fetch (members + team lead)
+    # Get member IDs
+    member_ids = await get_team_member_ids(db, team_id)
+
+    # Collect all user IDs we need to fetch
     all_user_ids = list(member_ids)
-    if team.team_lead_id and team.team_lead_id not in all_user_ids:
-        all_user_ids.append(team.team_lead_id)
+    if team_row.get('team_lead_id') and team_row['team_lead_id'] not in all_user_ids:
+        all_user_ids.append(team_row['team_lead_id'])
 
-    # Fetch all users in one query from tenant database
-    users_dict = await fetch_users_by_ids(tenant_db, all_user_ids)
+    # Fetch all users
+    users_dict = await fetch_users_by_ids(db, all_user_ids)
 
     # Build members data
     members_data = []
@@ -162,37 +156,37 @@ async def format_team_response(
         if user:
             members_data.append({
                 "id": str(user['id']),
-                "name": user['name'],
+                "name": user['name'] or '',
                 "email": user['email'],
-                "initials": get_user_initials(user['name']),
+                "initials": get_user_initials(user['name'] or ''),
                 "avatar_url": user.get('avatar_url'),
                 "role": user.get('role'),
             })
 
     # Build team lead data
     team_lead_data = None
-    if team.team_lead_id:
-        team_lead_user = users_dict.get(team.team_lead_id)
+    if team_row.get('team_lead_id'):
+        team_lead_user = users_dict.get(team_row['team_lead_id'])
         if team_lead_user:
             team_lead_data = {
                 "id": str(team_lead_user['id']),
-                "name": team_lead_user['name'],
+                "name": team_lead_user['name'] or '',
                 "email": team_lead_user['email'],
-                "initials": get_user_initials(team_lead_user['name']),
+                "initials": get_user_initials(team_lead_user['name'] or ''),
                 "avatar_url": team_lead_user.get('avatar_url'),
                 "role": team_lead_user.get('role'),
             }
 
     return {
-        "id": str(team.id),
-        "name": team.name,
-        "description": team.description or "",
+        "id": str(team_row['id']),
+        "name": team_row['name'],
+        "description": team_row.get('description') or "",
         "member_count": len(members_data),
-        "active_jobs_count": 0,  # TODO: Calculate from job_descriptions
-        "resumes_count": 0,  # TODO: Calculate from resumes
+        "active_jobs_count": 0,
+        "resumes_count": 0,
         "members": members_data,
-        "created_at": team.created_at,
-        "updated_at": team.updated_at,
+        "created_at": team_row['created_at'],
+        "updated_at": team_row['updated_at'],
         "team_lead": team_lead_data,
     }
 
@@ -204,34 +198,32 @@ async def format_team_response(
 @router.get("/stats", response_model=TeamStatsResponse)
 async def get_team_stats(
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Get team statistics for the current tenant
-    """
+    """Get team statistics for the current tenant"""
     try:
         # Count total teams
-        total_teams_query = select(func.count(Team.id)).where(
-            and_(Team.tenant_id == current_user.tenant_id, Team.is_active == True)
+        result = await db.execute(
+            text("SELECT COUNT(*) FROM teams WHERE tenant_id = :tenant_id AND is_active = true"),
+            {"tenant_id": current_user.tenant_id}
         )
-        total_teams_result = await landlord_db.execute(total_teams_query)
-        total_teams = total_teams_result.scalar() or 0
+        total_teams = result.scalar() or 0
 
         # Get all team IDs
-        teams_query = select(Team.id).where(
-            and_(Team.tenant_id == current_user.tenant_id, Team.is_active == True)
+        result = await db.execute(
+            text("SELECT id FROM teams WHERE tenant_id = :tenant_id AND is_active = true"),
+            {"tenant_id": current_user.tenant_id}
         )
-        teams_result = await landlord_db.execute(teams_query)
-        team_ids = [row[0] for row in teams_result.fetchall()]
+        team_ids = [row[0] for row in result.fetchall()]
 
-        # Count total members across all teams
+        # Count total members
         total_members = 0
         if team_ids:
-            members_query = select(func.count(team_members.c.user_id)).where(
-                team_members.c.team_id.in_(team_ids)
+            team_ids_str = ','.join([f"'{str(tid)}'" for tid in team_ids])
+            result = await db.execute(
+                text(f"SELECT COUNT(*) FROM team_members WHERE team_id IN ({team_ids_str})")
             )
-            members_result = await landlord_db.execute(members_query)
-            total_members = members_result.scalar() or 0
+            total_members = result.scalar() or 0
 
         avg_members = total_members / total_teams if total_teams > 0 else 0
 
@@ -239,7 +231,7 @@ async def get_team_stats(
             "total_teams": total_teams,
             "total_members": total_members,
             "avg_members_per_team": round(avg_members, 1),
-            "pending_invitations": 0,  # TODO: Implement invitations
+            "pending_invitations": 0,
         }
     except Exception as e:
         print(f"[TEAMS] Error fetching team stats: {e}")
@@ -254,24 +246,36 @@ async def get_team_stats(
 @router.get("", response_model=List[TeamResponse])
 async def get_teams(
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Get all teams for the current tenant
-    """
+    """Get all teams for the current tenant"""
     try:
-        # Query teams from landlord DB (no joins)
-        query = select(Team).where(
-            and_(Team.tenant_id == current_user.tenant_id, Team.is_active == True)
+        result = await db.execute(
+            text("""
+                SELECT id, tenant_id, name, description, team_lead_id,
+                       is_active, created_by, created_at, updated_at
+                FROM teams
+                WHERE tenant_id = :tenant_id AND is_active = true
+                ORDER BY created_at DESC
+            """),
+            {"tenant_id": current_user.tenant_id}
         )
-        result = await landlord_db.execute(query)
-        teams = result.scalars().all()
+        rows = result.fetchall()
 
-        # Format each team by fetching users from tenant DB
         formatted_teams = []
-        for team in teams:
-            formatted_team = await format_team_response(team, landlord_db, tenant_db)
+        for row in rows:
+            team_dict = {
+                'id': row[0],
+                'tenant_id': row[1],
+                'name': row[2],
+                'description': row[3],
+                'team_lead_id': row[4],
+                'is_active': row[5],
+                'created_by': row[6],
+                'created_at': row[7],
+                'updated_at': row[8],
+            }
+            formatted_team = await format_team_response(team_dict, db)
             formatted_teams.append(formatted_team)
 
         return formatted_teams
@@ -289,31 +293,39 @@ async def get_teams(
 async def get_team(
     team_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Get a single team by ID
-    """
+    """Get a single team by ID"""
     try:
-        query = select(Team).where(
-            and_(
-                Team.id == team_id,
-                Team.tenant_id == current_user.tenant_id,
-                Team.is_active == True
-            )
+        result = await db.execute(
+            text("""
+                SELECT id, tenant_id, name, description, team_lead_id,
+                       is_active, created_by, created_at, updated_at
+                FROM teams
+                WHERE id = :team_id AND tenant_id = :tenant_id AND is_active = true
+            """),
+            {"team_id": team_id, "tenant_id": current_user.tenant_id}
         )
-        result = await landlord_db.execute(query)
-        team = result.scalar_one_or_none()
+        row = result.fetchone()
 
-        if not team:
+        if not row:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Team not found"
             )
 
-        formatted_team = await format_team_response(team, landlord_db, tenant_db)
-        return formatted_team
+        team_dict = {
+            'id': row[0],
+            'tenant_id': row[1],
+            'name': row[2],
+            'description': row[3],
+            'team_lead_id': row[4],
+            'is_active': row[5],
+            'created_by': row[6],
+            'created_at': row[7],
+            'updated_at': row[8],
+        }
+        return await format_team_response(team_dict, db)
     except HTTPException:
         raise
     except Exception as e:
@@ -331,28 +343,15 @@ async def create_team(
     request: CreateTeamRequest,
     http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Create a new team (tenant admin only)
-    """
+    """Create a new team (tenant admin only)"""
     try:
         # Check if user is tenant admin
         if current_user.role != 'tenant_admin':
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only tenant administrators can create teams"
-            )
-
-        # RBAC02 Task #15: Validate team limit enforcement
-        tenant_admin_service = TenantAdminService(tenant_db, landlord_db)
-        is_valid, error_message = await tenant_admin_service.validate_team_creation(current_user.tenant_id)
-
-        if not is_valid:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=error_message
             )
 
         # Validate team lead is in member list if provided
@@ -364,39 +363,46 @@ async def create_team(
                 )
 
         # Create team
-        team = Team(
-            tenant_id=current_user.tenant_id,
-            name=request.name,
-            description=request.description,
-            team_lead_id=UUID(request.team_lead_id) if request.team_lead_id else None,
-            created_by=current_user.id,
+        result = await db.execute(
+            text("""
+                INSERT INTO teams (tenant_id, name, description, team_lead_id, created_by, is_active, created_at, updated_at)
+                VALUES (:tenant_id, :name, :description, :team_lead_id, :created_by, true, NOW(), NOW())
+                RETURNING id, tenant_id, name, description, team_lead_id, is_active, created_by, created_at, updated_at
+            """),
+            {
+                "tenant_id": current_user.tenant_id,
+                "name": request.name,
+                "description": request.description,
+                "team_lead_id": UUID(request.team_lead_id) if request.team_lead_id else None,
+                "created_by": current_user.id,
+            }
         )
-
-        landlord_db.add(team)
-        await landlord_db.flush()
+        row = result.fetchone()
+        team_id = row[0]
 
         # Add members
         if request.member_ids:
             for member_id in request.member_ids:
-                insert_stmt = team_members.insert().values(
-                    team_id=team.id,
-                    user_id=UUID(member_id),
-                    added_at=datetime.utcnow()
+                await db.execute(
+                    text("""
+                        INSERT INTO team_members (team_id, user_id, added_at)
+                        VALUES (:team_id, :user_id, NOW())
+                    """),
+                    {"team_id": team_id, "user_id": UUID(member_id)}
                 )
-                await landlord_db.execute(insert_stmt)
 
-        await landlord_db.commit()
+        await db.commit()
 
-        # Log audit - use tenant_db for audit logs (stored in tenant schema)
+        # Log audit
         await log_audit(
-            db=tenant_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_CREATED,
             entity_type="team",
-            entity_id=team.id,
+            entity_id=team_id,
             details={
-                "team_name": team.name,
+                "team_name": request.name,
                 "member_count": len(request.member_ids) if request.member_ids else 0,
             },
             ip_address=http_request.client.host if http_request.client else None,
@@ -404,12 +410,22 @@ async def create_team(
         )
 
         # Return formatted team
-        formatted_team = await format_team_response(team, landlord_db, tenant_db)
-        return formatted_team
+        team_dict = {
+            'id': row[0],
+            'tenant_id': row[1],
+            'name': row[2],
+            'description': row[3],
+            'team_lead_id': row[4],
+            'is_active': row[5],
+            'created_by': row[6],
+            'created_at': row[7],
+            'updated_at': row[8],
+        }
+        return await format_team_response(team_dict, db)
     except HTTPException:
         raise
     except Exception as e:
-        await landlord_db.rollback()
+        await db.rollback()
         print(f"[TEAMS] Error creating team: {e}")
         import traceback
         traceback.print_exc()
@@ -425,77 +441,109 @@ async def update_team(
     request: UpdateTeamRequest,
     http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Update a team
-    """
+    """Update a team"""
     try:
-        # Get team
-        query = select(Team).where(
-            and_(
-                Team.id == team_id,
-                Team.tenant_id == current_user.tenant_id,
-                Team.is_active == True
-            )
+        # Check team exists
+        result = await db.execute(
+            text("""
+                SELECT id, tenant_id, name, description, team_lead_id,
+                       is_active, created_by, created_at, updated_at
+                FROM teams
+                WHERE id = :team_id AND tenant_id = :tenant_id AND is_active = true
+            """),
+            {"team_id": team_id, "tenant_id": current_user.tenant_id}
         )
-        result = await landlord_db.execute(query)
-        team = result.scalar_one_or_none()
+        row = result.fetchone()
 
-        if not team:
+        if not row:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Team not found"
             )
 
-        # Update fields
-        if request.name is not None:
-            team.name = request.name
-        if request.description is not None:
-            team.description = request.description
-        if request.team_lead_id is not None:
-            team.team_lead_id = UUID(request.team_lead_id) if request.team_lead_id else None
+        # Build update query dynamically
+        updates = []
+        params = {"team_id": team_id}
 
-        team.updated_at = datetime.utcnow()
+        if request.name is not None:
+            updates.append("name = :name")
+            params["name"] = request.name
+        if request.description is not None:
+            updates.append("description = :description")
+            params["description"] = request.description
+        if request.team_lead_id is not None:
+            updates.append("team_lead_id = :team_lead_id")
+            params["team_lead_id"] = UUID(request.team_lead_id) if request.team_lead_id else None
+
+        updates.append("updated_at = NOW()")
+
+        if updates:
+            await db.execute(
+                text(f"UPDATE teams SET {', '.join(updates)} WHERE id = :team_id"),
+                params
+            )
 
         # Update members if provided
         if request.member_ids is not None:
             # Remove existing members
-            delete_stmt = team_members.delete().where(team_members.c.team_id == team_id)
-            await landlord_db.execute(delete_stmt)
+            await db.execute(
+                text("DELETE FROM team_members WHERE team_id = :team_id"),
+                {"team_id": team_id}
+            )
 
             # Add new members
             for member_id in request.member_ids:
-                insert_stmt = team_members.insert().values(
-                    team_id=team.id,
-                    user_id=UUID(member_id),
-                    added_at=datetime.utcnow()
+                await db.execute(
+                    text("""
+                        INSERT INTO team_members (team_id, user_id, added_at)
+                        VALUES (:team_id, :user_id, NOW())
+                    """),
+                    {"team_id": team_id, "user_id": UUID(member_id)}
                 )
-                await landlord_db.execute(insert_stmt)
 
-        await landlord_db.commit()
+        await db.commit()
 
         # Log audit
         await log_audit(
-            db=tenant_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_UPDATED,
             entity_type="team",
-            entity_id=team.id,
-            details={"team_name": team.name},
+            entity_id=team_id,
+            details={"team_name": request.name or row[2]},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
         )
 
-        # Return formatted team
-        formatted_team = await format_team_response(team, landlord_db, tenant_db)
-        return formatted_team
+        # Fetch updated team
+        result = await db.execute(
+            text("""
+                SELECT id, tenant_id, name, description, team_lead_id,
+                       is_active, created_by, created_at, updated_at
+                FROM teams WHERE id = :team_id
+            """),
+            {"team_id": team_id}
+        )
+        updated_row = result.fetchone()
+        team_dict = {
+            'id': updated_row[0],
+            'tenant_id': updated_row[1],
+            'name': updated_row[2],
+            'description': updated_row[3],
+            'team_lead_id': updated_row[4],
+            'is_active': updated_row[5],
+            'created_by': updated_row[6],
+            'created_at': updated_row[7],
+            'updated_at': updated_row[8],
+        }
+        return await format_team_response(team_dict, db)
     except HTTPException:
         raise
     except Exception as e:
-        await landlord_db.rollback()
+        await db.rollback()
         print(f"[TEAMS] Error updating team: {e}")
         import traceback
         traceback.print_exc()
@@ -510,45 +558,42 @@ async def delete_team(
     team_id: UUID,
     http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Soft delete a team
-    """
+    """Soft delete a team"""
     try:
-        # Get team
-        query = select(Team).where(
-            and_(
-                Team.id == team_id,
-                Team.tenant_id == current_user.tenant_id,
-                Team.is_active == True
-            )
+        # Check team exists
+        result = await db.execute(
+            text("SELECT name FROM teams WHERE id = :team_id AND tenant_id = :tenant_id AND is_active = true"),
+            {"team_id": team_id, "tenant_id": current_user.tenant_id}
         )
-        result = await landlord_db.execute(query)
-        team = result.scalar_one_or_none()
+        row = result.fetchone()
 
-        if not team:
+        if not row:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Team not found"
             )
 
-        # Soft delete
-        team.is_active = False
-        team.updated_at = datetime.utcnow()
+        team_name = row[0]
 
-        await landlord_db.commit()
+        # Soft delete
+        await db.execute(
+            text("UPDATE teams SET is_active = false, updated_at = NOW() WHERE id = :team_id"),
+            {"team_id": team_id}
+        )
+
+        await db.commit()
 
         # Log audit
         await log_audit(
-            db=tenant_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_DELETED,
             entity_type="team",
-            entity_id=team.id,
-            details={"team_name": team.name},
+            entity_id=team_id,
+            details={"team_name": team_name},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
         )
@@ -557,7 +602,7 @@ async def delete_team(
     except HTTPException:
         raise
     except Exception as e:
-        await landlord_db.rollback()
+        await db.rollback()
         print(f"[TEAMS] Error deleting team: {e}")
         import traceback
         traceback.print_exc()
@@ -573,89 +618,96 @@ async def add_team_members(
     request: AddMembersRequest,
     http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Add members to a team
-    """
+    """Add members to a team"""
     try:
-        # Get team
-        query = select(Team).where(
-            and_(
-                Team.id == team_id,
-                Team.tenant_id == current_user.tenant_id,
-                Team.is_active == True
-            )
+        # Check team exists
+        result = await db.execute(
+            text("""
+                SELECT id, tenant_id, name, description, team_lead_id,
+                       is_active, created_by, created_at, updated_at
+                FROM teams
+                WHERE id = :team_id AND tenant_id = :tenant_id AND is_active = true
+            """),
+            {"team_id": team_id, "tenant_id": current_user.tenant_id}
         )
-        result = await landlord_db.execute(query)
-        team = result.scalar_one_or_none()
+        row = result.fetchone()
 
-        if not team:
+        if not row:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Team not found"
             )
 
         # Add members
-        from app.middleware.unit_visibility import log_team_membership_change
-
         for member_id in request.member_ids:
             # Check if already exists
-            check_query = select(team_members).where(
-                and_(
-                    team_members.c.team_id == team_id,
-                    team_members.c.user_id == UUID(member_id)
-                )
+            check_result = await db.execute(
+                text("SELECT 1 FROM team_members WHERE team_id = :team_id AND user_id = :user_id"),
+                {"team_id": team_id, "user_id": UUID(member_id)}
             )
-            check_result = await landlord_db.execute(check_query)
             if check_result.fetchone():
                 continue  # Skip if already a member
 
-            insert_stmt = team_members.insert().values(
-                team_id=team.id,
-                user_id=UUID(member_id),
-                added_at=datetime.utcnow()
-            )
-            await landlord_db.execute(insert_stmt)
-
-            # Team-Level Usage Visibility: Log membership history
-            await log_team_membership_change(
-                db=tenant_db,
-                tenant_id=current_user.tenant_id,
-                team_id=team.id,
-                team_name=team.name,
-                user_id=UUID(member_id),
-                event_type="JOINED",
-                changed_by=current_user.id,
+            await db.execute(
+                text("""
+                    INSERT INTO team_members (team_id, user_id, added_at)
+                    VALUES (:team_id, :user_id, NOW())
+                """),
+                {"team_id": team_id, "user_id": UUID(member_id)}
             )
 
-        team.updated_at = datetime.utcnow()
-        await landlord_db.commit()
+        # Update team timestamp
+        await db.execute(
+            text("UPDATE teams SET updated_at = NOW() WHERE id = :team_id"),
+            {"team_id": team_id}
+        )
+
+        await db.commit()
 
         # Log audit
         await log_audit(
-            db=tenant_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_MEMBERS_ADDED,
             entity_type="team",
-            entity_id=team.id,
+            entity_id=team_id,
             details={
-                "team_name": team.name,
+                "team_name": row[2],
                 "members_added": len(request.member_ids)
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
         )
 
-        # Return formatted team
-        formatted_team = await format_team_response(team, landlord_db, tenant_db)
-        return formatted_team
+        # Fetch updated team
+        result = await db.execute(
+            text("""
+                SELECT id, tenant_id, name, description, team_lead_id,
+                       is_active, created_by, created_at, updated_at
+                FROM teams WHERE id = :team_id
+            """),
+            {"team_id": team_id}
+        )
+        updated_row = result.fetchone()
+        team_dict = {
+            'id': updated_row[0],
+            'tenant_id': updated_row[1],
+            'name': updated_row[2],
+            'description': updated_row[3],
+            'team_lead_id': updated_row[4],
+            'is_active': updated_row[5],
+            'created_by': updated_row[6],
+            'created_at': updated_row[7],
+            'updated_at': updated_row[8],
+        }
+        return await format_team_response(team_dict, db)
     except HTTPException:
         raise
     except Exception as e:
-        await landlord_db.rollback()
+        await db.rollback()
         print(f"[TEAMS] Error adding team members: {e}")
         import traceback
         traceback.print_exc()
@@ -671,67 +723,55 @@ async def remove_team_member(
     member_id: UUID,
     http_request: Request,
     current_user: CurrentUser = Depends(get_current_user),
-    landlord_db: AsyncSession = Depends(get_db),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Remove a member from a team
-    """
+    """Remove a member from a team"""
     try:
-        # Get team
-        query = select(Team).where(
-            and_(
-                Team.id == team_id,
-                Team.tenant_id == current_user.tenant_id,
-                Team.is_active == True
-            )
+        # Check team exists
+        result = await db.execute(
+            text("SELECT name, team_lead_id FROM teams WHERE id = :team_id AND tenant_id = :tenant_id AND is_active = true"),
+            {"team_id": team_id, "tenant_id": current_user.tenant_id}
         )
-        result = await landlord_db.execute(query)
-        team = result.scalar_one_or_none()
+        row = result.fetchone()
 
-        if not team:
+        if not row:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Team not found"
             )
 
-        # Remove member
-        delete_stmt = team_members.delete().where(
-            and_(
-                team_members.c.team_id == team_id,
-                team_members.c.user_id == member_id
-            )
-        )
-        await landlord_db.execute(delete_stmt)
+        team_name = row[0]
+        team_lead_id = row[1]
 
-        # Team-Level Usage Visibility: Log membership history
-        from app.middleware.unit_visibility import log_team_membership_change
-        await log_team_membership_change(
-            db=tenant_db,
-            tenant_id=current_user.tenant_id,
-            team_id=team.id,
-            team_name=team.name,
-            user_id=member_id,
-            event_type="LEFT",
-            changed_by=current_user.id,
+        # Remove member
+        await db.execute(
+            text("DELETE FROM team_members WHERE team_id = :team_id AND user_id = :user_id"),
+            {"team_id": team_id, "user_id": member_id}
         )
 
         # If team lead was removed, clear team lead
-        if team.team_lead_id == member_id:
-            team.team_lead_id = None
+        if team_lead_id == member_id:
+            await db.execute(
+                text("UPDATE teams SET team_lead_id = NULL, updated_at = NOW() WHERE id = :team_id"),
+                {"team_id": team_id}
+            )
+        else:
+            await db.execute(
+                text("UPDATE teams SET updated_at = NOW() WHERE id = :team_id"),
+                {"team_id": team_id}
+            )
 
-        team.updated_at = datetime.utcnow()
-        await landlord_db.commit()
+        await db.commit()
 
         # Log audit
         await log_audit(
-            db=tenant_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.TEAM_MEMBER_REMOVED,
             entity_type="team",
-            entity_id=team.id,
-            details={"team_name": team.name, "member_id": str(member_id)},
+            entity_id=team_id,
+            details={"team_name": team_name, "member_id": str(member_id)},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
         )
@@ -740,7 +780,7 @@ async def remove_team_member(
     except HTTPException:
         raise
     except Exception as e:
-        await landlord_db.rollback()
+        await db.rollback()
         print(f"[TEAMS] Error removing team member: {e}")
         import traceback
         traceback.print_exc()
