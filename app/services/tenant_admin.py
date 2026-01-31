@@ -15,22 +15,10 @@ from app.models.audit import AuditAction
 logger = logging.getLogger(__name__)
 
 
-# Default features for paid plans not in PLAN_FEATURES (e.g., Agency Starter, Agency Professional from Admin API)
-DEFAULT_PAID_PLAN = {
-    "plan_name": "Paid Plan",
-    "teams_enabled": True,
-    "max_teams": 10,
-    "max_team_size": 20,
-    "features": ["jd", "resumes", "assessments", "analytics", "internal_db", "ai_interview"],
-    "can_manage_users": True,
-    "can_view_billing": True,
-    "can_view_usage": True,
-}
-
-# Plan feature definitions - which features are available per plan
-# For plans not in this list (plan_id > 5), DEFAULT_PAID_PLAN is used
-PLAN_FEATURES = {
-    1: {  # Free Trial
+# Plan feature definitions by name (case-insensitive matching)
+# Used when plan_id is from external system (Admin API) and not in known ID range
+PLAN_FEATURES_BY_NAME = {
+    "free": {
         "plan_name": "Free Trial",
         "teams_enabled": False,
         "max_teams": 0,
@@ -40,7 +28,17 @@ PLAN_FEATURES = {
         "can_view_billing": True,
         "can_view_usage": True,
     },
-    2: {  # Starter
+    "trial": {
+        "plan_name": "Free Trial",
+        "teams_enabled": False,
+        "max_teams": 0,
+        "max_team_size": 0,
+        "features": ["jd", "resumes", "assessments"],
+        "can_manage_users": True,
+        "can_view_billing": True,
+        "can_view_usage": True,
+    },
+    "starter": {
         "plan_name": "Starter",
         "teams_enabled": False,
         "max_teams": 0,
@@ -50,7 +48,7 @@ PLAN_FEATURES = {
         "can_view_billing": True,
         "can_view_usage": True,
     },
-    3: {  # Professional
+    "professional": {
         "plan_name": "Professional",
         "teams_enabled": True,
         "max_teams": 5,
@@ -60,7 +58,7 @@ PLAN_FEATURES = {
         "can_view_billing": True,
         "can_view_usage": True,
     },
-    4: {  # Enterprise
+    "enterprise": {
         "plan_name": "Enterprise",
         "teams_enabled": True,
         "max_teams": -1,  # Unlimited
@@ -70,7 +68,7 @@ PLAN_FEATURES = {
         "can_view_billing": True,
         "can_view_usage": True,
     },
-    5: {  # Custom
+    "custom": {
         "plan_name": "Custom",
         "teams_enabled": True,
         "max_teams": -1,
@@ -81,6 +79,57 @@ PLAN_FEATURES = {
         "can_view_usage": True,
     },
 }
+
+# Default features for unknown plans (fallback - assumes basic paid plan WITHOUT teams)
+DEFAULT_PAID_PLAN = {
+    "plan_name": "Paid Plan",
+    "teams_enabled": False,  # Default to no teams for unknown plans
+    "max_teams": 0,
+    "max_team_size": 0,
+    "features": ["jd", "resumes", "assessments", "analytics"],
+    "can_manage_users": True,
+    "can_view_billing": True,
+    "can_view_usage": True,
+}
+
+# Plan feature definitions - which features are available per plan
+# For plans not in this list (plan_id > 5), we check plan_name
+PLAN_FEATURES = {
+    1: PLAN_FEATURES_BY_NAME["trial"],   # Free Trial
+    2: PLAN_FEATURES_BY_NAME["starter"],  # Starter
+    3: PLAN_FEATURES_BY_NAME["professional"],  # Professional
+    4: PLAN_FEATURES_BY_NAME["enterprise"],  # Enterprise
+    5: PLAN_FEATURES_BY_NAME["custom"],  # Custom
+}
+
+
+def get_plan_features_by_name(plan_name: str) -> Dict[str, Any]:
+    """
+    Get plan features by matching plan name (case-insensitive).
+    Matches if the plan name contains any of the known plan type keywords.
+    E.g., "Agency Starter Monthly" matches "starter"
+    """
+    if not plan_name:
+        return DEFAULT_PAID_PLAN
+
+    plan_name_lower = plan_name.lower()
+
+    # Check for plan type keywords in the plan name
+    # Order matters - check more specific first
+    if "enterprise" in plan_name_lower:
+        return PLAN_FEATURES_BY_NAME["enterprise"]
+    elif "professional" in plan_name_lower:
+        return PLAN_FEATURES_BY_NAME["professional"]
+    elif "starter" in plan_name_lower:
+        return PLAN_FEATURES_BY_NAME["starter"]
+    elif "trial" in plan_name_lower or "free" in plan_name_lower:
+        return PLAN_FEATURES_BY_NAME["trial"]
+    elif "custom" in plan_name_lower:
+        return PLAN_FEATURES_BY_NAME["custom"]
+
+    # Unknown plan name - default to basic paid plan (no teams)
+    logger.info(f"Unknown plan name '{plan_name}', using DEFAULT_PAID_PLAN")
+    return DEFAULT_PAID_PLAN
 
 
 class TenantAdminService:
@@ -202,8 +251,10 @@ class TenantAdminService:
     async def get_plan_features(self, tenant_id: UUID = None) -> Dict[str, Any]:
         """
         Get features available for the tenant's current plan.
+        Uses plan_id if known (1-5), otherwise matches by plan_name.
         """
         plan_id = 1  # Default to Free Trial
+        plan_name = None
 
         # Try to get plan from company_settings first
         try:
@@ -211,8 +262,11 @@ class TenantAdminService:
                 text("SELECT current_plan_id, current_plan_name FROM company_settings LIMIT 1")
             )
             row = result.fetchone()
-            if row and row[0]:
-                plan_id = row[0]
+            if row:
+                if row[0]:
+                    plan_id = row[0]
+                if row[1]:
+                    plan_name = row[1]
         except Exception as e:
             logger.debug(f"Error getting plan from company_settings: {e}")
 
@@ -229,16 +283,21 @@ class TenantAdminService:
                 except Exception as e2:
                     logger.debug(f"Error getting plan from tenants: {e2}")
 
-        # For plan_id 1 (Free Trial), use PLAN_FEATURES[1]
-        # For other unknown plans (e.g., from Admin API like plan_id 62), use DEFAULT_PAID_PLAN
+        # If plan_id is in known range (1-5), use PLAN_FEATURES
         if plan_id in PLAN_FEATURES:
+            logger.debug(f"Using PLAN_FEATURES for plan_id: {plan_id}")
             return PLAN_FEATURES[plan_id]
-        elif plan_id == 1:
-            return PLAN_FEATURES[1]
-        else:
-            # Unknown plan_id > 1 (likely a paid plan from Admin API)
-            logger.info(f"Using DEFAULT_PAID_PLAN for unknown plan_id: {plan_id}")
-            return DEFAULT_PAID_PLAN
+
+        # For unknown plan_id (e.g., from Admin API like plan_id 62),
+        # try to match by plan_name
+        if plan_name:
+            features = get_plan_features_by_name(plan_name)
+            logger.info(f"Matched plan by name: plan_id={plan_id}, plan_name='{plan_name}', teams_enabled={features.get('teams_enabled')}")
+            return features
+
+        # Last fallback - unknown plan without name
+        logger.info(f"Using DEFAULT_PAID_PLAN for unknown plan_id: {plan_id} (no plan_name)")
+        return DEFAULT_PAID_PLAN
 
     async def is_feature_available(self, feature: str, tenant_id: UUID = None) -> bool:
         """

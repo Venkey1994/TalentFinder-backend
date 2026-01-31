@@ -24,6 +24,8 @@ from app.routers import (
     tenant_lifecycle,
     unit_pool,
     teams,
+    chat,
+    notifications,
 )
 
 __all__ = [
@@ -49,4 +51,6 @@ __all__ = [
     "tenant_lifecycle",
     "unit_pool",
     "teams",
+    "chat",
+    "notifications",
 ]
