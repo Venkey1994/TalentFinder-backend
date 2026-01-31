@@ -1426,7 +1426,13 @@ class AssessmentService:
                             0
                         )
                     ).label('avg_score'),
-                ).join(AssessmentInvitation).join(Assessment, AssessmentInvitation.assessment_id == Assessment.id).where(AssessmentAttempt.completed_at.isnot(None))
+                ).select_from(AssessmentAttempt).join(
+                    AssessmentInvitation,
+                    AssessmentAttempt.invitation_id == AssessmentInvitation.id
+                ).join(
+                    Assessment,
+                    AssessmentAttempt.assessment_id == Assessment.id
+                ).where(AssessmentAttempt.completed_at.isnot(None))
 
                 if not self.skip_tenant_filter:
                     attempt_query = attempt_query.where(AssessmentInvitation.tenant_id == tenant_id)

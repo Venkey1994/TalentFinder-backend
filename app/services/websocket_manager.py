@@ -5,6 +5,7 @@ Manages WebSocket connections for real-time notifications.
 Each user can have multiple connections (multiple tabs/devices).
 """
 from fastapi import WebSocket
+from starlette.websockets import WebSocketState
 from typing import Dict, List, Set
 from uuid import UUID
 import json
@@ -47,8 +48,13 @@ class ConnectionManager:
         dead_connections = set()
         for websocket in self._connections[user_id]:
             try:
-                await websocket.send_json(message)
-                print(f"[WebSocket] Sent message to user {user_id}: {message.get('type')}")
+                # Check if WebSocket is still connected before sending
+                if websocket.client_state == WebSocketState.CONNECTED:
+                    await websocket.send_json(message)
+                    print(f"[WebSocket] Sent message to user {user_id}: {message.get('type')}")
+                else:
+                    print(f"[WebSocket] WebSocket for user {user_id} is not connected (state: {websocket.client_state})")
+                    dead_connections.add(websocket)
             except Exception as e:
                 print(f"[WebSocket] Failed to send to user {user_id}: {e}")
                 dead_connections.add(websocket)
@@ -58,6 +64,8 @@ class ConnectionManager:
             async with self._lock:
                 for ws in dead_connections:
                     self._connections[user_id].discard(ws)
+                if user_id in self._connections and not self._connections[user_id]:
+                    del self._connections[user_id]
 
     async def send_to_users(self, user_ids: List[str], message: dict):
         """Send a message to multiple users."""
