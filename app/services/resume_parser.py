@@ -11,8 +11,8 @@ import subprocess
 import platform
 import shutil
 from io import BytesIO
-from typing import Optional, List, Dict, Any
-from pydantic import BaseModel
+from typing import Optional, List, Dict, Any, Union
+from pydantic import BaseModel, field_validator
 from openai import AsyncOpenAI, OpenAI
 
 # Try to import optional dependencies
@@ -291,6 +291,100 @@ class ParsedLanguage(BaseModel):
     proficiency: Optional[str] = None  # Native, Fluent, Conversational, Basic
 
 
+def calculate_experience_years_from_history(experience_list: List[Dict[str, Any]]) -> Optional[float]:
+    """
+    Calculate total experience years from work history entries.
+    Uses start_date and end_date to compute actual experience.
+    This is more accurate than the summary which may be inflated.
+    """
+    if not experience_list:
+        return None
+
+    from datetime import datetime
+    import re
+
+    total_months = 0
+
+    for exp in experience_list:
+        if not isinstance(exp, dict):
+            continue
+
+        start_str = exp.get('start_date') or exp.get('start') or ''
+        end_str = exp.get('end_date') or exp.get('end') or ''
+
+        if not start_str:
+            continue
+
+        # Parse start date
+        start_date = None
+        try:
+            # Try various date formats
+            for fmt in ['%b %Y', '%B %Y', '%m/%Y', '%Y-%m', '%Y']:
+                try:
+                    start_date = datetime.strptime(start_str.strip(), fmt)
+                    break
+                except ValueError:
+                    continue
+
+            # Try to extract year and month from text like "Jan 2020" or "2020"
+            if not start_date:
+                year_match = re.search(r'(\d{4})', start_str)
+                if year_match:
+                    year = int(year_match.group(1))
+                    month = 1
+                    # Try to find month
+                    month_names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun',
+                                   'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+                    for i, m in enumerate(month_names):
+                        if m in start_str.lower():
+                            month = i + 1
+                            break
+                    start_date = datetime(year, month, 1)
+        except Exception:
+            continue
+
+        if not start_date:
+            continue
+
+        # Parse end date (or use current date if "Present")
+        end_date = datetime.now()
+        if end_str and end_str.lower() not in ['present', 'current', 'now', 'ongoing', '']:
+            try:
+                for fmt in ['%b %Y', '%B %Y', '%m/%Y', '%Y-%m', '%Y']:
+                    try:
+                        end_date = datetime.strptime(end_str.strip(), fmt)
+                        break
+                    except ValueError:
+                        continue
+
+                if end_date == datetime.now():  # Still not parsed
+                    year_match = re.search(r'(\d{4})', end_str)
+                    if year_match:
+                        year = int(year_match.group(1))
+                        month = 12
+                        month_names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun',
+                                       'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+                        for i, m in enumerate(month_names):
+                            if m in end_str.lower():
+                                month = i + 1
+                                break
+                        end_date = datetime(year, month, 1)
+            except Exception:
+                pass
+
+        # Calculate months for this job
+        if end_date > start_date:
+            months = (end_date.year - start_date.year) * 12 + (end_date.month - start_date.month)
+            total_months += max(0, months)
+
+    if total_months > 0:
+        years = round(total_months / 12, 1)
+        print(f"[RESUME-PARSER] Calculated experience from history: {years} years ({total_months} months)")
+        return years
+
+    return None
+
+
 class ParsedResume(BaseModel):
     candidate_name: Optional[str] = None
     email: Optional[str] = None
@@ -325,6 +419,17 @@ class ParsedResume(BaseModel):
     is_valid_resume: bool = False
     detected_document_type: Optional[str] = None  # Type of document if not a resume
     rejection_reason: Optional[str] = None  # Detailed reason for rejection
+
+    @field_validator('additional_info', mode='before')
+    @classmethod
+    def convert_additional_info_to_string(cls, v):
+        """Convert list to string if OpenAI returns a list instead of string"""
+        if v is None:
+            return None
+        if isinstance(v, list):
+            # Join list items with newlines
+            return '\n'.join(str(item) for item in v)
+        return str(v)
 
 
 class ResumeParserService:
@@ -1043,8 +1148,13 @@ class ResumeParserService:
         Parse resume text using OpenAI.
         Based on location.py Validate_resume_content and resume_parsing_function.
         """
-        if not self.client or not text.strip():
-            return ParsedResume(is_valid_resume=False)
+        if not self.client:
+            print("[RESUME-PARSER] ERROR: OpenAI client not initialized. Check OPENAI_API_KEY in .env")
+            return ParsedResume(is_valid_resume=False, rejection_reason="OpenAI API key not configured")
+
+        if not text.strip():
+            print("[RESUME-PARSER] ERROR: No text extracted from resume file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         try:
             # Comprehensive parsing prompt with strict document classification
@@ -1365,6 +1475,19 @@ CRITICAL RULES:
             print(f"[RESUME-PARSER] Final current_title: {current_title}")
             print(f"[RESUME-PARSER] Final current_company: {current_company}")
 
+            # Calculate experience from work history (more accurate than summary)
+            experience_list = data.get('experience', [])
+            calculated_exp = calculate_experience_years_from_history(experience_list)
+            ai_extracted_exp = data.get('total_experience_years')
+
+            # Prefer calculated experience from work history over AI-extracted from summary
+            if calculated_exp is not None:
+                final_experience = calculated_exp
+                print(f"[RESUME-PARSER] Using CALCULATED experience: {final_experience} years (AI said: {ai_extracted_exp})")
+            else:
+                final_experience = ai_extracted_exp
+                print(f"[RESUME-PARSER] Using AI-extracted experience: {final_experience} years (could not calculate from history)")
+
             return ParsedResume(
                 candidate_name=data.get('candidate_name'),
                 email=data.get('email'),
@@ -1377,7 +1500,7 @@ CRITICAL RULES:
                 skills=data.get('skills', []),
                 technical_skills=data.get('technical_skills', []),
                 soft_skills=data.get('soft_skills', []),
-                total_experience_years=data.get('total_experience_years'),
+                total_experience_years=final_experience,
                 experience=data.get('experience', []),
                 education=data.get('education', []),
                 certifications=data.get('certifications', []),
@@ -1411,14 +1534,27 @@ CRITICAL RULES:
 
     async def parse_resume(self, file_content: bytes, filename: str) -> ParsedResume:
         """Main method to extract text and parse resume"""
+        print(f"[RESUME-PARSER] Starting parse for: {filename}")
+        print(f"[RESUME-PARSER] File size: {len(file_content)} bytes")
+
         # Extract text
-        text = self.extract_text(file_content, filename)
+        try:
+            text = self.extract_text(file_content, filename)
+            print(f"[RESUME-PARSER] Text extracted: {len(text) if text else 0} chars")
+            if text:
+                print(f"[RESUME-PARSER] Text preview: {text[:200]}...")
+        except Exception as e:
+            print(f"[RESUME-PARSER] ERROR during text extraction: {e}")
+            return ParsedResume(is_valid_resume=False, rejection_reason=f"Text extraction failed: {str(e)}")
 
         if not text:
-            return ParsedResume(is_valid_resume=False)
+            print("[RESUME-PARSER] ERROR: No text extracted from file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         # Parse with AI
+        print("[RESUME-PARSER] Calling OpenAI for parsing...")
         parsed = await self.parse_resume_with_ai(text)
+        print(f"[RESUME-PARSER] Parse complete. candidate_name: {parsed.candidate_name}, is_valid: {parsed.is_valid_resume}")
 
         return parsed
 
@@ -1426,8 +1562,13 @@ CRITICAL RULES:
         """
         Synchronous version of parse_resume_with_ai for Celery tasks.
         """
-        if not self.sync_client or not text.strip():
-            return ParsedResume(is_valid_resume=False)
+        if not self.sync_client:
+            print("[RESUME-PARSER-SYNC] ERROR: OpenAI client not initialized. Check OPENAI_API_KEY in .env")
+            return ParsedResume(is_valid_resume=False, rejection_reason="OpenAI API key not configured")
+
+        if not text.strip():
+            print("[RESUME-PARSER-SYNC] ERROR: No text extracted from resume file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         try:
             system_prompt = """You are an expert resume parser and information extractor.
@@ -1733,6 +1874,18 @@ CRITICAL RULES:
                     second_exp = experience_list[1] if isinstance(experience_list[1], dict) else {}
                     previous_company = second_exp.get('company') or second_exp.get('company_name') or second_exp.get('employer')
 
+            # Calculate experience from work history (more accurate than summary)
+            calculated_exp = calculate_experience_years_from_history(experience_list)
+            ai_extracted_exp = data.get('total_experience_years')
+
+            # Prefer calculated experience from work history over AI-extracted from summary
+            if calculated_exp is not None:
+                final_experience = calculated_exp
+                print(f"[RESUME-PARSER-SYNC] Using CALCULATED experience: {final_experience} years (AI said: {ai_extracted_exp})")
+            else:
+                final_experience = ai_extracted_exp
+                print(f"[RESUME-PARSER-SYNC] Using AI-extracted experience: {final_experience} years")
+
             return ParsedResume(
                 candidate_name=data.get('candidate_name'),
                 email=data.get('email'),
@@ -1745,7 +1898,7 @@ CRITICAL RULES:
                 skills=data.get('skills', []),
                 technical_skills=data.get('technical_skills', []),
                 soft_skills=data.get('soft_skills', []),
-                total_experience_years=data.get('total_experience_years'),
+                total_experience_years=final_experience,
                 experience=data.get('experience', []),
                 education=data.get('education', []),
                 certifications=data.get('certifications', []),

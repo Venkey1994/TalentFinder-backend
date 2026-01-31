@@ -180,6 +180,16 @@ async def register_tenant(
 
     logger.info(f"Registration request from IP: {client_ip} for email: {payload.email}")
 
+    # Check if email is already registered BEFORE sending OTP
+    # This prevents users from going through the entire signup flow only to find out email exists
+    provisioning_service = ProvisioningService(db)
+    email_available, email_msg = await provisioning_service.check_email_available(email_lower)
+    if not email_available:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This email is already registered. Please use a different email or login to your existing account."
+        )
+
     # Store registration data in database (survives backend restarts)
     from sqlalchemy import select, delete
 

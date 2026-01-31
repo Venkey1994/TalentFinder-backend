@@ -401,6 +401,49 @@ async def get_token_payload(token: str = Depends(oauth2_scheme)) -> dict:
         raise credentials_exception
 
 
+@dataclass
+class WebSocketUser:
+    """Minimal user info for WebSocket connections."""
+    id: UUID
+    tenant_id: UUID
+    name: str
+    email: str
+    role: str
+
+
+async def get_current_user_ws(token: str) -> Optional[WebSocketUser]:
+    """
+    Authenticate a WebSocket connection using a JWT token.
+    Returns minimal user info needed for WebSocket operations.
+    Returns None if authentication fails (instead of raising exception).
+    """
+    try:
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET_KEY,
+            algorithms=[settings.JWT_ALGORITHM],
+        )
+        user_id = payload.get("sub")
+        tenant_id = payload.get("tenant_id")
+
+        if not user_id or not tenant_id:
+            return None
+
+        return WebSocketUser(
+            id=UUID(user_id),
+            tenant_id=UUID(tenant_id),
+            name=payload.get("name", "User"),
+            email=payload.get("email", ""),
+            role=payload.get("role", "user"),
+        )
+    except JWTError as e:
+        print(f"[WebSocket Auth] JWT error: {e}")
+        return None
+    except Exception as e:
+        print(f"[WebSocket Auth] Error: {e}")
+        return None
+
+
 async def get_current_user(
     request: Request,
     payload: dict = Depends(get_token_payload),
@@ -729,12 +772,17 @@ async def get_current_user(
                     tenant_user = TenantUser()
                     # Map all columns from row to object
                     # Skip properties that don't have setters (like 'name' which is a @property)
+                    # Also skip computed properties that aren't actual database columns
+                    readonly_properties = {'name', 'permissions_dict'}  # Known read-only properties
                     for key in row._mapping.keys():
+                        if key in readonly_properties:
+                            continue  # Skip known read-only properties
                         try:
                             setattr(tenant_user, key, row._mapping[key])
                         except AttributeError as e:
-                            # Skip read-only properties
-                            if 'has no setter' in str(e):
+                            # Skip read-only properties (catch both error message formats)
+                            error_msg = str(e).lower()
+                            if 'has no setter' in error_msg or "can't set attribute" in error_msg:
                                 print(f"[AUTH] Skipping read-only property: {key}")
                             else:
                                 raise

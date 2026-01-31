@@ -10,6 +10,12 @@ from uuid import UUID
 from datetime import datetime
 from enum import Enum
 
+try:
+    from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+    TENACITY_AVAILABLE = True
+except ImportError:
+    TENACITY_AVAILABLE = False
+
 from app.config import settings
 
 
@@ -250,39 +256,78 @@ def _get_resource_type(activity_type: str) -> str:
     return ACTIVITY_TO_RESOURCE.get(activity_type, "INTEGRATION_API")
 
 
+async def _post_activity_to_api_with_retry(payload: Dict[str, Any]) -> bool:
+    """
+    Post activity to the control plane API with retry logic.
+    Retries 3 times with exponential backoff on timeout/connection errors.
+    """
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            f"{ADMIN_API_URL}/external/activity/log",
+            json=payload,
+            timeout=5.0,
+            headers={"Content-Type": "application/json"}
+        )
+        response.raise_for_status()
+        return True
+
+
 async def _post_activity_to_api(payload: Dict[str, Any]) -> bool:
     """
     Post activity to the control plane API.
     Returns True if successful, False otherwise.
+    Includes retry logic for transient failures (3 attempts with exponential backoff).
     """
     if not ADMIN_API_URL:
         print("[ACTIVITY] ADMIN_API_URL not configured, skipping activity log")
         return False
 
-    url = f"{ADMIN_API_URL}/external/activity/log"
+    max_retries = 3
+    retry_count = 0
 
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                url,
-                json=payload,
-                timeout=5.0,  # Short timeout - don't block main flow
-                headers={"Content-Type": "application/json"}
-            )
+    while retry_count < max_retries:
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"{ADMIN_API_URL}/external/activity/log",
+                    json=payload,
+                    timeout=5.0,  # Short timeout - don't block main flow
+                    headers={"Content-Type": "application/json"}
+                )
 
-            if response.status_code in (200, 201):
-                print(f"[ACTIVITY] Logged: {payload.get('activity_type')} for tenant {payload.get('tenant_id')}")
-                return True
+                if response.status_code in (200, 201):
+                    print(f"[ACTIVITY] Logged: {payload.get('activity_type')} for tenant {payload.get('tenant_id')}")
+                    return True
+                elif response.status_code >= 500:
+                    # Server error - retry
+                    retry_count += 1
+                    if retry_count < max_retries:
+                        wait_time = 2 ** retry_count  # Exponential backoff: 2, 4 seconds
+                        print(f"[ACTIVITY] Server error {response.status_code}, retrying in {wait_time}s... ({retry_count}/{max_retries})")
+                        await asyncio.sleep(wait_time)
+                        continue
+                    else:
+                        print(f"[ACTIVITY] API error {response.status_code} after {max_retries} retries: {response.text[:200]}")
+                        return False
+                else:
+                    # Client error - don't retry
+                    print(f"[ACTIVITY] API error {response.status_code}: {response.text[:200]}")
+                    return False
+
+        except (httpx.TimeoutException, httpx.ConnectError) as e:
+            retry_count += 1
+            if retry_count < max_retries:
+                wait_time = 2 ** retry_count
+                print(f"[ACTIVITY] {type(e).__name__}, retrying in {wait_time}s... ({retry_count}/{max_retries})")
+                await asyncio.sleep(wait_time)
             else:
-                print(f"[ACTIVITY] API error {response.status_code}: {response.text[:200]}")
+                print(f"[ACTIVITY] Failed after {max_retries} retries: {type(e).__name__}")
                 return False
+        except Exception as e:
+            print(f"[ACTIVITY] Error posting to API: {e}")
+            return False
 
-    except httpx.TimeoutException:
-        print(f"[ACTIVITY] Timeout posting to API")
-        return False
-    except Exception as e:
-        print(f"[ACTIVITY] Error posting to API: {e}")
-        return False
+    return False
 
 
 def log_activity_async(
@@ -339,6 +384,74 @@ def log_activity_async(
     except RuntimeError:
         # No event loop running (e.g., in sync context) - just skip
         print(f"[ACTIVITY] No event loop, skipping: {activity_type}")
+
+
+def log_activity_with_failure(
+    tenant_id: UUID,
+    user_id: Optional[UUID],
+    user_email: Optional[str],
+    activity_type: str,
+    resource_id: Optional[str] = None,
+    resource_name: Optional[str] = None,
+    failure_status: str = None,  # FAILED, ABANDONED, INTERRUPTED
+    completion_percentage: float = 0,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Log activity with failure classification for BI staff refund review.
+
+    This function includes failure metadata to help BI staff determine refund eligibility.
+    Activities logged with this function include:
+    - Status (FAILED, ABANDONED, INTERRUPTED)
+    - Completion percentage (0-100)
+    - Error details
+    - Automatic refund eligibility flag
+
+    Refund eligibility is automatically set to True when:
+    - Status is FAILED or INTERRUPTED
+    - Completion percentage is less than 20%
+
+    Args:
+        tenant_id: Tenant UUID
+        user_id: User UUID (optional, may be None for candidates)
+        user_email: User/candidate email for display
+        activity_type: Activity type (e.g., "ASSESSMENT_COMPLETED", "AI_INTERVIEW_COMPLETED")
+        resource_id: ID of the affected resource
+        resource_name: Name of the affected resource
+        failure_status: One of FAILED, ABANDONED, INTERRUPTED
+        completion_percentage: How much of the task was completed (0-100)
+        error_code: Technical error code if applicable
+        error_message: Human-readable error message
+        metadata: Additional metadata to include
+    """
+    # Determine refund eligibility
+    # Eligible if: status is FAILED or INTERRUPTED and less than 20% completion
+    refund_eligible = (
+        failure_status in ["FAILED", "INTERRUPTED"] and
+        completion_percentage < 20
+    )
+
+    failure_metadata = {
+        "status": failure_status,
+        "completion_percentage": completion_percentage,
+        "error_code": error_code,
+        "error_message": error_message,
+        "refund_eligible": refund_eligible,
+        "failure_logged_at": datetime.utcnow().isoformat() + "Z",
+        **(metadata or {})
+    }
+
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type=activity_type,
+        resource_id=resource_id,
+        resource_name=resource_name,
+        metadata=failure_metadata,
+    )
 
 
 # =============================================================================

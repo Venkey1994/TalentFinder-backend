@@ -193,6 +193,22 @@ async def migrate_tenant_schemas():
                     except Exception:
                         pass
 
+                    # Add is_archived and archived_at columns to resumes table
+                    try:
+                        resumes_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema}' AND table_name = 'resumes'
+                        """))
+                        if resumes_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.resumes ADD COLUMN IF NOT EXISTS is_archived BOOLEAN DEFAULT FALSE"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.resumes ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP"
+                            ))
+                    except Exception:
+                        pass
+
                     # Create assessment_version_history table if it doesn't exist
                     # Use SAVEPOINT for isolated sub-transaction to prevent entire transaction abort
                     try:
@@ -404,6 +420,27 @@ async def init_db():
             print("[MIGRATION] Ensured resumes.is_latest_version column exists")
         except Exception as e:
             print(f"[MIGRATION] Warning during resumes.is_latest_version column check: {e}")
+
+        # Add is_archived and archived_at columns to resumes table
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Add is_archived column for resume archiving
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='resumes' AND column_name='is_archived') THEN
+                        ALTER TABLE resumes ADD COLUMN is_archived BOOLEAN DEFAULT FALSE;
+                        UPDATE resumes SET is_archived = FALSE WHERE is_archived IS NULL;
+                    END IF;
+                    -- Add archived_at column for tracking when resume was archived
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='resumes' AND column_name='archived_at') THEN
+                        ALTER TABLE resumes ADD COLUMN archived_at TIMESTAMP;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured resumes.is_archived and archived_at columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during resumes archive columns check: {e}")
 
         # Add current_version column to job_descriptions table
         try:

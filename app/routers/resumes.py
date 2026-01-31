@@ -7,8 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile
 
 logger = logging.getLogger(__name__)
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 from typing import Optional, List
 from uuid import UUID
+
+from app.models.resume import Resume
 
 from app.schemas.resume import (
     ResumeResponse,
@@ -36,9 +39,27 @@ from app.utils.file_validation import (
 )
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
-from app.services.activity_logging import log_resume_uploaded, log_resume_deleted
+from app.services.activity_logging import log_resume_uploaded, log_resume_deleted, log_activity_async
+
+
+def log_resume_moved(tenant_id, user_id, user_email, resume_id, candidate_name, folder_id, folder_name):
+    """Log resume move activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_MOVED",
+        resource_id=resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "folder_id": str(folder_id) if folder_id else None,
+            "folder_name": folder_name or "Root",
+        }
+    )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.email import send_resume_share_email
+from pydantic import BaseModel, EmailStr
 
 # Import RAG assistant only if available
 try:
@@ -277,6 +298,83 @@ async def list_resumes(
         page_size=page_size,
         total_pages=total_pages,
     )
+
+
+@router.post("/embeddings/regenerate")
+async def regenerate_all_embeddings(
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Regenerate embeddings for all resumes using local sentence-transformer model.
+
+    Run this after switching from OpenAI embeddings to local embeddings.
+    This is required for AI Talent Match to work correctly.
+    """
+    from app.services.embedding_service import embedding_service
+
+    try:
+        # Get all resumes with parsed text
+        result = await db.execute(
+            select(Resume).where(
+                Resume.tenant_id == current_user.tenant_id,
+                Resume.is_active == True,
+                Resume.extracted_text.isnot(None),
+            )
+        )
+        resumes = result.scalars().all()
+
+        updated_count = 0
+        failed_count = 0
+
+        for resume in resumes:
+            try:
+                # Prepare text for embedding
+                text_for_embedding = embedding_service.prepare_resume_text_for_embedding({
+                    "candidate_name": resume.candidate_name,
+                    "current_title": resume.current_title,
+                    "professional_summary": resume.summary,
+                    "skills": resume.skills or [],
+                    "experience": resume.experience or [],
+                    "education": resume.education or [],
+                    "certifications": resume.certifications or [],
+                    "location": resume.location,
+                })
+
+                if not text_for_embedding:
+                    text_for_embedding = resume.extracted_text[:8000] if resume.extracted_text else ""
+
+                if text_for_embedding:
+                    # Generate new embedding with local model
+                    embedding = await embedding_service.generate_embedding(text_for_embedding)
+                    if embedding:
+                        resume.embedding = embedding
+                        updated_count += 1
+                    else:
+                        failed_count += 1
+                else:
+                    failed_count += 1
+
+            except Exception as e:
+                print(f"[EMBEDDING] Failed to regenerate for resume {resume.id}: {e}")
+                failed_count += 1
+
+        await db.commit()
+
+        return {
+            "message": "Embeddings regenerated",
+            "total_resumes": len(resumes),
+            "updated": updated_count,
+            "failed": failed_count,
+            "model": embedding_service.model_id,
+            "dimensions": embedding_service.dimensions,
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to regenerate embeddings: {str(e)}",
+        )
 
 
 @router.get("/{resume_id}/actions")
@@ -1237,6 +1335,18 @@ async def move_resume_to_folder(
     Pass folder_id=null in body to move to root.
     """
     resume_service = ResumeService(db)
+
+    # Get resume details for logging
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    candidate_name = resume.candidate_name if resume else "Unknown"
+
+    # Get folder name for logging
+    folder_name = None
+    if folder_id:
+        folder_service = FolderService(db)
+        folder = await folder_service.get_folder_by_id(folder_id, current_user.tenant_id)
+        folder_name = folder.name if folder else None
+
     success = await resume_service.move_resume(
         resume_id=resume_id,
         folder_id=folder_id,
@@ -1249,7 +1359,50 @@ async def move_resume_to_folder(
             detail="Could not move resume",
         )
 
+    # Log activity to control plane
+    log_resume_moved(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(resume_id),
+        candidate_name=candidate_name,
+        folder_id=folder_id,
+        folder_name=folder_name,
+    )
+
     return {"message": "Resume moved successfully"}
+
+
+@router.put("/{resume_id}/archive")
+async def archive_resume(
+    resume_id: UUID,
+    is_archived: bool = Body(..., embed=True),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Archive or unarchive a resume.
+    Pass is_archived=true to archive, false to unarchive.
+    """
+    from datetime import datetime
+
+    resume_service = ResumeService(db)
+
+    # Get resume
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    # Update archive status
+    resume.is_archived = is_archived
+    resume.archived_at = datetime.utcnow() if is_archived else None
+    await db.commit()
+
+    action = "archived" if is_archived else "unarchived"
+    return {"message": f"Resume {action} successfully", "is_archived": is_archived}
 
 
 @router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1777,3 +1930,90 @@ async def search_knowledge_base(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Knowledge base search failed: {str(e)}",
         )
+
+
+# Schema for resume share request
+class ResumeShareRequest(BaseModel):
+    to_email: EmailStr
+    custom_message: Optional[str] = None
+
+
+@router.post("/{resume_id}/share")
+async def share_resume(
+    resume_id: UUID,
+    request: ResumeShareRequest,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Share a resume via email.
+
+    Sends an email to the specified recipient with candidate details
+    and a link to view the resume.
+    """
+    # Get the resume
+    resume_service = ResumeService(db)
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    # Build resume link (frontend URL)
+    # Note: In production, this should come from settings
+    resume_link = f"https://app.talentflow.ai/recruitment/resume-view/{resume_id}"
+
+    # Get candidate details
+    candidate_name = resume.candidate_name or resume.file_name or "Unknown"
+    candidate_title = resume.current_title or "N/A"
+    candidate_experience = f"{resume.experience_years} years" if resume.experience_years else "N/A"
+    candidate_location = resume.location or "N/A"
+    candidate_skills = resume.skills or []
+
+    # Get resume file path for attachment
+    resume_file_path = resume.file_path if hasattr(resume, 'file_path') else None
+    resume_file_name = resume.file_name if hasattr(resume, 'file_name') else None
+
+    # Get sender info
+    from_name = current_user.name or current_user.email
+    from_email = current_user.email
+
+    # Send email with attachment
+    success, message = await send_resume_share_email(
+        to_email=request.to_email,
+        from_name=from_name,
+        from_email=from_email,
+        candidate_name=candidate_name,
+        candidate_title=candidate_title,
+        candidate_experience=candidate_experience,
+        candidate_location=candidate_location,
+        candidate_skills=candidate_skills,
+        resume_link=resume_link,
+        custom_message=request.custom_message or "",
+        resume_file_path=resume_file_path,
+        resume_file_name=resume_file_name,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=message,
+        )
+
+    # Log the share action
+    await log_audit(
+        db=db,
+        user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
+        action=AuditAction.VIEW,  # Using VIEW as closest action type
+        entity_type="resume",
+        entity_id=resume_id,
+        details={"action": "share", "recipient": request.to_email},
+    )
+
+    return {
+        "success": True,
+        "message": f"Resume shared successfully to {request.to_email}",
+    }
