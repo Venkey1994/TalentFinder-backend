@@ -1385,6 +1385,139 @@ class ProvisioningService:
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_user ON team_membership_history(user_id, event_at)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_team ON team_membership_history(team_id, event_at)"))
 
+                # ============================================
+                # Team Chat Tables
+                # ============================================
+
+                # Create chat_channels table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_channels (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT,
+                        type VARCHAR(20) NOT NULL DEFAULT 'channel',
+                        is_private BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_by UUID NOT NULL,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channels_tenant_id ON chat_channels(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channels_type ON chat_channels(type)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channels_created_by ON chat_channels(created_by)"))
+
+                # Create chat_channel_members table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_channel_members (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        role VARCHAR(20) NOT NULL DEFAULT 'member',
+                        is_muted BOOLEAN NOT NULL DEFAULT FALSE,
+                        last_read_at TIMESTAMP WITH TIME ZONE,
+                        joined_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        CONSTRAINT uq_chat_channel_members UNIQUE (channel_id, user_id)
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channel_members_user_id ON chat_channel_members(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channel_members_channel_id ON chat_channel_members(channel_id)"))
+
+                # Create chat_messages table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_messages (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        content TEXT NOT NULL,
+                        message_type VARCHAR(20) NOT NULL DEFAULT 'text',
+                        reply_to_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+                        is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+                        is_edited BOOLEAN NOT NULL DEFAULT FALSE,
+                        is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+                        metadata JSONB,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_channel_id ON chat_messages(channel_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_user_id ON chat_messages(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_created_at ON chat_messages(created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_channel_created ON chat_messages(channel_id, created_at)"))
+
+                # Create chat_message_reactions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_message_reactions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        emoji VARCHAR(50) NOT NULL,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        CONSTRAINT uq_chat_message_reactions UNIQUE (message_id, user_id, emoji)
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_message_reactions_message_id ON chat_message_reactions(message_id)"))
+
+                # ============================================
+                # Notifications Table
+                # ============================================
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS notifications (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        user_id UUID NOT NULL,
+                        type VARCHAR(20) NOT NULL DEFAULT 'info',
+                        category VARCHAR(50) NOT NULL DEFAULT 'system',
+                        title VARCHAR(255) NOT NULL,
+                        message TEXT NOT NULL,
+                        action_label VARCHAR(100),
+                        action_url VARCHAR(500),
+                        entity_type VARCHAR(50),
+                        entity_id UUID,
+                        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+                        read_at TIMESTAMP WITH TIME ZONE,
+                        extra_data JSONB,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        expires_at TIMESTAMP WITH TIME ZONE
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_tenant_id ON notifications(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_user_id ON notifications(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_user_unread ON notifications(user_id, is_read)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_user_created ON notifications(user_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_tenant_user ON notifications(tenant_id, user_id)"))
+
+                # Create teams table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS teams (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT,
+                        team_lead_id UUID,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_by UUID,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_teams_tenant_id ON teams(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_teams_team_lead_id ON teams(team_lead_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_teams_is_active ON teams(is_active)"))
+
+                # Create team_members table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS team_members (
+                        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        added_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        PRIMARY KEY (team_id, user_id)
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_members_user_id ON team_members(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_members_team_id ON team_members(team_id)"))
+
                 # Create indexes for unit pool tables
                 await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_tenant_unit_pools_tenant_type ON tenant_unit_pools(tenant_id, unit_type)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_tenant_date ON unit_consumption_logs(tenant_id, created_at)"))

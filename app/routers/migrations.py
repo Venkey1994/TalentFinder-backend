@@ -1297,6 +1297,85 @@ MIGRATION_TABLES = {
             completed_at TIMESTAMP
         )
     """,
+
+    # Chat tables
+    "chat_channels": """
+        CREATE TABLE IF NOT EXISTS chat_channels (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            name VARCHAR(255) NOT NULL,
+            description TEXT,
+            type VARCHAR(20) NOT NULL DEFAULT 'channel',
+            is_private BOOLEAN DEFAULT FALSE,
+            created_by UUID NOT NULL,
+            is_active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "chat_channel_members": """
+        CREATE TABLE IF NOT EXISTS chat_channel_members (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL,
+            role VARCHAR(20) NOT NULL DEFAULT 'member',
+            is_muted BOOLEAN DEFAULT FALSE,
+            last_read_at TIMESTAMP WITH TIME ZONE,
+            joined_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(channel_id, user_id)
+        )
+    """,
+
+    "chat_messages": """
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL,
+            content TEXT NOT NULL,
+            message_type VARCHAR(20) NOT NULL DEFAULT 'text',
+            reply_to_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+            is_pinned BOOLEAN DEFAULT FALSE,
+            is_edited BOOLEAN DEFAULT FALSE,
+            is_deleted BOOLEAN DEFAULT FALSE,
+            metadata JSONB,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "chat_message_reactions": """
+        CREATE TABLE IF NOT EXISTS chat_message_reactions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL,
+            emoji VARCHAR(50) NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(message_id, user_id, emoji)
+        )
+    """,
+
+    # Notifications
+    "notifications": """
+        CREATE TABLE IF NOT EXISTS notifications (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            user_id UUID NOT NULL,
+            type VARCHAR(20) NOT NULL DEFAULT 'info',
+            category VARCHAR(50) NOT NULL DEFAULT 'system',
+            title VARCHAR(255) NOT NULL,
+            message TEXT NOT NULL,
+            action_label VARCHAR(100),
+            action_url VARCHAR(500),
+            entity_type VARCHAR(50),
+            entity_id UUID,
+            is_read BOOLEAN DEFAULT FALSE,
+            read_at TIMESTAMP WITH TIME ZONE,
+            extra_data JSONB,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP WITH TIME ZONE
+        )
+    """,
 }
 
 # Index definitions
@@ -1439,6 +1518,25 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_consent_logs_date ON candidate_consent_logs(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_consent_audit_tenant ON consent_audit_logs(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_consent_audit_date ON consent_audit_logs(created_at)",
+    # Chat indexes
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_tenant ON chat_channels(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_type ON chat_channels(type)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_created_by ON chat_channels(created_by)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_active ON chat_channels(is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channel_members_channel ON chat_channel_members(channel_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channel_members_user ON chat_channel_members(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_channel ON chat_messages(channel_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_user ON chat_messages(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_created ON chat_messages(channel_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_reactions_message ON chat_message_reactions(message_id)",
+    # Notification indexes
+    "CREATE INDEX IF NOT EXISTS idx_notifications_tenant ON notifications(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id, is_read)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_tenant_user ON notifications(tenant_id, user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at)",
 ]
 
 

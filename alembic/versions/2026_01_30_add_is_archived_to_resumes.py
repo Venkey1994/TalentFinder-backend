@@ -1,6 +1,7 @@
 """Add is_archived and archived_at to resumes table
 
 Revision ID: add_is_archived_resumes
+Revises: add_chat_tables
 Create Date: 2026-01-30
 
 """
@@ -10,7 +11,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision = 'add_is_archived_resumes'
-down_revision = None
+down_revision = 'add_chat_tables'
 branch_labels = None
 depends_on = None
 
