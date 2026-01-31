@@ -243,6 +243,8 @@ class AnswerSubmitRequest(BaseModel):
     video_response_url: Optional[str] = None  # Frontend alternate field name
     selected_options: Optional[List[str]] = None  # For MCQs
     code_submission: Optional[str] = None
+    codeSubmission: Optional[str] = None  # Frontend alternate field name (camelCase)
+    code: Optional[str] = None  # Another possible frontend field name
     code_language: Optional[str] = None
     language: Optional[str] = None  # Frontend alternate field name
     time_taken_seconds: Optional[int] = 0  # Default to 0 if not provided
@@ -256,11 +258,15 @@ class AnswerSubmitRequest(BaseModel):
         """Get code language from either field"""
         return self.code_language or self.language
 
+    def get_code_submission(self) -> Optional[str]:
+        """Get code submission from any of the possible field names"""
+        return self.code_submission or self.codeSubmission or self.code
+
     def get_answer_type(self) -> str:
         """Auto-detect answer type if not provided"""
         if self.answer_type:
             return self.answer_type
-        if self.code_submission:
+        if self.get_code_submission():
             return "code"
         if self.selected_options:
             return "mcq"
@@ -2565,10 +2571,22 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
             if not answer_was_already_locked:
                 # Only update answer content if not already locked
+                # Debug: Log what's being saved for coding questions
+                if question.question_type == "coding":
+                    code_sub = answer.get_code_submission()
+                    print(f"[CANDIDATE] Coding answer for Q{question.id}:")
+                    print(f"[CANDIDATE]   code_submission: {answer.code_submission}")
+                    print(f"[CANDIDATE]   codeSubmission: {answer.codeSubmission}")
+                    print(f"[CANDIDATE]   code: {answer.code}")
+                    print(f"[CANDIDATE]   get_code_submission() length: {len(code_sub) if code_sub else 0}")
+                    print(f"[CANDIDATE]   code_language: {answer.get_code_language()}")
+                    print(f"[CANDIDATE]   is_draft: {answer.is_draft}")
+                    print(f"[CANDIDATE]   should_lock: {should_lock}")
+
                 question.candidate_answer_text = answer.text_response
                 question.candidate_answer_video_url = answer.get_video_url()
                 question.candidate_selected_options = answer.selected_options
-                question.candidate_code_submission = answer.code_submission
+                question.candidate_code_submission = answer.get_code_submission()  # Use getter to support multiple field names
                 question.candidate_code_language = answer.get_code_language()
                 question.time_taken_seconds = answer.time_taken_seconds or 0
                 question.answered_at = datetime.utcnow()

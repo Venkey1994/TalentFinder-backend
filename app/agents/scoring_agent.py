@@ -1010,6 +1010,12 @@ def build_scoring_input(attempt, quiz_answers: List) -> Dict[str, Any]:
     questions = []
 
     for q in quiz_answers:
+        # Debug: Log coding question answers
+        if q.question_type == "coding":
+            print(f"[SCORING] Building input for coding question {q.id}:")
+            print(f"[SCORING]   candidate_code_submission: {q.candidate_code_submission[:100] if q.candidate_code_submission else 'None'}")
+            print(f"[SCORING]   candidate_code_language: {q.candidate_code_language}")
+
         # Core fields needed for evaluation
         question_data = {
             "question_id": str(q.id),

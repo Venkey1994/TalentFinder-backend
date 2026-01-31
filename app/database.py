@@ -42,13 +42,37 @@ async def get_db() -> AsyncSession:
 
 async def migrate_tenant_schemas():
     """
-    Migrate all tenant schemas in the trial database.
-    This handles the multi-tenant schema isolation pattern.
-    EACH SCHEMA USES SEPARATE TRANSACTION to prevent cascading failures.
+    Migrate ALL tenant databases and schemas.
+    Handles BOTH isolation types:
+    1. SCHEMA isolation: Multiple tenant schemas in talentflow_trail database
+    2. DATABASE isolation: Dedicated database per tenant
 
-    IMPORTANT: Each schema is migrated in its own transaction to prevent
-    InFailedSQLTransactionError from affecting other schemas.
+    EACH SCHEMA/DATABASE USES SEPARATE TRANSACTION to prevent cascading failures.
+
+    IMPORTANT: Each tenant is migrated in its own transaction to prevent
+    InFailedSQLTransactionError from affecting other tenants.
     """
+    from sqlalchemy import text
+
+    print("[MIGRATION] ========================================")
+    print("[MIGRATION] Starting tenant migration for ALL isolation types")
+    print("[MIGRATION] ========================================")
+
+    # PART 1: Migrate SCHEMA-based tenants in talentflow_trail
+    print("[MIGRATION] PART 1: Migrating SCHEMA-based tenants...")
+    await migrate_schema_based_tenants()
+
+    # PART 2: Migrate DATABASE-based tenants (dedicated databases)
+    print("[MIGRATION] PART 2: Migrating DATABASE-based tenants...")
+    await migrate_database_based_tenants()
+
+    print("[MIGRATION] ========================================")
+    print("[MIGRATION] All tenant migrations complete")
+    print("[MIGRATION] ========================================")
+
+
+async def migrate_schema_based_tenants():
+    """Migrate tenants using SCHEMA isolation in talentflow_trail database."""
     from sqlalchemy import text
 
     # Build tenant database URL (same host but different database)
@@ -280,6 +304,186 @@ async def migrate_tenant_schemas():
 
     except Exception as e:
         print(f"[MIGRATION] Warning during tenant schema migration: {e}")
+
+
+async def migrate_database_based_tenants():
+    """Migrate tenants using DATABASE isolation (dedicated database per tenant)."""
+    from sqlalchemy import text
+
+    try:
+        # Connect to landlord database to get list of DATABASE-based tenants
+        landlord_engine = create_async_engine(
+            settings.DATABASE_URL,
+            poolclass=NullPool,
+            connect_args={"prepared_statement_cache_size": 0},
+        )
+
+        dedicated_tenants = []
+        async with landlord_engine.connect() as conn:
+            result = await conn.execute(text("""
+                SELECT id, database_name, schema_name
+                FROM tenants
+                WHERE isolation_type = 'DATABASE'
+                  AND status = 'active'
+                  AND database_name IS NOT NULL
+            """))
+            dedicated_tenants = [
+                {"id": str(row[0]), "database_name": row[1], "schema_name": row[2] or "public"}
+                for row in result.fetchall()
+            ]
+
+        await landlord_engine.dispose()
+
+        if not dedicated_tenants:
+            print("[MIGRATION] No dedicated database tenants found")
+            return
+
+        print(f"[MIGRATION] Found {len(dedicated_tenants)} dedicated database tenants to migrate")
+
+        migrated_count = 0
+        error_count = 0
+
+        # Migrate each dedicated database
+        for tenant in dedicated_tenants:
+            database_name = tenant['database_name']
+            schema_name = tenant['schema_name']
+            tenant_id = tenant['id']
+
+            try:
+                # Build database URL for this tenant's dedicated database
+                tenant_db_url = settings.DATABASE_URL.replace('/talentflow_landlord', f'/{database_name}')
+
+                tenant_engine = create_async_engine(
+                    tenant_db_url,
+                    poolclass=NullPool,
+                    connect_args={"prepared_statement_cache_size": 0},
+                )
+
+                # Use separate transaction for this database
+                async with tenant_engine.begin() as conn:
+                    print(f"[MIGRATION] Migrating dedicated database: {database_name}.{schema_name}")
+
+                    # Set search_path if using non-public schema
+                    if schema_name != "public":
+                        await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+
+                    # Check if assessments table exists
+                    table_check = await conn.execute(text(f"""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = '{schema_name}' AND table_name = 'assessments'
+                    """))
+
+                    if table_check.fetchone():
+                        # Add all assessment columns (same as schema-based migration)
+                        assessment_columns = [
+                            ('tenant_id', 'UUID'),
+                            ('jd_id', 'UUID'),
+                            ('created_by', 'UUID'),
+                            ('jd_version', 'INTEGER DEFAULT 1'),
+                            ('jd_experience_level', 'VARCHAR(50)'),
+                            ('jd_complexity', 'VARCHAR(50)'),
+                            ('jd_primary_domain', 'VARCHAR(100)'),
+                            ('jd_skill_depth', "JSONB DEFAULT '[]'::jsonb"),
+                            ('jd_coding_required', 'BOOLEAN DEFAULT FALSE'),
+                            ('jd_supported_languages', "JSONB DEFAULT '[]'::jsonb"),
+                            ('hr_enabled', 'BOOLEAN DEFAULT TRUE'),
+                            ('hr_percentage', 'INTEGER DEFAULT 0'),
+                            ('hr_topics', "JSONB DEFAULT '[]'::jsonb"),
+                            ('technical_enabled', 'BOOLEAN DEFAULT TRUE'),
+                            ('technical_percentage', 'INTEGER DEFAULT 0'),
+                            ('technical_topics', "JSONB DEFAULT '[]'::jsonb"),
+                            ('coding_enabled', 'BOOLEAN DEFAULT FALSE'),
+                            ('coding_percentage', 'INTEGER DEFAULT 0'),
+                            ('coding_topics', "JSONB DEFAULT '[]'::jsonb"),
+                            ('coding_languages', "JSONB DEFAULT '[]'::jsonb"),
+                            ('proctoring_enabled', 'BOOLEAN DEFAULT TRUE'),
+                            ('published_at', 'TIMESTAMP'),
+                        ]
+
+                        for col_name, col_type in assessment_columns:
+                            try:
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema_name}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                                ))
+                            except Exception:
+                                pass
+
+                    # Add archived_at to resumes table
+                    try:
+                        await conn.execute(text(
+                            f"ALTER TABLE {schema_name}.resumes ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP"
+                        ))
+                    except Exception:
+                        pass
+
+                    # Create assessment_version_history table if it doesn't exist
+                    try:
+                        savepoint = await conn.begin_nested()
+                        try:
+                            version_history_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'assessment_version_history'
+                            """))
+                            if not version_history_check.fetchone():
+                                # Check if assessments table exists (required for foreign key)
+                                assessments_check = await conn.execute(text(f"""
+                                    SELECT 1 FROM information_schema.tables
+                                    WHERE table_schema = '{schema_name}' AND table_name = 'assessments'
+                                """))
+                                if assessments_check.fetchone():
+                                    await conn.execute(text(f"""
+                                        CREATE TABLE {schema_name}.assessment_version_history (
+                                            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                            assessment_id UUID NOT NULL REFERENCES {schema_name}.assessments(id) ON DELETE CASCADE,
+                                            version INTEGER NOT NULL,
+                                            title VARCHAR(255),
+                                            description TEXT,
+                                            hr_enabled BOOLEAN,
+                                            hr_percentage INTEGER,
+                                            hr_topics JSONB,
+                                            technical_enabled BOOLEAN,
+                                            technical_percentage INTEGER,
+                                            technical_topics JSONB,
+                                            coding_enabled BOOLEAN,
+                                            coding_percentage INTEGER,
+                                            coding_topics JSONB,
+                                            coding_languages JSONB,
+                                            changed_by UUID NOT NULL REFERENCES {schema_name}.users(id),
+                                            changed_by_name VARCHAR(255),
+                                            change_summary TEXT,
+                                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                        )
+                                    """))
+                                    await conn.execute(text(f"""
+                                        CREATE INDEX idx_version_history_assessment_id
+                                            ON {schema_name}.assessment_version_history(assessment_id)
+                                    """))
+                                    await conn.execute(text(f"""
+                                        CREATE INDEX idx_version_history_version
+                                            ON {schema_name}.assessment_version_history(version)
+                                    """))
+                                    print(f"[MIGRATION] Created assessment_version_history table in {database_name}.{schema_name}")
+
+                            await savepoint.commit()
+                        except Exception as e:
+                            await savepoint.rollback()
+                            raise e
+                    except Exception as e:
+                        print(f"[MIGRATION] Warning creating version history in {database_name}.{schema_name}: {e}")
+
+                    migrated_count += 1
+                    print(f"[MIGRATION] ✅ Successfully migrated {database_name}.{schema_name}")
+
+                await tenant_engine.dispose()
+
+            except Exception as e:
+                error_count += 1
+                print(f"[MIGRATION] ❌ Error migrating {database_name}.{schema_name}: {e}")
+
+        print(f"[MIGRATION] Dedicated database migrations complete: {migrated_count} succeeded, {error_count} failed")
+
+    except Exception as e:
+        print(f"[MIGRATION] Warning during dedicated database migration: {e}")
 
 
 async def init_db():
