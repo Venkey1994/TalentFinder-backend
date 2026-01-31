@@ -129,11 +129,16 @@ class InvitationCreate(BaseModel):
     candidate_name: str = Field(..., min_length=1, max_length=255)
     candidate_email: EmailStr
     resume_id: Optional[UUID] = None
+    custom_message: Optional[str] = None  # Custom email message from user
+    expiry_days: Optional[int] = Field(default=7, ge=0, le=365)  # Link expiry in days (0 = no expiry)
+    frontend_url: Optional[str] = None  # Dynamic frontend URL (auto-detected from request)
 
 
 class BulkInvitationCreate(BaseModel):
     candidates: List[InvitationCreate]
     frontend_url: Optional[str] = None  # Dynamic frontend URL based on current environment
+    custom_message: Optional[str] = None  # Custom email message for all candidates
+    expiry_days: Optional[int] = Field(default=7, ge=0, le=365)  # Link expiry in days
 
 
 class InvitationResponse(BaseModel):

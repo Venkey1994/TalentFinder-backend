@@ -782,6 +782,8 @@ class AssessmentService:
         invited_by: Optional[UUID] = None,
         allow_duplicate: bool = False,
         frontend_url: Optional[str] = None,
+        custom_message: Optional[str] = None,
+        expiry_days: int = 7,
     ) -> AssessmentInvitation:
         from app.services.email import send_assessment_invitation_email
 
@@ -815,7 +817,8 @@ class AssessmentService:
                 )
 
         token = str(uuid4())
-        expires_at = datetime.utcnow() + timedelta(days=7)
+        # Use expiry_days parameter (0 means no expiry)
+        expires_at = None if expiry_days == 0 else datetime.utcnow() + timedelta(days=expiry_days)
         invitation_link = f"/assessment/take/{token}"
 
         # Get assessment title for email first (before creating invitation)
@@ -834,6 +837,9 @@ class AssessmentService:
             invitation_link=invitation_link,
             expires_at=expires_at,
             frontend_url=frontend_url,
+            custom_message=custom_message,  # Pass custom message
+            assessment_duration=f"{assessment.duration_minutes} minutes" if assessment else None,
+            question_count=None,  # Will be calculated by email function from assessment
         )
 
         # Create invitation with all fields set at once
@@ -869,6 +875,8 @@ class AssessmentService:
         candidates: List[dict],
         invited_by: Optional[UUID] = None,
         frontend_url: Optional[str] = None,
+        custom_message: Optional[str] = None,
+        expiry_days: int = 7,
     ) -> List[AssessmentInvitation]:
         invitations = []
         for candidate in candidates:
@@ -880,6 +888,8 @@ class AssessmentService:
                 resume_id=candidate.get("resume_id"),
                 invited_by=invited_by,
                 frontend_url=frontend_url,
+                custom_message=custom_message,
+                expiry_days=expiry_days,
             )
             invitations.append(invitation)
         return invitations
@@ -900,6 +910,9 @@ class AssessmentService:
             candidate_email=data.candidate_email if hasattr(data, 'candidate_email') else data.get("candidate_email"),
             resume_id=data.resume_id if hasattr(data, 'resume_id') else data.get("resume_id"),
             invited_by=user_id,
+            custom_message=data.custom_message if hasattr(data, 'custom_message') else data.get("custom_message"),
+            expiry_days=data.expiry_days if hasattr(data, 'expiry_days') else data.get("expiry_days", 7),
+            frontend_url=data.frontend_url if hasattr(data, 'frontend_url') else data.get("frontend_url"),
         )
 
     async def create_bulk_invitations(
@@ -909,6 +922,8 @@ class AssessmentService:
         user_id: UUID,
         candidates: List[dict],
         frontend_url: Optional[str] = None,
+        custom_message: Optional[str] = None,
+        expiry_days: int = 7,
     ) -> List[AssessmentInvitation]:
         """Create bulk invitations - alias for bulk_invite (used by router)."""
         return await self.bulk_invite(
@@ -924,17 +939,23 @@ class AssessmentService:
             ],
             invited_by=user_id,
             frontend_url=frontend_url,
+            custom_message=custom_message,
+            expiry_days=expiry_days,
         )
 
     async def get_invitation_by_token(
         self, token: str
     ) -> Optional[AssessmentInvitation]:
+        from sqlalchemy import or_
         result = await self.db.execute(
             select(AssessmentInvitation)
             .options(selectinload(AssessmentInvitation.assessment))
             .where(
                 AssessmentInvitation.invitation_token == token,
-                AssessmentInvitation.expires_at > datetime.utcnow(),
+                or_(
+                    AssessmentInvitation.expires_at.is_(None),  # No expiry
+                    AssessmentInvitation.expires_at > datetime.utcnow()  # Not yet expired
+                )
             )
         )
         return result.scalar_one_or_none()
@@ -1052,15 +1073,54 @@ class AssessmentService:
         if not attempt:
             return None
 
-        # Calculate scores
-        total_score = sum(q.score or 0 for q in attempt.questions)
-        max_score = sum(q.max_score for q in attempt.questions)
-        percentage = (total_score / max_score * 100) if max_score > 0 else 0
+        # Get assessment to access configuration
+        assessment_result = await self.db.execute(
+            select(Assessment).where(Assessment.id == attempt.assessment_id)
+        )
+        assessment = assessment_result.scalar_one_or_none()
+        if not assessment:
+            return None
 
+        # Import the correct scoring function
+        from app.routers.assessments import calculate_scores_from_questions
+
+        # Calculate scores from actual questions using CORRECT formula
+        scores = await calculate_scores_from_questions(self.db, attempt_id, assessment)
+
+        # Save individual round scores to database
+        attempt.hr_score = scores['hr_score']
+        attempt.technical_score = scores['technical_score']
+        attempt.coding_score = scores['coding_score']
+
+        # Calculate overall score using weighted averages
+        overall_score = 0.0
+        total_weightage = 0.0
+
+        if assessment.hr_enabled and assessment.hr_percentage and scores['hr_score'] is not None:
+            hr_pct = float(assessment.hr_percentage)
+            overall_score += (scores['hr_score'] * hr_pct) / 100
+            total_weightage += hr_pct
+
+        if assessment.technical_enabled and assessment.technical_percentage and scores['technical_score'] is not None:
+            tech_pct = float(assessment.technical_percentage)
+            overall_score += (scores['technical_score'] * tech_pct) / 100
+            total_weightage += tech_pct
+
+        if assessment.coding_enabled and assessment.coding_percentage and scores['coding_score'] is not None:
+            coding_pct = float(assessment.coding_percentage)
+            overall_score += (scores['coding_score'] * coding_pct) / 100
+            total_weightage += coding_pct
+
+        # Normalize if weightages don't add up to 100
+        if total_weightage > 0 and total_weightage != 100:
+            overall_score = (overall_score * 100) / total_weightage
+
+        attempt.overall_score = overall_score
         attempt.completed_at = datetime.utcnow()
-        attempt.total_score = total_score
-        attempt.percentage = percentage
-        attempt.passed = percentage >= 70  # 70% passing threshold
+
+        # Determine pass/fail
+        passing_threshold = assessment.passing_threshold if hasattr(assessment, 'passing_threshold') and assessment.passing_threshold else 60
+        attempt.passed = overall_score >= passing_threshold
 
         # Update invitation
         invitation_result = await self.db.execute(
@@ -1250,21 +1310,38 @@ class AssessmentService:
     async def _get_stats_impl(self, tenant_id: UUID) -> Dict[str, Any]:
         """Internal implementation of get_stats."""
         from app.models.audit import AuditLog, AuditAction
+        import logging
+        logger = logging.getLogger(__name__)
 
         try:
-            # Assessment counts by status
-            assessment_query = select(
-                func.count(Assessment.id).label('total'),
-                func.sum(case((Assessment.status == AssessmentStatus.PUBLISHED, 1), else_=0)).label('active'),
-                func.sum(case((Assessment.status == AssessmentStatus.DRAFT, 1), else_=0)).label('draft'),
-                func.sum(case((Assessment.status == AssessmentStatus.CLOSED, 1), else_=0)).label('closed'),
-                func.sum(case((Assessment.status == AssessmentStatus.ARCHIVED, 1), else_=0)).label('archived'),
-            )
-            if not self.skip_tenant_filter:
-                assessment_query = assessment_query.where(Assessment.tenant_id == tenant_id)
+            logger.info(f"[STATS] Getting stats for tenant: {tenant_id}, skip_filter: {self.skip_tenant_filter}")
 
-            assessment_result = await self.db.execute(assessment_query)
-            assessment_stats = assessment_result.first()
+            # Assessment counts by status
+            try:
+                assessment_query = select(
+                    func.count(Assessment.id).label('total'),
+                    func.sum(case((Assessment.status == AssessmentStatus.PUBLISHED, 1), else_=0)).label('active'),
+                    func.sum(case((Assessment.status == AssessmentStatus.DRAFT, 1), else_=0)).label('draft'),
+                    func.sum(case((Assessment.status == AssessmentStatus.CLOSED, 1), else_=0)).label('closed'),
+                    func.sum(case((Assessment.status == AssessmentStatus.ARCHIVED, 1), else_=0)).label('archived'),
+                )
+                if not self.skip_tenant_filter:
+                    assessment_query = assessment_query.where(Assessment.tenant_id == tenant_id)
+
+                print(f"[STATS] Executing assessment query for tenant: {tenant_id}")
+                assessment_result = await self.db.execute(assessment_query)
+                assessment_stats = assessment_result.first()
+
+                print(f"[STATS] Raw assessment_stats result: {assessment_stats}")
+                logger.info(f"[STATS] Assessments - Total: {assessment_stats.total}, Active: {assessment_stats.active}, Draft: {assessment_stats.draft}")
+            except Exception as e:
+                print(f"[STATS] ERROR in assessment query: {e}")
+                import traceback
+                traceback.print_exc()
+                # Create a dummy result with zeros
+                from collections import namedtuple
+                AssessmentStats = namedtuple('AssessmentStats', ['total', 'active', 'draft', 'closed', 'archived'])
+                assessment_stats = AssessmentStats(0, 0, 0, 0, 0)
 
             # Count total ever created and deleted from audit_logs (never decreases)
             # AuditLog uses AuditAction enum: ASSESSMENT_CREATE = "assessment_create", ASSESSMENT_DELETE = "assessment_delete"
@@ -1306,47 +1383,77 @@ class AssessmentService:
                 # Keep total_deleted as is (from any partial query that worked)
 
             # Invitation stats (basic - without new columns that may not exist)
-            invitation_query = select(
-                func.count(AssessmentInvitation.id).label('total_invitations'),
-                func.sum(case((AssessmentInvitation.status == InvitationStatus.COMPLETED, 1), else_=0)).label('completed'),
-            )
-            if not self.skip_tenant_filter:
-                invitation_query = invitation_query.where(AssessmentInvitation.tenant_id == tenant_id)
+            try:
+                invitation_query = select(
+                    func.count(AssessmentInvitation.id).label('total_invitations'),
+                    func.sum(case((AssessmentInvitation.status == InvitationStatus.COMPLETED, 1), else_=0)).label('completed'),
+                )
+                if not self.skip_tenant_filter:
+                    invitation_query = invitation_query.where(AssessmentInvitation.tenant_id == tenant_id)
 
-            invitation_result = await self.db.execute(invitation_query)
-            invitation_stats = invitation_result.first()
+                print(f"[STATS] Executing invitation query for tenant: {tenant_id}")
+                invitation_result = await self.db.execute(invitation_query)
+                invitation_stats = invitation_result.first()
+
+                print(f"[STATS] Raw invitation_stats result: {invitation_stats}")
+                logger.info(f"[STATS] Invitations - Total: {invitation_stats.total_invitations}, Completed: {invitation_stats.completed}")
+            except Exception as e:
+                print(f"[STATS] ERROR in invitation query: {e}")
+                import traceback
+                traceback.print_exc()
+                from collections import namedtuple
+                InvitationStats = namedtuple('InvitationStats', ['total_invitations', 'completed'])
+                invitation_stats = InvitationStats(0, 0)
 
             # Attempt stats (passed/failed/avg score)
             # Calculate average score dynamically from section scores and weightages
-            attempt_query = select(
-                func.count(AssessmentAttempt.id).label('total_tested'),
-                func.sum(case((AssessmentAttempt.passed == True, 1), else_=0)).label('passed'),
-                func.sum(case((AssessmentAttempt.passed == False, 1), else_=0)).label('failed'),
-                func.avg(
-                    func.coalesce(
-                        case((Assessment.hr_enabled == True,
-                              func.coalesce(AssessmentAttempt.hr_score, 0) * func.coalesce(Assessment.hr_percentage, 0) / 100.0),
-                             else_=0) +
-                        case((Assessment.technical_enabled == True,
-                              func.coalesce(AssessmentAttempt.technical_score, 0) * func.coalesce(Assessment.technical_percentage, 0) / 100.0),
-                             else_=0) +
-                        case((Assessment.coding_enabled == True,
-                              func.coalesce(AssessmentAttempt.coding_score, 0) * func.coalesce(Assessment.coding_percentage, 0) / 100.0),
-                             else_=0),
-                        0
-                    )
-                ).label('avg_score'),
-            ).join(AssessmentInvitation).join(Assessment, AssessmentInvitation.assessment_id == Assessment.id).where(AssessmentAttempt.completed_at.isnot(None))
+            try:
+                attempt_query = select(
+                    func.count(AssessmentAttempt.id).label('total_tested'),
+                    func.sum(case((AssessmentAttempt.passed == True, 1), else_=0)).label('passed'),
+                    func.sum(case((AssessmentAttempt.passed == False, 1), else_=0)).label('failed'),
+                    func.avg(
+                        func.coalesce(
+                            case((Assessment.hr_enabled == True,
+                                  func.coalesce(AssessmentAttempt.hr_score, 0) * func.coalesce(Assessment.hr_percentage, 0) / 100.0),
+                                 else_=0) +
+                            case((Assessment.technical_enabled == True,
+                                  func.coalesce(AssessmentAttempt.technical_score, 0) * func.coalesce(Assessment.technical_percentage, 0) / 100.0),
+                                 else_=0) +
+                            case((Assessment.coding_enabled == True,
+                                  func.coalesce(AssessmentAttempt.coding_score, 0) * func.coalesce(Assessment.coding_percentage, 0) / 100.0),
+                                 else_=0),
+                            0
+                        )
+                    ).label('avg_score'),
+                ).join(AssessmentInvitation).join(Assessment, AssessmentInvitation.assessment_id == Assessment.id).where(AssessmentAttempt.completed_at.isnot(None))
 
-            if not self.skip_tenant_filter:
-                attempt_query = attempt_query.where(AssessmentInvitation.tenant_id == tenant_id)
+                if not self.skip_tenant_filter:
+                    attempt_query = attempt_query.where(AssessmentInvitation.tenant_id == tenant_id)
 
-            attempt_result = await self.db.execute(attempt_query)
-            attempt_stats = attempt_result.first()
+                print(f"[STATS] Executing attempt query for tenant: {tenant_id}")
+                attempt_result = await self.db.execute(attempt_query)
+                attempt_stats = attempt_result.first()
 
-            total_tested = attempt_stats.total_tested or 0
-            total_passed = attempt_stats.passed or 0
-            avg_pass_rate = (total_passed / total_tested * 100) if total_tested > 0 else None
+                print(f"[STATS] Raw attempt_stats result: {attempt_stats}")
+
+                total_tested = attempt_stats.total_tested or 0
+                total_passed = attempt_stats.passed or 0
+                total_failed = attempt_stats.failed or 0
+                avg_pass_rate = (total_passed / total_tested * 100) if total_tested > 0 else None
+
+                logger.info(f"[STATS] Attempts - Total: {total_tested}, Passed: {total_passed}, Failed: {total_failed}, Avg Score: {attempt_stats.avg_score}")
+            except Exception as e:
+                print(f"[STATS] ERROR in attempt query: {e}")
+                import traceback
+                traceback.print_exc()
+                from collections import namedtuple
+                AttemptStats = namedtuple('AttemptStats', ['total_tested', 'passed', 'failed', 'avg_score'])
+                attempt_stats = AttemptStats(0, 0, 0, None)
+                total_tested = 0
+                total_passed = 0
+                total_failed = 0
+                avg_pass_rate = None
 
             # Get units consumed from Admin API (SINGLE SOURCE OF TRUTH)
             # This ensures consistency with Admin Dashboard and Usage & Quota modules
@@ -1387,7 +1494,7 @@ class AssessmentService:
                 except:
                     units_consumed = float(invitation_stats.completed or 0)
 
-            return {
+            stats_result = {
                 "total_assessments": assessment_stats.total or 0,
                 "total_ever_created": total_ever_created,  # Never decreases (from audit logs)
                 "total_deleted": total_deleted,  # Increases on delete (from audit logs)
@@ -1398,14 +1505,20 @@ class AssessmentService:
                 "total_invitations": invitation_stats.total_invitations or 0,
                 "total_candidates_completed": total_tested,
                 "total_passed": total_passed,
-                "total_failed": attempt_stats.failed or 0,
+                "total_failed": total_failed,
                 "average_pass_rate": round(avg_pass_rate, 1) if avg_pass_rate else None,
                 "average_score": round(float(attempt_stats.avg_score), 1) if attempt_stats.avg_score else None,
                 "units_consumed": units_consumed,  # From audit logs - doesn't decrease on delete
                 "units_refunded": 0,  # Not available without new columns
             }
+
+            logger.info(f"[STATS] Final result: {stats_result}")
+            return stats_result
         except Exception as e:
-            print(f"[STATS] Error getting stats: {e}")
+            print(f"[STATS] ERROR getting stats: {e}")
+            import traceback
+            traceback.print_exc()
+            logger.error(f"[STATS] Full traceback: {traceback.format_exc()}")
             # Return empty stats on error
             return {
                 "total_assessments": 0,

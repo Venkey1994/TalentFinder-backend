@@ -2011,6 +2011,8 @@ async def bulk_invite_candidates(
         user_id=current_user.id,
         candidates=request.candidates,
         frontend_url=request.frontend_url,
+        custom_message=request.custom_message,
+        expiry_days=request.expiry_days or 7,
     )
 
     # Build proper responses with assessment_title

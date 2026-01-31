@@ -1252,6 +1252,25 @@ async def _generate_questions_background(
             assessment_config_input = build_assessment_config(assessment, jd)
 
             print(f"[BACKGROUND] Generating questions for: {jd.title if jd else 'Unknown'}")
+            print(f"[BACKGROUND] JD Input: title={jd_input.get('title')}, has_description={bool(jd_input.get('description'))}, required_skills={len(jd_input.get('required_skills', []))}")
+            print(f"[BACKGROUND] Assessment Config: duration={assessment_config_input.get('total_duration_minutes')} min, rounds={len(assessment_config_input.get('rounds', []))}")
+            print(f"[BACKGROUND] Rounds config: {[(r.get('type'), r.get('weightage_percent')) for r in assessment_config_input.get('rounds', [])]}")
+
+            # Validate configuration before generation
+            if not jd_input.get('title'):
+                raise ValueError("JD title is missing")
+            if not jd_input.get('description'):
+                raise ValueError("JD description is missing")
+            if assessment_config_input.get('total_duration_minutes', 0) <= 0:
+                raise ValueError(f"Invalid duration: {assessment_config_input.get('total_duration_minutes')} minutes")
+            if len(assessment_config_input.get('rounds', [])) == 0:
+                raise ValueError("No assessment rounds configured")
+
+            total_weightage = sum(r.get('weightage_percent', 0) for r in assessment_config_input.get('rounds', []))
+            if total_weightage == 0:
+                raise ValueError("Total weightage is 0 - all rounds have 0% weightage")
+
+            print(f"[BACKGROUND] Validation passed, total weightage: {total_weightage}%")
 
             # Generate questions with retry logic
             generated_data = None
@@ -1277,7 +1296,10 @@ async def _generate_questions_background(
 
                 except Exception as gen_error:
                     last_error = gen_error
-                    print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {gen_error}")
+                    print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {type(gen_error).__name__}: {gen_error}")
+                    import traceback
+                    print(f"[BACKGROUND] Full traceback:")
+                    traceback.print_exc()
 
                     if retry_num < MAX_RETRIES - 1:
                         delay = RETRY_DELAYS[retry_num]

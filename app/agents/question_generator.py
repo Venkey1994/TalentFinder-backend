@@ -740,8 +740,13 @@ Return ONLY valid JSON:
         prompt = "Analyze the context provided and generate an optimal assessment. Show your complete reasoning in autonomous_reasoning, then generate the questions. Think deeply about every decision!"
 
         try:
+            print(f"[AUTONOMOUS_AGENT] Calling OpenAI API with prompt length: {len(prompt)} chars")
             response = agent.run(prompt)
+            print(f"[AUTONOMOUS_AGENT] Received response, content length: {len(response.content)} chars")
+            print(f"[AUTONOMOUS_AGENT] Response preview: {response.content[:500]}...")
+
             result = self._parse_response(response.content)
+            print(f"[AUTONOMOUS_AGENT] Successfully parsed JSON response")
 
             # Validate and fix MCQ questions
             result = self._validate_and_fix_questions(result)
@@ -771,8 +776,20 @@ Return ONLY valid JSON:
 
             return result
 
+        except json.JSONDecodeError as je:
+            print(f"[AUTONOMOUS_AGENT] JSON Decode Error: {je}")
+            print(f"[AUTONOMOUS_AGENT] Failed to parse response as JSON")
+            print(f"[AUTONOMOUS_AGENT] Raw response: {response.content if 'response' in locals() else 'No response received'}")
+            import traceback
+            traceback.print_exc()
+            raise ValueError(f"Failed to parse AI response as JSON: {je}")
+        except ValueError as ve:
+            print(f"[AUTONOMOUS_AGENT] Value Error: {ve}")
+            import traceback
+            traceback.print_exc()
+            raise
         except Exception as e:
-            print(f"[AUTONOMOUS_AGENT] Error: {e}")
+            print(f"[AUTONOMOUS_AGENT] Unexpected Error: {type(e).__name__}: {e}")
             import traceback
             traceback.print_exc()
             raise
@@ -1035,23 +1052,26 @@ async def generate_assessment_questions(
 
 def build_jd_input(jd_model) -> Dict[str, Any]:
     """Convert JobDescription model to agent input format."""
+    if not jd_model:
+        raise ValueError("JD model is required for question generation")
+
     return {
-        "title": jd_model.title,
-        "description": jd_model.description,
-        "department": jd_model.department,
-        "location": jd_model.location,
-        "employment_type": jd_model.employment_type,
-        "experience_min": jd_model.experience_min,
-        "experience_max": jd_model.experience_max,
-        "required_skills": jd_model.must_have_skills or [],
-        "preferred_skills": jd_model.nice_to_have_skills or [],
-        "education_requirements": jd_model.education_requirements or {},
-        "certifications": jd_model.certifications or [],
-        "domain_keywords": jd_model.domain_keywords or [],
-        "job_level": jd_model.job_level,
-        "industry_type": jd_model.industry_type,
-        "coding_required": jd_model.coding_required,
-        "supported_languages": jd_model.supported_languages or [],
+        "title": getattr(jd_model, 'title', 'Untitled Job'),
+        "description": getattr(jd_model, 'description', ''),
+        "department": getattr(jd_model, 'department', None),
+        "location": getattr(jd_model, 'location', None),
+        "employment_type": getattr(jd_model, 'employment_type', None),
+        "experience_min": getattr(jd_model, 'experience_min', 0),
+        "experience_max": getattr(jd_model, 'experience_max', 0),
+        "required_skills": getattr(jd_model, 'must_have_skills', None) or [],
+        "preferred_skills": getattr(jd_model, 'nice_to_have_skills', None) or [],
+        "education_requirements": getattr(jd_model, 'education_requirements', None) or {},
+        "certifications": getattr(jd_model, 'certifications', None) or [],
+        "domain_keywords": getattr(jd_model, 'domain_keywords', None) or [],
+        "job_level": getattr(jd_model, 'job_level', None),
+        "industry_type": getattr(jd_model, 'industry_type', None),
+        "coding_required": getattr(jd_model, 'coding_required', False),
+        "supported_languages": getattr(jd_model, 'supported_languages', None) or [],
     }
 
 
@@ -1082,10 +1102,10 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
         # Use provided topics OR use skills from JD
         tech_topics = assessment_model.technical_topics
         if not tech_topics and jd_model:
-            # Use required skills from JD as technical topics
-            tech_topics = jd_model.required_skills or []
-            if not tech_topics and jd_model.preferred_skills:
-                tech_topics = jd_model.preferred_skills
+            # Use must-have skills from JD as technical topics (safe attribute access)
+            tech_topics = getattr(jd_model, 'must_have_skills', None) or []
+            if not tech_topics:
+                tech_topics = getattr(jd_model, 'nice_to_have_skills', None) or []
 
         # If still empty, provide generic topics
         if not tech_topics:
@@ -1101,8 +1121,10 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
     # Include coding round info - let the agent decide if it's truly needed
     if assessment_model.coding_enabled:
         detected_languages = []
-        if jd_model and jd_model.supported_languages:
-            detected_languages.extend(jd_model.supported_languages)
+        if jd_model:
+            supported_langs = getattr(jd_model, 'supported_languages', None)
+            if supported_langs:
+                detected_languages.extend(supported_langs)
 
         languages = assessment_model.coding_languages or detected_languages or []
 
