@@ -39,7 +39,23 @@ from app.utils.file_validation import (
 )
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
-from app.services.activity_logging import log_resume_uploaded, log_resume_deleted
+from app.services.activity_logging import log_resume_uploaded, log_resume_deleted, log_activity_async
+
+
+def log_resume_moved(tenant_id, user_id, user_email, resume_id, candidate_name, folder_id, folder_name):
+    """Log resume move activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_MOVED",
+        resource_id=resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "folder_id": str(folder_id) if folder_id else None,
+            "folder_name": folder_name or "Root",
+        }
+    )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.services.email import send_resume_share_email
@@ -1319,6 +1335,18 @@ async def move_resume_to_folder(
     Pass folder_id=null in body to move to root.
     """
     resume_service = ResumeService(db)
+
+    # Get resume details for logging
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    candidate_name = resume.candidate_name if resume else "Unknown"
+
+    # Get folder name for logging
+    folder_name = None
+    if folder_id:
+        folder_service = FolderService(db)
+        folder = await folder_service.get_folder_by_id(folder_id, current_user.tenant_id)
+        folder_name = folder.name if folder else None
+
     success = await resume_service.move_resume(
         resume_id=resume_id,
         folder_id=folder_id,
@@ -1331,7 +1359,50 @@ async def move_resume_to_folder(
             detail="Could not move resume",
         )
 
+    # Log activity to control plane
+    log_resume_moved(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(resume_id),
+        candidate_name=candidate_name,
+        folder_id=folder_id,
+        folder_name=folder_name,
+    )
+
     return {"message": "Resume moved successfully"}
+
+
+@router.put("/{resume_id}/archive")
+async def archive_resume(
+    resume_id: UUID,
+    is_archived: bool = Body(..., embed=True),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Archive or unarchive a resume.
+    Pass is_archived=true to archive, false to unarchive.
+    """
+    from datetime import datetime
+
+    resume_service = ResumeService(db)
+
+    # Get resume
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    # Update archive status
+    resume.is_archived = is_archived
+    resume.archived_at = datetime.utcnow() if is_archived else None
+    await db.commit()
+
+    action = "archived" if is_archived else "unarchived"
+    return {"message": f"Resume {action} successfully", "is_archived": is_archived}
 
 
 @router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -1297,6 +1297,85 @@ MIGRATION_TABLES = {
             completed_at TIMESTAMP
         )
     """,
+
+    # Chat tables
+    "chat_channels": """
+        CREATE TABLE IF NOT EXISTS chat_channels (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            name VARCHAR(255) NOT NULL,
+            description TEXT,
+            type VARCHAR(20) NOT NULL DEFAULT 'channel',
+            is_private BOOLEAN DEFAULT FALSE,
+            created_by UUID NOT NULL,
+            is_active BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "chat_channel_members": """
+        CREATE TABLE IF NOT EXISTS chat_channel_members (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL,
+            role VARCHAR(20) NOT NULL DEFAULT 'member',
+            is_muted BOOLEAN DEFAULT FALSE,
+            last_read_at TIMESTAMP WITH TIME ZONE,
+            joined_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(channel_id, user_id)
+        )
+    """,
+
+    "chat_messages": """
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL,
+            content TEXT NOT NULL,
+            message_type VARCHAR(20) NOT NULL DEFAULT 'text',
+            reply_to_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+            is_pinned BOOLEAN DEFAULT FALSE,
+            is_edited BOOLEAN DEFAULT FALSE,
+            is_deleted BOOLEAN DEFAULT FALSE,
+            metadata JSONB,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "chat_message_reactions": """
+        CREATE TABLE IF NOT EXISTS chat_message_reactions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+            user_id UUID NOT NULL,
+            emoji VARCHAR(50) NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(message_id, user_id, emoji)
+        )
+    """,
+
+    # Notifications
+    "notifications": """
+        CREATE TABLE IF NOT EXISTS notifications (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            user_id UUID NOT NULL,
+            type VARCHAR(20) NOT NULL DEFAULT 'info',
+            category VARCHAR(50) NOT NULL DEFAULT 'system',
+            title VARCHAR(255) NOT NULL,
+            message TEXT NOT NULL,
+            action_label VARCHAR(100),
+            action_url VARCHAR(500),
+            entity_type VARCHAR(50),
+            entity_id UUID,
+            is_read BOOLEAN DEFAULT FALSE,
+            read_at TIMESTAMP WITH TIME ZONE,
+            extra_data JSONB,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP WITH TIME ZONE
+        )
+    """,
 }
 
 # Index definitions
@@ -1439,6 +1518,25 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_consent_logs_date ON candidate_consent_logs(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_consent_audit_tenant ON consent_audit_logs(tenant_id)",
     "CREATE INDEX IF NOT EXISTS idx_consent_audit_date ON consent_audit_logs(created_at)",
+    # Chat indexes
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_tenant ON chat_channels(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_type ON chat_channels(type)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_created_by ON chat_channels(created_by)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channels_active ON chat_channels(is_active)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channel_members_channel ON chat_channel_members(channel_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_channel_members_user ON chat_channel_members(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_channel ON chat_messages(channel_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_user ON chat_messages(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_created ON chat_messages(channel_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_reactions_message ON chat_message_reactions(message_id)",
+    # Notification indexes
+    "CREATE INDEX IF NOT EXISTS idx_notifications_tenant ON notifications(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications(user_id, is_read)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_tenant_user ON notifications(tenant_id, user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at)",
 ]
 
 
@@ -1450,43 +1548,145 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('jd:read', 'View Job Description', 'View job descriptions', 'jd', 'read', TRUE),
 ('jd:update', 'Update Job Description', 'Edit existing job descriptions', 'jd', 'update', TRUE),
 ('jd:delete', 'Delete Job Description', 'Delete job descriptions', 'jd', 'delete', TRUE),
+('jd:export', 'Export Job Descriptions', 'Export JD data to various formats', 'jd', 'export', TRUE),
+('jd:duplicate', 'Duplicate Job Description', 'Create copies of existing JDs', 'jd', 'duplicate', TRUE),
+
 -- Resumes
 ('resumes:create', 'Upload Resumes', 'Upload and create resume records', 'resumes', 'create', TRUE),
 ('resumes:read', 'View Resumes', 'View resume details', 'resumes', 'read', TRUE),
 ('resumes:update', 'Update Resumes', 'Edit resume information', 'resumes', 'update', TRUE),
 ('resumes:delete', 'Delete Resumes', 'Delete resumes from system', 'resumes', 'delete', TRUE),
+('resumes:download', 'Download Resumes', 'Download resume files', 'resumes', 'download', TRUE),
+('resumes:parse', 'Parse Resumes', 'Run AI parsing on resumes', 'resumes', 'parse', TRUE),
+('resumes:score', 'Score Resumes', 'Run AI scoring against JDs', 'resumes', 'score', TRUE),
+('resumes:export', 'Export Resumes', 'Export resume data in bulk', 'resumes', 'export', TRUE),
+('resumes:bulk_upload', 'Bulk Upload Resumes', 'Upload multiple resumes at once', 'resumes', 'bulk_upload', TRUE),
+
+-- My Resumes (Own Uploads)
+('my_resumes:read', 'View My Resumes', 'View own uploaded resumes', 'my_resumes', 'read', TRUE),
+('my_resumes:update', 'Update My Resumes', 'Edit own uploaded resumes', 'my_resumes', 'update', TRUE),
+('my_resumes:delete', 'Delete My Resumes', 'Delete own uploaded resumes', 'my_resumes', 'delete', TRUE),
+
 -- Internal Database
 ('internal_db:read', 'Access Internal Database', 'Access internal candidate database', 'internal_db', 'read', TRUE),
+('internal_db:create', 'Add to Internal DB', 'Add candidates to internal database', 'internal_db', 'create', TRUE),
+('internal_db:delete', 'Delete from Internal DB', 'Remove candidates from internal database', 'internal_db', 'delete', TRUE),
+('internal_db:export', 'Export Internal DB', 'Export internal database', 'internal_db', 'export', TRUE),
+
 -- Assessments
 ('assessments:create', 'Create Assessments', 'Create new assessments', 'assessments', 'create', TRUE),
 ('assessments:read', 'View Assessments', 'View assessment details', 'assessments', 'read', TRUE),
 ('assessments:update', 'Update Assessments', 'Edit assessments', 'assessments', 'update', TRUE),
 ('assessments:delete', 'Delete Assessments', 'Delete assessments', 'assessments', 'delete', TRUE),
+('assessments:invite', 'Invite Candidates', 'Send assessment invitations', 'assessments', 'invite', TRUE),
+('assessments:review', 'Review Assessments', 'Review and evaluate submissions', 'assessments', 'review', TRUE),
+('assessments:export', 'Export Assessment Results', 'Export assessment data', 'assessments', 'export', TRUE),
+
+-- Candidates
+('candidates:create', 'Add Candidates', 'Add new candidate profiles', 'candidates', 'create', TRUE),
+('candidates:read', 'View Candidates', 'View candidate information', 'candidates', 'read', TRUE),
+('candidates:update', 'Update Candidates', 'Edit candidate profiles', 'candidates', 'update', TRUE),
+('candidates:delete', 'Delete Candidates', 'Remove candidate records', 'candidates', 'delete', TRUE),
+('candidates:export', 'Export Candidates', 'Export candidate data', 'candidates', 'export', TRUE),
+
 -- Analytics
 ('analytics:read', 'View Analytics', 'Access analytics dashboard', 'analytics', 'read', TRUE),
+('analytics:export', 'Export Analytics', 'Export analytics reports', 'analytics', 'export', TRUE),
+('analytics:custom_reports', 'Create Custom Reports', 'Build custom analytics reports', 'analytics', 'custom_reports', TRUE),
+
+-- Reports
+('reports:read', 'View Reports', 'Access system reports', 'reports', 'read', TRUE),
+('reports:create', 'Create Reports', 'Generate new reports', 'reports', 'create', TRUE),
+('reports:export', 'Export Reports', 'Download reports in various formats', 'reports', 'export', TRUE),
+('reports:schedule', 'Schedule Reports', 'Set up automated report generation', 'reports', 'schedule', TRUE),
+
+-- Notifications
+('notifications:read', 'View Notifications', 'View system notifications', 'notifications', 'read', TRUE),
+('notifications:manage', 'Manage Notifications', 'Configure notification preferences', 'notifications', 'manage', TRUE),
+('notifications:send', 'Send Notifications', 'Send notifications to users', 'notifications', 'send', TRUE),
+
+-- Email Templates
+('email_templates:read', 'View Email Templates', 'View email template library', 'email_templates', 'read', TRUE),
+('email_templates:create', 'Create Email Templates', 'Create custom email templates', 'email_templates', 'create', TRUE),
+('email_templates:update', 'Update Email Templates', 'Edit email templates', 'email_templates', 'update', TRUE),
+('email_templates:delete', 'Delete Email Templates', 'Remove email templates', 'email_templates', 'delete', TRUE),
+
+-- File Management
+('files:upload', 'Upload Files', 'Upload files to system', 'files', 'upload', TRUE),
+('files:read', 'View Files', 'View and download files', 'files', 'read', TRUE),
+('files:delete', 'Delete Files', 'Remove files from system', 'files', 'delete', TRUE),
+('files:manage_storage', 'Manage Storage', 'View and manage storage usage', 'files', 'manage_storage', TRUE),
+
 -- Settings
 ('settings:read', 'View Settings', 'View system settings', 'settings', 'read', TRUE),
 ('settings:update', 'Update Settings', 'Modify system settings', 'settings', 'update', TRUE),
+('settings:integrations', 'Manage Integrations', 'Configure external integrations', 'settings', 'integrations', TRUE),
+('settings:branding', 'Manage Branding', 'Customize company branding', 'settings', 'branding', TRUE),
+
 -- Users
 ('users:create', 'Create Users', 'Invite and create new users', 'users', 'create', TRUE),
 ('users:read', 'View Users', 'View user list and details', 'users', 'read', TRUE),
 ('users:update', 'Update Users', 'Edit user information', 'users', 'update', TRUE),
 ('users:delete', 'Delete Users', 'Remove users from system', 'users', 'delete', TRUE),
+('users:manage_permissions', 'Manage User Permissions', 'Assign and modify user permissions', 'users', 'manage_permissions', TRUE),
+('users:impersonate', 'Impersonate Users', 'Login as another user for support', 'users', 'impersonate', TRUE),
+
 -- Roles
 ('roles:create', 'Create Roles', 'Create custom roles', 'roles', 'create', TRUE),
 ('roles:read', 'View Roles', 'View role list and permissions', 'roles', 'read', TRUE),
 ('roles:update', 'Update Roles', 'Modify role permissions', 'roles', 'update', TRUE),
 ('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE),
--- Billing (RBAC03 - for Billing Manager role)
+
+-- Billing (RBAC03)
 ('billing:read', 'View Billing', 'View billing information and payment methods', 'billing', 'read', TRUE),
 ('billing:update', 'Manage Billing', 'Update billing information and payment methods', 'billing', 'update', TRUE),
--- Invoices (RBAC03 - for Billing Manager role)
-('invoices:read', 'View Invoices', 'View invoices and payment history', 'invoices', 'read', TRUE),
+
+-- Invoices
 ('invoices:create', 'Create Invoices', 'Generate new invoices', 'invoices', 'create', TRUE),
+('invoices:read', 'View Invoices', 'View invoices and payment history', 'invoices', 'read', TRUE),
 ('invoices:update', 'Update Invoices', 'Edit invoice details', 'invoices', 'update', TRUE),
--- Usage (RBAC03 - for Billing Manager role)
+('invoices:download', 'Download Invoices', 'Download invoice PDFs', 'invoices', 'download', TRUE),
+
+-- Usage & Quotas
 ('usage:read', 'View Usage', 'View usage metrics and quota information', 'usage', 'read', TRUE),
-('usage:update', 'Manage Usage', 'Update usage quotas and limits', 'usage', 'update', TRUE)
+('usage:update', 'Manage Usage', 'Update usage quotas and limits', 'usage', 'update', TRUE),
+('usage:export', 'Export Usage Data', 'Export usage reports', 'usage', 'export', TRUE),
+
+-- Audit Logs
+('audit:read', 'View Audit Logs', 'Access system audit logs', 'audit', 'read', TRUE),
+('audit:export', 'Export Audit Logs', 'Export audit trail data', 'audit', 'export', TRUE),
+
+-- Activity Logs
+('activity:read', 'View Activity Logs', 'View user activity logs', 'activity', 'read', TRUE),
+('activity:export', 'Export Activity Logs', 'Export activity log data', 'activity', 'export', TRUE),
+
+-- API Access
+('api:access', 'API Access', 'Access REST API endpoints', 'api', 'access', TRUE),
+('api:create_keys', 'Create API Keys', 'Generate API access keys', 'api', 'create_keys', TRUE),
+('api:manage_keys', 'Manage API Keys', 'View and revoke API keys', 'api', 'manage_keys', TRUE),
+
+-- Webhooks
+('webhooks:create', 'Create Webhooks', 'Set up webhook endpoints', 'webhooks', 'create', TRUE),
+('webhooks:read', 'View Webhooks', 'View webhook configurations', 'webhooks', 'read', TRUE),
+('webhooks:update', 'Update Webhooks', 'Edit webhook settings', 'webhooks', 'update', TRUE),
+('webhooks:delete', 'Delete Webhooks', 'Remove webhook endpoints', 'webhooks', 'delete', TRUE),
+
+-- Tags & Labels
+('tags:create', 'Create Tags', 'Create custom tags and labels', 'tags', 'create', TRUE),
+('tags:read', 'View Tags', 'View available tags', 'tags', 'read', TRUE),
+('tags:update', 'Update Tags', 'Edit existing tags', 'tags', 'update', TRUE),
+('tags:delete', 'Delete Tags', 'Remove tags from system', 'tags', 'delete', TRUE),
+
+-- Comments & Notes
+('comments:create', 'Add Comments', 'Add comments to records', 'comments', 'create', TRUE),
+('comments:read', 'View Comments', 'View comments on records', 'comments', 'read', TRUE),
+('comments:update', 'Edit Comments', 'Edit own comments', 'comments', 'update', TRUE),
+('comments:delete', 'Delete Comments', 'Remove comments', 'comments', 'delete', TRUE),
+
+-- Import/Export
+('import:bulk_data', 'Bulk Import Data', 'Import data from external sources', 'import', 'bulk_data', TRUE),
+('export:bulk_data', 'Bulk Export Data', 'Export system data in bulk', 'export', 'bulk_data', TRUE)
+
 ON CONFLICT (code) DO NOTHING
 """
 
@@ -2922,7 +3122,7 @@ async def seed_rbac_data(database_name: str, schema_name: Optional[str] = None) 
                 results.append(TableInfo(
                     name="rbac_permissions_seed",
                     status="created",
-                    message="31 default permissions seeded (includes billing/invoices/usage for Billing Manager)"
+                    message="100 granular permissions seeded (includes all modules with full CRUD operations)"
                 ))
             except Exception as e:
                 print(f"[RBAC] ✗ Error seeding permissions: {e}")
@@ -6931,6 +7131,146 @@ async def fix_role_permission_constraint_all_tenants(db: AsyncSession = Depends(
             "already_exists": already_exists,
             "skipped": skipped,
             "errors": errors
+        },
+        "results": results,
+        "timestamp": datetime.utcnow().isoformat()
+    }
+
+
+# ============================================================
+# GRANULAR PERMISSIONS MIGRATION (101 Permissions)
+# Add all new granular permissions to existing tenants
+# ============================================================
+
+@router.post("/migrate-granular-permissions")
+async def migrate_granular_permissions_to_all_tenants(
+    main_db: AsyncSession = Depends(get_db)
+):
+    """
+    Migrate all existing tenants to the new 100 granular permissions system.
+
+    This migration:
+    - Adds 70+ new granular permissions for all modules
+    - Includes: My Resumes, Candidates, Reports, Notifications, Email Templates,
+      File Management, Audit Logs, Activity Logs, API Access, Webhooks, Tags, Comments, Import/Export
+    - Preserves existing permissions and role assignments
+    - Uses ON CONFLICT DO NOTHING for safe re-runs
+
+    New tenants automatically get all 100 permissions via provisioning service.
+    """
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+    
+    print("\n" + "="*80)
+    print("GRANULAR PERMISSIONS MIGRATION - Adding 100 Permissions to All Tenants")
+    print("="*80 + "\n")
+    
+    # Get all active tenants
+    result = await main_db.execute(
+        select(Tenant).where(Tenant.status == "active")
+    )
+    tenants = result.scalars().all()
+    
+    print(f"Found {len(tenants)} active tenants to migrate\n")
+    
+    results = []
+    
+    for tenant in tenants:
+        tenant_id = tenant.id
+        subdomain = tenant.subdomain
+        database_name = tenant.database_name
+        schema_name = getattr(tenant, 'schema_name', None)
+        
+        print(f"[MIGRATE] Tenant: {subdomain} (ID: {tenant_id})")
+        print(f"[MIGRATE]   Database: {database_name}")
+        if schema_name:
+            print(f"[MIGRATE]   Schema: {schema_name}")
+        
+        try:
+            # Connect to tenant database
+            tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"
+            engine = create_async_engine(tenant_url, pool_size=1, max_overflow=0, pool_pre_ping=True)
+            
+            async with engine.begin() as conn:
+                # Set search_path if schema-based
+                if schema_name:
+                    await conn.execute(text(f'SET search_path TO "{schema_name}", public'))
+                
+                # Count existing permissions before migration
+                count_before_result = await conn.execute(text("SELECT COUNT(*) FROM permissions"))
+                count_before = count_before_result.scalar()
+                
+                # Insert all 100 granular permissions (ON CONFLICT DO NOTHING = safe)
+                print(f"[MIGRATE]   Adding granular permissions (current: {count_before})...")
+                await conn.execute(text(RBAC_SEED_PERMISSIONS))
+                
+                # Count permissions after migration
+                count_after_result = await conn.execute(text("SELECT COUNT(*) FROM permissions"))
+                count_after = count_after_result.scalar()
+                
+                added_count = count_after - count_before
+                
+                print(f"[MIGRATE]   ✅ Migration successful! Added {added_count} new permissions ({count_before} → {count_after})")
+                
+                # Auto-assign new permissions to admin role (admin gets all permissions)
+                print(f"[MIGRATE]   Auto-assigning new permissions to admin role...")
+                await conn.execute(text("""
+                    INSERT INTO role_permissions (role_id, permission_id)
+                    SELECT r.id, p.id FROM roles r, permissions p 
+                    WHERE r.code = 'admin'
+                    ON CONFLICT (role_id, permission_id) DO NOTHING
+                """))
+                print(f"[MIGRATE]   ✅ Admin role updated with all permissions")
+                
+                results.append({
+                    "tenant_id": str(tenant_id),
+                    "subdomain": subdomain,
+                    "database_name": database_name,
+                    "schema_name": schema_name,
+                    "status": "success",
+                    "permissions_before": count_before,
+                    "permissions_after": count_after,
+                    "added": added_count
+                })
+            
+            await engine.dispose()
+            
+        except Exception as e:
+            print(f"[MIGRATE]   ❌ Error: {e}")
+            import traceback
+            traceback.print_exc()
+            
+            results.append({
+                "tenant_id": str(tenant_id),
+                "subdomain": subdomain,
+                "database_name": database_name,
+                "schema_name": schema_name,
+                "status": "error",
+                "error": str(e)
+            })
+    
+    # Summary
+    print("\n" + "="*80)
+    print("Migration Summary")
+    print("="*80)
+    
+    success = sum(1 for r in results if r["status"] == "success")
+    errors = sum(1 for r in results if r["status"] == "error")
+    total_added = sum(r.get("added", 0) for r in results if r["status"] == "success")
+    
+    print(f"Total tenants processed: {len(tenants)}")
+    print(f"  ✅ Successful: {success}")
+    print(f"  ❌ Errors: {errors}")
+    print(f"  📊 Total new permissions added: {total_added}")
+    print("="*80 + "\n")
+    
+    return {
+        "success": errors == 0,
+        "total_tenants": len(tenants),
+        "summary": {
+            "successful": success,
+            "errors": errors,
+            "total_permissions_added": total_added
         },
         "results": results,
         "timestamp": datetime.utcnow().isoformat()

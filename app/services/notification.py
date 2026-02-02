@@ -1,0 +1,485 @@
+"""
+Notification Service - Business logic for notifications
+"""
+from datetime import datetime, timedelta
+from typing import Optional, List, Dict, Any, Tuple
+from uuid import UUID
+from sqlalchemy import text, and_, or_, desc
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.schemas.notification import (
+    CreateNotificationRequest,
+    CreateBulkNotificationRequest,
+    NotificationResponse,
+    NotificationListResponse,
+    NotificationCountResponse,
+    NotificationType,
+    NotificationCategory,
+)
+
+
+class NotificationService:
+    def __init__(self, db: AsyncSession):
+        self.db = db
+
+    def _format_time_ago(self, created_at: datetime) -> str:
+        """Convert datetime to human-readable time ago string"""
+        now = datetime.utcnow()
+        if created_at.tzinfo:
+            # Remove timezone for comparison
+            created_at = created_at.replace(tzinfo=None)
+
+        diff = now - created_at
+        seconds = diff.total_seconds()
+
+        if seconds < 60:
+            return "just now"
+        elif seconds < 3600:
+            minutes = int(seconds / 60)
+            return f"{minutes}m ago"
+        elif seconds < 86400:
+            hours = int(seconds / 3600)
+            return f"{hours}h ago"
+        elif seconds < 604800:
+            days = int(seconds / 86400)
+            return f"{days}d ago"
+        elif seconds < 2592000:
+            weeks = int(seconds / 604800)
+            return f"{weeks}w ago"
+        else:
+            return created_at.strftime("%b %d")
+
+    async def create_notification(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        title: str,
+        message: str,
+        type: str = "info",
+        category: str = "system",
+        action_label: Optional[str] = None,
+        action_url: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[UUID] = None,
+        extra_data: Optional[Dict[str, Any]] = None,
+        expires_at: Optional[datetime] = None,
+    ) -> UUID:
+        """Create a single notification"""
+        result = await self.db.execute(
+            text("""
+                INSERT INTO notifications (
+                    tenant_id, user_id, type, category, title, message,
+                    action_label, action_url, entity_type, entity_id,
+                    extra_data, expires_at
+                ) VALUES (
+                    :tenant_id, :user_id, :type, :category, :title, :message,
+                    :action_label, :action_url, :entity_type, :entity_id,
+                    :extra_data, :expires_at
+                )
+                RETURNING id
+            """),
+            {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "type": type,
+                "category": category,
+                "title": title,
+                "message": message,
+                "action_label": action_label,
+                "action_url": action_url,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "extra_data": extra_data,
+                "expires_at": expires_at,
+            }
+        )
+        row = result.fetchone()
+        await self.db.commit()
+        return row[0]
+
+    async def create_bulk_notifications(
+        self,
+        tenant_id: UUID,
+        user_ids: List[UUID],
+        title: str,
+        message: str,
+        type: str = "info",
+        category: str = "system",
+        action_label: Optional[str] = None,
+        action_url: Optional[str] = None,
+        entity_type: Optional[str] = None,
+        entity_id: Optional[UUID] = None,
+        extra_data: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Create notifications for multiple users"""
+        created_count = 0
+        for user_id in user_ids:
+            await self.db.execute(
+                text("""
+                    INSERT INTO notifications (
+                        tenant_id, user_id, type, category, title, message,
+                        action_label, action_url, entity_type, entity_id, extra_data
+                    ) VALUES (
+                        :tenant_id, :user_id, :type, :category, :title, :message,
+                        :action_label, :action_url, :entity_type, :entity_id, :extra_data
+                    )
+                """),
+                {
+                    "tenant_id": tenant_id,
+                    "user_id": user_id,
+                    "type": type,
+                    "category": category,
+                    "title": title,
+                    "message": message,
+                    "action_label": action_label,
+                    "action_url": action_url,
+                    "entity_type": entity_type,
+                    "entity_id": entity_id,
+                    "extra_data": extra_data,
+                }
+            )
+            created_count += 1
+
+        await self.db.commit()
+        return created_count
+
+    async def get_notifications(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        limit: int = 20,
+        offset: int = 0,
+        unread_only: bool = False,
+        category: Optional[str] = None,
+    ) -> NotificationListResponse:
+        """Get notifications for a user"""
+        # Build WHERE clause
+        conditions = ["tenant_id = :tenant_id", "user_id = :user_id"]
+        params = {"tenant_id": tenant_id, "user_id": user_id, "limit": limit, "offset": offset}
+
+        if unread_only:
+            conditions.append("is_read = false")
+
+        if category:
+            conditions.append("category = :category")
+            params["category"] = category
+
+        # Exclude expired notifications
+        conditions.append("(expires_at IS NULL OR expires_at > NOW())")
+
+        where_clause = " AND ".join(conditions)
+
+        # Get total count
+        count_result = await self.db.execute(
+            text(f"SELECT COUNT(*) FROM notifications WHERE {where_clause}"),
+            params
+        )
+        total = count_result.scalar() or 0
+
+        # Get unread count
+        unread_result = await self.db.execute(
+            text("""
+                SELECT COUNT(*) FROM notifications
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND is_read = false AND (expires_at IS NULL OR expires_at > NOW())
+            """),
+            {"tenant_id": tenant_id, "user_id": user_id}
+        )
+        unread_count = unread_result.scalar() or 0
+
+        # Get notifications
+        result = await self.db.execute(
+            text(f"""
+                SELECT id, type, category, title, message, action_label, action_url,
+                       entity_type, entity_id, is_read, read_at, extra_data, created_at
+                FROM notifications
+                WHERE {where_clause}
+                ORDER BY created_at DESC
+                LIMIT :limit OFFSET :offset
+            """),
+            params
+        )
+        rows = result.fetchall()
+
+        notifications = []
+        for row in rows:
+            notifications.append(NotificationResponse(
+                id=row[0],
+                type=row[1],
+                category=row[2],
+                title=row[3],
+                message=row[4],
+                action_label=row[5],
+                action_url=row[6],
+                entity_type=row[7],
+                entity_id=row[8],
+                is_read=row[9],
+                read_at=row[10],
+                extra_data=row[11],
+                created_at=row[12],
+                time_ago=self._format_time_ago(row[12]),
+            ))
+
+        return NotificationListResponse(
+            notifications=notifications,
+            total=total,
+            unread_count=unread_count,
+            has_more=(offset + limit) < total,
+        )
+
+    async def get_notification_counts(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+    ) -> NotificationCountResponse:
+        """Get notification count summary"""
+        # Total and unread counts
+        result = await self.db.execute(
+            text("""
+                SELECT
+                    COUNT(*) as total,
+                    SUM(CASE WHEN is_read = false THEN 1 ELSE 0 END) as unread
+                FROM notifications
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND (expires_at IS NULL OR expires_at > NOW())
+            """),
+            {"tenant_id": tenant_id, "user_id": user_id}
+        )
+        row = result.fetchone()
+        total = row[0] or 0
+        unread = row[1] or 0
+
+        # Count by category
+        cat_result = await self.db.execute(
+            text("""
+                SELECT category, COUNT(*) as count
+                FROM notifications
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND is_read = false AND (expires_at IS NULL OR expires_at > NOW())
+                GROUP BY category
+            """),
+            {"tenant_id": tenant_id, "user_id": user_id}
+        )
+        by_category = {row[0]: row[1] for row in cat_result.fetchall()}
+
+        return NotificationCountResponse(
+            total=total,
+            unread=unread,
+            by_category=by_category,
+        )
+
+    async def mark_as_read(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        notification_ids: List[UUID],
+    ) -> Tuple[int, int]:
+        """Mark specific notifications as read. Returns (marked_count, unread_remaining)"""
+        # Mark as read
+        result = await self.db.execute(
+            text("""
+                UPDATE notifications
+                SET is_read = true, read_at = NOW()
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND id = ANY(:notification_ids) AND is_read = false
+            """),
+            {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "notification_ids": notification_ids,
+            }
+        )
+        marked_count = result.rowcount
+        await self.db.commit()
+
+        # Get remaining unread count
+        unread_result = await self.db.execute(
+            text("""
+                SELECT COUNT(*) FROM notifications
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND is_read = false AND (expires_at IS NULL OR expires_at > NOW())
+            """),
+            {"tenant_id": tenant_id, "user_id": user_id}
+        )
+        unread_remaining = unread_result.scalar() or 0
+
+        return marked_count, unread_remaining
+
+    async def mark_all_as_read(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+    ) -> int:
+        """Mark all notifications as read. Returns count of marked notifications."""
+        result = await self.db.execute(
+            text("""
+                UPDATE notifications
+                SET is_read = true, read_at = NOW()
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND is_read = false
+            """),
+            {"tenant_id": tenant_id, "user_id": user_id}
+        )
+        marked_count = result.rowcount
+        await self.db.commit()
+        return marked_count
+
+    async def delete_notification(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        notification_id: UUID,
+    ) -> bool:
+        """Delete a notification"""
+        result = await self.db.execute(
+            text("""
+                DELETE FROM notifications
+                WHERE tenant_id = :tenant_id AND user_id = :user_id AND id = :notification_id
+            """),
+            {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "notification_id": notification_id,
+            }
+        )
+        await self.db.commit()
+        return result.rowcount > 0
+
+    async def delete_old_notifications(
+        self,
+        tenant_id: UUID,
+        days_old: int = 30,
+    ) -> int:
+        """Delete notifications older than specified days (cleanup job)"""
+        result = await self.db.execute(
+            text("""
+                DELETE FROM notifications
+                WHERE tenant_id = :tenant_id
+                AND created_at < NOW() - INTERVAL ':days days'
+            """),
+            {"tenant_id": tenant_id, "days": days_old}
+        )
+        await self.db.commit()
+        return result.rowcount
+
+
+# Helper functions to create common notifications
+async def notify_resume_parsed(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    batch_name: str,
+    count: int,
+    batch_id: Optional[UUID] = None,
+):
+    """Create notification for completed resume parsing"""
+    service = NotificationService(db)
+    await service.create_notification(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        title="Resume parsing completed",
+        message=f"Successfully parsed {count} resumes from '{batch_name}' batch",
+        type="success",
+        category="resume",
+        action_label="View Results",
+        action_url=f"/recruitment/resumes?batch_id={batch_id}" if batch_id else "/recruitment/resumes",
+        entity_type="resume_batch",
+        entity_id=batch_id,
+    )
+
+
+async def notify_new_candidate(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    candidate_name: str,
+    job_title: str,
+    resume_id: Optional[UUID] = None,
+):
+    """Create notification for new candidate application"""
+    service = NotificationService(db)
+    await service.create_notification(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        title="New candidate applied",
+        message=f"{candidate_name} applied for '{job_title}' position",
+        type="info",
+        category="candidate",
+        action_label="Review Application",
+        action_url=f"/recruitment/resumes/{resume_id}" if resume_id else "/recruitment/resumes",
+        entity_type="resume",
+        entity_id=resume_id,
+    )
+
+
+async def notify_assessment_deadline(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    assessment_title: str,
+    hours_remaining: int,
+    assessment_id: Optional[UUID] = None,
+):
+    """Create notification for assessment deadline approaching"""
+    service = NotificationService(db)
+    await service.create_notification(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        title="Assessment deadline approaching",
+        message=f"'{assessment_title}' assessment closes in {hours_remaining} hours",
+        type="warning",
+        category="assessment",
+        action_label="Extend Deadline",
+        action_url=f"/recruitment/assessments/{assessment_id}" if assessment_id else "/recruitment/assessments",
+        entity_type="assessment",
+        entity_id=assessment_id,
+    )
+
+
+async def notify_team_member_added(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    member_name: str,
+    team_name: Optional[str] = None,
+):
+    """Create notification for new team member"""
+    service = NotificationService(db)
+    message = f"{member_name} joined your recruitment team"
+    if team_name:
+        message = f"{member_name} joined team '{team_name}'"
+
+    await service.create_notification(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        title="Team member added",
+        message=message,
+        type="info",
+        category="team",
+        action_label="View Team",
+        action_url="/organization/team-management",
+    )
+
+
+async def notify_scoring_completed(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    jd_title: str,
+    scored_count: int,
+    jd_id: Optional[UUID] = None,
+):
+    """Create notification for completed resume scoring"""
+    service = NotificationService(db)
+    await service.create_notification(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        title="Resume scoring completed",
+        message=f"Scored {scored_count} resumes for '{jd_title}'",
+        type="success",
+        category="resume",
+        action_label="View Scores",
+        action_url=f"/recruitment/resume-scoring?jd_id={jd_id}" if jd_id else "/recruitment/resume-scoring",
+        entity_type="job_description",
+        entity_id=jd_id,
+    )

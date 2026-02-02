@@ -229,12 +229,20 @@ async def get_dashboard(
     total_scorings = scoring_result.scalar() or 0
 
     # Get actual assessment stats from assessments and assessment_attempts tables
+    # Calculate average score dynamically from section scores and weightages
     assessment_stats_result = await db.execute(
         text("""
             SELECT
                 (SELECT COUNT(*) FROM assessments WHERE tenant_id = CAST(:tenant_id AS uuid)) as total_assessments,
                 COUNT(*) as completed_count,
-                AVG(overall_score) as avg_score
+                AVG(
+                    COALESCE(
+                        (CASE WHEN a.hr_enabled THEN COALESCE(aa.hr_score, 0) * COALESCE(a.hr_percentage, 0) / 100.0 ELSE 0 END) +
+                        (CASE WHEN a.technical_enabled THEN COALESCE(aa.technical_score, 0) * COALESCE(a.technical_percentage, 0) / 100.0 ELSE 0 END) +
+                        (CASE WHEN a.coding_enabled THEN COALESCE(aa.coding_score, 0) * COALESCE(a.coding_percentage, 0) / 100.0 ELSE 0 END),
+                        0
+                    )
+                ) as avg_score
             FROM assessment_attempts aa
             JOIN assessment_invitations ai ON aa.invitation_id = ai.id
             JOIN assessments a ON ai.assessment_id = a.id

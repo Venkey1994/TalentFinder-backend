@@ -1,6 +1,6 @@
 """
-Audit Trail Router
-Provides endpoints for viewing and filtering audit logs
+Activity Log Router
+Provides endpoints for viewing and filtering activity logs
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,7 +39,7 @@ async def list_audit_logs(
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Get paginated list of audit logs with optional filters.
+    Get paginated list of activity logs with optional filters.
     Only tenant admins can access this endpoint.
     """
     try:

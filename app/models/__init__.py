@@ -38,6 +38,14 @@ from app.models.unit_pool import (
     UnitPoolSummary,
 )
 from app.models.team import Team
+from app.models.notification import Notification
+from app.models.internal_ticket import (
+    InternalSupportTicket,
+    InternalTicketResponse,
+    InternalTicketCategory,
+    InternalTicketPriority,
+    InternalTicketStatus,
+)
 
 __all__ = [
     # Tenant
@@ -101,4 +109,12 @@ __all__ = [
     "UnitPoolSummary",
     # Teams
     "Team",
+    # Notifications
+    "Notification",
+    # Internal Tickets
+    "InternalSupportTicket",
+    "InternalTicketResponse",
+    "InternalTicketCategory",
+    "InternalTicketPriority",
+    "InternalTicketStatus",
 ]

@@ -479,9 +479,10 @@ class JDService:
             if new_status not in ['disabled', 'archived']:
                 update_data.pop('status', None)
 
-        # Debug: Log what's being updated for nice_to_have_comments
-        if 'nice_to_have_comments' in update_data:
-            print(f"[DEBUG] Updating nice_to_have_comments: {update_data['nice_to_have_comments']}")
+        # Debug: Log what's being updated for array fields
+        for field in ['must_have_skills', 'nice_to_have_skills', 'must_have_comments', 'nice_to_have_comments']:
+            if field in update_data:
+                print(f"[DEBUG] Updating {field}: {len(update_data[field]) if update_data[field] is not None else 'None'} items - {update_data[field]}")
 
         # Debug: Log mandatory flags
         print(f"[DEBUG] update_data keys: {list(update_data.keys())}")

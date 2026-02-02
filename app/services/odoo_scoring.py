@@ -116,10 +116,27 @@ class OdooScoringService:
         else:
             print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
 
-        # Job Hopping - always evaluate (no input required)
-        tasks.append(self.evaluate_job_hopping(resume_text))
-        criterion_names.append("job_hopping")
-        print(f"[ODOO-SCORING] Including: job_hopping")
+        # Job Hopping - skip for entry-level candidates (0-1 year experience)
+        # DevRMS rule: "If a Candidate's resume is an Intern or minimal year of experience, do not return Anything"
+        skip_job_hopping = False
+        exp_lower = experience_level.lower() if experience_level else ""
+        if "entry" in exp_lower or "0-1" in exp_lower or "0-0" in exp_lower or "junior" in exp_lower:
+            skip_job_hopping = True
+        # Also check if experience_min/max indicates entry level (extract from string like "Junior Level (0-2 years)")
+        if experience_level:
+            import re
+            match = re.search(r'\((\d+)-(\d+)', experience_level)
+            if match:
+                exp_min = int(match.group(1))
+                if exp_min <= 1:
+                    skip_job_hopping = True
+
+        if not skip_job_hopping:
+            tasks.append(self.evaluate_job_hopping(resume_text))
+            criterion_names.append("job_hopping")
+            print(f"[ODOO-SCORING] Including: job_hopping")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: job_hopping (entry-level candidate, experience: {experience_level})")
 
         # Nice to Have Skills - only evaluate if provided
         if nice_to_have_skills and len(nice_to_have_skills) > 0:
@@ -224,20 +241,28 @@ class OdooScoringService:
         print(f"[ODOO-SCORING] Non-essential (Preferred) criteria: {non_essential_criteria}")
 
         # ============================================================
-        # DEVRMS SCORING FORMULA (EXACT REPLICA)
+        # DEVRMS SCORING FORMULA (EXACT REPLICA - PASS/FAIL WEIGHTED)
         # ============================================================
-        # Step 1: Sum ALL raw scores (NOT pass/fail weighted!)
-        # Step 2: Normalize to percentage (0-100%)
-        # Step 3: Cap at 60% (essential) and 40% (non-essential)
-        # Step 4: Final = Sum of capped scores (max 100%)
-        #
-        # NOTE: Pass/fail (score >= 7) is ONLY for jd_score display,
-        #       NOT for the actual score calculation!
+        # Step 1: Calculate percentage allocation per criterion
+        #         - Essential: 60% total / num_essential = % per criterion
+        #         - Non-Essential: 40% total / num_non_essential = % per criterion
+        # Step 2: For each criterion:
+        #         - Score >= 7 = PASS = gets full percentage allocation
+        #         - Score < 7 = FAIL = gets 0%
+        # Step 3: Sum up all passed percentages
+        # Step 4: Final = essential_result + non_essential_result
+        #         (non-essential only added if essential >= 60%)
         # ============================================================
 
-        # Track raw scores
+        # Calculate percentage allocation per criterion (60/40 split)
+        percentage_for_one_essential = round(60.0 / num_essential, 2) if num_essential > 0 else 0
+        percentage_for_one_non_essential = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
+
+        # Track raw scores (for display) and pass/fail results (for final score)
         essential_raw_total = 0
         non_essential_raw_total = 0
+        essential_result = 0.0  # Pass/fail weighted score
+        non_essential_result = 0.0  # Pass/fail weighted score
 
         for i, result in enumerate(results):
             criterion_key = criterion_names[i]
@@ -253,23 +278,43 @@ class OdooScoringService:
                 reasoning = "Invalid result format"
 
             is_essential = criterion_key in essential_criteria
-            eligible = score_val >= 7  # Pass threshold - ONLY for jd_score display!
+            eligible = score_val >= 7  # Pass threshold
 
-            # Sum raw scores (DevRMS sums ALL scores, not pass/fail weighted)
+            # Sum raw scores (for display/debugging)
             if is_essential:
                 essential_raw_total += score_val
             else:
                 non_essential_raw_total += score_val
 
-            # jd_score is for DISPLAY only, not for calculation
+            # PASS/FAIL weighted scoring (for final score calculation)
+            # Score >= 7 = PASS = gets full percentage allocation
+            # Score < 7 = FAIL = gets 0%
+            if eligible:  # PASS
+                if is_essential:
+                    essential_result += percentage_for_one_essential
+                    earned_pct = percentage_for_one_essential
+                else:
+                    non_essential_result += percentage_for_one_non_essential
+                    earned_pct = percentage_for_one_non_essential
+            else:  # FAIL
+                earned_pct = 0.0
+
             jd_score = "Eligible" if eligible else "Not Eligible"
+
+            # Calculate percentage string for display (earned/max)
+            if is_essential:
+                pct_string = f"{earned_pct:.1f}/{percentage_for_one_essential:.1f}"
+            else:
+                pct_string = f"{earned_pct:.1f}/{percentage_for_one_non_essential:.1f}"
 
             criteria_scores[criterion_key] = {
                 "score": score_val,
                 "eligible": eligible,
                 "reasoning": reasoning,
                 "is_essential": is_essential,
-                "jd_score": jd_score
+                "jd_score": jd_score,
+                "percentage": pct_string,
+                "earned_percentage": earned_pct
             }
 
             score_records.append({
@@ -281,16 +326,22 @@ class OdooScoringService:
                 "reasoning": reasoning,
                 "is_essential": is_essential,
                 "requirement": "Required" if is_essential else "Preferred",
-                "jd_score": jd_score
+                "jd_score": jd_score,
+                "percentage": pct_string,
+                "earned_percentage": earned_pct
             })
 
         # ============================================================
-        # CALCULATE FINAL SCORES - EXACT DEVRMS FORMULA
+        # CALCULATE FINAL SCORES - DEVRMS PASS/FAIL WEIGHTED
         # ============================================================
         required_max = num_essential * 10
         preferred_max = num_non_essential * 10
 
-        # Step 2: Normalize to percentage (0-100%)
+        # Cap at max values (60% for essential, 40% for non-essential)
+        essential_result = min(round(essential_result, 2), 60.0)
+        non_essential_result = min(round(non_essential_result, 2), 40.0)
+
+        # Raw score percentages (for display, not for final calculation)
         essential_score_pct = round(
             (essential_raw_total / required_max) * 100, 2
         ) if required_max > 0 else 0
@@ -298,16 +349,18 @@ class OdooScoringService:
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # Step 3: Cap at 60% (essential) and 40% (non-essential)
-        essential_capped = min(essential_score_pct, 60.0)
-        non_essential_capped = min(non_essential_score_pct, 40.0)
+        # Final score: Only add non-essential if essential >= 60%
+        # This matches DevRMS behavior where failing essential criteria means
+        # non-essential scores don't contribute
+        if essential_result >= 60.0:
+            overall_score = round(essential_result + non_essential_result, 2)
+        else:
+            overall_score = round(essential_result, 2)
 
-        # Step 4: Final = Sum of capped scores (max 100%)
-        overall_score = round(essential_capped + non_essential_capped, 2)
-
-        print(f"[ODOO-SCORING] Essential: {essential_raw_total}/{required_max} = {essential_score_pct}% → capped: {essential_capped}%")
-        print(f"[ODOO-SCORING] Non-Essential: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}% → capped: {non_essential_capped}%")
-        print(f"[ODOO-SCORING] Overall Score: {essential_capped} + {non_essential_capped} = {overall_score}%")
+        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, pass/fail weighted={essential_result}/60")
+        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, pass/fail weighted={non_essential_result}/40")
+        print(f"[ODOO-SCORING] Overall Score: {essential_result} + {non_essential_result if essential_result >= 60 else 0} = {overall_score}%")
+        print(f"[ODOO-SCORING] (Non-essential {'added' if essential_result >= 60 else 'NOT added - essential < 60%'})")
 
         # ============================================================
         # Use AI to determine match status (like DevRMS find_relavant_irrelavant)
@@ -343,17 +396,28 @@ class OdooScoringService:
         if "location" in criterion_names:
             preferred_breakdown.append({"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10})
 
-        # Build evaluation reasoning string (DevRMS style)
+        # Build evaluation reasoning string (DevRMS pass/fail weighted style)
+        # Count passed criteria
+        essential_passed = sum(1 for k in essential_criteria if criteria_scores.get(k, {}).get("eligible", False))
+        non_essential_passed = sum(1 for k in non_essential_criteria if criteria_scores.get(k, {}).get("eligible", False))
+
         if num_essential > 0 and num_non_essential > 0:
-            eval_reasoning = (
-                f"Essential: {essential_raw_total}/{required_max} = {essential_score_pct:.0f}% → capped {essential_capped:.0f}/60 | "
-                f"Non-Essential: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct:.0f}% → capped {non_essential_capped:.0f}/40 | "
-                f"Final = {essential_capped:.0f} + {non_essential_capped:.0f} = {overall_score:.0f}%"
-            )
+            if essential_result >= 60.0:
+                eval_reasoning = (
+                    f"Essential: {essential_passed}/{num_essential} passed (score≥7) = {essential_result:.0f}/60 | "
+                    f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 | "
+                    f"Final = {essential_result:.0f} + {non_essential_result:.0f} = {overall_score:.0f}%"
+                )
+            else:
+                eval_reasoning = (
+                    f"Essential: {essential_passed}/{num_essential} passed (score≥7) = {essential_result:.0f}/60 | "
+                    f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 (NOT ADDED - essential<60%) | "
+                    f"Final = {essential_result:.0f}%"
+                )
         elif num_essential > 0:
-            eval_reasoning = f"Essential: {essential_raw_total}/{required_max} = {essential_score_pct:.0f}% → capped {essential_capped:.0f}/60 = {overall_score:.0f}% (No non-essential criteria)"
+            eval_reasoning = f"Essential: {essential_passed}/{num_essential} passed = {essential_result:.0f}/60 = {overall_score:.0f}% (No non-essential criteria)"
         elif num_non_essential > 0:
-            eval_reasoning = f"Non-Essential: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct:.0f}% → capped {non_essential_capped:.0f}/40 = {overall_score:.0f}% (No essential criteria)"
+            eval_reasoning = f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 = {overall_score:.0f}% (No essential criteria)"
         else:
             eval_reasoning = "No criteria provided to evaluate"
 
@@ -378,10 +442,10 @@ class OdooScoringService:
             # Score percentages (raw score based for display)
             "essential_score": round(essential_score_pct, 2),
             "non_essential_score": round(non_essential_score_pct, 2),
-            # DevRMS capped scores (60/40 caps)
-            "essential_capped": round(essential_capped, 2),  # Max 60
-            "non_essential_capped": round(non_essential_capped, 2),  # Max 40
-            # Overall score (DevRMS formula: capped sum, max 100)
+            # DevRMS pass/fail weighted scores (60/40 max)
+            "essential_capped": round(essential_result, 2),  # Max 60 (pass/fail weighted)
+            "non_essential_capped": round(non_essential_result, 2),  # Max 40 (pass/fail weighted)
+            # Overall score (DevRMS formula: pass/fail weighted, max 100)
             "overall_score": round(overall_score, 2),
             # Classification (AI-determined like DevRMS)
             "match_status": match_status,

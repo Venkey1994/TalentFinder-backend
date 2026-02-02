@@ -659,7 +659,7 @@ def process_resume_task(
         # Track usage via external API
         try:
             from app.services.usage_tracking import track_usage_external_sync
-            track_usage_external_sync(
+            usage_result = track_usage_external_sync(
                 api_key=tenant_id,
                 quota_type="RU",
                 amount=1,
@@ -674,6 +674,7 @@ def process_resume_task(
                     "version": version_number,
                 }
             )
+            print(f"[CELERY-QUOTA] {file_name}: {usage_result}")
         except Exception as e:
             print(f"[CELERY-RESUME] Usage tracking error: {e}")
 

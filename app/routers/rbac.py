@@ -63,8 +63,12 @@ async def list_roles(
     current_user: CurrentUser = Depends(require_rbac_permission("roles:read")),
     db: AsyncSession = Depends(get_tenant_db)
 ):
-    """Get all roles for the current tenant"""
-    roles = await RBACService.get_roles(db)
+    """
+    Get roles visible to the current owner:
+    - All seeded roles (admin, recruiter, billing_manager, viewer)
+    - Custom roles created by this owner only
+    """
+    roles = await RBACService.get_roles(db, current_user_id=current_user.id)
     return RoleListResponse(roles=roles, total=len(roles))
 
 
@@ -112,6 +116,7 @@ async def get_role(
         priority=role.priority,
         parent_role_id=role.parent_role_id,
         parent_role_name=parent_name,
+        created_by=role.created_by,
         permissions=permissions,
         user_count=len([ur for ur in role.user_roles if ur.is_active]),
         created_at=role.created_at,
@@ -148,6 +153,7 @@ async def create_role(
             is_default=role_dict["is_default"],
             priority=role_dict["priority"],
             parent_role_id=role_dict["parent_role_id"],
+            created_by=current_user.id,  # Custom role created by this owner
             permissions=[],
             user_count=0,
             created_at=role_dict["created_at"],
@@ -214,6 +220,7 @@ async def update_role(
         is_default=role_dict["is_default"],
         priority=role_dict["priority"],
         parent_role_id=role_dict["parent_role_id"],
+        created_by=role.created_by if role else None,
         permissions=permissions,
         user_count=user_count,
         created_at=role_dict["created_at"],
