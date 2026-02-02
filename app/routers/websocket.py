@@ -48,10 +48,16 @@ async def websocket_notifications(
         await ws_manager.connect(websocket, user_id, tenant_id)
 
         # Send connection confirmation
-        await websocket.send_json({
-            "type": "connected",
-            "data": {"message": "WebSocket connected for real-time notifications"}
-        })
+        try:
+            if websocket.client_state == WebSocketState.CONNECTED:
+                await websocket.send_json({
+                    "type": "connected",
+                    "data": {"message": "WebSocket connected for real-time notifications"}
+                })
+        except Exception as e:
+            print(f"[WebSocket] Failed to send connection confirmation to user {user_id}: {e}")
+            # Client already disconnected, cleanup will happen in finally block
+            raise WebSocketDisconnect
 
         # Keep connection alive and handle incoming messages
         while True:
@@ -70,7 +76,11 @@ async def websocket_notifications(
                             parsed = json.loads(data)
                             if parsed.get("type") == "ping":
                                 if websocket.client_state == WebSocketState.CONNECTED:
-                                    await websocket.send_json({"type": "pong"})
+                                    try:
+                                        await websocket.send_json({"type": "pong"})
+                                    except Exception as e:
+                                        print(f"[WebSocket] Failed to send pong to user {user_id}: {e}")
+                                        break
                         except json.JSONDecodeError:
                             pass
 

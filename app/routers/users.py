@@ -36,6 +36,118 @@ ADMIN_API_URL = settings.ADMIN_API_URL
 
 
 # ============================================
+# Permission Dependency Helper
+# ============================================
+async def apply_permission_dependencies(permission_ids: List[int], db: AsyncSession) -> List[int]:
+    """
+    Apply automatic permission dependencies based on business rules.
+
+    Rules:
+    1. Resume Scoring enabled → Auto-enable Resume Upload + Resume Database Access
+    2. Resume Database Access enabled → Auto-enable My Resumes (view own uploads)
+    3. Internal DB access grants Resume viewing
+
+    Args:
+        permission_ids: List of permission IDs selected by user
+        db: Database session
+
+    Returns:
+        Extended list of permission IDs with dependencies included
+    """
+    from sqlalchemy import text
+
+    if not permission_ids:
+        return permission_ids
+
+    # Convert to set for efficient lookup and modification
+    perm_set = set(permission_ids)
+
+    try:
+        # Fetch permission codes for the given IDs
+        result = await db.execute(
+            text("SELECT id, code FROM permissions WHERE id = ANY(:perm_ids)"),
+            {"perm_ids": list(perm_set)}
+        )
+        id_to_code = {row[0]: row[1] for row in result.fetchall()}
+        code_to_id = {code: id for id, code in id_to_code.items()}
+
+        # Get all available permission codes for dependency lookup
+        all_perms_result = await db.execute(
+            text("SELECT id, code FROM permissions")
+        )
+        all_code_to_id = {row[1]: row[0] for row in all_perms_result.fetchall()}
+
+        # Track which permissions were originally selected
+        selected_codes = set(id_to_code.values())
+
+        # Rule 1: Resume Scoring → Resume Upload + Resume Database Access
+        # Note: Resume scoring is handled via can_run_scoring boolean field
+        # This rule will be applied when that boolean is set
+
+        # Rule 2: Resume Database Access → My Resumes (own uploads)
+        if 'internal_db:read' in selected_codes:
+            # Auto-enable resumes:read (view own uploaded resumes)
+            if 'resumes:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['resumes:read'])
+                print(f"[PERMISSION DEPENDENCY] internal_db:read → auto-enabled resumes:read (My Resumes)")
+
+        # Rule 3: Internal DB Create → needs Internal DB Read
+        if 'internal_db:create' in selected_codes:
+            if 'internal_db:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['internal_db:read'])
+                print(f"[PERMISSION DEPENDENCY] internal_db:create → auto-enabled internal_db:read")
+
+        # Rule 4: Internal DB Delete → needs Internal DB Read
+        if 'internal_db:delete' in selected_codes:
+            if 'internal_db:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['internal_db:read'])
+                print(f"[PERMISSION DEPENDENCY] internal_db:delete → auto-enabled internal_db:read")
+
+        # Rule 5: Resume Update → needs Resume Read
+        if 'resumes:update' in selected_codes:
+            if 'resumes:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['resumes:read'])
+                print(f"[PERMISSION DEPENDENCY] resumes:update → auto-enabled resumes:read")
+
+        # Rule 6: Resume Delete → needs Resume Read
+        if 'resumes:delete' in selected_codes:
+            if 'resumes:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['resumes:read'])
+                print(f"[PERMISSION DEPENDENCY] resumes:delete → auto-enabled resumes:read")
+
+        # Rule 7: JD Update → needs JD Read
+        if 'jd:update' in selected_codes:
+            if 'jd:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['jd:read'])
+                print(f"[PERMISSION DEPENDENCY] jd:update → auto-enabled jd:read")
+
+        # Rule 8: JD Delete → needs JD Read
+        if 'jd:delete' in selected_codes:
+            if 'jd:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['jd:read'])
+                print(f"[PERMISSION DEPENDENCY] jd:delete → auto-enabled jd:read")
+
+        # Rule 9: Assessment Update → needs Assessment Read
+        if 'assessments:update' in selected_codes:
+            if 'assessments:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['assessments:read'])
+                print(f"[PERMISSION DEPENDENCY] assessments:update → auto-enabled assessments:read")
+
+        # Rule 10: Assessment Delete → needs Assessment Read
+        if 'assessments:delete' in selected_codes:
+            if 'assessments:read' in all_code_to_id:
+                perm_set.add(all_code_to_id['assessments:read'])
+                print(f"[PERMISSION DEPENDENCY] assessments:delete → auto-enabled assessments:read")
+
+        return list(perm_set)
+
+    except Exception as e:
+        print(f"[PERMISSION DEPENDENCY] Error applying dependencies: {e}")
+        # Return original list if dependency resolution fails
+        return permission_ids
+
+
+# ============================================
 # Email Validation for Multi-Tenant Users
 # ============================================
 
@@ -1007,7 +1119,6 @@ async def list_users(
                 "resumes:delete": "can_delete_resumes",
                 "internal_db:create": "can_create_internal_db",
                 "internal_db:read": "can_view_internal_db",
-                "internal_db:update": "can_update_internal_db",
                 "internal_db:delete": "can_delete_internal_db",
                 "assessments:create": "can_create_assessments",
                 "assessments:read": "can_view_assessments",
@@ -1175,7 +1286,6 @@ async def get_user(
                 "resumes:delete": "can_delete_resumes",
                 "internal_db:create": "can_create_internal_db",
                 "internal_db:read": "can_view_internal_db",
-                "internal_db:update": "can_update_internal_db",
                 "internal_db:delete": "can_delete_internal_db",
                 "assessments:create": "can_create_assessments",
                 "assessments:read": "can_view_assessments",
@@ -1522,8 +1632,6 @@ async def create_user(
                 request.can_view_internal_db = True
             elif perm_code == 'internal_db:create':
                 request.can_create_internal_db = True
-            elif perm_code == 'internal_db:update':
-                request.can_update_internal_db = True
             elif perm_code == 'internal_db:delete':
                 request.can_delete_internal_db = True
 
@@ -1672,7 +1780,22 @@ async def create_user(
     if request.permission_ids:
         from sqlalchemy import text
         try:
-            for perm_id in request.permission_ids:
+            # Special Rule: If can_run_scoring is enabled, auto-add Resume Upload + Resume Database Access
+            permission_ids_to_apply = list(request.permission_ids)
+            if hasattr(request, 'can_run_scoring') and request.can_run_scoring:
+                # Fetch IDs for resumes:create and internal_db:read
+                scoring_deps_result = await db.execute(
+                    text("SELECT id FROM permissions WHERE code IN ('resumes:create', 'internal_db:read')")
+                )
+                scoring_dep_ids = [row[0] for row in scoring_deps_result.fetchall()]
+                permission_ids_to_apply.extend(scoring_dep_ids)
+                print(f"[PERMISSION DEPENDENCY] can_run_scoring=True → auto-enabled resumes:create + internal_db:read")
+
+            # Apply permission dependencies before creating entries
+            extended_permission_ids = await apply_permission_dependencies(permission_ids_to_apply, db)
+            print(f"[DEBUG] Permission dependencies applied: {len(request.permission_ids)} → {len(extended_permission_ids)} permissions")
+
+            for perm_id in extended_permission_ids:
                 await db.execute(
                     text("""
                         INSERT INTO user_permissions (user_id, permission_id)
@@ -1682,7 +1805,7 @@ async def create_user(
                     {"user_id": str(user.get("id")), "permission_id": perm_id}
                 )
             await db.commit()
-            print(f"[DEBUG] Created user_permissions: user={user.get('email')}, {len(request.permission_ids)} permissions assigned")
+            print(f"[DEBUG] Created user_permissions: user={user.get('email')}, {len(extended_permission_ids)} permissions assigned")
         except Exception as e:
             print(f"[DEBUG] Failed to create user_permissions: {e}")
             # Rollback to clear failed transaction state
@@ -2068,8 +2191,6 @@ async def update_user(
                 request.can_view_internal_db = True
             elif perm_code == 'internal_db:create':
                 request.can_create_internal_db = True
-            elif perm_code == 'internal_db:update':
-                request.can_update_internal_db = True
             elif perm_code == 'internal_db:delete':
                 request.can_delete_internal_db = True
 
@@ -2233,6 +2354,21 @@ async def update_user(
     if request.permission_ids is not None:
         from sqlalchemy import text
         try:
+            # Special Rule: If can_run_scoring is enabled, auto-add Resume Upload + Resume Database Access
+            permission_ids_to_apply = list(request.permission_ids)
+            if hasattr(request, 'can_run_scoring') and request.can_run_scoring:
+                # Fetch IDs for resumes:create and internal_db:read
+                scoring_deps_result = await db.execute(
+                    text("SELECT id FROM permissions WHERE code IN ('resumes:create', 'internal_db:read')")
+                )
+                scoring_dep_ids = [row[0] for row in scoring_deps_result.fetchall()]
+                permission_ids_to_apply.extend(scoring_dep_ids)
+                print(f"[PERMISSION DEPENDENCY] can_run_scoring=True → auto-enabled resumes:create + internal_db:read")
+
+            # Apply permission dependencies before updating
+            extended_permission_ids = await apply_permission_dependencies(permission_ids_to_apply, db)
+            print(f"[DEBUG] Permission dependencies applied: {len(request.permission_ids)} → {len(extended_permission_ids)} permissions")
+
             # Delete old permission assignments
             await db.execute(
                 text("DELETE FROM user_permissions WHERE user_id = :user_id"),
@@ -2240,8 +2376,8 @@ async def update_user(
             )
 
             # Insert new permission assignments
-            if request.permission_ids:  # Only insert if there are permissions to assign
-                for perm_id in request.permission_ids:
+            if extended_permission_ids:  # Only insert if there are permissions to assign
+                for perm_id in extended_permission_ids:
                     await db.execute(
                         text("""
                             INSERT INTO user_permissions (user_id, permission_id)
@@ -2251,20 +2387,20 @@ async def update_user(
                     )
 
             await db.commit()
-            print(f"[DEBUG] Updated user_permissions: user_id={user_id}, {len(request.permission_ids)} permissions assigned")
+            print(f"[DEBUG] Updated user_permissions: user_id={user_id}, {len(extended_permission_ids)} permissions assigned")
 
             # SYNC: Also update boolean permission columns in users table to keep them in sync
             # This ensures the boolean columns always reflect the permission_ids
             print(f"[SYNC] Syncing boolean permission columns for user {user_id}...")
             try:
-                # Fetch permission codes for the assigned permission IDs
-                if request.permission_ids:
+                # Fetch permission codes for the assigned permission IDs (including dependencies)
+                if extended_permission_ids:
                     perm_codes_result = await db.execute(
                         text("""
                             SELECT code FROM permissions
                             WHERE id = ANY(:perm_ids)
                         """),
-                        {"perm_ids": request.permission_ids}
+                        {"perm_ids": extended_permission_ids}
                     )
                     assigned_perm_codes = {row[0] for row in perm_codes_result.fetchall()}
                 else:

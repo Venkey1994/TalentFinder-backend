@@ -94,9 +94,17 @@ class AssessmentResponse(BaseModel):
     # Stats
     invitations_count: int = 0
     completed_count: int = 0
+    in_progress_count: int = 0
+    pending_count: int = 0
     passed_count: int = 0
     average_score: Optional[float] = None  # Average score of completed assessments
     pass_rate: Optional[float] = None  # Percentage of candidates who passed
+
+    # Section average scores
+    hr_score: Optional[float] = None  # Average HR score across all attempts
+    technical_score: Optional[float] = None  # Average Technical score across all attempts
+    coding_score: Optional[float] = None  # Average Coding score across all attempts
+    average_time_seconds: Optional[int] = None  # Average time taken across all attempts
 
     # Alias for frontend compatibility
     candidates: int = 0  # Same as invitations_count
@@ -121,10 +129,16 @@ class InvitationCreate(BaseModel):
     candidate_name: str = Field(..., min_length=1, max_length=255)
     candidate_email: EmailStr
     resume_id: Optional[UUID] = None
+    custom_message: Optional[str] = None  # Custom email message from user
+    expiry_days: Optional[int] = Field(default=7, ge=0, le=365)  # Link expiry in days (0 = no expiry)
+    frontend_url: Optional[str] = None  # Dynamic frontend URL (auto-detected from request)
 
 
 class BulkInvitationCreate(BaseModel):
     candidates: List[InvitationCreate]
+    frontend_url: Optional[str] = None  # Dynamic frontend URL based on current environment
+    custom_message: Optional[str] = None  # Custom email message for all candidates
+    expiry_days: Optional[int] = Field(default=7, ge=0, le=365)  # Link expiry in days
 
 
 class InvitationResponse(BaseModel):
@@ -153,6 +167,9 @@ class InvitationResponse(BaseModel):
     total_questions: Optional[int] = None  # Total questions in assessment
     time_spent_minutes: Optional[int] = None  # Time spent in minutes
     overall_score: Optional[float] = None  # Final score (if completed)
+    hr_score: Optional[float] = None  # HR section score (if completed)
+    technical_score: Optional[float] = None  # Technical section score (if completed)
+    coding_score: Optional[float] = None  # Coding section score (if completed)
     passed: Optional[bool] = None  # Pass/fail status (if completed)
 
     created_at: datetime
@@ -266,7 +283,7 @@ class AssessmentStatsResponse(BaseModel):
     closed_assessments: int = 0
     archived_assessments: int = 0
     total_invitations: int = 0
-    total_candidates_tested: int = 0
+    total_candidates_completed: int = 0
     total_passed: int = 0
     total_failed: int = 0
     average_pass_rate: Optional[float] = None
@@ -655,3 +672,34 @@ class AssessmentAccessCheckResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+class AssessmentVersionHistoryResponse(BaseModel):
+    """Response model for assessment version history"""
+    id: UUID
+    assessment_id: UUID
+    version: int
+    title: str
+    description: Optional[str] = None
+    hr_enabled: bool
+    hr_percentage: int
+    hr_topics: List[str] = []
+    technical_enabled: bool
+    technical_percentage: int
+    technical_topics: List[str] = []
+    coding_enabled: bool
+    coding_percentage: int
+    coding_topics: List[str] = []
+    coding_languages: List[str] = []
+    changed_by: UUID
+    changed_by_name: Optional[str] = None
+    change_summary: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class AssessmentVersionHistoryListResponse(BaseModel):
+    """List response for version history"""
+    items: List[AssessmentVersionHistoryResponse]
+    total: int

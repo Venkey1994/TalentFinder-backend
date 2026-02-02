@@ -679,17 +679,39 @@ def send_assessment_invitation_email(
     invitation_link: str,
     expires_at: datetime,
     company_name: str = "TalentFlow",
+    frontend_url: Optional[str] = None,
+    custom_message: Optional[str] = None,
+    assessment_duration: Optional[str] = None,
+    question_count: Optional[int] = None,
 ) -> Tuple[bool, str]:
     """
     Send assessment invitation email to candidate.
     Returns (success, message)
     """
     # Build full invitation URL
-    base_url = getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    # Priority: 1) Dynamically passed frontend_url from request, 2) FRONTEND_URL from settings, 3) localhost fallback
+    base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
     full_link = f"{base_url}{invitation_link}"
 
     # Format expiry date
-    expiry_str = expires_at.strftime("%B %d, %Y at %I:%M %p UTC") if expires_at else "7 days"
+    expiry_str = expires_at.strftime("%B %d, %Y at %I:%M %p UTC") if expires_at else "No expiry"
+
+    # Use custom message if provided, otherwise use default
+    if custom_message:
+        # Replace [Candidate Name] placeholder with actual name
+        email_message = custom_message.replace('[Candidate Name]', candidate_name)
+    else:
+        # Default message matching the frontend template
+        # Note: Assessment title is shown separately in the green box, not in the message
+        email_message = """You have been invited to take an assessment:
+
+Important Instructions:
+• Ensure you have a stable internet connection
+• Find a quiet place without distractions
+• Complete the assessment in one sitting
+• Your responses will be automatically saved
+
+Good luck!"""
 
     # Development mode: if SMTP not configured, log instead of sending
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
@@ -722,20 +744,12 @@ def send_assessment_invitation_email(
         text_content = f"""
 Hi {candidate_name},
 
-You have been invited to take an assessment: {assessment_title}
+{email_message}
 
 Click here to start your assessment:
 {full_link}
 
 This invitation will expire on {expiry_str}.
-
-Important Instructions:
-- Ensure you have a stable internet connection
-- Find a quiet place without distractions
-- Complete the assessment in one sitting
-- Your responses will be automatically saved
-
-Good luck!
 
 Best regards,
 {company_name} Recruitment Team
@@ -764,9 +778,9 @@ Best regards,
                     Hi <strong>{candidate_name}</strong>,
                 </p>
 
-                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
-                    You have been invited to take an assessment:
-                </p>
+                <div style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6; white-space: pre-line;">
+                    {email_message}
+                </div>
 
                 <!-- Assessment Title Box -->
                 <div style="background: linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%); border: 2px solid #10B981; border-radius: 12px; padding: 20px; text-align: center; margin-bottom: 24px;">
@@ -784,21 +798,6 @@ Best regards,
 
                 <p style="margin: 0 0 16px; color: #6B7280; font-size: 14px; line-height: 1.6; text-align: center;">
                     This invitation expires on: <strong>{expiry_str}</strong>
-                </p>
-
-                <!-- Instructions -->
-                <div style="background-color: #F9FAFB; border-radius: 8px; padding: 16px; margin-top: 24px;">
-                    <p style="margin: 0 0 12px; color: #374151; font-size: 14px; font-weight: 600;">Important Instructions:</p>
-                    <ul style="margin: 0; padding-left: 20px; color: #6B7280; font-size: 13px; line-height: 1.8;">
-                        <li>Ensure you have a stable internet connection</li>
-                        <li>Find a quiet place without distractions</li>
-                        <li>Complete the assessment in one sitting</li>
-                        <li>Your responses will be automatically saved</li>
-                    </ul>
-                </div>
-
-                <p style="margin: 24px 0 0; color: #374151; font-size: 14px;">
-                    Good luck!
                 </p>
             </div>
 
