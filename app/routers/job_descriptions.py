@@ -1095,6 +1095,7 @@ async def disable_job_description(
 @router.post("/{jd_id}/republish", response_model=JDResponse)
 async def republish_job_description(
     jd_id: UUID,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -1123,6 +1124,40 @@ async def republish_job_description(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Job description not found",
         )
+
+    # Extract JD details for logging
+    jd_title_str = jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", "")
+    jd_number_str = jd.get("job_id") if isinstance(jd, dict) else getattr(jd, "job_id", None)
+    jd_version = jd.get("current_version") if isinstance(jd, dict) else getattr(jd, "current_version", 1)
+
+    # Log to local audit trail
+    try:
+        await log_audit(
+            db=tenant_db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.JD_PUBLISH,  # Using JD_PUBLISH for republish as well
+            entity_type="job_description",
+            entity_id=jd_id,
+            details={"title": jd_title_str, "jd_number": jd_number_str, "version": jd_version, "action_type": "republish"},
+            ip_address=http_request.client.host if http_request.client else None,
+            user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+    except Exception as e:
+        safe_print(f"[AUDIT] Failed to log JD republish: {e}")
+
+    # Log activity to control plane (fire-and-forget)
+    from app.services.activity_logging import log_jd_republished
+    log_jd_republished(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(jd_id),
+        jd_title=jd_title_str,
+        jd_number=jd_number_str,
+        version=jd_version,
+    )
 
     return jd
 

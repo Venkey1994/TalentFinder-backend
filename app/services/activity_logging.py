@@ -507,6 +507,19 @@ def log_jd_deleted(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str):
     )
 
 
+def log_jd_republished(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str, jd_number: str = None, version: int = None):
+    """Log JD republish activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="JD_REPUBLISHED",
+        resource_id=jd_id,
+        resource_name=jd_title,
+        metadata={"title": jd_title, "jd_number": jd_number, "version": version}
+    )
+
+
 def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str, file_name: str):
     """Log resume upload activity"""
     log_activity_async(
@@ -524,18 +537,21 @@ def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_
     )
 
 
-def log_resume_deleted(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str):
+def log_resume_deleted(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str, file_name: str = None):
     """Log resume deletion activity"""
+    # Use candidate_name or file_name as fallback for display
+    display_name = candidate_name if candidate_name and candidate_name != "Unknown" else file_name or "Resume"
     log_activity_async(
         tenant_id=tenant_id,
         user_id=user_id,
         user_email=user_email,
         activity_type="RESUME_DELETED",
         resource_id=resume_id,
-        resource_name=candidate_name,
+        resource_name=display_name,
         metadata={
             "candidate_name": candidate_name,
-            "title": candidate_name,  # For frontend display
+            "file_name": file_name,
+            "title": display_name,  # For frontend display
         }
     )
 
