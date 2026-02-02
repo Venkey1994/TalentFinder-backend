@@ -648,6 +648,7 @@ async def create_job_description(
     # Log to local audit trail (for /audits/trail page)
     jd_id_val = jd_data.get("id") if isinstance(jd_data, dict) else jd_data.id
     jd_title_str = jd_data.get("title") if isinstance(jd_data, dict) else jd_data.title
+    jd_number_str = jd_data.get("job_id") if isinstance(jd_data, dict) else getattr(jd_data, "job_id", None)
     try:
         await log_audit(
             db=tenant_db,
@@ -656,7 +657,7 @@ async def create_job_description(
             action=AuditAction.JD_CREATE,
             entity_type="job_description",
             entity_id=jd_id_val,
-            details={"title": jd_title_str},
+            details={"title": jd_title_str, "jd_number": jd_number_str},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
@@ -671,6 +672,7 @@ async def create_job_description(
         user_email=current_user.email,
         jd_id=str(jd_id_val),
         jd_title=jd_title_str,
+        jd_number=jd_number_str,
     )
 
     return jd_data
@@ -980,6 +982,7 @@ async def publish_job_description(
 
     # Log to local audit trail
     jd_title_str = jd.get("title") if isinstance(jd, dict) else getattr(jd, "title", "")
+    jd_number_str = jd.get("job_id") if isinstance(jd, dict) else getattr(jd, "job_id", None)
     try:
         await log_audit(
             db=tenant_db,
@@ -988,7 +991,7 @@ async def publish_job_description(
             action=AuditAction.JD_PUBLISH,
             entity_type="job_description",
             entity_id=jd_id,
-            details={"title": jd_title_str},
+            details={"title": jd_title_str, "jd_number": jd_number_str},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
@@ -1003,6 +1006,7 @@ async def publish_job_description(
         user_email=current_user.email,
         jd_id=str(jd_id),
         jd_title=jd_title_str,
+        jd_number=jd_number_str,
     )
 
     return jd
