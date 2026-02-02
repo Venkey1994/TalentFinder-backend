@@ -14,7 +14,6 @@ from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime
 from dataclasses import dataclass
 
-# Local sentence-transformer models
 from sentence_transformers import SentenceTransformer
 
 
@@ -70,7 +69,7 @@ DEFAULT_MODEL_ID = "bge-small-en-v1.5"
 _model_cache: Dict[str, SentenceTransformer] = {}
 
 
-def get_embedding_model(model_id: str = DEFAULT_MODEL_ID) -> "SentenceTransformer":
+def get_embedding_model(model_id: str = DEFAULT_MODEL_ID) -> SentenceTransformer:
     """Load and cache embedding model"""
     if model_id not in _model_cache:
         config = EMBEDDING_MODELS.get(model_id)
@@ -149,7 +148,7 @@ class EmbeddingService:
         """Get model version"""
         return self.model_config.model_version
 
-    def _get_model(self) -> "SentenceTransformer":
+    def _get_model(self) -> SentenceTransformer:
         """Lazy load the model"""
         if self._model is None:
             self._model = get_embedding_model(self.model_id)

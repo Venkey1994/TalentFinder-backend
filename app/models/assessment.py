@@ -195,6 +195,42 @@ class Assessment(Base):
     # tenant relationship removed for multi-db
     job_description = relationship("JobDescription", back_populates="assessments")
     invitations = relationship("AssessmentInvitation", back_populates="assessment", cascade="all, delete-orphan")
+    version_history = relationship("AssessmentVersionHistory", back_populates="assessment", cascade="all, delete-orphan")
+
+
+class AssessmentVersionHistory(Base):
+    """
+    Track version history for assessments.
+    Each edit creates a new version record with snapshot of changes.
+    """
+    __tablename__ = "assessment_version_history"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
+    version = Column(Integer, nullable=False)
+
+    # Snapshot of changed data
+    title = Column(String(255))
+    description = Column(Text)
+    hr_enabled = Column(Boolean)
+    hr_percentage = Column(Integer)
+    hr_topics = Column(JSONB)
+    technical_enabled = Column(Boolean)
+    technical_percentage = Column(Integer)
+    technical_topics = Column(JSONB)
+    coding_enabled = Column(Boolean)
+    coding_percentage = Column(Integer)
+    coding_topics = Column(JSONB)
+    coding_languages = Column(JSONB)
+
+    # Metadata
+    changed_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    changed_by_name = Column(String(255))  # Cached for display
+    change_summary = Column(Text)  # Summary of what changed
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    # Relationships
+    assessment = relationship("Assessment", back_populates="version_history")
 
 
 class AssessmentInvitation(Base):
