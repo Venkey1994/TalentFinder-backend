@@ -1015,12 +1015,17 @@ async def create_assessment(
         data=request,
     )
 
-    # Fetch JD title for response
+    # Fetch JD title and job_id for response
     from app.models.job_description import JobDescription
     jd_result = await db.execute(
-        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+        select(JobDescription.title, JobDescription.job_id).where(JobDescription.id == assessment.jd_id)
     )
-    jd_title = jd_result.scalar() or "Unknown"
+    jd_row = jd_result.first()
+    jd_title = jd_row.title if jd_row else "Unknown"
+    jd_number = jd_row.job_id if jd_row else None
+
+    # Generate assessment short ID (AS-001, AS-002, etc.)
+    assessment_number = f"AS-{assessment.sequence_number:03d}" if assessment.sequence_number else None
 
     # Log to local audit trail
     try:
@@ -1035,6 +1040,8 @@ async def create_assessment(
                 "title": assessment.title,
                 "jd_id": str(assessment.jd_id),
                 "jd_title": jd_title,
+                "jd_number": jd_number,
+                "assessment_number": assessment_number,
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
@@ -1050,6 +1057,9 @@ async def create_assessment(
         user_email=current_user.email,
         assessment_id=str(assessment.id),
         title=assessment.title,
+        assessment_number=assessment_number,
+        jd_title=jd_title,
+        jd_number=jd_number,
     )
 
     # Create Version 1 in version history
@@ -1911,12 +1921,16 @@ async def invite_candidate(
         print(f"[AUDIT] Failed to log assessment invite: {e}")
 
     # Log activity to control plane (fire-and-forget)
+    # Generate assessment short ID
+    invite_assessment_number = f"AS-{assessment.sequence_number:03d}" if assessment.sequence_number else None
     log_assessment_invite_sent(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
         user_email=current_user.email,
         assessment_id=str(assessment_id),
         candidate_email=invitation.candidate_email,
+        assessment_title=assessment.title,
+        assessment_number=invite_assessment_number,
     )
 
     # Build proper response with assessment_title
