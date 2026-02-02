@@ -669,6 +669,35 @@ async def complete_registration(
                         logger.error(f"Error seeding master data for tenant {subdomain}: {e}")
                         # Continue anyway - master data can be seeded manually later
 
+                    # STEP 1.7: Stamp Alembic version (so future migrations know current state)
+                    if schema_name:
+                        print(f"[SIGNUP] Stamping Alembic version for {database_name}.{schema_name}")
+                        try:
+                            import asyncio
+                            from app.alembic_runner import stamp_tenant_schema
+                            await asyncio.get_event_loop().run_in_executor(
+                                None,
+                                stamp_tenant_schema,
+                                database_name,
+                                schema_name
+                            )
+                            print(f"[SIGNUP] ✓ Stamped {database_name}.{schema_name} at Alembic head")
+                            logger.info(f"Stamped {database_name}.{schema_name} at Alembic head")
+                        except Exception as e:
+                            print(f"[SIGNUP] Warning: Could not stamp Alembic version: {e}")
+                            logger.warning(f"Could not stamp Alembic version for {subdomain}: {e}")
+
+                    # STEP 1.8: Run Alembic migrations (for any additional schema changes)
+                    print(f"[SIGNUP] Running Alembic migrations for {database_name}.{schema_name or 'public'}")
+                    try:
+                        from app.routers.migrations import run_alembic_migrations_for_tenant
+                        alembic_result = await run_alembic_migrations_for_tenant(database_name, schema_name)
+                        print(f"[SIGNUP] Alembic migrations: {alembic_result['status']} - {alembic_result['message']}")
+                        logger.info(f"Alembic migrations for {subdomain}: {alembic_result['status']}")
+                    except Exception as e:
+                        print(f"[SIGNUP] Warning: Alembic migrations error: {e}")
+                        logger.warning(f"Alembic migrations error for {subdomain}: {e}")
+
                     # STEP 2: Copy admin user to tenant's users table
                     if password_hash:
                         print(f"[SIGNUP] Copying admin user {admin_email}")

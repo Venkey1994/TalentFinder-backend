@@ -2927,14 +2927,56 @@ async def apply_migrations_to_database(
 
     print(f"[MIGRATION] Checking database: {database_name}, schema: {schema_name or 'public'}")
 
-    # QUICK CHECK: Skip if migration is already complete
+    # QUICK CHECK: Skip table creation if migration is already complete
+    # But still run idempotent operations (RBAC, master data, admin user)
     if await check_migration_complete(database_name, schema_name):
-        print(f"[MIGRATION] SKIPPING - Database already migrated: {database_name}.{schema_name or 'public'}")
+        print(f"[MIGRATION] Tables exist - skipping table creation: {database_name}.{schema_name or 'public'}")
+
+        table_results = [TableInfo(name="all_tables", status="exists", message="Tables already exist - skipped creation")]
+
+        # Run idempotent seeding operations (safe to run multiple times)
+        # These ensure RBAC and master data exist even if previous migration was incomplete
+        print(f"[MIGRATION] Ensuring RBAC data exists...")
+        rbac_results = await seed_rbac_data(database_name, schema_name)
+        table_results.extend(rbac_results)
+
+        print(f"[MIGRATION] Ensuring master data exists...")
+        master_results = await seed_master_data(database_name, schema_name)
+        table_results.extend(master_results)
+
+        # Run Alembic migrations (applies any new schema changes even when tables exist)
+        print(f"[MIGRATION] Running Alembic migrations for {database_name}.{schema_name or 'public'}...")
+        alembic_result = await run_alembic_migrations_for_tenant(database_name, schema_name)
+        table_results.append(TableInfo(
+            name="alembic_migrations",
+            status="created" if alembic_result["status"] == "success" else "warning",
+            message=alembic_result["message"]
+        ))
+        print(f"[MIGRATION] Alembic migrations: {alembic_result['status']}")
+
+        # Copy tenant admin to users table (idempotent operation)
+        # This ensures admin user exists even if previous migration skipped it
+        admin_email = request.admin_email or (tenant_info.get("admin_email") if tenant_info else None)
+        admin_password = request.admin_password or (tenant_info.get("password") if tenant_info else None)
+        admin_name = request.admin_name or (tenant_info.get("admin_name") if tenant_info else None) or "Admin"
+
+        if admin_email and admin_password:
+            print(f"[MIGRATION] Ensuring admin user exists: {admin_email}")
+            admin_result = await copy_tenant_admin_to_users(
+                database_name=database_name,
+                schema_name=schema_name,
+                admin_email=admin_email,
+                admin_name=admin_name,
+                password_hash=admin_password,
+            )
+            table_results.append(admin_result)
+            print(f"[MIGRATION] Admin user result: {admin_result.status}")
+
         return MigrationResponse(
             success=True,
             database_name=f"{database_name}.{schema_name}" if schema_name else database_name,
-            tables=[TableInfo(name="all_tables", status="exists", message="Migration already complete - skipped")],
-            message="Migration already complete - no changes needed",
+            tables=table_results,
+            message="Migration complete - RBAC, master data, and admin user ensured",
             timestamp=datetime.utcnow()
         )
 

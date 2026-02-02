@@ -373,7 +373,7 @@ class AuthService:
             print(f"[DEBUG] Login - No tenant found for email: {email}")
             return LoginError(
                 code=LoginErrorCode.USER_NOT_FOUND,
-                message="No account found with this email address. Please check your email or sign up for a new account."
+                message="Invalid email or password"
             )
 
         if not tenant.database_name:
@@ -465,7 +465,7 @@ class AuthService:
                     print(f"[DEBUG] Login - User not found in users table")
                     return LoginError(
                         code=LoginErrorCode.USER_NOT_FOUND,
-                        message="No account found with this email address. Please check your email or sign up for a new account."
+                        message="Invalid email or password"
                     )
 
                 # Verify password (skip if already authenticated as tenant admin)
