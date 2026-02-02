@@ -885,10 +885,19 @@ class ProvisioningService:
                     CREATE TABLE IF NOT EXISTS assessments (
                         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                         tenant_id UUID NOT NULL,
+                        sequence_number INTEGER,
                         jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        jd_version INTEGER DEFAULT 1,
                         created_by UUID NOT NULL,
+                        jd_experience_level VARCHAR(50),
+                        jd_complexity VARCHAR(50),
+                        jd_primary_domain VARCHAR(100),
+                        jd_skill_depth JSONB DEFAULT '[]',
+                        jd_coding_required BOOLEAN DEFAULT FALSE,
+                        jd_supported_languages JSONB DEFAULT '[]',
                         title VARCHAR(500) NOT NULL,
                         description TEXT,
+                        version INTEGER DEFAULT 1,
                         duration_minutes INTEGER DEFAULT 30,
                         hr_enabled BOOLEAN DEFAULT TRUE,
                         hr_percentage INTEGER DEFAULT 0,
@@ -900,6 +909,7 @@ class ProvisioningService:
                         coding_percentage INTEGER DEFAULT 0,
                         coding_topics JSONB DEFAULT '[]',
                         coding_languages JSONB DEFAULT '[]',
+                        proctoring_enabled BOOLEAN DEFAULT TRUE,
                         status VARCHAR(50) DEFAULT 'draft',
                         published_at TIMESTAMP,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -977,6 +987,35 @@ class ProvisioningService:
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """))
+
+                # Create assessment_version_history table for tracking assessment changes
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_version_history (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        assessment_id UUID NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
+                        version INTEGER NOT NULL,
+                        title VARCHAR(255),
+                        description TEXT,
+                        hr_enabled BOOLEAN,
+                        hr_percentage INTEGER,
+                        hr_topics JSONB,
+                        technical_enabled BOOLEAN,
+                        technical_percentage INTEGER,
+                        technical_topics JSONB,
+                        coding_enabled BOOLEAN,
+                        coding_percentage INTEGER,
+                        coding_topics JSONB,
+                        coding_languages JSONB,
+                        changed_by UUID NOT NULL REFERENCES users(id),
+                        changed_by_name VARCHAR(255),
+                        change_summary TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create indexes for assessment_version_history
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_version_history_assessment_id ON assessment_version_history(assessment_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_version_history_version ON assessment_version_history(version)"))
 
                 # Create indexes
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resumes_tenant ON resumes(tenant_id)"))
