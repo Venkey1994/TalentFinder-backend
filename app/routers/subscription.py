@@ -25,6 +25,8 @@ from app.services.usage_tracking import UsageTrackingService, QuotaType
 from app.services.provisioning import ProvisioningService
 from app.services.unit_pool import UnitPoolService
 from app.services.email import send_subscription_activation_email, send_activation_failure_alert
+from app.services.notification import NotificationService
+from app.services.websocket_manager import ws_manager
 from app.config import settings
 import logging
 
@@ -1264,6 +1266,35 @@ async def select_plan(
                 logger.info(f"[PS02] Sent activation email to {admin_email}")
         except Exception as email_err:
             logger.error(f"[PS02] Failed to send activation email: {email_err}")
+
+        # PS02: Send dashboard activation notification
+        try:
+            notification_service = NotificationService(db)
+            notification_id = await notification_service.create_notification(
+                tenant_id=UUID(tenant_id),
+                user_id=current_user.id,
+                title="Subscription Activated",
+                message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                type="success",
+                category="system",
+                action_label="View Dashboard",
+                action_url="/dashboard",
+            )
+            logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
+
+            # Broadcast via WebSocket for real-time update
+            await ws_manager.broadcast_notification(
+                user_id=str(current_user.id),
+                notification_data={
+                    "id": str(notification_id),
+                    "title": "Subscription Activated",
+                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    "type": "success",
+                    "category": "system",
+                }
+            )
+        except Exception as notif_err:
+            logger.error(f"[PS02] Failed to create activation notification: {notif_err}")
 
         # PS02: Initialize shared unit pools (RS, AS, AIU)
         try:
