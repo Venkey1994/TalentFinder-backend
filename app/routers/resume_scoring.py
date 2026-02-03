@@ -450,6 +450,7 @@ async def score_resume(
         score=float(score.overall_score) if score.overall_score else 0,
         candidate_name=resume.candidate_name if resume else None,
         jd_title=jd.title if jd else None,
+        jd_number=jd.job_id if jd else None,
     )
 
     # Convert ResumeScore model to response format
