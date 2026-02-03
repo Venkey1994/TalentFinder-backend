@@ -1679,3 +1679,258 @@ async def update_organization_profile(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to update organization profile: {str(e)}"
         )
+
+
+# =============================================
+# BRANDING ENDPOINTS
+# =============================================
+
+class BrandingResponse(BaseModel):
+    """Response model for branding settings"""
+    id: Optional[UUID] = None
+    tenant_id: Optional[UUID] = None
+    logo_url: Optional[str] = None
+    primary_color: str = "#2563eb"
+    secondary_color: str = "#7c3aed"
+    custom_domain: Optional[str] = None
+    email_footer: str = "Powered by TalentFlow"
+    favicon_url: Optional[str] = None
+    company_name: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class BrandingUpdate(BaseModel):
+    """Request model for updating branding settings"""
+    logo_url: Optional[str] = None
+    primary_color: Optional[str] = None
+    secondary_color: Optional[str] = None
+    custom_domain: Optional[str] = None
+    email_footer: Optional[str] = None
+    favicon_url: Optional[str] = None
+
+
+async def ensure_branding_columns(tenant_db, schema_name: str = None):
+    """Add branding columns if they don't exist"""
+    schema_condition = f"table_schema='{schema_name}' AND " if schema_name else ""
+
+    alter_sql = text(f"""
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='primary_color') THEN
+                ALTER TABLE company_settings ADD COLUMN primary_color VARCHAR(20) DEFAULT '#2563eb';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='secondary_color') THEN
+                ALTER TABLE company_settings ADD COLUMN secondary_color VARCHAR(20) DEFAULT '#7c3aed';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='custom_domain') THEN
+                ALTER TABLE company_settings ADD COLUMN custom_domain VARCHAR(255);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='email_footer') THEN
+                ALTER TABLE company_settings ADD COLUMN email_footer TEXT DEFAULT 'Powered by TalentFlow';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE {schema_condition}table_name='company_settings' AND column_name='favicon_url') THEN
+                ALTER TABLE company_settings ADD COLUMN favicon_url VARCHAR(500);
+            END IF;
+        END $$;
+    """)
+    await tenant_db.execute(alter_sql)
+    await tenant_db.commit()
+
+
+@router.get("/branding", response_model=BrandingResponse)
+async def get_branding(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get branding settings from tenant database.
+    Returns logo, colors, custom domain, and email footer.
+    """
+    if not current_user.database_name:
+        return BrandingResponse(
+            tenant_id=current_user.tenant_id,
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
+        ) as tenant_db:
+            await ensure_branding_columns(tenant_db, current_user.schema_name)
+
+            sql = text("""
+                SELECT id, tenant_id, logo_url,
+                       COALESCE(primary_color, '#2563eb') as primary_color,
+                       COALESCE(secondary_color, '#7c3aed') as secondary_color,
+                       custom_domain,
+                       COALESCE(email_footer, 'Powered by TalentFlow') as email_footer,
+                       favicon_url, company_name, created_at, updated_at
+                FROM company_settings
+                WHERE tenant_id = :tenant_id
+                LIMIT 1
+            """)
+            result = await tenant_db.execute(sql, {"tenant_id": current_user.tenant_id})
+            row = result.fetchone()
+
+            if row:
+                return BrandingResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    logo_url=row[2],
+                    primary_color=row[3],
+                    secondary_color=row[4],
+                    custom_domain=row[5],
+                    email_footer=row[6],
+                    favicon_url=row[7],
+                    company_name=row[8],
+                    created_at=row[9],
+                    updated_at=row[10],
+                )
+
+            return BrandingResponse(tenant_id=current_user.tenant_id)
+
+    except Exception as e:
+        print(f"[DEBUG] Error getting branding: {e}")
+        return BrandingResponse(tenant_id=current_user.tenant_id)
+
+
+@router.put("/branding", response_model=BrandingResponse)
+async def update_branding(
+    branding_data: BrandingUpdate,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Update branding settings in tenant database.
+    Only tenant admins can update branding.
+    """
+    if not current_user.is_tenant_admin and current_user.role.lower() not in ['admin', 'tenant_admin']:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can update branding settings"
+        )
+
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=current_user.isolation_type or "SCHEMA"
+        ) as tenant_db:
+            await ensure_branding_columns(tenant_db, current_user.schema_name)
+
+            # Build dynamic update
+            update_fields = []
+            params = {"tenant_id": current_user.tenant_id}
+
+            if branding_data.logo_url is not None:
+                update_fields.append("logo_url = :logo_url")
+                params["logo_url"] = branding_data.logo_url
+            if branding_data.primary_color is not None:
+                update_fields.append("primary_color = :primary_color")
+                params["primary_color"] = branding_data.primary_color
+            if branding_data.secondary_color is not None:
+                update_fields.append("secondary_color = :secondary_color")
+                params["secondary_color"] = branding_data.secondary_color
+            if branding_data.custom_domain is not None:
+                update_fields.append("custom_domain = :custom_domain")
+                params["custom_domain"] = branding_data.custom_domain
+            if branding_data.email_footer is not None:
+                update_fields.append("email_footer = :email_footer")
+                params["email_footer"] = branding_data.email_footer
+            if branding_data.favicon_url is not None:
+                update_fields.append("favicon_url = :favicon_url")
+                params["favicon_url"] = branding_data.favicon_url
+
+            update_fields.append("updated_at = CURRENT_TIMESTAMP")
+
+            if len(update_fields) == 1:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No fields to update"
+                )
+
+            sql = text(f"""
+                UPDATE company_settings
+                SET {', '.join(update_fields)}
+                WHERE tenant_id = :tenant_id
+                RETURNING id, tenant_id, logo_url,
+                          COALESCE(primary_color, '#2563eb') as primary_color,
+                          COALESCE(secondary_color, '#7c3aed') as secondary_color,
+                          custom_domain,
+                          COALESCE(email_footer, 'Powered by TalentFlow') as email_footer,
+                          favicon_url, company_name, created_at, updated_at
+            """)
+
+            result = await tenant_db.execute(sql, params)
+            row = result.fetchone()
+            await tenant_db.commit()
+
+            if row:
+                return BrandingResponse(
+                    id=row[0],
+                    tenant_id=row[1],
+                    logo_url=row[2],
+                    primary_color=row[3],
+                    secondary_color=row[4],
+                    custom_domain=row[5],
+                    email_footer=row[6],
+                    favicon_url=row[7],
+                    company_name=row[8],
+                    created_at=row[9],
+                    updated_at=row[10],
+                )
+
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Company settings not found"
+            )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[DEBUG] Error updating branding: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update branding: {str(e)}"
+        )
+
+
+@router.post("/branding/logo")
+async def upload_branding_logo(
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Upload branding logo.
+    This endpoint would handle file upload and return the logo URL.
+    For now, it returns a placeholder indicating the upload endpoint.
+    """
+    if not current_user.is_tenant_admin and current_user.role.lower() not in ['admin', 'tenant_admin']:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only administrators can upload logos"
+        )
+
+    # Note: Actual file upload implementation would go here
+    # This would typically involve:
+    # 1. Accept file upload (FastAPI UploadFile)
+    # 2. Validate file type (PNG, JPG, SVG)
+    # 3. Resize/optimize image
+    # 4. Upload to storage (S3, GCS, etc.)
+    # 5. Return the URL
+
+    return {
+        "message": "Logo upload endpoint. Use multipart/form-data with 'file' field.",
+        "supported_formats": ["PNG", "JPG", "SVG"],
+        "max_size": "5MB",
+        "recommended_size": "200x200px"
+    }

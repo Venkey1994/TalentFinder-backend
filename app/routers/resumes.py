@@ -766,7 +766,7 @@ async def upload_single_resume(
             file_size_kb=len(file_content) // 1024,
         )
 
-        # Log activity
+        # Log activity to control plane (fire-and-forget)
         log_resume_uploaded(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
@@ -775,6 +775,27 @@ async def upload_single_resume(
             candidate_name=resume_dict.get("candidate_name", file.filename),
             file_name=file.filename,
         )
+
+        # Log to local audit trail for dashboard
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD,
+                entity_type="resume",
+                entity_id=resume_id,
+                details={
+                    "candidate_name": resume_dict.get("candidate_name", file.filename),
+                    "file_name": file.filename,
+                    "file_size_kb": len(file_content) // 1024,
+                },
+                ip_address=request.client.host if request.client else None,
+                auto_commit=False,
+            )
+        except Exception as e:
+            print(f"[AUDIT] Failed to log resume upload: {e}")
 
         await db.commit()
 
@@ -1479,6 +1500,7 @@ async def delete_resume(
     resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
     resume_name = resume.candidate_name if resume else "Unknown"
     resume_email = resume.candidate_email if resume else None
+    resume_file_name = resume.file_name if resume else None
 
     success = await resume_service.delete_resume(
         resume_id=resume_id,
@@ -1521,6 +1543,7 @@ async def delete_resume(
         user_email=current_user.email,
         resume_id=str(resume_id),
         candidate_name=resume_name,
+        file_name=resume_file_name,
     )
 
 

@@ -458,7 +458,7 @@ def log_activity_with_failure(
 # CONVENIENCE FUNCTIONS FOR COMMON ACTIVITIES
 # =============================================================================
 
-def log_jd_created(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str):
+def log_jd_created(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str, jd_number: str = None):
     """Log JD creation activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -467,11 +467,11 @@ def log_jd_created(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, 
         activity_type="JD_CREATED",
         resource_id=jd_id,
         resource_name=jd_title,
-        metadata={"title": jd_title}
+        metadata={"title": jd_title, "jd_number": jd_number}
     )
 
 
-def log_jd_published(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str):
+def log_jd_published(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str, jd_number: str = None):
     """Log JD publish activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -480,7 +480,7 @@ def log_jd_published(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str
         activity_type="JD_PUBLISHED",
         resource_id=jd_id,
         resource_name=jd_title,
-        metadata={"title": jd_title}
+        metadata={"title": jd_title, "jd_number": jd_number}
     )
 
 
@@ -507,6 +507,19 @@ def log_jd_deleted(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str):
     )
 
 
+def log_jd_republished(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str, jd_number: str = None, version: int = None):
+    """Log JD republish activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="JD_REPUBLISHED",
+        resource_id=jd_id,
+        resource_name=jd_title,
+        metadata={"title": jd_title, "jd_number": jd_number, "version": version}
+    )
+
+
 def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str, file_name: str):
     """Log resume upload activity"""
     log_activity_async(
@@ -516,23 +529,34 @@ def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_
         activity_type="RESUME_UPLOADED",
         resource_id=resume_id,
         resource_name=candidate_name,
-        metadata={"file_name": file_name, "candidate_name": candidate_name}
+        metadata={
+            "file_name": file_name,
+            "candidate_name": candidate_name,
+            "title": candidate_name,  # For frontend display
+        }
     )
 
 
-def log_resume_deleted(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str):
+def log_resume_deleted(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str, file_name: str = None):
     """Log resume deletion activity"""
+    # Use candidate_name or file_name as fallback for display
+    display_name = candidate_name if candidate_name and candidate_name != "Unknown" else file_name or "Resume"
     log_activity_async(
         tenant_id=tenant_id,
         user_id=user_id,
         user_email=user_email,
         activity_type="RESUME_DELETED",
         resource_id=resume_id,
-        resource_name=candidate_name,
+        resource_name=display_name,
+        metadata={
+            "candidate_name": candidate_name,
+            "file_name": file_name,
+            "title": display_name,  # For frontend display
+        }
     )
 
 
-def log_resume_scored(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, jd_id: str, score: float, candidate_name: str = None, jd_title: str = None):
+def log_resume_scored(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, jd_id: str, score: float, candidate_name: str = None, jd_title: str = None, jd_number: str = None):
     """Log resume scoring activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -544,12 +568,15 @@ def log_resume_scored(tenant_id: UUID, user_id: UUID, user_email: str, resume_id
         metadata={
             "jd_id": jd_id,
             "jd_title": jd_title,
+            "jd_number": jd_number,
             "score": score,
+            "candidate_name": candidate_name,
+            "title": f"{candidate_name} scored {score}%" if candidate_name and score else candidate_name,
         }
     )
 
 
-def log_assessment_created(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, title: str):
+def log_assessment_created(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, title: str, assessment_number: str = None, jd_title: str = None, jd_number: str = None):
     """Log assessment creation activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -558,10 +585,16 @@ def log_assessment_created(tenant_id: UUID, user_id: UUID, user_email: str, asse
         activity_type="ASSESSMENT_CREATED",
         resource_id=assessment_id,
         resource_name=title,
+        metadata={
+            "title": title,
+            "assessment_number": assessment_number,
+            "jd_title": jd_title,
+            "jd_number": jd_number,
+        }
     )
 
 
-def log_assessment_invite_sent(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, candidate_email: str):
+def log_assessment_invite_sent(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, candidate_email: str, assessment_title: str = None, assessment_number: str = None):
     """Log assessment invite activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -569,7 +602,13 @@ def log_assessment_invite_sent(tenant_id: UUID, user_id: UUID, user_email: str, 
         user_email=user_email,
         activity_type="ASSESSMENT_INVITE_SENT",
         resource_id=assessment_id,
-        metadata={"candidate_email": candidate_email}
+        resource_name=assessment_title,
+        metadata={
+            "candidate_email": candidate_email,
+            "title": f"Invite sent to {candidate_email}",
+            "assessment_title": assessment_title,
+            "assessment_number": assessment_number,
+        }
     )
 
 
@@ -582,7 +621,11 @@ def log_user_created(tenant_id: UUID, admin_user_id: UUID, admin_email: str, new
         activity_type="USER_CREATED",
         resource_id=new_user_id,
         resource_name=new_user_email,
-        metadata={"role": role}
+        metadata={
+            "role": role,
+            "title": new_user_email,
+            "user_email": new_user_email,
+        }
     )
 
 
@@ -595,7 +638,11 @@ def log_user_updated(tenant_id: UUID, admin_user_id: UUID, admin_email: str, upd
         activity_type="USER_UPDATED",
         resource_id=updated_user_id,
         resource_name=updated_user_email,
-        metadata={"updated_fields": changes}
+        metadata={
+            "updated_fields": changes,
+            "title": updated_user_email,
+            "user_email": updated_user_email,
+        }
     )
 
 

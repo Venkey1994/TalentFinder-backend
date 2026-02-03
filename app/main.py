@@ -52,6 +52,10 @@ from app.routers import (
     chat,
     notifications,
     websocket,
+    user_settings,
+    sessions,
+    api_keys,
+    integrations,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -418,6 +422,10 @@ app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant 
 app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
 app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])
 app.include_router(notifications.router, prefix="/api/v1", tags=["Notifications"])
+app.include_router(user_settings.router, prefix="/api/v1/user-settings", tags=["User Settings"])
+app.include_router(sessions.router, prefix="/api/v1/sessions", tags=["User Sessions"])
+app.include_router(api_keys.router, prefix="/api/v1/api-keys", tags=["API Keys"])
+app.include_router(integrations.router, prefix="/api/v1/integrations", tags=["Integrations"])
 
 
 # ---------------------------
