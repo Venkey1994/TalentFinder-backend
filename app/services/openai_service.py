@@ -1633,22 +1633,23 @@ In Industry if no matching industry means you should return "others", and strict
         industry = jd_data.get("industry_type")
         job_level = jd_data.get("job_level")
 
-        system_prompt = """You are a professional HR writer. Your task is to UPDATE an existing job description
-by incorporating additional skills and requirements while PRESERVING the original writing style and natural flow.
-Keep the same tone, sentence structure, and professional language. Do NOT make it robotic or list-like."""
+        system_prompt = """You are a professional HR writer. Your task is to REGENERATE a job description
+using the provided skills and requirements. While you should maintain a professional writing style,
+you must ONLY include skills and requirements that are explicitly provided in the lists below.
+REMOVE any skills or requirements from the original description that are NOT in the provided lists."""
 
-        user_prompt = f"""Update this job description by incorporating the skills and comments listed below.
-KEEP THE SAME WRITING STYLE - natural, flowing sentences like the original.
+        user_prompt = f"""Regenerate this job description using ONLY the skills and comments provided below.
+IMPORTANT: Remove any skills or requirements from the original that are NOT in the lists below.
 
 **Job Title:** {title}
 
-**Original Job Description (PRESERVE THIS STYLE):**
+**Original Job Description (for reference style only - DO NOT keep skills that are not in the lists below):**
 {current_description}
 
-**MUST-HAVE SKILLS (ALL must appear in Required Skills section):**
+**MUST-HAVE SKILLS (ONLY these must appear in Required Skills section):**
 {chr(10).join(['  ✓ ' + skill for skill in must_have_skills]) if must_have_skills else '  None'}
 
-**NICE-TO-HAVE SKILLS (ALL must appear in Preferred Skills section):**
+**NICE-TO-HAVE SKILLS (ONLY these must appear in Preferred Skills section):**
 {chr(10).join(['  ✓ ' + skill for skill in nice_to_have_skills]) if nice_to_have_skills else '  None'}
 
 **MUST-HAVE COMMENTS (EACH as SEPARATE bullet in Required Skills):**
@@ -1659,30 +1660,33 @@ KEEP THE SAME WRITING STYLE - natural, flowing sentences like the original.
 
 **CRITICAL INSTRUCTIONS - YOU MUST FOLLOW ALL:**
 
-1. **MANDATORY SKILL INCLUSION:**
-   - EVERY skill marked with ✓ above MUST appear in the output
+1. **MANDATORY SKILL INCLUSION - ONLY FROM LISTS:**
+   - Include ONLY skills marked with ✓ above - NO OTHERS
+   - REMOVE any skill from the original description that is NOT in the lists above
    - Count: {len(must_have_skills)} must-have skills, {len(nice_to_have_skills)} nice-to-have skills
-   - DO NOT skip any skill - if "pydantic" is listed, "pydantic" MUST appear in output
    - If a skill is a single word (e.g., "pytorch", "pydantic", "fastapi"), write it as: "Experience with [skill]" or "Knowledge of [skill]"
 
-2. **COMMENT FORMATTING:**
+2. **DELETED SKILLS REMOVAL:**
+   - If the original description mentions a skill that is NOT in the lists above, DO NOT include it
+   - This is critical - user has intentionally removed those skills
+
+3. **COMMENT FORMATTING:**
    - Each Must-Have Comment = ONE separate bullet point in Required Skills
    - Each Nice-to-Have Comment = ONE separate bullet point in Preferred Skills
    - DO NOT merge multiple comments into one sentence
 
-3. **WRITING STYLE:**
+4. **WRITING STYLE:**
    - Keep natural flowing sentences, not robotic
    - Use "Strong experience with X" or "Solid background in X"
    - NOT "Proficiency in X" (too robotic)
 
-4. **VERIFICATION CHECKLIST:**
-   Before returning, verify EACH skill appears:
-   Must-Have: {', '.join(must_have_skills) if must_have_skills else 'None'}
-   Nice-to-Have: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
-   Must-Have Comments: {', '.join(must_have_comments) if must_have_comments else 'None'}
-   Nice-to-Have Comments: {', '.join(nice_to_have_comments) if nice_to_have_comments else 'None'}
+5. **VERIFICATION CHECKLIST:**
+   Before returning, verify:
+   - ONLY these Must-Have skills appear: {', '.join(must_have_skills) if must_have_skills else 'None'}
+   - ONLY these Nice-to-Have skills appear: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
+   - NO OTHER SKILLS from the original description are included
 
-Return ONLY the updated job description, keeping the same format as the original:"""
+Return ONLY the updated job description:"""
 
         safe_print(f"[REFORMAT] Will check for missing skills after AI response")
 

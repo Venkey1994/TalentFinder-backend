@@ -168,6 +168,14 @@ class ScoringService:
         matched_skills = score_result.get("strengths", [])
         missing_skills = score_result.get("gaps", [])
 
+        # Get AI-determined match status and reasoning
+        ai_match_status = score_result.get("match_status", "no_match")
+        ai_match_reasoning = score_result.get("match_reasoning", "")
+
+        # Store match_status in scoring_details for persistence
+        criteria_scores["_match_status"] = ai_match_status
+        criteria_scores["_match_reasoning"] = ai_match_reasoning
+
         if existing_score:
             # Update existing score record
             existing_score.scored_by = user_id
@@ -383,14 +391,9 @@ class ScoringService:
 
         items = []
         for score, resume in rows:
-            # Calculate match status from overall score
-            overall = float(score.overall_score) if score.overall_score else 0
-            if overall >= 70:
-                match_status_val = "exact_match"
-            elif overall >= 50:
-                match_status_val = "partial_match"
-            else:
-                match_status_val = "no_match"
+            # Use AI-determined match status from scoring_details (stored during scoring)
+            # Falls back to threshold-based calculation if not available
+            match_status_val = score.match_status  # Uses the model property which checks scoring_details first
 
             # ============================================================
             # Build breakdown array ONLY for criteria that were evaluated
@@ -611,9 +614,13 @@ class ScoringService:
                     }
                 },
                 "created_at": score.created_at.isoformat() if score.created_at else None,
+                "updated_at": score.updated_at.isoformat() if score.updated_at else None,
                 # Scored by user name - lookup from User table
                 "scored_by": None,  # Will be populated below
                 "scored_by_id": str(score.scored_by) if score.scored_by else None,
+                "scored_by_name": None,  # Will be populated below
+                # Resume version tracking
+                "resume_version": resume.version if resume.version else 1,
             })
 
         # Batch lookup user names for scored_by field
@@ -624,9 +631,17 @@ class ScoringService:
             users = {str(u.id): u.full_name for u in user_result.scalars().all()}
             for item in items:
                 if item.get("scored_by_id"):
-                    item["scored_by"] = users.get(item["scored_by_id"], "System")
+                    user_name = users.get(item["scored_by_id"], "System")
+                    item["scored_by"] = user_name
+                    item["scored_by_name"] = user_name
                 else:
                     item["scored_by"] = "System"
+                    item["scored_by_name"] = "System"
+        else:
+            # No user IDs to lookup, set default values
+            for item in items:
+                item["scored_by"] = "System"
+                item["scored_by_name"] = "System"
 
         total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 

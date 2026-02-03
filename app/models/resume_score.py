@@ -88,6 +88,13 @@ class ResumeScore(Base):
 
     @property
     def match_status(self):
+        # First, try to get AI-determined match status from scoring_details
+        if self.scoring_details and isinstance(self.scoring_details, dict):
+            ai_status = self.scoring_details.get("_match_status")
+            if ai_status:
+                return ai_status
+
+        # Fallback to threshold-based calculation if no AI status stored
         if self.overall_score:
             score = float(self.overall_score)
             if score >= 70:
@@ -97,6 +104,13 @@ class ResumeScore(Base):
             else:
                 return "no_match"
         return "no_match"
+
+    @property
+    def match_reasoning(self):
+        """Get the AI-generated reasoning for the match status"""
+        if self.scoring_details and isinstance(self.scoring_details, dict):
+            return self.scoring_details.get("_match_reasoning", "")
+        return ""
 
 
 class BulkScoringJob(Base):
