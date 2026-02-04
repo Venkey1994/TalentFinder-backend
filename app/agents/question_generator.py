@@ -6,6 +6,7 @@ The agent THINKS, REASONS, and makes ALL decisions based on context analysis.
 NO hardcoded values, NO static tables - pure autonomous intelligence.
 """
 import json
+import re
 import uuid
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -44,6 +45,9 @@ class AutonomousQuestionAgent:
 
     def _create_agent(self, dynamic_instructions: str) -> Agent:
         """Create agent with dynamic instructions for each request."""
+        # Use regular mode - response_format not supported by agno library
+        # JSON parsing and cleanup is handled by _parse_response() method
+        print(f"[AUTONOMOUS_AGENT] Creating agent with model: {self.model_version}")
         return Agent(
             name="Autonomous Assessment Architect",
             model=OpenAIChat(
@@ -569,6 +573,43 @@ Your thinking process:
 
 ---
 
+## PRINCIPLE 6: TOPIC PRIORITIZATION - CRITICAL RULE!
+
+**THIS IS MANDATORY - You MUST follow this topic prioritization logic:**
+
+Each round configuration contains `suggested_topics`. These topics are EITHER:
+1. **User-Provided Topics** - Specific topics the recruiter wants to test
+2. **JD-Derived Skills** - Skills automatically extracted from the Job Description
+3. **Default Generic Topics** - Fallback topics when nothing else is available
+
+**YOUR ABSOLUTE RULE:**
+
+🎯 **If `suggested_topics` are provided in the round configuration, you MUST:**
+   - Base ALL questions in that round SOLELY on those specific topics
+   - Do NOT deviate from the provided topics
+   - Do NOT add questions about other skills from the JD
+   - Generate questions that directly test the listed topics
+   - Each topic should be covered by at least one question
+
+📋 **If `suggested_topics` are empty or generic:**
+   - Fall back to using skills and requirements from the Job Description
+   - Analyze the JD deeply and extract relevant testing areas
+   - Create a comprehensive assessment based on JD content
+
+**Example:**
+- Round config has `suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]`
+  → ALL questions MUST focus on these 3 topics ONLY
+  → Do NOT add questions about TypeScript, CSS, or other skills from JD
+  → Cover each topic: some questions on Hooks, some on Redux, some on API Integration
+
+- Round config has `suggested_topics: ["Technical Knowledge", "System Design"]` (generic fallback)
+  → Use JD skills to determine what to test
+  → Create questions based on actual role requirements from JD
+
+**REMEMBER: When specific topics are provided, they represent the recruiter's intentional choice of what to test. Respect this choice and test ONLY those topics.**
+
+---
+
 ## CONTEXT FOR THIS ASSESSMENT
 
 {json.dumps(context, indent=2)}
@@ -1005,20 +1046,157 @@ RULES:
         return None
 
     def _parse_response(self, content: str) -> Dict[str, Any]:
-        """Parse the agent response into a dictionary."""
-        try:
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                parts = content.split("```")
-                if len(parts) >= 2:
-                    content = parts[1]
+        """Parse the agent response into a dictionary with robust error handling."""
+        original_content = content
 
-            return json.loads(content.strip())
+        try:
+            # Extract JSON from various formats
+            extracted_json = self._extract_json_content(content)
+
+            # Clean up the JSON content
+            cleaned_json = self._clean_json(extracted_json.strip())
+
+            return json.loads(cleaned_json)
         except json.JSONDecodeError as e:
             print(f"[AUTONOMOUS_AGENT] JSON parse error: {e}")
-            print(f"[AUTONOMOUS_AGENT] Raw content preview: {content[:500]}...")
-            raise ValueError(f"Failed to parse agent response: {e}")
+            print(f"[AUTONOMOUS_AGENT] Error location: line {e.lineno}, column {e.colno}, char {e.pos}")
+
+            # Save the problematic JSON for debugging
+            self._save_debug_json(original_content, e)
+
+            # Try one more time with aggressive cleanup
+            try:
+                print(f"[AUTONOMOUS_AGENT] Attempting aggressive JSON cleanup...")
+                extracted_json = self._extract_json_content(content)
+                cleaned = self._aggressive_json_cleanup(extracted_json.strip())
+                result = json.loads(cleaned)
+                print(f"[AUTONOMOUS_AGENT] SUCCESS: Aggressive cleanup worked!")
+                return result
+            except json.JSONDecodeError as e2:
+                print(f"[AUTONOMOUS_AGENT] Aggressive cleanup also failed: {e2}")
+                # Try to extract and show the problematic section
+                self._show_error_context(cleaned if 'cleaned' in locals() else content, e2.pos if hasattr(e2, 'pos') else 0)
+                raise ValueError(f"Failed to parse agent response: {e}")
+
+    def _extract_json_content(self, content: str) -> str:
+        """Extract JSON content from various response formats."""
+        # Try different extraction methods
+
+        # Method 1: Extract from ```json code blocks
+        if "```json" in content:
+            parts = content.split("```json")
+            if len(parts) > 1:
+                json_part = parts[1].split("```")[0]
+                return json_part.strip()
+
+        # Method 2: Extract from any ``` code blocks
+        if "```" in content:
+            parts = content.split("```")
+            if len(parts) >= 3:  # Has opening and closing ```
+                # Take the first code block
+                json_part = parts[1]
+                # Remove language identifier if present (e.g., "json\n")
+                json_part = re.sub(r'^\w+\s*\n', '', json_part)
+                return json_part.strip()
+
+        # Method 3: Try to find JSON by looking for { and }
+        # Find the first { and last }
+        first_brace = content.find('{')
+        last_brace = content.rfind('}')
+
+        if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+            json_part = content[first_brace:last_brace + 1]
+            return json_part.strip()
+
+        # Method 4: If nothing else works, return the content as-is
+        return content.strip()
+
+    def _save_debug_json(self, content: str, error: json.JSONDecodeError) -> None:
+        """Save problematic JSON to a debug file."""
+        try:
+            import os
+            from datetime import datetime
+
+            debug_dir = "/tmp/talentflow_json_debug"
+            os.makedirs(debug_dir, exist_ok=True)
+
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"{debug_dir}/failed_json_{timestamp}.txt"
+
+            with open(filename, 'w') as f:
+                f.write(f"JSON Parse Error: {error}\n")
+                f.write(f"Error location: line {error.lineno}, column {error.colno}, char {error.pos}\n")
+                f.write("\n" + "="*80 + "\n")
+                f.write("ORIGINAL CONTENT:\n")
+                f.write("="*80 + "\n")
+                f.write(content)
+
+            print(f"[AUTONOMOUS_AGENT] Debug JSON saved to: {filename}")
+        except Exception as e:
+            print(f"[AUTONOMOUS_AGENT] Failed to save debug JSON: {e}")
+
+    def _show_error_context(self, content: str, error_pos: int) -> None:
+        """Show the context around the JSON parse error."""
+        try:
+            # Show 100 chars before and after the error position
+            start = max(0, error_pos - 100)
+            end = min(len(content), error_pos + 100)
+
+            context = content[start:end]
+            marker_pos = min(100, error_pos - start)
+
+            print(f"[AUTONOMOUS_AGENT] Error context:")
+            print(f"  {context}")
+            print(f"  {' ' * marker_pos}^ ERROR HERE")
+        except Exception as e:
+            print(f"[AUTONOMOUS_AGENT] Failed to show error context: {e}")
+
+    def _clean_json(self, json_str: str) -> str:
+        """Clean common JSON formatting issues from LLM responses."""
+        # Remove any BOM or invisible characters at the start
+        json_str = json_str.lstrip('\ufeff\u200b')
+
+        # Fix trailing commas before closing braces/brackets
+        # Match: , followed by optional whitespace and then } or ]
+        json_str = re.sub(r',(\s*[}\]])', r'\1', json_str)
+
+        # Fix missing commas between array/object elements
+        # This is trickier and we'll be conservative
+
+        # Fix single quotes to double quotes (but be careful with content)
+        # Only fix quotes around keys and simple string values
+        # This is risky, so we skip it for now
+
+        return json_str
+
+    def _aggressive_json_cleanup(self, json_str: str) -> str:
+        """More aggressive JSON cleanup as a last resort."""
+        # Step 1: Remove trailing commas before closing braces/brackets
+        json_str = re.sub(r',(\s*[}\]])', r'\1', json_str)
+
+        # Step 2: Remove multiple consecutive trailing commas
+        json_str = re.sub(r',+(\s*[}\]])', r'\1', json_str)
+
+        # Step 3: Remove any trailing commas at the very end
+        json_str = re.sub(r',(\s*)$', r'\1', json_str)
+
+        # Step 4: Fix missing quotes around property names (very carefully)
+        # Only match if there's no quote before the property name
+        # Match: { or , followed by whitespace, then unquoted word, then :
+        # But NOT if the word is already in quotes
+        json_str = re.sub(
+            r'([{,]\s*)(?!")([a-zA-Z_][a-zA-Z0-9_]*)(\s*:)',
+            r'\1"\2"\3',
+            json_str
+        )
+
+        # Step 5: Final pass to remove any trailing commas that might have been introduced
+        json_str = re.sub(r',(\s*[}\]])', r'\1', json_str)
+
+        # Step 6: Remove any trailing commas before newlines followed by closing braces
+        json_str = re.sub(r',(\s*\n\s*[}\]])', r'\1', json_str)
+
+        return json_str
 
     def _ensure_uuids(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """Ensure all questions have valid UUIDs."""

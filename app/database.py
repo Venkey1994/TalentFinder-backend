@@ -198,24 +198,24 @@ async def migrate_schema_based_tenants():
             connect_args={"prepared_statement_cache_size": 0},
         )
 
-            # First, get list of schemas in a separate connection
-            schemas = []
-            async with tenant_engine.connect() as conn:
-                result = await conn.execute(text("""
-                    SELECT schema_name FROM information_schema.schemata
-                    WHERE schema_name LIKE 'tenant_%'
-                """))
-                schemas = [row[0] for row in result.fetchall()]
+        # First, get list of schemas in a separate connection
+        schemas = []
+        async with tenant_engine.connect() as conn:
+            result = await conn.execute(text("""
+                SELECT schema_name FROM information_schema.schemata
+                WHERE schema_name LIKE 'tenant_%'
+            """))
+            schemas = [row[0] for row in result.fetchall()]
 
-            if not schemas:
-                print(f"[MIGRATION] No tenant schemas found in {db_name}")
-                await tenant_engine.dispose()
-                continue
+        if not schemas:
+            print(f"[MIGRATION] No tenant schemas found in talentflow_trail")
+            await tenant_engine.dispose()
+            return
 
-            print(f"[MIGRATION] Found {len(schemas)} tenant schemas to migrate in {db_name}")
+        print(f"[MIGRATION] Found {len(schemas)} tenant schemas to migrate in talentflow_trail")
 
-            # Columns to add to assessments table in each schema
-            assessment_columns = [
+        # Columns to add to assessments table in each schema
+        assessment_columns = [
                 ('tenant_id', 'UUID'),
                 ('jd_id', 'UUID'),
                 ('created_by', 'UUID'),
@@ -238,185 +238,207 @@ async def migrate_schema_based_tenants():
                 ('coding_languages', "JSONB DEFAULT '[]'::jsonb"),
                 ('proctoring_enabled', 'BOOLEAN DEFAULT TRUE'),
                 ('published_at', 'TIMESTAMP'),
-            ]
+        ]
 
-            migrated_count = 0
-            error_count = 0
+        migrated_count = 0
+        error_count = 0
 
-            # Migrate each schema in its own transaction
-            for schema in schemas:
-                try:
-                    # Use a separate connection (and transaction) for each schema
-                    async with tenant_engine.begin() as conn:
-                        # Check if assessments table exists in this schema
-                        table_check = await conn.execute(text(f"""
-                            SELECT 1 FROM information_schema.tables
-                            WHERE table_schema = '{schema}' AND table_name = 'assessments'
-                        """))
-                        if table_check.fetchone():
-                            for col_name, col_type in assessment_columns:
-                                try:
-                                    await conn.execute(text(
-                                        f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
-                                    ))
-                                except Exception:
-                                    pass
-
-                        # Copy job_description_id to jd_id if jd_id is null
-                        try:
-                            savepoint = await conn.begin_nested()
+        # Migrate each schema in its own transaction
+        for idx, schema in enumerate(schemas, 1):
+            print(f"[MIGRATION] Processing schema {idx}/{len(schemas)}: {schema}...")
+            try:
+                # Use a separate connection (and transaction) for each schema
+                async with tenant_engine.begin() as conn:
+                    # Check if assessments table exists in this schema
+                    table_check = await conn.execute(text(f"""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = '{schema}' AND table_name = 'assessments'
+                    """))
+                    if table_check.fetchone():
+                        for col_name, col_type in assessment_columns:
                             try:
-                                await conn.execute(text(f"""
-                                    UPDATE {schema}.assessments
-                                    SET jd_id = job_description_id
-                                    WHERE jd_id IS NULL AND job_description_id IS NOT NULL
-                                """))
-                                await savepoint.commit()
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessments ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
+                                ))
                             except Exception:
-                                await savepoint.rollback()
-                                raise
-                        except Exception:
-                            pass
+                                pass
 
-                        # Add questions_generated_at and AI audit columns to assessment_attempts if table exists
+                    # Copy job_description_id to jd_id if jd_id is null
+                    try:
+                        savepoint = await conn.begin_nested()
                         try:
-                            savepoint = await conn.begin_nested()
-                            try:
-                                attempts_check = await conn.execute(text(f"""
-                                    SELECT 1 FROM information_schema.tables
-                                    WHERE table_schema = '{schema}' AND table_name = 'assessment_attempts'
-                                """))
-                                if attempts_check.fetchone():
-                                    await conn.execute(text(
-                                        f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP"
-                                    ))
-                                    # AS-09/AS-83: Add AI model traceability columns
-                                    await conn.execute(text(
-                                        f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_model_version VARCHAR(50)"
-                                    ))
-                                    await conn.execute(text(
-                                        f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_generation_params JSONB"
-                                    ))
-                                await savepoint.commit()
-                            except Exception:
-                                await savepoint.rollback()
-                                raise
-                        except Exception:
-                            pass
-
-                        # Add candidate_phone and invite_source to assessment_invitations if table exists
-                        try:
-                            savepoint = await conn.begin_nested()
-                            try:
-                                invitations_check = await conn.execute(text(f"""
-                                    SELECT 1 FROM information_schema.tables
-                                    WHERE table_schema = '{schema}' AND table_name = 'assessment_invitations'
-                                """))
-                                if invitations_check.fetchone():
-                                    await conn.execute(text(
-                                        f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS candidate_phone VARCHAR(50)"
-                                    ))
-                                    await conn.execute(text(
-                                        f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS invite_source VARCHAR(100)"
-                                    ))
-                                    # UN04: Add units_consumed_amount for time-based unit consumption
-                                    await conn.execute(text(
-                                        f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS units_consumed_amount NUMERIC(3,1) DEFAULT 0"
-                                    ))
-                                await savepoint.commit()
-                            except Exception:
-                                await savepoint.rollback()
-                                raise
-                        except Exception:
-                            pass
-
-                        # Add is_archived and archived_at columns to resumes table
-                        try:
-                            resumes_check = await conn.execute(text(f"""
-                                SELECT 1 FROM information_schema.tables
-                                WHERE table_schema = '{schema}' AND table_name = 'resumes'
+                            await conn.execute(text(f"""
+                                UPDATE {schema}.assessments
+                                SET jd_id = job_description_id
+                                WHERE jd_id IS NULL AND job_description_id IS NOT NULL
                             """))
-                            if resumes_check.fetchone():
-                                await conn.execute(text(
-                                    f"ALTER TABLE {schema}.resumes ADD COLUMN IF NOT EXISTS is_archived BOOLEAN DEFAULT FALSE"
-                                ))
-                                await conn.execute(text(
-                                    f"ALTER TABLE {schema}.resumes ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP"
-                                ))
+                            await savepoint.commit()
                         except Exception:
-                            pass
+                            await savepoint.rollback()
+                            raise
+                    except Exception:
+                        pass
 
-                        # Create assessment_version_history table if it doesn't exist
-                        # Use SAVEPOINT for isolated sub-transaction to prevent entire transaction abort
+                    # Add questions_generated_at and AI audit columns to assessment_attempts if table exists
+                    try:
+                        savepoint = await conn.begin_nested()
                         try:
-                            # Create savepoint for this migration
-                            savepoint = await conn.begin_nested()
-                            try:
-                                version_history_check = await conn.execute(text(f"""
+                            attempts_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema}' AND table_name = 'assessment_attempts'
+                            """))
+                            if attempts_check.fetchone():
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP"
+                                ))
+                                # AS-09/AS-83: Add AI model traceability columns
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_model_version VARCHAR(50)"
+                                ))
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_attempts ADD COLUMN IF NOT EXISTS ai_generation_params JSONB"
+                                ))
+                            await savepoint.commit()
+                        except Exception:
+                            await savepoint.rollback()
+                            raise
+                    except Exception:
+                        pass
+
+                    # Add candidate_phone and invite_source to assessment_invitations if table exists
+                    try:
+                        savepoint = await conn.begin_nested()
+                        try:
+                            invitations_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema}' AND table_name = 'assessment_invitations'
+                            """))
+                            if invitations_check.fetchone():
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS candidate_phone VARCHAR(50)"
+                                ))
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS invite_source VARCHAR(100)"
+                                ))
+                                # UN04: Add units_consumed_amount for time-based unit consumption
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS units_consumed_amount NUMERIC(3,1) DEFAULT 0"
+                                ))
+                            await savepoint.commit()
+                        except Exception:
+                            await savepoint.rollback()
+                            raise
+                    except Exception:
+                        pass
+
+                    # Add is_archived and archived_at columns to resumes table
+                    try:
+                        resumes_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema}' AND table_name = 'resumes'
+                        """))
+                        if resumes_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.resumes ADD COLUMN IF NOT EXISTS is_archived BOOLEAN DEFAULT FALSE"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.resumes ADD COLUMN IF NOT EXISTS archived_at TIMESTAMP"
+                            ))
+                    except Exception:
+                        pass
+
+                    # Create assessment_version_history table if it doesn't exist
+                    # Use SAVEPOINT for isolated sub-transaction to prevent entire transaction abort
+                    try:
+                        # Create savepoint for this migration
+                        savepoint = await conn.begin_nested()
+                        try:
+                            version_history_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema}' AND table_name = 'assessment_version_history'
+                            """))
+                            if not version_history_check.fetchone():
+                                # Check if assessments table exists (required for foreign key)
+                                assessments_check = await conn.execute(text(f"""
                                     SELECT 1 FROM information_schema.tables
-                                    WHERE table_schema = '{schema}' AND table_name = 'assessment_version_history'
+                                    WHERE table_schema = '{schema}' AND table_name = 'assessments'
                                 """))
-                                if not version_history_check.fetchone():
-                                    # Check if assessments table exists (required for foreign key)
-                                    assessments_check = await conn.execute(text(f"""
-                                        SELECT 1 FROM information_schema.tables
-                                        WHERE table_schema = '{schema}' AND table_name = 'assessments'
+                                if assessments_check.fetchone():
+                                    await conn.execute(text(f"""
+                                        CREATE TABLE {schema}.assessment_version_history (
+                                            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                            assessment_id UUID NOT NULL REFERENCES {schema}.assessments(id) ON DELETE CASCADE,
+                                            version INTEGER NOT NULL,
+                                            title VARCHAR(255),
+                                            description TEXT,
+                                            hr_enabled BOOLEAN,
+                                            hr_percentage INTEGER,
+                                            hr_topics JSONB,
+                                            technical_enabled BOOLEAN,
+                                            technical_percentage INTEGER,
+                                            technical_topics JSONB,
+                                            coding_enabled BOOLEAN,
+                                            coding_percentage INTEGER,
+                                            coding_topics JSONB,
+                                            coding_languages JSONB,
+                                            changed_by UUID NOT NULL REFERENCES {schema}.users(id),
+                                            changed_by_name VARCHAR(255),
+                                            change_summary TEXT,
+                                            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                        )
                                     """))
-                                    if assessments_check.fetchone():
-                                        await conn.execute(text(f"""
-                                            CREATE TABLE {schema}.assessment_version_history (
-                                                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                                                assessment_id UUID NOT NULL REFERENCES {schema}.assessments(id) ON DELETE CASCADE,
-                                                version INTEGER NOT NULL,
-                                                title VARCHAR(255),
-                                                description TEXT,
-                                                hr_enabled BOOLEAN,
-                                                hr_percentage INTEGER,
-                                                hr_topics JSONB,
-                                                technical_enabled BOOLEAN,
-                                                technical_percentage INTEGER,
-                                                technical_topics JSONB,
-                                                coding_enabled BOOLEAN,
-                                                coding_percentage INTEGER,
-                                                coding_topics JSONB,
-                                                coding_languages JSONB,
-                                                changed_by UUID NOT NULL REFERENCES {schema}.users(id),
-                                                changed_by_name VARCHAR(255),
-                                                change_summary TEXT,
-                                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                                            )
-                                        """))
-                                        await conn.execute(text(f"""
-                                            CREATE INDEX idx_version_history_assessment_id
-                                                ON {schema}.assessment_version_history(assessment_id)
-                                        """))
-                                        await conn.execute(text(f"""
-                                            CREATE INDEX idx_version_history_version
-                                                ON {schema}.assessment_version_history(version)
-                                        """))
-                                        print(f"[MIGRATION] Created assessment_version_history table in {schema}")
-                                # Commit savepoint if successful
-                                await savepoint.commit()
-                            except Exception as e:
-                                # Rollback savepoint on error - this prevents transaction abort
-                                await savepoint.rollback()
-                                raise e
+                                    await conn.execute(text(f"""
+                                        CREATE INDEX idx_version_history_assessment_id
+                                            ON {schema}.assessment_version_history(assessment_id)
+                                    """))
+                                    await conn.execute(text(f"""
+                                        CREATE INDEX idx_version_history_version
+                                            ON {schema}.assessment_version_history(version)
+                                    """))
+                                    print(f"[MIGRATION] Created assessment_version_history table in {schema}")
+                            # Commit savepoint if successful
+                            await savepoint.commit()
                         except Exception as e:
-                            # Log warning but continue with other migrations
-                            print(f"[MIGRATION] Warning creating version history in {schema}: {e}")
+                            # Rollback savepoint on error - this prevents transaction abort
+                            await savepoint.rollback()
+                            raise e
+                    except Exception as e:
+                        # Log warning but continue with other migrations
+                        print(f"[MIGRATION] Warning creating version history in {schema}: {e}")
 
-                        migrated_count += 1
+                    # Add assigned_at column to user_roles table if exists
+                    try:
+                        user_roles_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema}' AND table_name = 'user_roles'
+                        """))
+                        if user_roles_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.user_roles ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP DEFAULT NOW()"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.user_roles ADD COLUMN IF NOT EXISTS assigned_by UUID"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema}.user_roles ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP"
+                            ))
+                            print(f"[MIGRATION] Added RBAC columns to user_roles in {schema}")
+                    except Exception as e:
+                        print(f"[MIGRATION] Warning adding user_roles columns in {schema}: {e}")
 
-                except Exception as e:
-                    error_count += 1
-                    print(f"[MIGRATION] Warning migrating {schema}: {e}")
+                    migrated_count += 1
+                    print(f"[MIGRATION] ✓ Successfully migrated schema {idx}/{len(schemas)}: {schema}")
 
-            print(f"[MIGRATION] Tenant schema migrations complete in {db_name}: {migrated_count} succeeded, {error_count} failed")
+            except Exception as e:
+                error_count += 1
+                print(f"[MIGRATION] ✗ Error migrating schema {idx}/{len(schemas)} ({schema}): {e}")
 
-            await tenant_engine.dispose()
+        print(f"[MIGRATION] Tenant schema migrations complete in talentflow_trail: {migrated_count} succeeded, {error_count} failed")
 
-        except Exception as e:
-            print(f"[MIGRATION] Warning during tenant schema migration: {e}")
+        await tenant_engine.dispose()
+
+    except Exception as e:
+        print(f"[MIGRATION] Warning during tenant schema migration: {e}")
 
 
 async def migrate_database_based_tenants():
@@ -457,11 +479,12 @@ async def migrate_database_based_tenants():
         error_count = 0
 
         # Migrate each dedicated database
-        for tenant in dedicated_tenants:
+        for idx, tenant in enumerate(dedicated_tenants, 1):
             database_name = tenant['database_name']
             schema_name = tenant['schema_name']
             tenant_id = tenant['id']
 
+            print(f"[MIGRATION] Processing dedicated DB {idx}/{len(dedicated_tenants)}: {database_name} (schema: {schema_name})...")
             try:
                 # Build database URL for this tenant's dedicated database
                 tenant_db_url = settings.DATABASE_URL.replace('/talentflow_landlord', f'/{database_name}')
@@ -584,13 +607,34 @@ async def migrate_database_based_tenants():
                     except Exception as e:
                         print(f"[MIGRATION] Warning creating version history in {database_name}.{schema_name}: {e}")
 
+                    # Add assigned_at column to user_roles table if exists
+                    try:
+                        user_roles_check = await conn.execute(text(f"""
+                            SELECT 1 FROM information_schema.tables
+                            WHERE table_schema = '{schema_name}' AND table_name = 'user_roles'
+                        """))
+                        if user_roles_check.fetchone():
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema_name}.user_roles ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMP DEFAULT NOW()"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema_name}.user_roles ADD COLUMN IF NOT EXISTS assigned_by UUID"
+                            ))
+                            await conn.execute(text(
+                                f"ALTER TABLE {schema_name}.user_roles ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP"
+                            ))
+                            print(f"[MIGRATION] Added RBAC columns to user_roles in {database_name}.{schema_name}")
+                    except Exception as e:
+                        print(f"[MIGRATION] Warning adding user_roles columns in {database_name}.{schema_name}: {e}")
+
                     migrated_count += 1
-                    print(f"[MIGRATION] ✅ Successfully migrated {database_name}.{schema_name}")
+                    print(f"[MIGRATION] ✓ Successfully migrated dedicated DB {idx}/{len(dedicated_tenants)}: {database_name}.{schema_name}")
 
                 await tenant_engine.dispose()
 
             except Exception as e:
                 error_count += 1
+                print(f"[MIGRATION] ✗ Error migrating dedicated DB {idx}/{len(dedicated_tenants)} ({database_name}): {e}")
                 print(f"[MIGRATION] ❌ Error migrating {database_name}.{schema_name}: {e}")
 
         print(f"[MIGRATION] Dedicated database migrations complete: {migrated_count} succeeded, {error_count} failed")
@@ -899,6 +943,37 @@ async def init_db():
             print("[MIGRATION] Ensured assessment_quiz_ans.is_locked column exists")
         except Exception as e:
             print(f"[MIGRATION] Warning during is_locked column check: {e}")
+
+        # UN04: Add team_id, team_name, overall_score, and audit_log_id columns to unit_consumption_logs
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    -- Add team_id column for team-based unit tracking
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='team_id') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN team_id UUID;
+                    END IF;
+
+                    -- Add team_name column for team-based unit tracking
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='team_name') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN team_name VARCHAR(255);
+                    END IF;
+
+                    -- Add overall_score column for assessment scoring
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='overall_score') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN overall_score NUMERIC(5, 2);
+                    END IF;
+
+                    -- Add audit_log_id column for linking to audit logs
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='audit_log_id') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN audit_log_id UUID;
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured unit_consumption_logs columns: team_id, team_name, overall_score, audit_log_id")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during unit_consumption_logs columns check: {e}")
 
     # AS-XX: Also migrate tenant database schemas (talentflow_trail)
     await migrate_tenant_schemas()
