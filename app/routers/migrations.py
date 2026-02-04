@@ -1550,6 +1550,20 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('jd:delete', 'Delete Job Description', 'Delete job descriptions', 'jd', 'delete', TRUE),
 ('jd:export', 'Export Job Descriptions', 'Export JD data to various formats', 'jd', 'export', TRUE),
 ('jd:duplicate', 'Duplicate Job Description', 'Create copies of existing JDs', 'jd', 'duplicate', TRUE),
+('jd:archive', 'Archive Job Description', 'Archive job descriptions', 'jd', 'archive', TRUE),
+('jd:disable', 'Disable Job Description', 'Disable job descriptions', 'jd', 'disable', TRUE),
+
+-- Resume Scoring
+('resume_scoring:create', 'Score Resumes', 'Run AI scoring on resumes', 'resume_scoring', 'create', TRUE),
+('resume_scoring:export', 'Export Scores', 'Export scoring results', 'resume_scoring', 'export', TRUE),
+('resume_scoring:download', 'Download Scorecard', 'Download resume scorecards', 'resume_scoring', 'download', TRUE),
+('resume_scoring:delete', 'Delete Scores', 'Delete scoring results', 'resume_scoring', 'delete', TRUE),
+
+-- AI Talent Match
+('ai_talent_match:create', 'Run AI Match', 'Run AI talent matching', 'ai_talent_match', 'create', TRUE),
+('ai_talent_match:apply', 'Apply for Job', 'Apply candidates to jobs', 'ai_talent_match', 'apply', TRUE),
+('ai_talent_match:delete', 'Delete Match', 'Delete AI match results', 'ai_talent_match', 'delete', TRUE),
+('ai_talent_match:export', 'Export Match', 'Export AI match results', 'ai_talent_match', 'export', TRUE),
 
 -- Resumes
 ('resumes:create', 'Upload Resumes', 'Upload and create resume records', 'resumes', 'create', TRUE),
@@ -1563,15 +1577,20 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('resumes:bulk_upload', 'Bulk Upload Resumes', 'Upload multiple resumes at once', 'resumes', 'bulk_upload', TRUE),
 
 -- My Resumes (Own Uploads)
+('my_resumes:create', 'Upload My Resumes', 'Upload own resumes', 'my_resumes', 'create', TRUE),
 ('my_resumes:read', 'View My Resumes', 'View own uploaded resumes', 'my_resumes', 'read', TRUE),
 ('my_resumes:update', 'Update My Resumes', 'Edit own uploaded resumes', 'my_resumes', 'update', TRUE),
 ('my_resumes:delete', 'Delete My Resumes', 'Delete own uploaded resumes', 'my_resumes', 'delete', TRUE),
+('my_resumes:archive', 'Archive My Resumes', 'Archive own uploaded resumes', 'my_resumes', 'archive', TRUE),
+('my_resumes:apply_assessment', 'Apply to Assessment', 'Apply resumes to assessments', 'my_resumes', 'apply_assessment', TRUE),
 
 -- Internal Database
 ('internal_db:read', 'Access Internal Database', 'Access internal candidate database', 'internal_db', 'read', TRUE),
 ('internal_db:create', 'Add to Internal DB', 'Add candidates to internal database', 'internal_db', 'create', TRUE),
 ('internal_db:delete', 'Delete from Internal DB', 'Remove candidates from internal database', 'internal_db', 'delete', TRUE),
 ('internal_db:export', 'Export Internal DB', 'Export internal database', 'internal_db', 'export', TRUE),
+('internal_db:archive', 'Archive in Internal DB', 'Archive candidates in internal database', 'internal_db', 'archive', TRUE),
+('internal_db:apply_assessment', 'Apply to Assessment', 'Apply internal DB candidates to assessments', 'internal_db', 'apply_assessment', TRUE),
 
 -- Assessments
 ('assessments:create', 'Create Assessments', 'Create new assessments', 'assessments', 'create', TRUE),
@@ -1581,6 +1600,7 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('assessments:invite', 'Invite Candidates', 'Send assessment invitations', 'assessments', 'invite', TRUE),
 ('assessments:review', 'Review Assessments', 'Review and evaluate submissions', 'assessments', 'review', TRUE),
 ('assessments:export', 'Export Assessment Results', 'Export assessment data', 'assessments', 'export', TRUE),
+('assessments:archive', 'Archive Assessments', 'Archive assessments', 'assessments', 'archive', TRUE),
 
 -- Candidates
 ('candidates:create', 'Add Candidates', 'Add new candidate profiles', 'candidates', 'create', TRUE),
@@ -1622,6 +1642,12 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('settings:update', 'Update Settings', 'Modify system settings', 'settings', 'update', TRUE),
 ('settings:integrations', 'Manage Integrations', 'Configure external integrations', 'settings', 'integrations', TRUE),
 ('settings:branding', 'Manage Branding', 'Customize company branding', 'settings', 'branding', TRUE),
+('settings:general', 'General Settings', 'Access general settings', 'settings', 'general', TRUE),
+('settings:permissions_roles', 'Permissions & Roles', 'Access permissions and roles settings', 'settings', 'permissions_roles', TRUE),
+('settings:api_management', 'API Management', 'Access API management settings', 'settings', 'api_management', TRUE),
+
+-- Support
+('support:security_settings', 'Security Settings', 'Access security settings', 'support', 'security_settings', TRUE),
 
 -- Users
 ('users:create', 'Create Users', 'Invite and create new users', 'users', 'create', TRUE),
@@ -1640,6 +1666,22 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 -- Billing (RBAC03)
 ('billing:read', 'View Billing', 'View billing information and payment methods', 'billing', 'read', TRUE),
 ('billing:update', 'Manage Billing', 'Update billing information and payment methods', 'billing', 'update', TRUE),
+('billing:upgrade', 'Upgrade Plan', 'Upgrade subscription plan', 'billing', 'upgrade', TRUE),
+
+-- Payment Methods
+('payment_methods:create', 'Add Payment Method', 'Add new payment methods', 'payment_methods', 'create', TRUE),
+('payment_methods:read', 'View Payment Methods', 'View payment methods', 'payment_methods', 'read', TRUE),
+('payment_methods:update', 'Edit Payment Method', 'Edit payment methods', 'payment_methods', 'update', TRUE),
+('payment_methods:delete', 'Delete Payment Method', 'Delete payment methods', 'payment_methods', 'delete', TRUE),
+
+-- Billing History
+('billing_history:read', 'View Billing History', 'View billing history', 'billing_history', 'read', TRUE),
+
+-- Refund History
+('refund_history:read', 'View Refund History', 'View refund history', 'refund_history', 'read', TRUE),
+
+-- Dispute History
+('dispute_history:read', 'View Dispute History', 'View dispute history', 'dispute_history', 'read', TRUE),
 
 -- Invoices
 ('invoices:create', 'Create Invoices', 'Generate new invoices', 'invoices', 'create', TRUE),
@@ -1651,6 +1693,7 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('usage:read', 'View Usage', 'View usage metrics and quota information', 'usage', 'read', TRUE),
 ('usage:update', 'Manage Usage', 'Update usage quotas and limits', 'usage', 'update', TRUE),
 ('usage:export', 'Export Usage Data', 'Export usage reports', 'usage', 'export', TRUE),
+('usage:upgrade', 'Upgrade Quota', 'Upgrade usage quotas', 'usage', 'upgrade', TRUE),
 
 -- Audit Logs
 ('audit:read', 'View Audit Logs', 'Access system audit logs', 'audit', 'read', TRUE),
@@ -2927,14 +2970,56 @@ async def apply_migrations_to_database(
 
     print(f"[MIGRATION] Checking database: {database_name}, schema: {schema_name or 'public'}")
 
-    # QUICK CHECK: Skip if migration is already complete
+    # QUICK CHECK: Skip table creation if migration is already complete
+    # But still run idempotent operations (RBAC, master data, admin user)
     if await check_migration_complete(database_name, schema_name):
-        print(f"[MIGRATION] SKIPPING - Database already migrated: {database_name}.{schema_name or 'public'}")
+        print(f"[MIGRATION] Tables exist - skipping table creation: {database_name}.{schema_name or 'public'}")
+
+        table_results = [TableInfo(name="all_tables", status="exists", message="Tables already exist - skipped creation")]
+
+        # Run idempotent seeding operations (safe to run multiple times)
+        # These ensure RBAC and master data exist even if previous migration was incomplete
+        print(f"[MIGRATION] Ensuring RBAC data exists...")
+        rbac_results = await seed_rbac_data(database_name, schema_name)
+        table_results.extend(rbac_results)
+
+        print(f"[MIGRATION] Ensuring master data exists...")
+        master_results = await seed_master_data(database_name, schema_name)
+        table_results.extend(master_results)
+
+        # Run Alembic migrations (applies any new schema changes even when tables exist)
+        print(f"[MIGRATION] Running Alembic migrations for {database_name}.{schema_name or 'public'}...")
+        alembic_result = await run_alembic_migrations_for_tenant(database_name, schema_name)
+        table_results.append(TableInfo(
+            name="alembic_migrations",
+            status="created" if alembic_result["status"] == "success" else "warning",
+            message=alembic_result["message"]
+        ))
+        print(f"[MIGRATION] Alembic migrations: {alembic_result['status']}")
+
+        # Copy tenant admin to users table (idempotent operation)
+        # This ensures admin user exists even if previous migration skipped it
+        admin_email = request.admin_email or (tenant_info.get("admin_email") if tenant_info else None)
+        admin_password = request.admin_password or (tenant_info.get("password") if tenant_info else None)
+        admin_name = request.admin_name or (tenant_info.get("admin_name") if tenant_info else None) or "Admin"
+
+        if admin_email and admin_password:
+            print(f"[MIGRATION] Ensuring admin user exists: {admin_email}")
+            admin_result = await copy_tenant_admin_to_users(
+                database_name=database_name,
+                schema_name=schema_name,
+                admin_email=admin_email,
+                admin_name=admin_name,
+                password_hash=admin_password,
+            )
+            table_results.append(admin_result)
+            print(f"[MIGRATION] Admin user result: {admin_result.status}")
+
         return MigrationResponse(
             success=True,
             database_name=f"{database_name}.{schema_name}" if schema_name else database_name,
-            tables=[TableInfo(name="all_tables", status="exists", message="Migration already complete - skipped")],
-            message="Migration already complete - no changes needed",
+            tables=table_results,
+            message="Migration complete - RBAC, master data, and admin user ensured",
             timestamp=datetime.utcnow()
         )
 

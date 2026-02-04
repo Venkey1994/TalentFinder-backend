@@ -4,14 +4,14 @@ Production-grade implementation with 3-stage matching pipeline:
 
 STAGE 1: BI-ENCODER RETRIEVAL (Fast, broad matching)
   - Model: bge-small-en-v1.5 (384 dimensions)
-  - Output: Top 50 candidates with similarity >= 0.5
+  - Output: ALL candidates with similarity >= 0.5 (no limit)
   - Latency: ~100ms for 10,000 resumes
 
 STAGE 2: CROSS-ENCODER RERANKING (Accurate, focused)
   - Model: ms-marco-MiniLM-L-6-v2 (cross-encoder)
-  - Input: Top 50 from Stage 1
-  - Output: Top 10 candidates with relevance scores
-  - Latency: ~500ms for 50 candidates
+  - Input: All candidates from Stage 1
+  - Output: ALL candidates with relevance scores (no limit)
+  - Latency: varies based on candidate count
 
 STAGE 3: SCORE NORMALIZATION (1-10 scale)
   - Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
@@ -74,11 +74,11 @@ DEFAULT_MODEL = "bge-small-en-v1.5"
 # MATCHING PIPELINE CONFIGURATION
 # ============================================================
 # Stage 1: Bi-encoder retrieval
-STAGE1_TOP_K = 50               # Maximum candidates from vector search
+STAGE1_TOP_K = 10000            # No practical limit - return all matches
 STAGE1_MIN_SIMILARITY = 0.5     # Minimum similarity threshold
 
 # Stage 2: Cross-encoder reranking
-STAGE2_TOP_K = 10               # Maximum candidates after reranking
+STAGE2_TOP_K = 10000            # No practical limit - return all matches
 
 _model_cache: Dict[str, Any] = {}
 
@@ -132,14 +132,14 @@ class AITalentMatchService:
     STAGE 1: BI-ENCODER RETRIEVAL
     - Model: bge-small-en-v1.5 (384 dimensions)
     - Fast cosine similarity search
-    - Output: Top 50 candidates with similarity >= 0.5
+    - Output: ALL candidates with similarity >= 0.5 (no limit)
     - Latency: ~100ms for 10,000 resumes
 
     STAGE 2: CROSS-ENCODER RERANKING
     - Model: ms-marco-MiniLM-L-6-v2
     - Scores each (JD, resume) pair for relevance
-    - Output: Top 10 candidates with accurate scores
-    - Latency: ~500ms for 50 candidates
+    - Output: ALL candidates with accurate scores (no limit)
+    - Latency: varies based on candidate count
 
     STAGE 3: SCORE NORMALIZATION
     - Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
@@ -270,7 +270,7 @@ Only return the structured format above. No explanations."""
         jd_id: Optional[UUID] = None,
         search_query: Optional[str] = None,
         min_similarity: float = 0.5,
-        max_results: int = 9,
+        max_results: int = 10000,  # No practical limit
     ) -> AITalentMatchSession:
         """Create a new match session"""
         session = AITalentMatchSession(
@@ -304,11 +304,11 @@ Only return the structured format above. No explanations."""
             query_embedding: JD embedding vector
             tenant_id: Tenant ID for isolation
             min_similarity: Minimum similarity threshold (default: 0.5)
-            top_k: Maximum candidates to return (default: 50)
+            top_k: Maximum candidates to return (default: no limit)
             exclude_ids: Resume IDs to exclude
 
         Returns:
-            Top 50 candidates with similarity >= 0.5, sorted by similarity desc
+            ALL candidates with similarity >= threshold, sorted by similarity desc
         """
         print(f"[AI-MATCH STAGE 1] Bi-encoder retrieval: threshold={min_similarity}, top_k={top_k}")
 
@@ -395,11 +395,11 @@ Only return the structured format above. No explanations."""
 
         Args:
             jd_text: Job description text
-            candidates: Top 50 candidates from Stage 1
-            top_k: Maximum candidates to return (default: 10)
+            candidates: All candidates from Stage 1
+            top_k: Maximum candidates to return (default: no limit)
 
         Returns:
-            Top 10 candidates with normalized scores (1-10 scale)
+            ALL candidates with normalized scores (1-10 scale)
         """
         print(f"[AI-MATCH STAGE 2] Cross-encoder reranking {len(candidates)} candidates")
 

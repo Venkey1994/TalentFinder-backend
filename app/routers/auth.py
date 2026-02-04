@@ -226,20 +226,50 @@ async def get_current_user_info(
     from datetime import datetime
     from sqlalchemy import text
 
-    # Get plan_id from tenant record
+    # Get plan_id and tenant status info from tenant record
     plan_id = None
     is_trial = None
+    tenant_status = None
+    suspension_reason = None
+    suspension_notes = None
+    suspended_at = None
+
     try:
         result = await db.execute(
-            text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+            text("""
+                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at
+                FROM tenants WHERE id = :tenant_id
+            """),
             {"tenant_id": current_user.tenant_id}
         )
         row = result.fetchone()
         if row:
             plan_id = row[0]
             is_trial = plan_id == 1 if plan_id else True
+            tenant_status = row[1]
+            db_suspension_reason = row[2]
+            suspension_notes = row[3]
+            suspended_at = row[4]
+
+            # Map suspension reason code to user-friendly message
+            if tenant_status == "SUSPENDED" and db_suspension_reason:
+                reason_map = {
+                    "POLICY_VIOLATION": "Your account has been suspended due to a policy violation. Please contact support for more information.",
+                    "NON_PAYMENT": "Your account has been suspended due to payment issues. Please update your payment method to restore access.",
+                    "SECURITY_CONCERN": "Your account has been suspended for security review. Our team is investigating and will contact you shortly.",
+                    "ABUSE": "Your account has been suspended due to a terms of service violation. Please contact support for details.",
+                    "REQUESTED_BY_TENANT": "Your account has been suspended at your organization's request. Please contact your administrator.",
+                    "OTHER": "Your account has been suspended. Please contact support for assistance.",
+                }
+                suspension_reason = reason_map.get(db_suspension_reason, db_suspension_reason)
+
+                # If suspension_notes contains a custom message from control plane, use it
+                if suspension_notes:
+                    suspension_reason = f"{suspension_reason} Reason: {suspension_notes}"
     except Exception as e:
-        print(f"[AUTH] Error fetching plan_id: {e}")
+        print(f"[AUTH] Error fetching tenant info: {e}")
+
+    # Suspension reason is read from local DB (synced by control plane when tenant is suspended)
 
     # Only tenant admins can upgrade plan and manage billing
     can_upgrade_plan = current_user.is_tenant_admin or current_user.role.lower() == "admin"
@@ -364,6 +394,11 @@ async def get_current_user_info(
         is_trial=is_trial,
         can_upgrade_plan=can_upgrade_plan,
         can_manage_billing=can_manage_billing_flag,
+        # Tenant status info for frontend display
+        tenant_status=tenant_status,
+        suspension_reason=suspension_reason,
+        suspension_notes=suspension_notes,
+        suspended_at=suspended_at,
     )
 
 
