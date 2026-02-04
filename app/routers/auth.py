@@ -32,6 +32,7 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, CurrentUser
 from app.services.activity_logging import log_login, log_logout, log_activity_async
+from app.tenant_db import TenantDatabaseManager
 
 
 def log_login_failed(email: str, reason: str, error_message: str, ip_address: str = None):
@@ -105,22 +106,44 @@ async def login(
             detail=result.message,
         )
 
-    # Log successful login
+    # Log successful login to tenant database
     try:
-        await log_audit(
-            db=db,
-            tenant_id=result.user.tenant_id,
-            user_id=result.user.id,
-            action=AuditAction.LOGIN,
-            entity_type="user",
-            entity_id=result.user.id,
-            details={"email": request.email},
-            ip_address=req.client.host if req.client else None,
-            user_agent=req.headers.get("user-agent"),
-            auto_commit=True,
+        from sqlalchemy import text
+        # Get tenant database connection info from landlord DB
+        tenant_result = await db.execute(
+            text("""
+                SELECT database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": result.user.tenant_id}
         )
+        tenant_row = tenant_result.fetchone()
+
+        if tenant_row:
+            db_name, schema_name, db_host, db_port, isolation_type = tenant_row
+            # Use tenant database session for audit logging
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                db_name, schema_name, db_host, db_port, isolation_type or "DATABASE"
+            ) as tenant_db:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=result.user.tenant_id,
+                    user_id=result.user.id,
+                    action=AuditAction.LOGIN,
+                    entity_type="user",
+                    entity_id=result.user.id,
+                    details={"email": request.email},
+                    ip_address=req.client.host if req.client else None,
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                )
+                print(f"[AUDIT] Successfully logged login for {request.email} to tenant DB")
+        else:
+            print(f"[AUDIT] Tenant not found for audit logging: {result.user.tenant_id}")
     except Exception as e:
         print(f"[AUDIT] Failed to log login: {e}")
+        import traceback
+        traceback.print_exc()
 
     # Log activity to control plane (fire-and-forget)
     log_login(
@@ -136,6 +159,7 @@ async def login(
 @router.post("/login/form", response_model=LoginResponse)
 async def login_form(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    req: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -150,6 +174,38 @@ async def login_form(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=result.message,
         )
+
+    # Log successful login to tenant database
+    try:
+        from sqlalchemy import text
+        tenant_result = await db.execute(
+            text("""
+                SELECT database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": result.user.tenant_id}
+        )
+        tenant_row = tenant_result.fetchone()
+
+        if tenant_row:
+            db_name, schema_name, db_host, db_port, isolation_type = tenant_row
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                db_name, schema_name, db_host, db_port, isolation_type or "DATABASE"
+            ) as tenant_db:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=result.user.tenant_id,
+                    user_id=result.user.id,
+                    action=AuditAction.LOGIN,
+                    entity_type="user",
+                    entity_id=result.user.id,
+                    details={"email": form_data.username},
+                    ip_address=req.client.host if req.client else None,
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log form login: {e}")
 
     return result
 
@@ -183,20 +239,28 @@ async def logout(
     """
     Logout current user and invalidate tokens.
     """
-    # Log logout
+    # Log logout to tenant database
     try:
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.LOGOUT,
-            entity_type="user",
-            entity_id=current_user.id,
-            details={"email": current_user.email},
-            ip_address=req.client.host if req.client else None,
-            user_agent=req.headers.get("user-agent"),
-            auto_commit=True,
-        )
+        if current_user.database_name:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE"
+            ) as tenant_db:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.LOGOUT,
+                    entity_type="user",
+                    entity_id=current_user.id,
+                    details={"email": current_user.email},
+                    ip_address=req.client.host if req.client else None,
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                )
     except Exception as e:
         print(f"[AUDIT] Failed to log logout: {e}")
 

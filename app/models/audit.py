@@ -95,6 +95,15 @@ class AuditAction(str, enum.Enum):
     PAYMENT_METHOD_ADD = "payment_method_add"
     PAYMENT_METHOD_REMOVE = "payment_method_remove"
 
+    # Addon & Usage
+    ADDON_PURCHASE = "addon_purchase"
+    ADDON_APPROVE = "addon_approve"
+    ADDON_REJECT = "addon_reject"
+    SEATS_PURCHASE = "seats_purchase"
+    USAGE_RECORDED = "usage_recorded"
+    UNIT_CONSUME = "unit_consume"
+    INVOICE_GENERATED = "invoice_generated"
+
     # Subscription Activation & Resource Provisioning (PS02)
     SUBSCRIPTION_ACTIVATION = "subscription_activation"
     RESOURCE_PROVISIONING = "resource_provisioning"

@@ -229,10 +229,13 @@ async def notify_admin_api_user_created(
     role: str,
     created_by: str,
     metadata: Dict[str, Any] = None,
+    force_sync: bool = False,
 ) -> Dict[str, Any]:
     """
-    Notify Admin API when a user is created.
-    POST /api/v1/external/users/{tenant_id}/users/created
+    Record user creation in Admin API via /external/usage/record.
+    This increments the max_seats usage count by 1.
+
+    Uses the single source of truth endpoint: PUT /external/usage/record
     """
     if not ADMIN_API_URL:
         print("[USER-SYNC] Admin API URL not configured, skipping user created notification")
@@ -240,30 +243,42 @@ async def notify_admin_api_user_created(
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            # Use /external/usage/record to increment max_seats count by 1
             payload = {
-                "user_id": str(user_id),
-                "email": email,
-                "role": role,
-                "created_by": created_by,
-                "metadata": metadata or {},
+                "tenant_id": str(tenant_id),
+                "quota_type": "max_seats",
+                "amount": 1,  # Increment by 1 for new user
+                "operation_type": "user_created",
+                "metadata": {
+                    "user_id": str(user_id),
+                    "email": email,
+                    "role": role,
+                    "created_by": created_by,
+                    **(metadata or {}),
+                }
             }
 
-            print(f"[USER-SYNC] Notifying Admin API of user creation: {email}")
-            response = await client.post(
-                f"{ADMIN_API_URL}/external/users/{tenant_id}/users/created",
+            print(f"[USER-SYNC] Recording user creation via /external/usage/record: {email}")
+            response = await client.put(
+                f"{ADMIN_API_URL}/external/usage/record",
                 json=payload,
             )
 
             if response.status_code == 200:
                 result = response.json()
-                print(f"[USER-SYNC] User creation recorded: current={result.get('current_count')}, max={result.get('max_seats')}, remaining={result.get('remaining')}")
+                print(f"[USER-SYNC] User creation recorded successfully: {result}")
                 return result
+            elif response.status_code == 402:
+                # Quota exceeded
+                error_data = response.json()
+                print(f"[USER-SYNC] User limit exceeded: {error_data}")
+                return {"error": "USER_LIMIT_EXCEEDED", "detail": error_data}
             else:
                 print(f"[USER-SYNC] Admin API returned {response.status_code}: {response.text}")
                 return None
 
     except Exception as e:
-        print(f"[USER-SYNC] Error notifying Admin API of user creation: {e}")
+        print(f"[USER-SYNC] Error recording user creation: {e}")
         return None
 
 
@@ -275,8 +290,10 @@ async def notify_admin_api_user_deleted(
     reason: str = None,
 ) -> Dict[str, Any]:
     """
-    Notify Admin API when a user is deleted/deactivated.
-    POST /api/v1/external/users/{tenant_id}/users/deleted
+    Record user deletion in Admin API via /external/usage/record.
+    This decrements the max_seats usage count by 1.
+
+    Uses the single source of truth endpoint: PUT /external/usage/record
     """
     if not ADMIN_API_URL:
         print("[USER-SYNC] Admin API URL not configured, skipping user deleted notification")
@@ -284,29 +301,74 @@ async def notify_admin_api_user_deleted(
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            # Use /external/usage/record to decrement max_seats count by 1
             payload = {
-                "user_id": str(user_id),
-                "email": email,
-                "deleted_by": deleted_by,
-                "reason": reason or "User deactivated",
+                "tenant_id": str(tenant_id),
+                "quota_type": "max_seats",
+                "amount": -1,  # Decrement by 1 for deleted user
+                "operation_type": "user_deleted",
+                "metadata": {
+                    "user_id": str(user_id),
+                    "email": email,
+                    "deleted_by": deleted_by,
+                    "reason": reason or "User deactivated",
+                }
             }
 
-            print(f"[USER-SYNC] Notifying Admin API of user deletion: {email}")
-            response = await client.post(
-                f"{ADMIN_API_URL}/external/users/{tenant_id}/users/deleted",
+            print(f"[USER-SYNC] Recording user deletion via /external/usage/record: {email}")
+            response = await client.put(
+                f"{ADMIN_API_URL}/external/usage/record",
                 json=payload,
             )
 
             if response.status_code == 200:
                 result = response.json()
-                print(f"[USER-SYNC] User deletion recorded: current={result.get('current_count')}, remaining={result.get('remaining')}")
+                print(f"[USER-SYNC] User deletion recorded successfully: {result}")
                 return result
             else:
                 print(f"[USER-SYNC] Admin API returned {response.status_code}: {response.text}")
                 return None
 
     except Exception as e:
-        print(f"[USER-SYNC] Error notifying Admin API of user deletion: {e}")
+        print(f"[USER-SYNC] Error recording user deletion: {e}")
+        return None
+
+
+async def set_admin_api_user_count(tenant_id: UUID, count: int, reason: str = "sync") -> Dict[str, Any]:
+    """
+    Set user count directly on Admin API for sync purposes.
+    POST /api/v1/external/users/{tenant_id}/users/set-count
+
+    This endpoint should bypass limit checks and set the count directly.
+    Used for reconciliation when local DB has more users than Admin API knows about.
+    """
+    if not ADMIN_API_URL:
+        print("[USER-SYNC] Admin API URL not configured, skipping set count")
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            payload = {
+                "count": count,
+                "reason": reason,
+            }
+
+            print(f"[USER-SYNC] Setting Admin API user count to {count} for tenant {tenant_id}")
+            response = await client.post(
+                f"{ADMIN_API_URL}/external/users/{tenant_id}/users/set-count",
+                json=payload,
+            )
+
+            if response.status_code == 200:
+                result = response.json()
+                print(f"[USER-SYNC] User count set successfully: {result}")
+                return result
+            else:
+                print(f"[USER-SYNC] Admin API set-count returned {response.status_code}: {response.text}")
+                return None
+
+    except Exception as e:
+        print(f"[USER-SYNC] Error setting Admin API user count: {e}")
         return None
 
 
@@ -863,47 +925,91 @@ async def get_user_limits_status(
     """
     Get current user count and plan limits (RBAC01 Requirement).
     Returns visibility into active user count vs subscription plan limits.
-    Fetches data from Admin API when available for accurate seat tracking.
+
+    Architecture:
+    - Local DB is source of truth for current_users (accurate count)
+    - Admin API is source of truth for max_seats (quota/limit)
     """
-    # Try to get status from Admin API first (source of truth for seat limits)
-    admin_status = await get_admin_api_user_status(current_user.tenant_id)
+    # Always get current user count from local DB for accuracy
+    try:
+        result = await db.execute(
+            text("SELECT COUNT(*) FROM users WHERE is_active = true")
+        )
+        current_users = result.scalar() or 0
+    except Exception as e:
+        print(f"[DEBUG] Error getting local user count: {e}")
+        current_users = 0
 
-    if admin_status and admin_status.get("success"):
-        # Use Admin API data - no hardcoded fallbacks
-        data = admin_status.get("data", admin_status)
-        current_users = data.get("current_count", 0)
-        max_users = data.get("max_seats", -1)  # Default to unlimited if not provided
-        is_unlimited = max_users == -1 or max_users == "unlimited"
-        if is_unlimited:
-            max_users = -1
-        remaining = data.get("remaining", max(0, max_users - current_users) if max_users != -1 else -1)
-        warning_level = data.get("warning_level")
+    # Get max_seats from Admin API quota-status (includes subscription + addon credits)
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(
+                f"{ADMIN_API_URL}/external/usage/{current_user.tenant_id}/quota-status"
+            )
+            if response.status_code == 200:
+                quota_data = response.json()
+                api_data = quota_data.get("data", quota_data)
 
-        if is_unlimited:
-            percentage_used = 0
-            status_level = "healthy"
-        else:
-            percentage_used = int((current_users / max_users) * 100) if max_users > 0 else 0
-            if warning_level == "exceeded" or percentage_used >= 100:
-                status_level = "exceeded"
-            elif warning_level == "warning" or percentage_used >= 80:
-                status_level = "warning"
-            else:
-                status_level = "healthy"
+                # Get max_seats quota which includes subscription + addon
+                max_seats_quota = api_data.get("quotas", {}).get("max_seats", {})
+                subscription = max_seats_quota.get("subscription", {})
+                addon = max_seats_quota.get("addon", {})
 
-        return {
-            "current_users": current_users,
-            "max_users": max_users if not is_unlimited else "Unlimited",
-            "remaining_seats": remaining if not is_unlimited else "Unlimited",
-            "percentage_used": percentage_used,
-            "is_unlimited": is_unlimited,
-            "plan_name": data.get("plan_name", "Unknown"),
-            "status": status_level,
-            "can_add_users": is_unlimited or current_users < max_users,
-            "source": "admin_api",
-        }
+                # Subscription limit
+                sub_limit = subscription.get("limit", 0)
+                # Addon purchased
+                addon_purchased = addon.get("total_purchased", 0)
 
-    # Fallback to local data
+                # Total max = subscription limit + addon purchased
+                max_users = sub_limit + addon_purchased if sub_limit != -1 else -1
+
+                # Total remaining from API (subscription remaining + addon remaining)
+                total_remaining = max_seats_quota.get("total_remaining", 0)
+                if isinstance(total_remaining, str) and total_remaining.lower() == "unlimited":
+                    total_remaining = -1
+
+                plan_name = api_data.get("plan_name", "Unknown")
+                is_unlimited = max_users == -1 or sub_limit == -1
+
+                print(f"[LIMITS] Quota: sub_limit={sub_limit}, addon_purchased={addon_purchased}, max_users={max_users}, current={current_users}, remaining={total_remaining}")
+
+                # Use total_remaining from API as it accounts for addon credits
+                remaining = total_remaining if not is_unlimited else -1
+
+                if is_unlimited:
+                    percentage_used = 0
+                    status_level = "healthy"
+                else:
+                    percentage_used = int((current_users / max_users) * 100) if max_users > 0 else 0
+                    if percentage_used >= 100:
+                        status_level = "exceeded"
+                    elif percentage_used >= 80:
+                        status_level = "warning"
+                    else:
+                        status_level = "healthy"
+
+                return {
+                    "tenant_id": str(current_user.tenant_id),
+                    "current_users": current_users,
+                    "max_users": max_users if not is_unlimited else "Unlimited",
+                    "available_slots": remaining if not is_unlimited else "Unlimited",
+                    "remaining_seats": remaining if not is_unlimited else "Unlimited",
+                    "usage_percentage": percentage_used,
+                    "percentage_used": percentage_used,
+                    "is_unlimited": is_unlimited,
+                    "is_at_limit": not is_unlimited and current_users >= max_users,
+                    "approaching_limit": not is_unlimited and percentage_used >= 80 and percentage_used < 100,
+                    "plan_name": plan_name,
+                    "status": status_level,
+                    "can_add_users": is_unlimited or remaining > 0,
+                    "source": "admin_api_quota_status",
+                    "addon_seats": addon_purchased,
+                }
+
+    except Exception as e:
+        print(f"[LIMITS] Error fetching from Admin API: {e}")
+
+    # Fallback to local data when Admin API unavailable
     limits = await get_user_limits(db, main_db, current_user.tenant_id)
 
     # Calculate percentage
@@ -940,6 +1046,7 @@ async def get_user_limits_status(
         pass
 
     return {
+        "tenant_id": str(current_user.tenant_id),
         "current_users": limits["current"],
         "max_users": limits["max"] if not limits["is_unlimited"] else "Unlimited",
         "remaining_seats": limits["remaining"] if not limits["is_unlimited"] else "Unlimited",
@@ -971,7 +1078,242 @@ async def get_active_user_count(
         print(f"[DEBUG] Error getting active user count: {e}")
         active_count = 0
 
-    return {"active_users": active_count}
+    return {
+        "tenant_id": str(current_user.tenant_id),
+        "active_users": active_count,
+    }
+
+
+@router.post("/sync")
+async def sync_users_with_admin_api(
+    current_user: CurrentUser = Depends(require_rbac_permission("users:read")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Sync local users with Admin API to reconcile user counts.
+
+    This endpoint:
+    1. Gets Admin API's current max_seats usage
+    2. Counts local active users from DB
+    3. If mismatch, calls /external/usage/record to sync the difference
+    4. Returns sync result
+
+    Uses Admin API's /external/usage/record endpoint which is the single source of truth.
+    """
+    tenant_id = current_user.tenant_id
+    print(f"[USER-SYNC] Starting sync for tenant: {tenant_id}")
+
+    # 1. Get Admin API quota status to get current max_seats.used
+    admin_count = 0
+    max_seats = -1
+    plan_name = "Unknown"
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(
+                f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status"
+            )
+            if response.status_code == 200:
+                data = response.json()
+                api_data = data.get("data", data)
+                # Get max_seats from quotas
+                max_seats_quota = api_data.get("quotas", {}).get("max_seats", {})
+                admin_count = max_seats_quota.get("subscription", {}).get("used", 0)
+                max_seats = max_seats_quota.get("subscription", {}).get("limit", -1)
+                plan_name = api_data.get("plan_name", "Unknown")
+                print(f"[USER-SYNC] Admin API quota-status: used={admin_count}, limit={max_seats}")
+            else:
+                print(f"[USER-SYNC] Admin API quota-status returned {response.status_code}")
+    except Exception as e:
+        print(f"[USER-SYNC] Error getting Admin API status: {e}")
+
+    print(f"[USER-SYNC] Admin API reports {admin_count} users, max_seats={max_seats} for tenant {tenant_id}")
+
+    # 2. Get local count
+    try:
+        result = await db.execute(text("SELECT COUNT(*) FROM users WHERE is_active = true"))
+        local_count = result.scalar() or 0
+        print(f"[USER-SYNC] Local DB has {local_count} active users for tenant {tenant_id}")
+    except Exception as e:
+        print(f"[USER-SYNC] Error getting local user count: {e}")
+        return {
+            "success": False,
+            "error": str(e),
+            "tenant_id": str(tenant_id),
+            "local_count": 0,
+            "admin_count": admin_count,
+            "max_seats": max_seats,
+            "synced": False,
+        }
+
+    # 3. If counts match, nothing to do
+    if local_count == admin_count:
+        print(f"[USER-SYNC] Counts already in sync for tenant {tenant_id}")
+        return {
+            "success": True,
+            "tenant_id": str(tenant_id),
+            "local_count": local_count,
+            "admin_count": admin_count,
+            "max_seats": max_seats,
+            "plan_name": plan_name,
+            "synced_users": 0,
+            "synced": True,
+            "message": f"Counts already in sync. Local: {local_count}, Admin: {admin_count}",
+        }
+
+    # 4. Sync using /external/usage/record
+    difference = local_count - admin_count
+    print(f"[USER-SYNC] Count mismatch detected. Local: {local_count}, Admin: {admin_count}, Difference: {difference}")
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            payload = {
+                "tenant_id": str(tenant_id),
+                "quota_type": "max_seats",
+                "amount": difference,  # Positive to add, negative to subtract
+                "operation_type": "user_sync",
+                "metadata": {
+                    "sync_reason": "data_plane_sync",
+                    "local_count": local_count,
+                    "admin_count_before": admin_count,
+                }
+            }
+            print(f"[USER-SYNC] Calling /external/usage/record with payload: {payload}")
+
+            response = await client.put(
+                f"{ADMIN_API_URL}/external/usage/record",
+                json=payload,
+            )
+
+            if response.status_code == 200:
+                result_data = response.json()
+                print(f"[USER-SYNC] Successfully synced via /external/usage/record: {result_data}")
+                return {
+                    "success": True,
+                    "tenant_id": str(tenant_id),
+                    "local_count": local_count,
+                    "admin_count": local_count,  # Now synced
+                    "max_seats": max_seats,
+                    "plan_name": plan_name,
+                    "synced_users": abs(difference),
+                    "synced": True,
+                    "sync_method": "usage_record",
+                    "message": f"Sync complete. Admin API count updated from {admin_count} to {local_count}",
+                }
+            elif response.status_code == 402:
+                # Quota exceeded
+                error_data = response.json()
+                print(f"[USER-SYNC] Quota exceeded: {error_data}")
+                return {
+                    "success": False,
+                    "error": "QUOTA_EXCEEDED",
+                    "tenant_id": str(tenant_id),
+                    "local_count": local_count,
+                    "admin_count": admin_count,
+                    "max_seats": max_seats,
+                    "plan_name": plan_name,
+                    "synced": False,
+                    "message": f"Cannot sync: Would exceed quota limit of {max_seats} seats. Please upgrade your plan.",
+                    "upgrade_required": True,
+                }
+            else:
+                error_text = response.text
+                print(f"[USER-SYNC] /external/usage/record failed: {response.status_code} - {error_text}")
+                return {
+                    "success": False,
+                    "error": f"Admin API error: {response.status_code}",
+                    "tenant_id": str(tenant_id),
+                    "local_count": local_count,
+                    "admin_count": admin_count,
+                    "max_seats": max_seats,
+                    "synced": False,
+                    "message": f"Failed to sync with Admin API: {error_text}",
+                }
+
+    except Exception as e:
+        print(f"[USER-SYNC] Error calling /external/usage/record: {e}")
+        return {
+            "success": False,
+            "error": str(e),
+            "tenant_id": str(tenant_id),
+            "local_count": local_count,
+            "admin_count": admin_count,
+            "max_seats": max_seats,
+            "synced": False,
+            "message": f"Failed to sync: {str(e)}",
+        }
+
+
+# Keep old fallback code for backwards compatibility but it won't be reached
+async def _legacy_sync_users(tenant_id, current_user, db, local_count, admin_count, max_seats, plan_name):
+    """Legacy sync method - kept for reference but not used."""
+    synced_users = 0
+    limit_exceeded = False
+
+    if local_count > admin_count:
+        try:
+            users_result = await db.execute(
+                text("SELECT id, email, role, full_name FROM users WHERE is_active = true")
+            )
+            users = users_result.fetchall()
+
+            for user in users:
+                sync_result = await notify_admin_api_user_created(
+                    tenant_id=tenant_id,
+                    user_id=str(user.id),
+                    email=user.email,
+                    role=user.role or "recruiter",
+                    created_by=current_user.email,
+                    metadata={"name": user.full_name, "sync": True}
+                )
+                if sync_result:
+                    if sync_result.get("error") == "USER_LIMIT_EXCEEDED":
+                        limit_exceeded = True
+                        break
+                    synced_users += 1
+
+            print(f"[USER-SYNC] Synced {synced_users} users to Admin API for tenant {tenant_id}")
+        except Exception as e:
+            print(f"[USER-SYNC] Error syncing users: {e}")
+            return {
+                "success": False,
+                "error": str(e),
+                "tenant_id": str(tenant_id),
+                "local_count": local_count,
+                "admin_count": admin_count,
+                "max_seats": max_seats,
+                "synced_users": synced_users,
+                "synced": False,
+            }
+
+    # 6. Check if sync was blocked by limit
+    if limit_exceeded:
+        return {
+            "success": False,
+            "error": "USER_LIMIT_EXCEEDED",
+            "tenant_id": str(tenant_id),
+            "local_count": local_count,
+            "admin_count": admin_count,
+            "max_seats": max_seats,
+            "plan_name": plan_name,
+            "synced_users": synced_users,
+            "synced": False,
+            "message": f"Cannot sync: Plan limit is {max_seats} seats but local DB has {local_count} users. Please upgrade your plan or remove excess users.",
+            "upgrade_required": True,
+        }
+
+    return {
+        "success": True,
+        "tenant_id": str(tenant_id),
+        "local_count": local_count,
+        "admin_count": admin_count,
+        "max_seats": max_seats,
+        "plan_name": plan_name,
+        "synced_users": synced_users,
+        "synced": True,
+        "sync_method": "individual",
+        "message": f"Sync complete for tenant {tenant_id}. Local: {local_count}, Admin API: {admin_count}, Synced: {synced_users} users",
+    }
 
 
 @router.get("", response_model=List[UserResponse])
