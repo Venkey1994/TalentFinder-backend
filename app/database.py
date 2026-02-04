@@ -158,8 +158,15 @@ async def migrate_tenant_schemas():
     Handles both:
     - SCHEMA isolation: tenant_* schemas in shared databases (talentflow_shared_stg, talentflow_trail)
     - DATABASE isolation: bion_tenant_* databases with public schema
+
+    Set SKIP_TENANT_MIGRATIONS=true to skip these migrations (useful for faster startup during development).
     """
     from sqlalchemy import text
+
+    # Check if migrations should be skipped
+    if settings.SKIP_TENANT_MIGRATIONS:
+        print("[MIGRATION] Skipping tenant schema migrations (SKIP_TENANT_MIGRATIONS=true)")
+        return
 
     # Build tenant database URLs for schema-isolated tenants
     # Check both _trail and _shared_stg variants

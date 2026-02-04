@@ -354,6 +354,7 @@ def check_tenant_status_and_raise(
     if status_value == TenantStatus.SUSPENDED.value or status_value == "SUSPENDED":
         reason_text = None
         if suspension_reason:
+            # Map enum values to friendly messages
             reason_map = {
                 "POLICY_VIOLATION": "Account suspended due to policy violation.",
                 "NON_PAYMENT": "Account suspended due to payment issues. Please update your payment method.",
@@ -363,7 +364,11 @@ def check_tenant_status_and_raise(
                 "OTHER": "Account suspended. Please contact support for details.",
             }
             reason_val = suspension_reason.value if hasattr(suspension_reason, 'value') else str(suspension_reason)
-            reason_text = reason_map.get(reason_val, suspension_notes or "Please contact support.")
+            # If reason is an enum value, map it; otherwise use the reason directly (already friendly)
+            reason_text = reason_map.get(reason_val) or reason_val
+        else:
+            # No suspension_reason set - use notes or default message
+            reason_text = suspension_notes or "Please contact support."
 
         raise TenantSuspendedException(
             reason=reason_text,
@@ -495,6 +500,9 @@ async def get_current_user(
             expired_at = tenant.expired_at
     except Exception as e:
         print(f"[PS04] Warning extracting tenant attributes: {e}")
+
+    # For SUSPENDED tenants, use the suspension_reason from local DB
+    # The control plane should sync this when suspending a tenant
 
     if tenant_status != TenantStatus.ACTIVE.value and tenant_status != "ACTIVE":
         # IMPORTANT: Allow access to subscription-related endpoints for expired/inactive users
