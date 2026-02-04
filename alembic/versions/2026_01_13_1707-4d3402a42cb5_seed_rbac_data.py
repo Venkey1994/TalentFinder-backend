@@ -5,7 +5,7 @@ Revises: b26d72d1b065
 Create Date: 2026-01-13 17:07:58.098258
 
 This migration seeds RBAC (Role-Based Access Control) data:
-- 28 Permissions (JD, Resumes, Assessments, Analytics, Settings, Users, Roles, Internal DB, Billing, Invoices, Usage)
+- 56 Permissions (JD, Resumes, Assessments, Analytics, Settings, Users, Roles, Internal DB, Billing, Invoices, Usage, Scoring, My Resumes, AI Match, Billing History, Permissions/Roles, API Management, Security Settings, Current Plan, Refund/Dispute History, General Settings, Branding, Support)
 - 4 Default Roles (Admin, Recruiter, Billing Manager, Viewer)
 - Role-Permission Mappings
 
@@ -91,7 +91,50 @@ def upgrade() -> None:
         -- Invoices
         ('invoices:read', 'View Invoices', 'View invoice history', 'invoices', 'read', TRUE),
         -- Usage
-        ('usage:read', 'View Usage', 'View usage statistics', 'usage', 'read', TRUE)
+        ('usage:read', 'View Usage', 'View usage statistics', 'usage', 'read', TRUE),
+        -- Scoring
+        ('scoring:read', 'View Scoring Results', 'View resume scoring results', 'scoring', 'read', TRUE),
+        ('scoring:score', 'Score Resumes', 'Run resume scoring operations', 'scoring', 'score', TRUE),
+        ('scoring:export', 'Export Scoring Data', 'Export scoring results', 'scoring', 'export', TRUE),
+        ('scoring:download', 'Download Scoring Results', 'Download scoring reports', 'scoring', 'download', TRUE),
+        ('scoring:delete', 'Delete Scoring Results', 'Delete scoring data', 'scoring', 'delete', TRUE),
+        -- My Resumes
+        ('my_resumes:upload', 'Upload My Resumes', 'Upload resumes to personal database', 'my_resumes', 'upload', TRUE),
+        -- Internal Database Upload
+        ('internal_db:upload', 'Upload to Internal DB', 'Upload candidates to internal database', 'internal_db', 'upload', TRUE),
+        -- AI Match
+        ('ai_match:read', 'View AI Match Results', 'View AI talent matching results', 'ai_match', 'read', TRUE),
+        ('ai_match:run', 'Run AI Match', 'Execute AI talent matching', 'ai_match', 'run', TRUE),
+        ('ai_match:delete', 'Delete AI Match Results', 'Delete AI matching data', 'ai_match', 'delete', TRUE),
+        -- Billing History
+        ('billing_history:view', 'View Billing History', 'View billing transaction history', 'billing_history', 'view', TRUE),
+        -- Permissions & Roles Management
+        ('permissions_roles:read', 'View Permissions & Roles', 'View permissions and roles configuration', 'permissions_roles', 'read', TRUE),
+        ('permissions_roles:update', 'Update Permissions & Roles', 'Modify permissions and roles', 'permissions_roles', 'update', TRUE),
+        -- API Management
+        ('api_management:read', 'View API Settings', 'View API management settings', 'api_management', 'read', TRUE),
+        ('api_management:update', 'Update API Settings', 'Modify API management configuration', 'api_management', 'update', TRUE),
+        -- Security Settings
+        ('security_settings:read', 'View Security Settings', 'View security configuration settings', 'security_settings', 'read', TRUE),
+        ('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE),
+        -- AI Match Additional
+        ('ai_match:apply', 'Apply AI Match', 'Apply AI matching to candidates', 'ai_match', 'apply', TRUE),
+        ('ai_match:export', 'Export AI Match Results', 'Export AI matching data', 'ai_match', 'export', TRUE),
+        -- Current Plan
+        ('current_plan:read', 'View Current Plan', 'View current subscription plan details', 'current_plan', 'read', TRUE),
+        ('current_plan:upgrade', 'Upgrade Plan', 'Upgrade subscription plan', 'current_plan', 'upgrade', TRUE),
+        -- Refund History
+        ('refund_history:view', 'View Refund History', 'View refund transaction history', 'refund_history', 'view', TRUE),
+        -- Dispute History
+        ('dispute_history:view', 'View Dispute History', 'View payment dispute history', 'dispute_history', 'view', TRUE),
+        -- General Settings
+        ('general_settings:read', 'View General Settings', 'View general application settings', 'general_settings', 'read', TRUE),
+        ('general_settings:update', 'Update General Settings', 'Modify general application settings', 'general_settings', 'update', TRUE),
+        -- Branding
+        ('branding:read', 'View Branding', 'View branding and customization settings', 'branding', 'read', TRUE),
+        ('branding:update', 'Update Branding', 'Modify branding and customization', 'branding', 'update', TRUE),
+        -- Support
+        ('support:read', 'Access Support', 'Access support and help resources', 'support', 'read', TRUE)
         ON CONFLICT (code) DO UPDATE SET
             name = EXCLUDED.name,
             description = EXCLUDED.description,
@@ -99,7 +142,7 @@ def upgrade() -> None:
             action = EXCLUDED.action,
             is_system = EXCLUDED.is_system
     """))
-    print("[MIGRATION] ✓ Seeded 28 permissions")
+    print("[MIGRATION] ✓ Seeded 56 permissions (28 new permissions added)")
 
     # 2. Seed Roles
     print("[MIGRATION] Seeding roles...")
