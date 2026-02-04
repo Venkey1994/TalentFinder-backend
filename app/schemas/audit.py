@@ -76,12 +76,29 @@ class AuditActionFilter(str, Enum):
     SETTINGS_UPDATE = "settings_update"
     COMPANY_SETTINGS_UPDATE = "company_settings_update"
 
-    # Subscription
+    # Subscription & Billing
     SUBSCRIPTION_UPGRADE = "subscription_upgrade"
     SUBSCRIPTION_DOWNGRADE = "subscription_downgrade"
     SUBSCRIPTION_CANCEL = "subscription_cancel"
+    SUBSCRIPTION_ACTIVATION = "subscription_activation"
     PAYMENT_METHOD_ADD = "payment_method_add"
     PAYMENT_METHOD_REMOVE = "payment_method_remove"
+    PAYMENT_CONFIRMED = "payment_confirmed"
+    INVOICE_GENERATED = "invoice_generated"
+
+    # Plan
+    PLAN_UPGRADE = "plan_upgrade"
+    PLAN_DOWNGRADE = "plan_downgrade"
+    PLAN_SELECTION = "plan_selection"
+    TENANT_SIGNUP = "tenant_signup"
+
+    # Addon & Usage
+    ADDON_PURCHASE = "addon_purchase"
+    ADDON_APPROVE = "addon_approve"
+    ADDON_REJECT = "addon_reject"
+    SEATS_PURCHASE = "seats_purchase"
+    USAGE_RECORDED = "usage_recorded"
+    UNIT_CONSUME = "unit_consume"
 
     # Export
     EXPORT_EXCEL = "export_excel"
@@ -101,6 +118,15 @@ class EntityTypeFilter(str, Enum):
     MASTER_DATA = "master_data"
     SETTINGS = "settings"
     SUBSCRIPTION = "subscription"
+    # Billing & Usage
+    ADDON = "addon"
+    BILLING = "billing"
+    QUOTA = "quota"
+    UNIT_POOL = "unit_pool"
+    PAYMENT = "payment"
+    INVOICE = "invoice"
+    SEATS = "seats"
+    PLAN = "plan"
 
 
 class AuditLogResponse(BaseModel):
