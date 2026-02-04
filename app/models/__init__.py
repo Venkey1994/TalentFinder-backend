@@ -46,6 +46,9 @@ from app.models.internal_ticket import (
     InternalTicketPriority,
     InternalTicketStatus,
 )
+from app.models.user_settings import UserSettings
+from app.models.api_key import ApiKey
+from app.models.integration import Integration, DEFAULT_INTEGRATIONS
 
 __all__ = [
     # Tenant
@@ -117,4 +120,11 @@ __all__ = [
     "InternalTicketCategory",
     "InternalTicketPriority",
     "InternalTicketStatus",
+    # User Settings
+    "UserSettings",
+    # API Keys
+    "ApiKey",
+    # Integrations
+    "Integration",
+    "DEFAULT_INTEGRATIONS",
 ]

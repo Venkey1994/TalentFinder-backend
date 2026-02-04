@@ -420,8 +420,9 @@ async def get_resume(
     """
     Get a specific resume by ID.
     """
-    from sqlalchemy import select
+    from sqlalchemy import select, func as sql_func
     from app.models.tenant_user import TenantUser
+    from app.models.resume import Resume as ResumeModel
 
     resume_service = ResumeService(db)
     resume = await resume_service.get_resume(
@@ -450,9 +451,25 @@ async def get_resume(
         except Exception as e:
             logger.warning(f"Failed to fetch uploaded_by_name: {e}")
 
-    # Convert to dict and add uploaded_by_name
+    # Calculate version_count based on candidate email
+    version_count = 1
+    if hasattr(resume, 'candidate_email') and resume.candidate_email:
+        try:
+            version_query = select(sql_func.count(ResumeModel.id)).where(
+                ResumeModel.tenant_id == current_user.tenant_id,
+                ResumeModel.candidate_email == resume.candidate_email,
+                ResumeModel.is_active == True
+            )
+            version_result = await db.execute(version_query)
+            count = version_result.scalar()
+            version_count = count if count else 1
+        except Exception as e:
+            logger.warning(f"Failed to calculate version_count: {e}")
+
+    # Convert to dict and add uploaded_by_name and version_count
     resume_dict = {c.name: getattr(resume, c.name) for c in resume.__table__.columns}
     resume_dict["uploaded_by_name"] = uploaded_by_name
+    resume_dict["version_count"] = version_count
 
     return resume_dict
 
@@ -616,16 +633,52 @@ async def upload_single_resume(
 
     resume_service = ResumeService(db)
 
-    # SYNCHRONOUS DUPLICATE/VERSION CHECK
-    # Parse resume and check for duplicates BEFORE creating record
+    # SYNCHRONOUS VALIDATION AND DUPLICATE CHECK
+    # Parse resume and validate BEFORE creating record
     parsed_data = None  # Store parsed data to avoid double parsing
     try:
-        print(f"[DUPLICATE-CHECK] Starting for file: {file.filename}")
+        print(f"[RESUME-VALIDATION] Starting for file: {file.filename}")
         parser = get_resume_parser()
         parsed_data = await parser.parse_resume(file_content, file.filename)
-        candidate_email = parsed_data.email.lower() if parsed_data.email else None
-        print(f"[DUPLICATE-CHECK] Extracted email: {candidate_email}, name: {parsed_data.candidate_name}")
 
+        # ==========================================
+        # VALIDATION 1: Check if it's a valid resume
+        # ==========================================
+        if not parsed_data.is_valid_resume:
+            print(f"[RESUME-VALIDATION] REJECTED: Not a valid resume - {file.filename}")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "INVALID_RESUME",
+                    "message": "Invalid Resume. The uploaded file does not appear to be a valid resume.",
+                    "file_name": file.filename,
+                    "suggestion": "Please upload a proper resume/CV document containing candidate name, email, work experience, education, and skills."
+                }
+            )
+
+        # ==========================================
+        # VALIDATION 2: Check if email exists
+        # ==========================================
+        candidate_email = parsed_data.email.lower().strip() if parsed_data.email else None
+
+        if not candidate_email:
+            print(f"[RESUME-VALIDATION] REJECTED: No email found in resume")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "MISSING_EMAIL",
+                    "message": "Resume must contain a valid email address.",
+                    "file_name": file.filename,
+                    "candidate_name": parsed_data.candidate_name,
+                    "suggestion": "Please ensure the resume contains the candidate's email address for identification."
+                }
+            )
+
+        print(f"[RESUME-VALIDATION] PASSED: Valid resume with email: {candidate_email}, name: {parsed_data.candidate_name}")
+
+        # ==========================================
+        # DUPLICATE CHECK (only if validation passed)
+        # ==========================================
         if candidate_email:
             # Compute file hash for exact duplicate check
             file_hash = hashlib.sha256(file_content).hexdigest()
@@ -713,7 +766,7 @@ async def upload_single_resume(
             file_size_kb=len(file_content) // 1024,
         )
 
-        # Log activity
+        # Log activity to control plane (fire-and-forget)
         log_resume_uploaded(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
@@ -722,6 +775,27 @@ async def upload_single_resume(
             candidate_name=resume_dict.get("candidate_name", file.filename),
             file_name=file.filename,
         )
+
+        # Log to local audit trail for dashboard
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD,
+                entity_type="resume",
+                entity_id=resume_id,
+                details={
+                    "candidate_name": resume_dict.get("candidate_name", file.filename),
+                    "file_name": file.filename,
+                    "file_size_kb": len(file_content) // 1024,
+                },
+                ip_address=request.client.host if request.client else None,
+                auto_commit=False,
+            )
+        except Exception as e:
+            print(f"[AUDIT] Failed to log resume upload: {e}")
 
         await db.commit()
 
@@ -1426,6 +1500,7 @@ async def delete_resume(
     resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
     resume_name = resume.candidate_name if resume else "Unknown"
     resume_email = resume.candidate_email if resume else None
+    resume_file_name = resume.file_name if resume else None
 
     success = await resume_service.delete_resume(
         resume_id=resume_id,
@@ -1468,17 +1543,18 @@ async def delete_resume(
         user_email=current_user.email,
         resume_id=str(resume_id),
         candidate_name=resume_name,
+        file_name=resume_file_name,
     )
 
 
-@router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])
+@router.get("/{resume_id}/versions")
 async def get_resume_versions(
     resume_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Get all versions of a resume.
+    Get all versions of a resume with parsed content for comparison.
     """
     from sqlalchemy import select
     from app.models.tenant_user import TenantUser
@@ -1504,7 +1580,7 @@ async def get_resume_versions(
         except Exception as e:
             logger.warning(f"Failed to fetch user names for versions: {e}")
 
-    # Convert to response with uploaded_by_name
+    # Convert to response with uploaded_by_name and parsed content
     response_versions = []
     for v in versions:
         # Calculate file_size_kb from file_size (bytes)
@@ -1525,6 +1601,16 @@ async def get_resume_versions(
             "uploaded_by": v.uploaded_by if hasattr(v, 'uploaded_by') else None,
             "uploaded_by_name": uploaded_by_name,
             "file_size_kb": file_size_kb,
+            # Include parsed content for comparison
+            "skills": v.skills if hasattr(v, 'skills') else [],
+            "technical_skills": v.technical_skills if hasattr(v, 'technical_skills') else [],
+            "experience": v.experience if hasattr(v, 'experience') else [],
+            "education": v.education if hasattr(v, 'education') else [],
+            "certifications": v.certifications if hasattr(v, 'certifications') else [],
+            "current_title": v.current_title if hasattr(v, 'current_title') else None,
+            "current_company": v.current_company if hasattr(v, 'current_company') else None,
+            "location": v.location if hasattr(v, 'location') else None,
+            "professional_summary": v.professional_summary if hasattr(v, 'professional_summary') else None,
         }
         response_versions.append(version_dict)
 

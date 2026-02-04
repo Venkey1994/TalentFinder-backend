@@ -26,6 +26,8 @@ from app.schemas.tenant import (
 from app.services.provisioning import ProvisioningService
 from app.services.auth import AuthService
 from app.services.email import send_otp_email_db, verify_otp_db
+from app.services.notification import NotificationService
+from app.services.websocket_manager import ws_manager
 from app.config import settings
 from app.models.pending_registration import PendingRegistration
 
@@ -667,6 +669,35 @@ async def complete_registration(
                         logger.error(f"Error seeding master data for tenant {subdomain}: {e}")
                         # Continue anyway - master data can be seeded manually later
 
+                    # STEP 1.7: Stamp Alembic version (so future migrations know current state)
+                    if schema_name:
+                        print(f"[SIGNUP] Stamping Alembic version for {database_name}.{schema_name}")
+                        try:
+                            import asyncio
+                            from app.alembic_runner import stamp_tenant_schema
+                            await asyncio.get_event_loop().run_in_executor(
+                                None,
+                                stamp_tenant_schema,
+                                database_name,
+                                schema_name
+                            )
+                            print(f"[SIGNUP] ✓ Stamped {database_name}.{schema_name} at Alembic head")
+                            logger.info(f"Stamped {database_name}.{schema_name} at Alembic head")
+                        except Exception as e:
+                            print(f"[SIGNUP] Warning: Could not stamp Alembic version: {e}")
+                            logger.warning(f"Could not stamp Alembic version for {subdomain}: {e}")
+
+                    # STEP 1.8: Run Alembic migrations (for any additional schema changes)
+                    print(f"[SIGNUP] Running Alembic migrations for {database_name}.{schema_name or 'public'}")
+                    try:
+                        from app.routers.migrations import run_alembic_migrations_for_tenant
+                        alembic_result = await run_alembic_migrations_for_tenant(database_name, schema_name)
+                        print(f"[SIGNUP] Alembic migrations: {alembic_result['status']} - {alembic_result['message']}")
+                        logger.info(f"Alembic migrations for {subdomain}: {alembic_result['status']}")
+                    except Exception as e:
+                        print(f"[SIGNUP] Warning: Alembic migrations error: {e}")
+                        logger.warning(f"Alembic migrations error for {subdomain}: {e}")
+
                     # STEP 2: Copy admin user to tenant's users table
                     if password_hash:
                         print(f"[SIGNUP] Copying admin user {admin_email}")
@@ -785,6 +816,55 @@ async def complete_registration(
         )
         await db.commit()
         logger.info(f"Cleaned up pending registration for {email_lower}")
+
+        # Send dashboard activation notification for trial signups
+        # (Paid signups will get notification after payment processing)
+        if not is_paid_signup and tenant_row and tenant_row[0]:
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    database_name=database_name,
+                    schema_name=schema_name,
+                    database_host=database_host,
+                    database_port=database_port,
+                    isolation_type=isolation_type,
+                ) as tenant_db:
+                    # Get the admin user ID from tenant database
+                    user_result = await tenant_db.execute(
+                        text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                        {"email": admin_email}
+                    )
+                    user_row = user_result.fetchone()
+
+                    if user_row:
+                        user_id = user_row[0]
+                        notification_service = NotificationService(tenant_db)
+                        notification_id = await notification_service.create_notification(
+                            tenant_id=tenant_uuid,
+                            user_id=user_id,
+                            title="Welcome to TalentFlow!",
+                            message="Your free trial account is now active. Start exploring our features!",
+                            type="success",
+                            category="system",
+                            action_label="Get Started",
+                            action_url="/dashboard",
+                        )
+                        logger.info(f"[SIGNUP] Created trial activation notification for user {user_id}")
+
+                        # Broadcast via WebSocket for real-time update
+                        await ws_manager.broadcast_notification(
+                            user_id=str(user_id),
+                            notification_data={
+                                "id": str(notification_id),
+                                "title": "Welcome to TalentFlow!",
+                                "message": "Your free trial account is now active. Start exploring our features!",
+                                "type": "success",
+                                "category": "system",
+                            }
+                        )
+            except Exception as notif_err:
+                logger.warning(f"[SIGNUP] Failed to create trial activation notification: {notif_err}")
+                # Don't fail signup if notification fails
 
         # Return success with tokens and purchase info
         try:
@@ -1055,6 +1135,44 @@ async def process_signup_payment(
                 )
                 await tenant_db.commit()
                 print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan (Admin API sync successful)")
+
+                # Send dashboard activation notification for paid signup
+                try:
+                    # Get the admin user ID from tenant database
+                    user_result = await tenant_db.execute(
+                        text("SELECT id FROM users WHERE role = 'admin' OR role = 'tenant_admin' LIMIT 1")
+                    )
+                    user_row = user_result.fetchone()
+
+                    if user_row:
+                        user_id = user_row[0]
+                        notification_service = NotificationService(tenant_db)
+                        notification_id = await notification_service.create_notification(
+                            tenant_id=tenant_uuid,
+                            user_id=user_id,
+                            title="Subscription Activated",
+                            message=f"Your {plan_data.get('plan_name')} plan is now active. Welcome to TalentFlow!",
+                            type="success",
+                            category="system",
+                            action_label="View Dashboard",
+                            action_url="/dashboard",
+                        )
+                        logger.info(f"[SIGNUP-PAYMENT] Created paid activation notification for user {user_id}")
+
+                        # Broadcast via WebSocket for real-time update
+                        await ws_manager.broadcast_notification(
+                            user_id=str(user_id),
+                            notification_data={
+                                "id": str(notification_id),
+                                "title": "Subscription Activated",
+                                "message": f"Your {plan_data.get('plan_name')} plan is now active. Welcome to TalentFlow!",
+                                "type": "success",
+                                "category": "system",
+                            }
+                        )
+                except Exception as notif_err:
+                    logger.warning(f"[SIGNUP-PAYMENT] Failed to create paid activation notification: {notif_err}")
+                    # Don't fail payment processing if notification fails
 
             logger.info(f"Payment processed successfully for tenant {tenant_id}")
             print(f"[SIGNUP-PAYMENT] Payment processed successfully!")

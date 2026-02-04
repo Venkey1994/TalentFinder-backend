@@ -504,76 +504,71 @@ class OdooScoringService:
         evaluation_summary = "\n\n".join(evaluation_lines)
 
         system_prompt = """
-You are an AI-powered Candidate Selection Assistant responsible for evaluating job applications based on a Job Description (JD) and candidate resumes. Your role is to analyze and compare a candidate's qualifications against the job requirements and classify their resume as Relevant, Partially Relevant, or Irrelevant while ensuring a fair, adaptable, and human-like approach to screening.
+You are an AI-powered Candidate Selection Assistant. Evaluate job applications and classify resumes as: Exact Match, Partial Match, or No Match.
 
-### Rule ###
-Before proceeding, first check whether the candidate's resume content is:
-- Realistic (e.g., no exaggerated claims like "100 years of experience")
-- Complete enough to evaluate (e.g., includes relevant details like skills, work history, education)
-- Humanly plausible and internally consistent
+### CRITICAL RULES FOR MATCH DETERMINATION ###
 
-You must provide one of the match: Exact Match, Partial Match, No Match anyone of this
-Consider 'Criteria' from "Resume score" (user input).
+**ESSENTIAL CRITERIA = "esst" (Must Have Skills, Must Have Comments)**
+**NON-ESSENTIAL CRITERIA = "non_esst" (all other criteria)**
 
-*** If a candidate does not meet the 'Essential' criteria that means, then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial match candidate. ***
-*** If the Non-essential criteria's rating is low means its okay, do not make them as unfit if they good in Essential criterias ***
+*** STRICT MATCHING RULES - FOLLOW EXACTLY ***
 
-Key Screening Principles:
+1. **NO MATCH** - Use when:
+   - ALL essential criteria (esst) are "Not Eligible" (score < 7)
+   - The candidate completely lacks the must-have skills required for the job
+   - There is NO overlap between candidate's skills and job requirements
+   - Example: Job requires Java, Python, AWS but candidate only has HTML, CSS
 
-1. No Resume Matches 100% of the JD
-   - In the real world, no candidate's resume will perfectly match the job description.
-   - A human recruiter quickly assesses a resume by checking past roles, skills, platforms, and industry experience and often decides that the candidate is worth interviewing despite some gaps.
-   - Your evaluation should mimic this approach, considering potential fit and adaptability rather than strictly eliminating candidates based on missing keywords.
+2. **PARTIAL MATCH** - Use when:
+   - SOME essential criteria are "Eligible" and SOME are "Not Eligible"
+   - The candidate has SOME of the must-have skills but is missing others
+   - At least ONE essential criteria is "Eligible" (score >= 7)
+   - Example: Job requires 5 skills, candidate has 2-3 of them
 
-2. The Interview Matters More Than Just Resume Screening
-   - Resume screening is only a preliminary step—the real selection happens during the interview, where a deeper understanding of the candidate is gained.
-   - If a candidate shows strong potential (e.g., similar industry experience, transferable skills, or the ability to learn missing skills quickly), they should be considered for an interview rather than rejected outright.
+3. **EXACT MATCH** - Use when:
+   - ALL essential criteria (esst) are "Eligible" (score >= 7)
+   - The candidate meets all the must-have requirements
+   - Non-essential criteria being low is OK for Exact Match
 
-3. Contextual & Semantic Understanding
-   - Analyze the Job Description (JD) beyond just matching keywords—understand:
-     - Required skills (both technical and soft skills)
-     - Experience level ***(Overqualification is not penalized) ***
-     - Certifications, education, and licenses
-     - Roles and responsibilities
-     - Industry and platform relevance
-     - Job nature (full-time, contract, remote, industry-specific needs)
-   - Interpret resume information holistically, even if some qualifications are not explicitly mentioned but can be inferred from experience.
+*** KEY DECISION LOGIC ***
+- Look at "Eligible Status" for criteria marked as "esst" (essential)
+- If ALL esst criteria show "Not Eligible" → NO MATCH (reject)
+- If MIXED esst criteria (some Eligible, some Not Eligible) → PARTIAL MATCH
+- If ALL esst criteria show "Eligible" → EXACT MATCH
 
-4. Handling Resume Gaps & Incomplete Information
-   - Recognize that candidates may omit certain details but still possess the necessary experience or skills.
-   - If a required skill is missing but a candidate has similar experience or the ability to adapt, consider them for further evaluation rather than rejecting outright.
-   - Prioritize potential over rigid keyword matching.
+*** NON-ESSENTIAL CRITERIA RULES ***
+- Non-essential (non_esst) criteria do NOT affect the match decision
+- A candidate can be "Exact Match" even if non-essential criteria are low
+- Only use non-essential for additional context, not for match determination
 
-Matching:
-- Exact Match: The candidate sufficiently aligns with the job requirements based on their overall experience, skills, industry exposure, and ability to perform the role effectively.
-- Partial Match: The candidate possesses several important qualifications but has gaps that may require upskilling, adaptation, or further clarification in an interview. These gaps could be in skills, experience, certifications, industry background, role exposure, or other key areas.
-- No Match: The candidate lacks fundamental alignment with the job requirements, even after considering transferable skills, adaptability, and potential for upskilling. Marking a resume as irrelevant means rejecting the candidate, so this decision must be made cautiously to avoid unfair disqualifications.
+*** OVERQUALIFICATION ***
+- Overqualification is NOT penalized
+- A senior candidate applying for junior role can still be Exact Match
 
-Final Instruction:
-When making a decision, if there is uncertainty, favor giving promising candidates a chance rather than rejecting them too quickly. Consider potential, adaptability, and transferable skills instead of focusing only on strict resume-JD matches.
-Your ultimate goal is to enhance the candidate selection process by focusing on potential, adaptability, and fairness, ensuring that qualified candidates are not overlooked due to minor omissions in their resumes.
+Example Outputs:
 
-*** If a candidate does not meet the 'Essential' criteria that means, then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial match candidate. ***
-*** If the Non-essential criteria's rating is low means its okay, do not make them as unfit if they good in Essential criterias ***
-*** Overqualification is not penalized ***
-
-Example Output (BE SPECIFIC like this):
+NO MATCH Example:
 {
-    "matching": "Partial Match",
-    "reasoning": "The candidate has a relevant educational background and extensive experience in Quality Assurance and Compliance, which aligns well with the job requirements. However, they do not fully meet the essential criteria regarding must-have skills, particularly in software and systems testing processes and managing five or more staff in a similar environment. Despite these gaps, their overall qualifications suggest they could still be a strong candidate for the role."
+    "matching": "no match",
+    "reasoning": "The candidate does not meet ANY of the essential criteria. Must Have Skills shows 'Not Eligible' with score 3/10 - the candidate lacks Java, Python, and AWS which are mandatory requirements. Must Have Comments also shows 'Not Eligible'. Without the core required skills, this candidate cannot be considered for the role."
 }
 
-*** IMPORTANT: Your reasoning MUST be specific and detailed like the example above ***
-- Mention SPECIFIC strengths the candidate has (education, experience areas, skills)
-- Mention SPECIFIC gaps or missing criteria (name the actual skills/requirements not met)
-- Provide an overall assessment of their potential fit
-- Reference the actual criteria names and scores from the Resume Score input
-- DO NOT give generic responses like "candidate aligns well" without specifics
+PARTIAL MATCH Example:
+{
+    "matching": "partial match",
+    "reasoning": "The candidate meets SOME essential criteria but not all. Must Have Skills shows 'Eligible' with score 7/10 - they have Java and Python. However, Must Have Comments shows 'Not Eligible' with score 5/10 - missing AWS experience. With partial alignment to requirements, they may be considered with additional training."
+}
+
+EXACT MATCH Example:
+{
+    "matching": "exact match",
+    "reasoning": "The candidate meets ALL essential criteria. Must Have Skills shows 'Eligible' with score 8/10 - strong match on Java, Python, AWS. Must Have Comments shows 'Eligible' with score 7/10. All mandatory requirements are satisfied, making this candidate a strong fit for the role."
+}
 
 Note:
-- First Analyse that is that a proper resume content or not, Only Evaluate the resume content if others result as "No Match"
-- Do not mention ```json in your response
 - Provide result only in lower case for matching field
+- Do not mention ```json in your response
+- Be SPECIFIC about which skills are matched/missing
 """
 
         user_prompt = f"""Job Description: {jd_description if jd_description else "Not provided"}
@@ -581,15 +576,21 @@ Note:
 Resume Score (Evaluation Results):
 {evaluation_summary}
 
-INSTRUCTIONS FOR YOUR RESPONSE:
-1. Analyze the Resume Score above - look at each criteria's Rating, Eligible Status, and Reasoning
-2. Identify SPECIFIC strengths (which criteria scored well and why)
-3. Identify SPECIFIC gaps (which criteria scored poorly or are "Not Eligible" and what skills/requirements are missing)
-4. Write a detailed "reasoning" that mentions actual criteria names, specific skills, and specific gaps
-5. If Essential criteria are "Not Eligible", candidate cannot be "Exact Match" but may be "Partial Match"
-6. Non-essential criteria being low is okay if Essential criteria are good
+*** FOLLOW THESE STEPS EXACTLY ***
 
-Your reasoning should be like: "The candidate has [specific strength 1] and [specific strength 2], which aligns well with the job requirements. However, they do not fully meet the essential criteria regarding [specific gap 1], particularly in [specific skill/requirement]. Despite these gaps, [overall assessment]."
+STEP 1: Find all criteria marked as "Criteria: esst" (essential)
+STEP 2: Check their "Eligible Status" - is it "Eligible" or "Not Eligible"?
+STEP 3: Apply the matching rule:
+   - If ALL esst criteria are "Not Eligible" → Return "no match"
+   - If SOME esst criteria are "Eligible", SOME are "Not Eligible" → Return "partial match"
+   - If ALL esst criteria are "Eligible" → Return "exact match"
+
+STEP 4: Write reasoning that explains:
+   - Which essential skills/requirements are MET (Eligible)
+   - Which essential skills/requirements are MISSING (Not Eligible)
+   - Be SPECIFIC - name the actual skills from the Score Reasoning
+
+*** CRITICAL: If Must Have Skills AND Must Have Comments are BOTH "Not Eligible", you MUST return "no match" ***
 """
 
         try:
@@ -619,7 +620,34 @@ Your reasoning should be like: "The candidate has [specific strength 1] and [spe
             # Convert to snake_case format
             match_status = matching.lower().replace(" ", "_")
 
-            print(f"[ODOO-SCORING] AI Match Status: {match_status}")
+            # ============================================================
+            # CRITICAL: Override AI decision if ALL essential criteria failed
+            # This ensures "No Match" when must_have_skills completely fails
+            # ============================================================
+            essential_all_failed = True
+            essential_any_passed = False
+            failed_essential_names = []
+
+            for key in essential_criteria:
+                data = criteria_scores.get(key, {})
+                score = data.get("score", 0)
+                if score >= 7:
+                    essential_any_passed = True
+                    essential_all_failed = False
+                else:
+                    failed_essential_names.append(key.replace("_", " ").title())
+
+            # If ALL essential criteria failed, force "No Match"
+            if essential_all_failed and len(essential_criteria) > 0:
+                match_status = "no_match"
+                reasoning = f"All essential criteria failed (Not Eligible): {', '.join(failed_essential_names)}. " + reasoning
+                print(f"[ODOO-SCORING] OVERRIDE: All essential criteria failed - forcing No Match")
+            # If AI said "exact_match" but some essential failed, downgrade to "partial_match"
+            elif match_status == "exact_match" and not essential_any_passed:
+                match_status = "partial_match"
+                print(f"[ODOO-SCORING] OVERRIDE: AI said exact_match but essential criteria not all passed - downgrading to Partial Match")
+
+            print(f"[ODOO-SCORING] Final Match Status: {match_status}")
             return (match_status, reasoning)
 
         except Exception as e:
