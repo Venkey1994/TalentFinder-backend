@@ -2,10 +2,16 @@
 Resume Router
 """
 import hashlib
+import logging
 from fastapi import APIRouter, Depends, HTTPException, status, Query, UploadFile, File, Form, Request, Body
+
+logger = logging.getLogger(__name__)
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 from typing import Optional, List
 from uuid import UUID
+
+from app.models.resume import Resume
 
 from app.schemas.resume import (
     ResumeResponse,
@@ -33,9 +39,27 @@ from app.utils.file_validation import (
 )
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.database import get_db as get_main_db
-from app.services.activity_logging import log_resume_uploaded, log_resume_deleted
+from app.services.activity_logging import log_resume_uploaded, log_resume_deleted, log_activity_async
+
+
+def log_resume_moved(tenant_id, user_id, user_email, resume_id, candidate_name, folder_id, folder_name):
+    """Log resume move activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_MOVED",
+        resource_id=resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "folder_id": str(folder_id) if folder_id else None,
+            "folder_name": folder_name or "Root",
+        }
+    )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.email import send_resume_share_email
+from pydantic import BaseModel, EmailStr
 
 # Import RAG assistant only if available
 try:
@@ -159,6 +183,26 @@ async def list_resumes(
         except Exception as e:
             print(f"[RESUME-LIST] Error fetching user names: {e}")
 
+    # Calculate version_count for each resume by counting resumes with same email
+    version_counts = {}
+    emails = list(set(item.candidate_email for item in items if hasattr(item, 'candidate_email') and item.candidate_email))
+    if emails:
+        try:
+            from sqlalchemy import func as sql_func
+            from app.models.resume import Resume as ResumeModel
+            version_query = select(
+                ResumeModel.candidate_email,
+                sql_func.count(ResumeModel.id).label('count')
+            ).where(
+                ResumeModel.tenant_id == current_user.tenant_id,
+                ResumeModel.candidate_email.in_(emails),
+                ResumeModel.is_active == True
+            ).group_by(ResumeModel.candidate_email)
+            version_result = await db.execute(version_query)
+            version_counts = {row[0]: row[1] for row in version_result.fetchall()}
+        except Exception as e:
+            print(f"[RESUME-LIST] Error calculating version counts: {e}")
+
     # Add actions metadata if requested
     response_items = []
     if include_actions:
@@ -239,7 +283,8 @@ async def list_resumes(
                 "file_hash": item.file_hash,
                 "status": item.status,
                 "source": item.source,
-                "version": item.version,
+                "version": item.version or 1,
+                "version_count": version_counts.get(item.candidate_email, 1) if item.candidate_email else 1,
                 "is_duplicate": item.is_duplicate,
                 "created_at": item.created_at,
                 "updated_at": item.updated_at,
@@ -253,6 +298,83 @@ async def list_resumes(
         page_size=page_size,
         total_pages=total_pages,
     )
+
+
+@router.post("/embeddings/regenerate")
+async def regenerate_all_embeddings(
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Regenerate embeddings for all resumes using local sentence-transformer model.
+
+    Run this after switching from OpenAI embeddings to local embeddings.
+    This is required for AI Talent Match to work correctly.
+    """
+    from app.services.embedding_service import embedding_service
+
+    try:
+        # Get all resumes with parsed text
+        result = await db.execute(
+            select(Resume).where(
+                Resume.tenant_id == current_user.tenant_id,
+                Resume.is_active == True,
+                Resume.extracted_text.isnot(None),
+            )
+        )
+        resumes = result.scalars().all()
+
+        updated_count = 0
+        failed_count = 0
+
+        for resume in resumes:
+            try:
+                # Prepare text for embedding
+                text_for_embedding = embedding_service.prepare_resume_text_for_embedding({
+                    "candidate_name": resume.candidate_name,
+                    "current_title": resume.current_title,
+                    "professional_summary": resume.summary,
+                    "skills": resume.skills or [],
+                    "experience": resume.experience or [],
+                    "education": resume.education or [],
+                    "certifications": resume.certifications or [],
+                    "location": resume.location,
+                })
+
+                if not text_for_embedding:
+                    text_for_embedding = resume.extracted_text[:8000] if resume.extracted_text else ""
+
+                if text_for_embedding:
+                    # Generate new embedding with local model
+                    embedding = await embedding_service.generate_embedding(text_for_embedding)
+                    if embedding:
+                        resume.embedding = embedding
+                        updated_count += 1
+                    else:
+                        failed_count += 1
+                else:
+                    failed_count += 1
+
+            except Exception as e:
+                print(f"[EMBEDDING] Failed to regenerate for resume {resume.id}: {e}")
+                failed_count += 1
+
+        await db.commit()
+
+        return {
+            "message": "Embeddings regenerated",
+            "total_resumes": len(resumes),
+            "updated": updated_count,
+            "failed": failed_count,
+            "model": embedding_service.model_id,
+            "dimensions": embedding_service.dimensions,
+        }
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to regenerate embeddings: {str(e)}",
+        )
 
 
 @router.get("/{resume_id}/actions")
@@ -298,6 +420,10 @@ async def get_resume(
     """
     Get a specific resume by ID.
     """
+    from sqlalchemy import select, func as sql_func
+    from app.models.tenant_user import TenantUser
+    from app.models.resume import Resume as ResumeModel
+
     resume_service = ResumeService(db)
     resume = await resume_service.get_resume(
         resume_id=resume_id,
@@ -311,7 +437,41 @@ async def get_resume(
             detail="Resume not found",
         )
 
-    return resume
+    # Fetch uploaded_by_name from users table
+    uploaded_by_name = "Unknown"
+    if hasattr(resume, 'uploaded_by') and resume.uploaded_by:
+        try:
+            user_query = select(TenantUser.full_name).where(
+                TenantUser.id == resume.uploaded_by
+            )
+            user_result = await db.execute(user_query)
+            user_row = user_result.first()
+            if user_row and user_row.full_name:
+                uploaded_by_name = user_row.full_name
+        except Exception as e:
+            logger.warning(f"Failed to fetch uploaded_by_name: {e}")
+
+    # Calculate version_count based on candidate email
+    version_count = 1
+    if hasattr(resume, 'candidate_email') and resume.candidate_email:
+        try:
+            version_query = select(sql_func.count(ResumeModel.id)).where(
+                ResumeModel.tenant_id == current_user.tenant_id,
+                ResumeModel.candidate_email == resume.candidate_email,
+                ResumeModel.is_active == True
+            )
+            version_result = await db.execute(version_query)
+            count = version_result.scalar()
+            version_count = count if count else 1
+        except Exception as e:
+            logger.warning(f"Failed to calculate version_count: {e}")
+
+    # Convert to dict and add uploaded_by_name and version_count
+    resume_dict = {c.name: getattr(resume, c.name) for c in resume.__table__.columns}
+    resume_dict["uploaded_by_name"] = uploaded_by_name
+    resume_dict["version_count"] = version_count
+
+    return resume_dict
 
 
 @router.get("/eligibility/check")
@@ -381,7 +541,7 @@ async def check_ai_match_eligibility(
     return result.to_dict()
 
 
-@router.post("/upload", response_model=ResumeResponse)
+@router.post("/upload")
 async def upload_single_resume(
     request: Request,
     file: UploadFile = File(...),
@@ -391,24 +551,21 @@ async def upload_single_resume(
     main_db: AsyncSession = Depends(get_main_db),
 ):
     """
-    Upload a single resume file.
+    Upload a single resume file with SYNCHRONOUS processing.
 
     **File Count:** Exactly 1 file only (use bulk upload for multiple files)
     **Supported Formats:** PDF, DOC, DOCX, RTF, TXT
     **Maximum File Size:** 3 MB
     **Consumes:** 1 Resume Upload Unit (RU)
 
-    **AC1:** Maximum file size enforcement (3 MB)
-    **AC2:** Supported file formats (PDF, DOC, DOCX, RTF, TXT)
-    **AC3:** Single upload validation (only 1 file accepted)
-    **AC4:** Pre-processing validation
-    **AC6:** Clear error messaging
-    **AC7:** Audit logging
-    **AC8:** Tenant status enforcement (handled by require_permission)
+    **Processing:** File is processed synchronously for fast response.
+    Duplicate/version detection returns 409 with existing resume details.
 
-    **Note:** If you need to upload multiple resumes, use the POST /upload/bulk endpoint instead.
+    **Returns:** Resume object on success, 409 on duplicate/version detection.
     """
-    # AC4: Pre-processing validation - validate BEFORE quota check or any processing
+    from app.services.usage_tracking import check_quota_external, track_resume_upload
+
+    # AC4: Pre-processing validation
     validation_result = await validate_single_upload(file)
 
     # Initialize audit service for logging
@@ -416,7 +573,6 @@ async def upload_single_resume(
 
     # AC6: Provide clear error messaging if validation failed
     if not validation_result.is_valid:
-        # AC7: Log rejected upload attempt
         await audit_service.log_validation_result(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
@@ -424,30 +580,25 @@ async def upload_single_resume(
             user_name=current_user.name,
             upload_type="SINGLE",
             validation_result=validation_result,
-            tenant_status="ACTIVE",  # If we reached here, tenant is active
+            tenant_status="ACTIVE",
             request=request,
         )
         await db.commit()
 
-        # AC6: Return user-friendly error with file name and specific reason
-        error_detail = {
-            "error": "FILE_VALIDATION_FAILED",
-            "message": f"File upload failed: {validation_result.error.error_message}",
-            "file_name": validation_result.file_name,
-            "file_size_mb": round(validation_result.file_size / (1024 * 1024), 2),
-            "max_file_size_mb": MAX_FILE_SIZE_MB,
-            "validation_type": validation_result.error.error_type,
-            "supported_formats": "PDF, DOC, DOCX, RTF, TXT"
-        }
-
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=error_detail
+            detail={
+                "error": "FILE_VALIDATION_FAILED",
+                "message": f"File upload failed: {validation_result.error.error_message}",
+                "file_name": validation_result.file_name,
+                "file_size_mb": round(validation_result.file_size / (1024 * 1024), 2),
+                "max_file_size_mb": MAX_FILE_SIZE_MB,
+                "validation_type": validation_result.error.error_type,
+                "supported_formats": "PDF, DOC, DOCX, RTF, TXT"
+            }
         )
 
     # Check quota before upload
-    from app.services.usage_tracking import check_quota_external
-
     quota_check = await check_quota_external(
         tenant_id=str(current_user.tenant_id),
         quota_type="RU",
@@ -464,366 +615,236 @@ async def upload_single_resume(
                 "used": quota_check.get('used', 0),
                 "limit": quota_check.get('limit', 0),
                 "remaining": 0,
-                "action_required": "upgrade_or_addon",
-                "action_message": "Please upgrade your plan or purchase addon credits to continue uploading resumes.",
-                "upgrade_url": "/subscription/current-plan",
-                "addon_url": "/subscription/addons"
             }
         )
 
     # Read file content
     file_content = await file.read()
-    file_size_kb = len(file_content) // 1024
+
+    if not file_content or len(file_content) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "EMPTY_FILE",
+                "message": "Empty file - no content to process",
+                "file_name": file.filename,
+            }
+        )
 
     resume_service = ResumeService(db)
 
-    # Parse resume to extract email for duplicate check
-    from app.services.resume_parser import get_resume_parser
-    import hashlib
-    parser = get_resume_parser()
-
+    # SYNCHRONOUS VALIDATION AND DUPLICATE CHECK
+    # Parse resume and validate BEFORE creating record
+    parsed_data = None  # Store parsed data to avoid double parsing
     try:
-        parsed_resume = await parser.parse_resume(file_content, file.filename)
-        candidate_email = (parsed_resume.email or "").strip().lower() if parsed_resume else ""
-    except ValueError as e:
-        # File is corrupted, password-protected, or unreadable
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": "FILE_CORRUPTED",
-                "message": str(e),
-                "file_name": file.filename,
-                "suggestion": "Please check the file and try uploading again. Make sure the file is not corrupted, password-protected, or damaged."
-            }
-        )
-    except Exception as e:
-        # Generic parsing error
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": "PARSING_FAILED",
-                "message": f"Failed to parse resume file: {str(e)[:200]}",
-                "file_name": file.filename,
-                "suggestion": "The file format may be unsupported or the content may be unreadable."
-            }
-        )
+        print(f"[RESUME-VALIDATION] Starting for file: {file.filename}")
+        parser = get_resume_parser()
+        parsed_data = await parser.parse_resume(file_content, file.filename)
 
-    # VALIDATION: ULTRA LENIENT - Accept resumes with images and minimal text
-    # Resumes with images may have lower field extraction rates
-    # Check individual field availability with quality checks
-    has_name = bool(parsed_resume.candidate_name and parsed_resume.candidate_name.strip() and parsed_resume.candidate_name.lower() != 'n/a')
-    has_email = bool(parsed_resume.email and parsed_resume.email.strip() and '@' in parsed_resume.email)
-    has_phone = bool(parsed_resume.phone and parsed_resume.phone.strip())
-    has_skills = bool(parsed_resume.skills and len(parsed_resume.skills) >= 1)  # At least 1 skill
-
-    # Experience - check for any entry
-    has_experience = bool(parsed_resume.experience and len(parsed_resume.experience) > 0)
-
-    # Education - check for any entry
-    has_education = bool(parsed_resume.education and len(parsed_resume.education) > 0)
-
-    has_summary = bool(parsed_resume.professional_summary and len(parsed_resume.professional_summary.strip()) > 20)
-
-    # Count how many key fields we have
-    field_count = sum([has_name, has_email, has_phone, has_skills, has_experience, has_education, has_summary])
-
-    # Check if document has any text content at all (for resumes with images)
-    has_any_text = bool(
-        parsed_resume.candidate_name or
-        parsed_resume.email or
-        parsed_resume.phone or
-        parsed_resume.professional_summary or
-        (parsed_resume.skills and len(parsed_resume.skills) > 0) or
-        (parsed_resume.experience and len(parsed_resume.experience) > 0) or
-        (parsed_resume.education and len(parsed_resume.education) > 0)
-    )
-
-    # Debug logging
-    import re
-    print(f"[RESUME-VALIDATION] File: {file.filename}")
-    print(f"  - is_valid_resume flag: {parsed_resume.is_valid_resume}")
-    print(f"  - Name: {has_name} ({parsed_resume.candidate_name})")
-    print(f"  - Email: {has_email} ({parsed_resume.email})")
-    print(f"  - Phone: {has_phone} ({parsed_resume.phone})")
-    print(f"  - Skills: {has_skills} ({len(parsed_resume.skills) if parsed_resume.skills else 0} items)")
-    print(f"  - Experience: {has_experience} ({len(parsed_resume.experience) if parsed_resume.experience else 0} items)")
-    print(f"  - Education: {has_education} ({len(parsed_resume.education) if parsed_resume.education else 0} items)")
-    print(f"  - Summary: {has_summary}")
-    print(f"  - Has any text: {has_any_text}")
-    print(f"  - TOTAL FIELD COUNT: {field_count}")
-
-    # STRICT VALIDATION - Reject job descriptions and non-resume documents
-    # Accept only if AI validates it as a resume
-    # Additional check: DOC/DOCX with personal contact info (parsing can be messy)
-
-    import os
-    file_ext = os.path.splitext(file.filename)[1].lower()
-    is_doc_or_docx = file_ext in ['.doc', '.docx']
-
-    # Check if document has resume-like content
-    has_any_resume_content = (
-        field_count >= 1 or
-        has_name or
-        has_email or
-        has_phone or
-        has_experience or
-        has_education or
-        has_skills
-    )
-
-    # Check if we have PERSONAL contact info (email of ONE person)
-    # This helps distinguish resumes from job descriptions
-    has_personal_contact = bool(candidate_email and parsed_resume.candidate_name)
-
-    print(f"[RESUME-VALIDATION] Validation check:")
-    print(f"  - is_doc_or_docx: {is_doc_or_docx}")
-    print(f"  - AI is_valid_resume: {parsed_resume.is_valid_resume}")
-    print(f"  - has_personal_contact: {has_personal_contact}")
-    print(f"  - has_any_resume_content: {has_any_resume_content}")
-
-    # STRICT VALIDATION - Check if AI flagged as valid
-    if parsed_resume.is_valid_resume:
-        print(f"[RESUME-VALIDATION] ✅ ACCEPTED - AI validated as resume: {file.filename}")
-    # For DOC/DOCX files with personal contact, be slightly lenient
-    # (parsing may be messy but if we have email+name it's likely a resume)
-    elif is_doc_or_docx and has_personal_contact and has_any_resume_content:
-        print(f"[RESUME-VALIDATION] ⚠️  OVERRIDE - DOC/DOCX with personal contact ({candidate_email}): {file.filename}")
-    # Otherwise, reject if AI flagged as invalid
-    else:
-        # Use dynamic error message based on detected document type
-        doc_type = parsed_resume.detected_document_type or 'unknown'
-        rejection_reason = parsed_resume.rejection_reason or "This document does not appear to be a valid resume"
-
-        print(f"[RESUME-VALIDATION] ❌ REJECTED - Not a valid resume: {file.filename}")
-        print(f"[RESUME-VALIDATION] Document Type: {doc_type}")
-        print(f"[RESUME-VALIDATION] Rejection Reason: {rejection_reason}")
-
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "error": "INVALID_RESUME",
-                "message": f"Invalid Resume - {rejection_reason}. Please upload only personal resume/CV documents.",
-                "file_name": file.filename,
-                "document_type": doc_type,
-                "suggestion": "Make sure you're uploading your personal resume, not a job description or other document."
-            }
-        )
-
-    # Compute file hash for exact duplicate detection
-    file_hash = hashlib.sha256(file_content).hexdigest()
-
-    # Check for duplicate based on email (REGARDLESS OF FILE FORMAT)
-    # This detects duplicates even if format changes (e.g., PDF → DOC, DOC → DOCX, etc.)
-    if candidate_email:
-        existing = await resume_service.check_duplicate_by_email(
-            tenant_id=current_user.tenant_id,
-            email=candidate_email,
-        )
-
-        if existing:
-            # Check if it's an exact duplicate (same content) or updated version (different content)
-            is_exact_duplicate = existing.file_hash == file_hash
-
-            # Get file extensions for comparison
-            import os
-            new_file_ext = os.path.splitext(file.filename)[1].lower()
-            existing_file_ext = os.path.splitext(existing.file_name)[1].lower() if existing.file_name else ""
-
-            # Check if file format is different
-            is_format_different = new_file_ext != existing_file_ext
-
-            # Build detailed message based on duplicate type
-            if is_exact_duplicate:
-                duplicate_type = "exact_duplicate"
-                message = f"A resume with email '{candidate_email}' already exists. This is an exact duplicate (same content and format)."
-            elif is_format_different and not is_exact_duplicate:
-                duplicate_type = "format_changed"
-                message = f"A resume with email '{candidate_email}' already exists. You are uploading a different format ({existing_file_ext} → {new_file_ext}). You can save it as a new version."
-            else:
-                duplicate_type = "content_changed"
-                message = f"A resume with email '{candidate_email}' already exists. The content has changed. You can save it as a new version."
-
-            # Build differences list
-            differences = []
-            if is_format_different:
-                differences.append(f"File format changed: {existing_file_ext.upper()} → {new_file_ext.upper()}")
-            if not is_exact_duplicate:
-                differences.append("File content has been modified")
-
+        # ==========================================
+        # VALIDATION 1: Check if it's a valid resume
+        # ==========================================
+        if not parsed_data.is_valid_resume:
+            print(f"[RESUME-VALIDATION] REJECTED: Not a valid resume - {file.filename}")
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
+                status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
-                    "error": "DUPLICATE_EMAIL",
-                    "message": message,
-                    "duplicate_type": duplicate_type,
-                    "is_exact_duplicate": is_exact_duplicate,
-                    "is_format_different": is_format_different,
-                    "new_file_format": new_file_ext,
-                    "existing_file_format": existing_file_ext,
-                    "existing_resume": {
-                        "id": str(existing.id),
-                        "candidate_name": existing.candidate_name,
-                        "email": existing.candidate_email,
-                        "file_name": existing.file_name,
-                        "file_format": existing_file_ext,
-                        "folder_name": None,  # Could be fetched if needed
-                        "folder_path": "My Resumes",
-                        "upload_date": existing.created_at.isoformat() if existing.created_at else None,
-                        "file_size": existing.file_size or 0,
-                        "version": existing.version or 1,
-                    },
-                    "content_differences": differences,
-                    "actions_available": [
-                        {
-                            "action": "discard",
-                            "label": "Cancel Upload",
-                            "description": "Keep existing resume and discard this upload"
-                        },
-                        {
-                            "action": "overwrite",
-                            "label": "Replace Existing",
-                            "description": "Delete existing resume and save this one (consumes 1 RU)"
-                        },
-                        {
-                            "action": "version",
-                            "label": "Save as Version",
-                            "description": "Keep both - save this as a new version (consumes 1 RU)"
-                        }
-                    ]
+                    "error": "INVALID_RESUME",
+                    "message": "Invalid Resume. The uploaded file does not appear to be a valid resume.",
+                    "file_name": file.filename,
+                    "suggestion": "Please upload a proper resume/CV document containing candidate name, email, work experience, education, and skills."
                 }
             )
 
-    resume_data, resume_id = await resume_service.upload_resume(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        file_name=file.filename,
-        file_content=file_content,
-        folder_id=folder_id,
-        database_name=current_user.database_name,
-    )
+        # ==========================================
+        # VALIDATION 2: Check if email exists
+        # ==========================================
+        candidate_email = parsed_data.email.lower().strip() if parsed_data.email else None
 
-    # Track usage in main database (based on plan)
-    # Use resume_id from service to avoid session expiry issues
-    await track_resume_upload(
-        db=main_db,
-        tenant_id=current_user.tenant_id,
-        resume_id=str(resume_id),
-        user_id=current_user.id,
-        file_size_kb=file_size_kb,
-    )
+        if not candidate_email:
+            print(f"[RESUME-VALIDATION] REJECTED: No email found in resume")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "MISSING_EMAIL",
+                    "message": "Resume must contain a valid email address.",
+                    "file_name": file.filename,
+                    "candidate_name": parsed_data.candidate_name,
+                    "suggestion": "Please ensure the resume contains the candidate's email address for identification."
+                }
+            )
 
-    # Track usage via external admin API
-    print(f"[USAGE-RESUME] ========== RESUME UPLOAD USAGE TRACKING ==========")
-    print(f"[USAGE-RESUME] Resume ID: {resume_id}")
-    print(f"[USAGE-RESUME] File: {file.filename}")
-    print(f"[USAGE-RESUME] Tenant ID: {current_user.tenant_id}")
-    print(f"[USAGE-RESUME] User ID: {current_user.id}")
+        print(f"[RESUME-VALIDATION] PASSED: Valid resume with email: {candidate_email}, name: {parsed_data.candidate_name}")
 
+        # ==========================================
+        # DUPLICATE CHECK (only if validation passed)
+        # ==========================================
+        if candidate_email:
+            # Compute file hash for exact duplicate check
+            file_hash = hashlib.sha256(file_content).hexdigest()
+            print(f"[DUPLICATE-CHECK] File hash: {file_hash[:16]}...")
+
+            # Check for existing resume with this email
+            existing = await resume_service.check_duplicate_by_email(
+                tenant_id=current_user.tenant_id,
+                email=candidate_email
+            )
+            print(f"[DUPLICATE-CHECK] Existing resume found: {existing is not None}")
+
+            if existing:
+                print(f"[DUPLICATE-CHECK] Found existing: {existing.candidate_name}, hash: {existing.file_hash[:16] if existing.file_hash else 'None'}...")
+                # Check if it's an exact duplicate (same content)
+                is_exact_duplicate = existing.file_hash == file_hash
+
+                # Fetch folder info for the existing resume (with error handling)
+                folder_name = None
+                folder_path = "My Resumes"
+                try:
+                    if existing.folder_id:
+                        folder_service = FolderService(db)
+                        folder = await folder_service.get_folder(existing.folder_id, current_user.tenant_id)
+                        if folder:
+                            folder_name = folder.name
+                            folder_path = f"My Resumes / {folder.name}"
+                except Exception as folder_err:
+                    print(f"[DUPLICATE-CHECK] Folder lookup error (ignoring): {folder_err}")
+
+                # Return 409 with existing resume details for frontend popup
+                print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "error": "DUPLICATE_RESUME",
+                        "message": f"A resume for {existing.candidate_name or candidate_email} already exists.",
+                        "is_exact_duplicate": is_exact_duplicate,
+                        "existing_resume": {
+                            "id": str(existing.id),
+                            "candidate_name": existing.candidate_name,
+                            "email": existing.candidate_email,
+                            "file_name": existing.file_name,
+                            "file_size": existing.file_size,
+                            "folder_id": str(existing.folder_id) if existing.folder_id else None,
+                            "folder_name": folder_name,
+                            "folder_path": folder_path,
+                            "upload_date": existing.created_at.isoformat() if existing.created_at else None,
+                            "version": existing.version or 1,
+                            "current_title": existing.current_title,
+                            "skills": existing.skills or [],
+                        },
+                        "content_differences": [] if is_exact_duplicate else [
+                            "Resume content has been updated",
+                            "Upload as new version to keep both copies"
+                        ],
+                    }
+                )
+    except HTTPException:
+        # Re-raise HTTP exceptions (including 409)
+        raise
+    except Exception as e:
+        logger.warning(f"Duplicate pre-check failed for {file.filename}: {e}")
+
+    # NO DUPLICATE - Process resume synchronously
     try:
-        from app.services.usage_tracking import track_usage_external, UsageTrackingService, QuotaType
-
-        result = await track_usage_external(
-            api_key=str(current_user.tenant_id),
-            quota_type="RU",  # Resume Upload quota
-            amount=1,
-            operation_type="resume_upload",
-            resource_id=str(resume_id),
-            tenant_id=str(current_user.tenant_id),
-            metadata={
-                "file_name": file.filename,
-                "file_size_kb": file_size_kb,
-            }
+        resume_dict, resume_id = await resume_service.upload_resume(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            file_name=file.filename,
+            file_content=file_content,
+            folder_id=folder_id,
+            parse_resume=True,
+            generate_embedding=True,
+            database_name=current_user.database_name,
+            parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
         )
 
-        print(f"[USAGE-RESUME] API Response: {result}")
-        if result.get("status") == "success":
-            print(f"[USAGE-RESUME] SUCCESS - Usage recorded for resume upload (external)")
-        else:
-            print(f"[USAGE-RESUME] FAILED - {result.get('error', 'Unknown error')}")
+        # Track usage
+        await track_resume_upload(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            resume_id=str(resume_id),
+            user_id=current_user.id,
+            file_size_kb=len(file_content) // 1024,
+        )
 
-        # Also record locally for Recent Activity display (use main_db to avoid tenant db transaction issues)
-        try:
-            service = UsageTrackingService(main_db)
-            await service.record_usage(
-                tenant_id=current_user.tenant_id,
-                quota_type=QuotaType.RESUME_UPLOAD,
-                amount=1,
-                operation_type="Resume Upload",
-                resource_id=str(resume_id),
-                user_id=current_user.id,
-                metadata={
-                    "file_name": file.filename,
-                    "file_size_kb": file_size_kb,
-                }
-            )
-            print(f"[USAGE-RESUME] SUCCESS - Usage recorded locally")
-        except Exception as local_e:
-            print(f"[USAGE-RESUME] Local recording failed: {local_e}")
-
-    except Exception as e:
-        print(f"[USAGE-RESUME] ERROR - Exception during usage tracking: {e}")
-        import traceback
-        traceback.print_exc()
-
-    print(f"[USAGE-RESUME] ================================================")
-
-    # AC7: Log successful upload attempt
-    try:
-        await audit_service.log_validation_result(
+        # Log activity to control plane (fire-and-forget)
+        log_resume_uploaded(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             user_email=current_user.email,
-            user_name=current_user.name,
-            upload_type="SINGLE",
-            validation_result=validation_result,
-            resume_id=resume_id,
-            tenant_status="ACTIVE",
-            request=request,
+            resume_id=str(resume_id),
+            candidate_name=resume_dict.get("candidate_name", file.filename),
+            file_name=file.filename,
         )
+
+        # Log to local audit trail for dashboard
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD,
+                entity_type="resume",
+                entity_id=resume_id,
+                details={
+                    "candidate_name": resume_dict.get("candidate_name", file.filename),
+                    "file_name": file.filename,
+                    "file_size_kb": len(file_content) // 1024,
+                },
+                ip_address=request.client.host if request.client else None,
+                auto_commit=False,
+            )
+        except Exception as e:
+            print(f"[AUDIT] Failed to log resume upload: {e}")
+
         await db.commit()
-    except Exception as audit_error:
-        print(f"[AUDIT-ERROR] Failed to log upload attempt: {audit_error}")
-        await db.rollback()
-        # Continue even if audit logging fails - resume upload was successful
 
-    # Debug: Log resume_data before returning
-    print(f"[RESUME-API] Returning resume_data:")
-    print(f"[RESUME-API] candidate_name: {resume_data.get('candidate_name')}")
-    print(f"[RESUME-API] email: {resume_data.get('email')}")
-    print(f"[RESUME-API] phone: {resume_data.get('phone')}")
-
-    # Log to local audit trail
-    try:
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.RESUME_UPLOAD,
-            entity_type="resume",
-            entity_id=resume_id,
-            details={
-                "candidate_name": resume_data.get('candidate_name', 'Unknown'),
+        # Return batch-like response with completed status (no polling needed)
+        return {
+            "id": str(resume_id),
+            "total_files": 1,
+            "completed": 1,
+            "pending": 0,
+            "duplicates": 0,
+            "versions": 0,
+            "errors": 0,
+            "status": "completed",
+            "items": [{
                 "file_name": file.filename,
-            },
-            ip_address=request.client.host if request.client else None,
-            user_agent=request.headers.get("user-agent"),
-            auto_commit=True,
+                "status": "completed",
+                "resume_id": str(resume_id),
+                "candidate_name": resume_dict.get("candidate_name"),
+            }],
+        }
+
+    except ValueError as e:
+        error_msg = str(e)
+        # Check if it's a duplicate error from service
+        if error_msg.startswith("DUPLICATE:"):
+            parts = error_msg.split("|")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "DUPLICATE_RESUME",
+                    "message": parts[0].replace("DUPLICATE:", "") if parts else "Duplicate resume",
+                    "existing_resume_id": parts[1] if len(parts) > 1 else None,
+                    "candidate_name": parts[2] if len(parts) > 2 else None,
+                }
+            )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"error": "UPLOAD_FAILED", "message": error_msg}
         )
     except Exception as e:
-        print(f"[AUDIT] Failed to log resume upload: {e}")
-
-    # Log activity to control plane (fire-and-forget)
-    log_resume_uploaded(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        user_email=current_user.email,
-        resume_id=str(resume_id),
-        candidate_name=resume_data.get('candidate_name', 'Unknown'),
-        file_name=file.filename,
-    )
-
-    # resume_data is already a dict, can be directly serialized by FastAPI
-    return resume_data
+        import traceback
+        error_details = traceback.format_exc()
+        print(f"[UPLOAD-ERROR] Resume upload failed: {e}")
+        print(f"[UPLOAD-ERROR] Traceback: {error_details}")
+        logger.error(f"Resume upload failed: {e}\n{error_details}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={"error": "UPLOAD_FAILED", "message": str(e)}
+        )
 
 
 @router.post("/upload/bulk", response_model=UploadBatchResponse)
@@ -1172,6 +1193,55 @@ async def get_upload_batch_status(
     }
 
 
+@router.delete("/upload/batches/completed")
+async def delete_completed_batches(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Delete all completed upload batches (where pending = 0).
+    This is used when user closes the upload history modal after all processing is done.
+    """
+    from sqlalchemy import delete, select
+    from app.models.resume import ResumeUploadBatch, ResumeUploadItem
+
+    try:
+        # Find all completed batches (pending = 0) for this tenant
+        result = await db.execute(
+            select(ResumeUploadBatch).where(
+                ResumeUploadBatch.tenant_id == current_user.tenant_id,
+                ResumeUploadBatch.pending == 0
+            )
+        )
+        completed_batches = result.scalars().all()
+
+        deleted_count = 0
+        for batch in completed_batches:
+            # Delete all items for this batch
+            await db.execute(
+                delete(ResumeUploadItem).where(
+                    ResumeUploadItem.batch_id == batch.id
+                )
+            )
+
+            # Delete the batch
+            await db.delete(batch)
+            deleted_count += 1
+
+        await db.commit()
+
+        return {
+            "deleted_batches": deleted_count,
+            "message": f"Deleted {deleted_count} completed batches"
+        }
+    except Exception as e:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete completed batches: {str(e)}"
+        )
+
+
 @router.post("/upload/resolve-duplicate")
 async def resolve_duplicate(
     request: DuplicateResolutionRequest,
@@ -1271,15 +1341,9 @@ async def resolve_duplicate_and_upload(
     file_size_kb = len(file_content) // 1024
 
     if action == 'overwrite':
-        # Delete existing resume
-        await resume_service.delete_resume(
+        # Update existing resume in-place (same row, new content, incremented version)
+        resume_data, resume_id = await resume_service.update_resume_content(
             resume_id=existing_resume_id,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-        )
-
-        # Upload new resume
-        resume_data, resume_id = await resume_service.upload_resume(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             file_name=file.filename,
@@ -1345,6 +1409,18 @@ async def move_resume_to_folder(
     Pass folder_id=null in body to move to root.
     """
     resume_service = ResumeService(db)
+
+    # Get resume details for logging
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    candidate_name = resume.candidate_name if resume else "Unknown"
+
+    # Get folder name for logging
+    folder_name = None
+    if folder_id:
+        folder_service = FolderService(db)
+        folder = await folder_service.get_folder_by_id(folder_id, current_user.tenant_id)
+        folder_name = folder.name if folder else None
+
     success = await resume_service.move_resume(
         resume_id=resume_id,
         folder_id=folder_id,
@@ -1357,7 +1433,50 @@ async def move_resume_to_folder(
             detail="Could not move resume",
         )
 
+    # Log activity to control plane
+    log_resume_moved(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        resume_id=str(resume_id),
+        candidate_name=candidate_name,
+        folder_id=folder_id,
+        folder_name=folder_name,
+    )
+
     return {"message": "Resume moved successfully"}
+
+
+@router.put("/{resume_id}/archive")
+async def archive_resume(
+    resume_id: UUID,
+    is_archived: bool = Body(..., embed=True),
+    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Archive or unarchive a resume.
+    Pass is_archived=true to archive, false to unarchive.
+    """
+    from datetime import datetime
+
+    resume_service = ResumeService(db)
+
+    # Get resume
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    # Update archive status
+    resume.is_archived = is_archived
+    resume.archived_at = datetime.utcnow() if is_archived else None
+    await db.commit()
+
+    action = "archived" if is_archived else "unarchived"
+    return {"message": f"Resume {action} successfully", "is_archived": is_archived}
 
 
 @router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1381,6 +1500,7 @@ async def delete_resume(
     resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
     resume_name = resume.candidate_name if resume else "Unknown"
     resume_email = resume.candidate_email if resume else None
+    resume_file_name = resume.file_name if resume else None
 
     success = await resume_service.delete_resume(
         resume_id=resume_id,
@@ -1423,23 +1543,78 @@ async def delete_resume(
         user_email=current_user.email,
         resume_id=str(resume_id),
         candidate_name=resume_name,
+        file_name=resume_file_name,
     )
 
 
-@router.get("/{resume_id}/versions", response_model=List[ResumeVersionResponse])
+@router.get("/{resume_id}/versions")
 async def get_resume_versions(
     resume_id: UUID,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Get all versions of a resume.
+    Get all versions of a resume with parsed content for comparison.
     """
+    from sqlalchemy import select
+    from app.models.tenant_user import TenantUser
+
     resume_service = ResumeService(db)
-    return await resume_service.get_resume_versions(
+    versions = await resume_service.get_resume_versions(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
     )
+
+    # Fetch user names for uploaded_by field
+    user_ids = list(set(v.uploaded_by for v in versions if hasattr(v, 'uploaded_by') and v.uploaded_by))
+    user_names = {}
+    if user_ids:
+        try:
+            user_query = select(TenantUser.id, TenantUser.full_name).where(
+                TenantUser.id.in_(user_ids)
+            )
+            user_result = await db.execute(user_query)
+            for row in user_result.fetchall():
+                full_name = row.full_name or "Unknown"
+                user_names[row.id] = full_name
+        except Exception as e:
+            logger.warning(f"Failed to fetch user names for versions: {e}")
+
+    # Convert to response with uploaded_by_name and parsed content
+    response_versions = []
+    for v in versions:
+        # Calculate file_size_kb from file_size (bytes)
+        file_size_kb = None
+        if hasattr(v, 'file_size') and v.file_size:
+            file_size_kb = round(v.file_size / 1024, 1)
+
+        # Get uploaded_by_name
+        uploaded_by_name = "Unknown"
+        if hasattr(v, 'uploaded_by') and v.uploaded_by:
+            uploaded_by_name = user_names.get(v.uploaded_by, "Unknown")
+
+        version_dict = {
+            "id": v.id,
+            "version": v.version,
+            "file_name": v.file_name,
+            "created_at": v.created_at,
+            "uploaded_by": v.uploaded_by if hasattr(v, 'uploaded_by') else None,
+            "uploaded_by_name": uploaded_by_name,
+            "file_size_kb": file_size_kb,
+            # Include parsed content for comparison
+            "skills": v.skills if hasattr(v, 'skills') else [],
+            "technical_skills": v.technical_skills if hasattr(v, 'technical_skills') else [],
+            "experience": v.experience if hasattr(v, 'experience') else [],
+            "education": v.education if hasattr(v, 'education') else [],
+            "certifications": v.certifications if hasattr(v, 'certifications') else [],
+            "current_title": v.current_title if hasattr(v, 'current_title') else None,
+            "current_company": v.current_company if hasattr(v, 'current_company') else None,
+            "location": v.location if hasattr(v, 'location') else None,
+            "professional_summary": v.professional_summary if hasattr(v, 'professional_summary') else None,
+        }
+        response_versions.append(version_dict)
+
+    return response_versions
 
 
 @router.get("/{resume_id}/download")
@@ -1473,15 +1648,22 @@ async def download_resume(
 
     # Determine content type based on file extension
     ext = os.path.splitext(filename)[1].lower()
-    content_type = "application/pdf" if ext == ".pdf" else "application/octet-stream"
+    content_type_map = {
+        '.pdf': 'application/pdf',
+        '.doc': 'application/msword',
+        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        '.rtf': 'application/rtf',
+        '.txt': 'text/plain',
+    }
+    content_type = content_type_map.get(ext, 'application/octet-stream')
 
-    # Return file with inline disposition so it opens in browser
+    # Return file with attachment disposition to force download with original extension
     return FileResponse(
         file_path,
         filename=filename,
         media_type=content_type,
         headers={
-            "Content-Disposition": f"inline; filename=\"{filename}\"",
+            "Content-Disposition": f"attachment; filename=\"{filename}\"",
             "Content-Type": content_type,
         }
     )
@@ -1834,3 +2016,90 @@ async def search_knowledge_base(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Knowledge base search failed: {str(e)}",
         )
+
+
+# Schema for resume share request
+class ResumeShareRequest(BaseModel):
+    to_email: EmailStr
+    custom_message: Optional[str] = None
+
+
+@router.post("/{resume_id}/share")
+async def share_resume(
+    resume_id: UUID,
+    request: ResumeShareRequest,
+    db: AsyncSession = Depends(get_tenant_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Share a resume via email.
+
+    Sends an email to the specified recipient with candidate details
+    and a link to view the resume.
+    """
+    # Get the resume
+    resume_service = ResumeService(db)
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+
+    if not resume:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resume not found",
+        )
+
+    # Build resume link (frontend URL)
+    # Note: In production, this should come from settings
+    resume_link = f"https://app.talentflow.ai/recruitment/resume-view/{resume_id}"
+
+    # Get candidate details
+    candidate_name = resume.candidate_name or resume.file_name or "Unknown"
+    candidate_title = resume.current_title or "N/A"
+    candidate_experience = f"{resume.experience_years} years" if resume.experience_years else "N/A"
+    candidate_location = resume.location or "N/A"
+    candidate_skills = resume.skills or []
+
+    # Get resume file path for attachment
+    resume_file_path = resume.file_path if hasattr(resume, 'file_path') else None
+    resume_file_name = resume.file_name if hasattr(resume, 'file_name') else None
+
+    # Get sender info
+    from_name = current_user.name or current_user.email
+    from_email = current_user.email
+
+    # Send email with attachment
+    success, message = await send_resume_share_email(
+        to_email=request.to_email,
+        from_name=from_name,
+        from_email=from_email,
+        candidate_name=candidate_name,
+        candidate_title=candidate_title,
+        candidate_experience=candidate_experience,
+        candidate_location=candidate_location,
+        candidate_skills=candidate_skills,
+        resume_link=resume_link,
+        custom_message=request.custom_message or "",
+        resume_file_path=resume_file_path,
+        resume_file_name=resume_file_name,
+    )
+
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=message,
+        )
+
+    # Log the share action
+    await log_audit(
+        db=db,
+        user_id=current_user.id,
+        tenant_id=current_user.tenant_id,
+        action=AuditAction.VIEW,  # Using VIEW as closest action type
+        entity_type="resume",
+        entity_id=resume_id,
+        details={"action": "share", "recipient": request.to_email},
+    )
+
+    return {
+        "success": True,
+        "message": f"Resume shared successfully to {request.to_email}",
+    }

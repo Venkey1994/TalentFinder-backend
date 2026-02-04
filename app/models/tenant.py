@@ -144,7 +144,7 @@ class Plan(Base):
     ai_interview_limit = Column(Integer)  # NULL = unlimited
     job_posting_limit = Column(Integer, nullable=False, default=10)
     storage_limit_gb = Column(DECIMAL(10, 2), nullable=False, default=5.0)
-    max_file_size_mb = Column(Integer, nullable=False, default=10)
+    max_file_size_mb = Column(Integer, nullable=False, default=3)
     virus_scan_enabled = Column(Boolean, default=True)
     price_monthly = Column(DECIMAL(10, 2))
     price_yearly = Column(DECIMAL(10, 2))

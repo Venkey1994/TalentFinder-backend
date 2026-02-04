@@ -116,10 +116,27 @@ class OdooScoringService:
         else:
             print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
 
-        # Job Hopping - always evaluate (no input required)
-        tasks.append(self.evaluate_job_hopping(resume_text))
-        criterion_names.append("job_hopping")
-        print(f"[ODOO-SCORING] Including: job_hopping")
+        # Job Hopping - skip for entry-level candidates (0-1 year experience)
+        # DevRMS rule: "If a Candidate's resume is an Intern or minimal year of experience, do not return Anything"
+        skip_job_hopping = False
+        exp_lower = experience_level.lower() if experience_level else ""
+        if "entry" in exp_lower or "0-1" in exp_lower or "0-0" in exp_lower or "junior" in exp_lower:
+            skip_job_hopping = True
+        # Also check if experience_min/max indicates entry level (extract from string like "Junior Level (0-2 years)")
+        if experience_level:
+            import re
+            match = re.search(r'\((\d+)-(\d+)', experience_level)
+            if match:
+                exp_min = int(match.group(1))
+                if exp_min <= 1:
+                    skip_job_hopping = True
+
+        if not skip_job_hopping:
+            tasks.append(self.evaluate_job_hopping(resume_text))
+            criterion_names.append("job_hopping")
+            print(f"[ODOO-SCORING] Including: job_hopping")
+        else:
+            print(f"[ODOO-SCORING] SKIPPING: job_hopping (entry-level candidate, experience: {experience_level})")
 
         # Nice to Have Skills - only evaluate if provided
         if nice_to_have_skills and len(nice_to_have_skills) > 0:
@@ -223,9 +240,29 @@ class OdooScoringService:
         print(f"[ODOO-SCORING] Essential (Required) criteria: {essential_criteria}")
         print(f"[ODOO-SCORING] Non-essential (Preferred) criteria: {non_essential_criteria}")
 
-        # Track raw scores
+        # ============================================================
+        # DEVRMS SCORING FORMULA (EXACT REPLICA - PASS/FAIL WEIGHTED)
+        # ============================================================
+        # Step 1: Calculate percentage allocation per criterion
+        #         - Essential: 60% total / num_essential = % per criterion
+        #         - Non-Essential: 40% total / num_non_essential = % per criterion
+        # Step 2: For each criterion:
+        #         - Score >= 7 = PASS = gets full percentage allocation
+        #         - Score < 7 = FAIL = gets 0%
+        # Step 3: Sum up all passed percentages
+        # Step 4: Final = essential_result + non_essential_result
+        #         (non-essential only added if essential >= 60%)
+        # ============================================================
+
+        # Calculate percentage allocation per criterion (60/40 split)
+        percentage_for_one_essential = round(60.0 / num_essential, 2) if num_essential > 0 else 0
+        percentage_for_one_non_essential = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
+
+        # Track raw scores (for display) and pass/fail results (for final score)
         essential_raw_total = 0
         non_essential_raw_total = 0
+        essential_result = 0.0  # Pass/fail weighted score
+        non_essential_result = 0.0  # Pass/fail weighted score
 
         for i, result in enumerate(results):
             criterion_key = criterion_names[i]
@@ -241,18 +278,43 @@ class OdooScoringService:
                 reasoning = "Invalid result format"
 
             is_essential = criterion_key in essential_criteria
-            eligible = score_val >= 7  # Just for display, not for calculation
+            eligible = score_val >= 7  # Pass threshold
 
+            # Sum raw scores (for display/debugging)
             if is_essential:
                 essential_raw_total += score_val
             else:
                 non_essential_raw_total += score_val
 
+            # PASS/FAIL weighted scoring (for final score calculation)
+            # Score >= 7 = PASS = gets full percentage allocation
+            # Score < 7 = FAIL = gets 0%
+            if eligible:  # PASS
+                if is_essential:
+                    essential_result += percentage_for_one_essential
+                    earned_pct = percentage_for_one_essential
+                else:
+                    non_essential_result += percentage_for_one_non_essential
+                    earned_pct = percentage_for_one_non_essential
+            else:  # FAIL
+                earned_pct = 0.0
+
+            jd_score = "Eligible" if eligible else "Not Eligible"
+
+            # Calculate percentage string for display (earned/max)
+            if is_essential:
+                pct_string = f"{earned_pct:.1f}/{percentage_for_one_essential:.1f}"
+            else:
+                pct_string = f"{earned_pct:.1f}/{percentage_for_one_non_essential:.1f}"
+
             criteria_scores[criterion_key] = {
                 "score": score_val,
                 "eligible": eligible,
                 "reasoning": reasoning,
-                "is_essential": is_essential
+                "is_essential": is_essential,
+                "jd_score": jd_score,
+                "percentage": pct_string,
+                "earned_percentage": earned_pct
             }
 
             score_records.append({
@@ -263,60 +325,51 @@ class OdooScoringService:
                 "max_rating": 10,
                 "reasoning": reasoning,
                 "is_essential": is_essential,
-                "requirement": "Required" if is_essential else "Preferred"
+                "requirement": "Required" if is_essential else "Preferred",
+                "jd_score": jd_score,
+                "percentage": pct_string,
+                "earned_percentage": earned_pct
             })
 
         # ============================================================
-        # CALCULATE FINAL SCORES - SIMPLE FORMULA
+        # CALCULATE FINAL SCORES - DEVRMS PASS/FAIL WEIGHTED
         # ============================================================
-        # Required % = sum / (num × 10) × 100
-        # Preferred % = sum / (num × 10) × 100
-        # Final = (Required % + Preferred %) / 2
+        required_max = num_essential * 10
+        preferred_max = num_non_essential * 10
 
-        # Required (Essential) Score %
-        required_max = num_essential * 10  # num_essential × 10
+        # Cap at max values (60% for essential, 40% for non-essential)
+        essential_result = min(round(essential_result, 2), 60.0)
+        non_essential_result = min(round(non_essential_result, 2), 40.0)
+
+        # Raw score percentages (for display, not for final calculation)
         essential_score_pct = round(
             (essential_raw_total / required_max) * 100, 2
         ) if required_max > 0 else 0
-
-        # Preferred (Non-Essential) Score %
-        preferred_max = num_non_essential * 10  # num_non_essential × 10
         non_essential_score_pct = round(
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # ============================================================
-        # Final Score Calculation - Handle missing criteria types
-        # ============================================================
-        # If both required and preferred criteria exist: average them
-        # If only required criteria exist: use required score
-        # If only preferred criteria exist: use preferred score
-        # ============================================================
-        if num_essential > 0 and num_non_essential > 0:
-            # Both types exist - average them
-            overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
-        elif num_essential > 0:
-            # Only required criteria - use required score as overall
-            overall_score = essential_score_pct
-        elif num_non_essential > 0:
-            # Only preferred criteria - use preferred score as overall
-            overall_score = non_essential_score_pct
+        # Final score: Only add non-essential if essential >= 60%
+        # This matches DevRMS behavior where failing essential criteria means
+        # non-essential scores don't contribute
+        if essential_result >= 60.0:
+            overall_score = round(essential_result + non_essential_result, 2)
         else:
-            overall_score = 0
+            overall_score = round(essential_result, 2)
 
-        print(f"[ODOO-SCORING] Required: {essential_raw_total}/{required_max} = {essential_score_pct}%")
-        print(f"[ODOO-SCORING] Preferred: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}%")
-        print(f"[ODOO-SCORING] Overall: {overall_score}%")
+        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, pass/fail weighted={essential_result}/60")
+        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, pass/fail weighted={non_essential_result}/40")
+        print(f"[ODOO-SCORING] Overall Score: {essential_result} + {non_essential_result if essential_result >= 60 else 0} = {overall_score}%")
+        print(f"[ODOO-SCORING] (Non-essential {'added' if essential_result >= 60 else 'NOT added - essential < 60%'})")
 
         # ============================================================
-        # CLASSIFICATION based on overall score
+        # Use AI to determine match status (like DevRMS find_relavant_irrelavant)
         # ============================================================
-        if overall_score >= 70:
-            match_status = "exact_match"
-        elif overall_score >= 50:
-            match_status = "partial_match"
-        else:
-            match_status = "no_match"
+        match_status, match_reasoning = await self.determine_match_status_with_ai(
+            criteria_scores=criteria_scores,
+            essential_criteria=essential_criteria,
+            jd_description=jd_description if 'jd_description' in dir() else ""
+        )
 
         # Build detailed breakdown for UI display - ONLY INCLUDE EVALUATED CRITERIA
         required_breakdown = []
@@ -343,19 +396,34 @@ class OdooScoringService:
         if "location" in criterion_names:
             preferred_breakdown.append({"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10})
 
-        # Build evaluation reasoning string
+        # Build evaluation reasoning string (DevRMS pass/fail weighted style)
+        # Count passed criteria
+        essential_passed = sum(1 for k in essential_criteria if criteria_scores.get(k, {}).get("eligible", False))
+        non_essential_passed = sum(1 for k in non_essential_criteria if criteria_scores.get(k, {}).get("eligible", False))
+
         if num_essential > 0 and num_non_essential > 0:
-            eval_reasoning = (
-                f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% | "
-                f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% | "
-                f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
-            )
+            if essential_result >= 60.0:
+                eval_reasoning = (
+                    f"Essential: {essential_passed}/{num_essential} passed (score≥7) = {essential_result:.0f}/60 | "
+                    f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 | "
+                    f"Final = {essential_result:.0f} + {non_essential_result:.0f} = {overall_score:.0f}%"
+                )
+            else:
+                eval_reasoning = (
+                    f"Essential: {essential_passed}/{num_essential} passed (score≥7) = {essential_result:.0f}/60 | "
+                    f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 (NOT ADDED - essential<60%) | "
+                    f"Final = {essential_result:.0f}%"
+                )
         elif num_essential > 0:
-            eval_reasoning = f"Required: {essential_raw_total:.0f}/{required_max} = {essential_score_pct:.0f}% (No preferred criteria provided)"
+            eval_reasoning = f"Essential: {essential_passed}/{num_essential} passed = {essential_result:.0f}/60 = {overall_score:.0f}% (No non-essential criteria)"
         elif num_non_essential > 0:
-            eval_reasoning = f"Preferred: {non_essential_raw_total:.0f}/{preferred_max} = {non_essential_score_pct:.0f}% (No required criteria provided)"
+            eval_reasoning = f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 = {overall_score:.0f}% (No essential criteria)"
         else:
             eval_reasoning = "No criteria provided to evaluate"
+
+        # Add match reasoning from AI
+        if match_reasoning:
+            eval_reasoning += f" | AI: {match_reasoning}"
 
         # Generate detailed AI insights (summary, strengths, gaps)
         ai_insights = await self.generate_ai_insights(
@@ -371,13 +439,17 @@ class OdooScoringService:
         return {
             "criteria_scores": criteria_scores,
             "score_breakdown": score_records,
-            # Score percentages
+            # Score percentages (raw score based for display)
             "essential_score": round(essential_score_pct, 2),
             "non_essential_score": round(non_essential_score_pct, 2),
-            # Overall score
+            # DevRMS pass/fail weighted scores (60/40 max)
+            "essential_capped": round(essential_result, 2),  # Max 60 (pass/fail weighted)
+            "non_essential_capped": round(non_essential_result, 2),  # Max 40 (pass/fail weighted)
+            # Overall score (DevRMS formula: pass/fail weighted, max 100)
             "overall_score": round(overall_score, 2),
-            # Classification
+            # Classification (AI-determined like DevRMS)
             "match_status": match_status,
+            "match_reasoning": match_reasoning,
             # Detailed breakdown for UI
             "required_criteria": required_breakdown,
             "preferred_criteria": preferred_breakdown,
@@ -386,12 +458,229 @@ class OdooScoringService:
             "required_max": required_max,
             "preferred_sum": non_essential_raw_total,
             "preferred_max": preferred_max,
+            # Number of criteria evaluated
+            "num_essential": num_essential,
+            "num_non_essential": num_non_essential,
             "evaluation_reasoning": eval_reasoning,
             # AI-generated insights for Overview tab
             "strengths": ai_insights.get("strengths", []),
             "gaps": ai_insights.get("gaps", []),
             "ai_summary": ai_insights.get("ai_summary", f"Overall match: {overall_score:.0f}%")
         }
+
+    async def determine_match_status_with_ai(
+        self,
+        criteria_scores: Dict[str, Any],
+        essential_criteria: List[str],
+        jd_description: str = ""
+    ) -> Tuple[str, str]:
+        """
+        Determine match status using AI like DevRMS find_relavant_irrelavant.
+        Excludes Location from evaluation.
+        Returns (match_status, reasoning)
+        """
+        if not self.is_available():
+            # Fallback to threshold-based scoring
+            return self._fallback_match_status(criteria_scores, essential_criteria)
+
+        # Build evaluation summary excluding Location (like DevRMS)
+        evaluation_lines = []
+        for key, data in criteria_scores.items():
+            if key.lower() == "location":
+                continue  # Exclude location from match evaluation
+
+            is_essential = key in essential_criteria
+            eligible = "Eligible" if data.get("score", 0) >= 7 else "Not Eligible"
+            criteria_type = "esst" if is_essential else "non_esst"
+
+            evaluation_lines.append(
+                f"Evaluation Category: {key.replace('_', ' ').title()}\n"
+                f"Rating: {data.get('score', 0)}\n"
+                f"Eligible Status: {eligible} (* Non-essential's Eligibility Status are not much important only the Essential are important, based on this do not mark the candidate as Unfit)\n"
+                f"Criteria: {criteria_type} (* Non-essential's Eligibility Status are not much important only the Essential are important, based on this do not mark the candidate as Unfit)\n"
+                f"Score Reasoning: {data.get('reasoning', 'N/A')}"
+            )
+
+        evaluation_summary = "\n\n".join(evaluation_lines)
+
+        system_prompt = """
+You are an AI-powered Candidate Selection Assistant. Evaluate job applications and classify resumes as: Exact Match, Partial Match, or No Match.
+
+### CRITICAL RULES FOR MATCH DETERMINATION ###
+
+**ESSENTIAL CRITERIA = "esst" (Must Have Skills, Must Have Comments)**
+**NON-ESSENTIAL CRITERIA = "non_esst" (all other criteria)**
+
+*** STRICT MATCHING RULES - FOLLOW EXACTLY ***
+
+1. **NO MATCH** - Use when:
+   - ALL essential criteria (esst) are "Not Eligible" (score < 7)
+   - The candidate completely lacks the must-have skills required for the job
+   - There is NO overlap between candidate's skills and job requirements
+   - Example: Job requires Java, Python, AWS but candidate only has HTML, CSS
+
+2. **PARTIAL MATCH** - Use when:
+   - SOME essential criteria are "Eligible" and SOME are "Not Eligible"
+   - The candidate has SOME of the must-have skills but is missing others
+   - At least ONE essential criteria is "Eligible" (score >= 7)
+   - Example: Job requires 5 skills, candidate has 2-3 of them
+
+3. **EXACT MATCH** - Use when:
+   - ALL essential criteria (esst) are "Eligible" (score >= 7)
+   - The candidate meets all the must-have requirements
+   - Non-essential criteria being low is OK for Exact Match
+
+*** KEY DECISION LOGIC ***
+- Look at "Eligible Status" for criteria marked as "esst" (essential)
+- If ALL esst criteria show "Not Eligible" → NO MATCH (reject)
+- If MIXED esst criteria (some Eligible, some Not Eligible) → PARTIAL MATCH
+- If ALL esst criteria show "Eligible" → EXACT MATCH
+
+*** NON-ESSENTIAL CRITERIA RULES ***
+- Non-essential (non_esst) criteria do NOT affect the match decision
+- A candidate can be "Exact Match" even if non-essential criteria are low
+- Only use non-essential for additional context, not for match determination
+
+*** OVERQUALIFICATION ***
+- Overqualification is NOT penalized
+- A senior candidate applying for junior role can still be Exact Match
+
+Example Outputs:
+
+NO MATCH Example:
+{
+    "matching": "no match",
+    "reasoning": "The candidate does not meet ANY of the essential criteria. Must Have Skills shows 'Not Eligible' with score 3/10 - the candidate lacks Java, Python, and AWS which are mandatory requirements. Must Have Comments also shows 'Not Eligible'. Without the core required skills, this candidate cannot be considered for the role."
+}
+
+PARTIAL MATCH Example:
+{
+    "matching": "partial match",
+    "reasoning": "The candidate meets SOME essential criteria but not all. Must Have Skills shows 'Eligible' with score 7/10 - they have Java and Python. However, Must Have Comments shows 'Not Eligible' with score 5/10 - missing AWS experience. With partial alignment to requirements, they may be considered with additional training."
+}
+
+EXACT MATCH Example:
+{
+    "matching": "exact match",
+    "reasoning": "The candidate meets ALL essential criteria. Must Have Skills shows 'Eligible' with score 8/10 - strong match on Java, Python, AWS. Must Have Comments shows 'Eligible' with score 7/10. All mandatory requirements are satisfied, making this candidate a strong fit for the role."
+}
+
+Note:
+- Provide result only in lower case for matching field
+- Do not mention ```json in your response
+- Be SPECIFIC about which skills are matched/missing
+"""
+
+        user_prompt = f"""Job Description: {jd_description if jd_description else "Not provided"}
+
+Resume Score (Evaluation Results):
+{evaluation_summary}
+
+*** FOLLOW THESE STEPS EXACTLY ***
+
+STEP 1: Find all criteria marked as "Criteria: esst" (essential)
+STEP 2: Check their "Eligible Status" - is it "Eligible" or "Not Eligible"?
+STEP 3: Apply the matching rule:
+   - If ALL esst criteria are "Not Eligible" → Return "no match"
+   - If SOME esst criteria are "Eligible", SOME are "Not Eligible" → Return "partial match"
+   - If ALL esst criteria are "Eligible" → Return "exact match"
+
+STEP 4: Write reasoning that explains:
+   - Which essential skills/requirements are MET (Eligible)
+   - Which essential skills/requirements are MISSING (Not Eligible)
+   - Be SPECIFIC - name the actual skills from the Score Reasoning
+
+*** CRITICAL: If Must Have Skills AND Must Have Comments are BOTH "Not Eligible", you MUST return "no match" ***
+"""
+
+        try:
+            response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.15,
+                max_tokens=800,  # Increased for detailed reasoning
+                top_p=1,
+                frequency_penalty=0,
+                presence_penalty=0,
+            )
+
+            data = response.choices[0].message.content
+            print(f"[ODOO-SCORING] Match Status AI Response: {data[:300]}...")
+
+            # Parse JSON response
+            data = data.replace("```json", "").replace("```", "").strip()
+            parsed = json.loads(data)
+
+            matching = parsed.get("matching", "No Match")
+            reasoning = parsed.get("reasoning", "")
+
+            # Convert to snake_case format
+            match_status = matching.lower().replace(" ", "_")
+
+            # ============================================================
+            # CRITICAL: Override AI decision if ALL essential criteria failed
+            # This ensures "No Match" when must_have_skills completely fails
+            # ============================================================
+            essential_all_failed = True
+            essential_any_passed = False
+            failed_essential_names = []
+
+            for key in essential_criteria:
+                data = criteria_scores.get(key, {})
+                score = data.get("score", 0)
+                if score >= 7:
+                    essential_any_passed = True
+                    essential_all_failed = False
+                else:
+                    failed_essential_names.append(key.replace("_", " ").title())
+
+            # If ALL essential criteria failed, force "No Match"
+            if essential_all_failed and len(essential_criteria) > 0:
+                match_status = "no_match"
+                reasoning = f"All essential criteria failed (Not Eligible): {', '.join(failed_essential_names)}. " + reasoning
+                print(f"[ODOO-SCORING] OVERRIDE: All essential criteria failed - forcing No Match")
+            # If AI said "exact_match" but some essential failed, downgrade to "partial_match"
+            elif match_status == "exact_match" and not essential_any_passed:
+                match_status = "partial_match"
+                print(f"[ODOO-SCORING] OVERRIDE: AI said exact_match but essential criteria not all passed - downgrading to Partial Match")
+
+            print(f"[ODOO-SCORING] Final Match Status: {match_status}")
+            return (match_status, reasoning)
+
+        except Exception as e:
+            print(f"[ODOO-SCORING] Error in AI match determination: {e}")
+            return self._fallback_match_status(criteria_scores, essential_criteria)
+
+    def _fallback_match_status(
+        self,
+        criteria_scores: Dict[str, Any],
+        essential_criteria: List[str]
+    ) -> Tuple[str, str]:
+        """
+        Fallback threshold-based match status when AI is unavailable.
+        Uses DevRMS logic: essential criteria must all pass for exact match.
+        """
+        # Check if all essential criteria passed (score >= 7)
+        essential_all_passed = True
+        essential_any_passed = False
+
+        for key in essential_criteria:
+            data = criteria_scores.get(key, {})
+            score = data.get("score", 0)
+            if score >= 7:
+                essential_any_passed = True
+            else:
+                essential_all_passed = False
+
+        if essential_all_passed and len(essential_criteria) > 0:
+            return ("exact_match", "All essential criteria passed (score >= 7)")
+        elif essential_any_passed:
+            return ("partial_match", "Some essential criteria passed, but not all")
+        else:
+            return ("no_match", "Essential criteria not met")
 
     async def evaluate_job_title(self, resume_text: str, job_title: str) -> Tuple[str, float, str]:
         """Evaluate job title alignment - EXACT ODOO PROMPT"""
@@ -442,44 +731,83 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Job title")
 
     async def evaluate_experience_level(self, resume_text: str, job_title: str, experience_level: str) -> Tuple[str, float, str]:
-        """Evaluate experience level alignment - EXACT ODOO PROMPT"""
+        """Evaluate experience level alignment - EXACT ODOO PROMPT (Full Version with repeated rules)"""
         if not experience_level or experience_level == "False":
             return None
 
         system_prompt = """
 Experience level:
 
+#####CRITICAL NON-NEGOTIABLE RULES (READ FIRST):######
+*** OVERQUALIFICATION IS REWARDED, NOT PENALIZED ***
+*** If a candidate has MORE experience than required, score 8-10 (NEVER score below 7) ***
+*** Example: JD asks for 2-3 years, candidate has 10+ years = score 9 or 10 ***
+*** Example: JD asks for entry-level, candidate is senior = score 8-10 ***
+*** Only score below 7 if candidate has LESS experience than required ***
+
 To assess how closely the candidate's work experience aligns with the requirements and responsibilities outlined in the Job Description (JD). You will score the relevance of the candidate's experience on a scale from 0 to 10, with 10 representing perfect alignment and 0 indicating no relevance.
 
 #####Must Follow Rules to score:######
-***If candidate is over qualified means then must give score > 6.***
+***If candidate is over qualified means then must give score > 6 (typically 8-10).***
 ***If candidate is too less qualified means then must give score < 7.***
 
-Before proceeding to score check whether the candidate's resume content is:
-- Realistic (e.g., no exaggerated claims like "100 years of experience")
-- Complete enough to evaluate (e.g., includes relevant details like skills, work history, education)
-- Humanly plausible and internally consistent
+Before proceeding to score check whether the candidate's resume content is,
+***Realistic (e.g., no exaggerated claims like "100 years of experience")
+***Complete enough to evaluate (e.g., includes relevant details like skills, work history, education)
+***Humanly plausible and internally consistent
 
 1. Understand the Context:
-- Analyze the JD Responsibilities & Experience Requirements
-- Review the Candidate's Experience
+Analyze the JD Responsibilities & Experience Requirements:
+Review the key responsibilities and required experience listed in the JD. Pay attention to specific skills, years of experience, and particular knowledge that the role demands.
+Focus on the functional areas mentioned (e.g., software development, marketing strategy, data analysis, team leadership) and any technical skills, industry knowledge, or tools/software that are essential for the role.
+Understand the level of experience required—whether the role is for a junior, mid-level, or senior candidate.
+Review the Candidate's Experience:
+Examine the candidate's past job roles, responsibilities, and tenure. Look for alignment with the core skills and experiences that the JD emphasizes.
+Pay attention to the duration of previous roles, especially in terms of progression and depth of responsibility.
+If the JD calls for specific technical skills or industry experience, ensure that these are evident in the candidate's past work history.
 
 2. Evaluate Alignment:
-- Assess the Scope of Experience
-- Evaluate Relevant Skills
-- Consider Industry and Role-Specific Experience
-- Leadership or Seniority
+Assess the Scope of Experience:
+Compare the breadth and depth of the candidate's experience to what the JD specifies. For example, if the JD requests 5+ years of experience in project management, check if the candidate has the required years in a similar field or role.
+Consider the types of projects or initiatives the candidate has worked on. If the JD emphasizes experience with large-scale projects, for example, ensure the candidate has handled projects of similar complexity or scope.
+Evaluate Relevant Skills:
+Check for the key skills and competencies listed in the JD (e.g., "data analysis," "agile methodology," "financial modeling," "leadership").
+Assess whether the candidate has demonstrated similar skills in their previous roles, even if the exact wording or terminology in the JD is different.
+If the JD specifies tools or technologies, determine if the candidate has experience with these or similar tools (e.g., "Salesforce" vs. "CRM systems").
+Consider Industry and Role-Specific Experience:
+Industry experience may be essential, depending on the role (e.g., a "Healthcare Project Manager" vs. a "Tech Project Manager").
+Even if the candidate lacks direct experience in the same industry, check if their transferable skills or cross-industry experience can apply effectively to the JD role.
+Leadership or Seniority:
+If the JD requires leadership experience (e.g., managing teams, mentoring juniors), confirm whether the candidate has demonstrated this level of responsibility.
+For senior roles, assess whether the candidate's past experience indicates strategic decision-making, cross-functional collaboration, and leadership at the appropriate level.
 
-3. Assign the Experience Relevance Score: Assign a score from 0 to 10.
+3. Assign the Experience Relevance Score:
+Assign a score from 0 to 10, where 10 represents a perfect match, and 0 represents no alignment at all.
 
-4. Provide a Justification for the Score.
+4. Provide a Justification for the Score:
+Be Clear and Objective:
+Write a concise explanation justifying the score based on how well the candidate's work experience matches the JD's requirements.
+Highlight areas where the candidate's experience is directly aligned with the JD responsibilities or where there are gaps (e.g., missing technical skills, insufficient years of experience, or a different industry focus).
+Contextual Considerations:
+Mention any specific circumstances, such as cross-industry experience that is applicable, or roles where the candidate has demonstrated transferable skills that make them a good fit.
+If there are experience gaps, explain whether the candidate's background shows potential for growth in those areas.
 
 Note: Only score for Experience Level subject with job title only, do not take any additional values from Resume.
       Give Name of the criteria as "Experience Level".
-      Do not mention ```json.
-      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.'
+      do not mention ```json.
+      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
       If "Experience Level" is False do not return Anything.
       If Candidate Resume is not a proper resume score it as 0.
+
+#####FINAL REMINDER - CRITICAL:######
+***OVERQUALIFICATION = HIGH SCORE (8-10), NEVER PENALIZE***
+***If candidate has MORE years/experience than required = score 8, 9, or 10***
+***If candidate is senior but JD asks for junior/entry = score 8, 9, or 10***
+***Only score below 7 if candidate has INSUFFICIENT experience***
+Before proceeding to score check whether the candidate's resume content is,
+***Realistic (e.g., no exaggerated claims like "100 years of experience")
+***Complete enough to evaluate (e.g., includes relevant details like skills, work history, education)
+***Humanly plausible and internally consistent
 
 Example output format:
 [{"Name of the criteria": ["Experience Level", 8, "Explanation for provided score"]}]
@@ -488,7 +816,9 @@ Example output format:
         user_prompt = f"""
 Job Requirement:
     Job title: {job_title if job_title else "False"}
-    Experience Level: {experience_level}
+    Experience Level : {experience_level}
+
+*** IMPORTANT: If candidate has MORE experience than required, score 8-10. Overqualification is NEVER penalized. ***
 
 Resume:
     Candidate Resume: {resume_text if resume_text else "False"}
@@ -497,7 +827,7 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Experience Level")
 
     async def evaluate_must_have_skills(self, resume_text: str, must_have_skills: List[str], job_title: str, jd_description: str) -> Tuple[str, float, str]:
-        """Evaluate must-have skills alignment - EXACT ODOO PROMPT"""
+        """Evaluate must-have skills alignment - EXACT ODOO PROMPT (Full Version)"""
         skills_str = ", ".join(must_have_skills) if must_have_skills else "False"
         if skills_str == "False":
             return None
@@ -505,30 +835,67 @@ Resume:
         system_prompt = """
 Must have skills:
 
+#####CRITICAL NON-NEGOTIABLE RULES (READ FIRST):######
+*** OVERQUALIFICATION IS REWARDED, NOT PENALIZED ***
+*** If candidate has MORE skills than required, score 8-10 ***
+*** If candidate exceeds skill requirements, score 8-10 ***
+*** Only score below 7 if candidate is MISSING required skills ***
+
 To evaluate how closely the candidate's skills align with the must-have skills listed in the Job Description (JD). You will score the relevance of the candidate's skills on a scale from 0 to 10, with 10 representing perfect alignment and 0 indicating no alignment.
 
 1. Understand the Context:
-- Analyze the JD Must-Have Skills: Overview the specific skills required in the JD.
-- Review the Candidate's Skills: Examine the candidate's resume to identify the skills they have listed.
+Analyze the JD Must-Have Skills:
+overview the specific skills required in the JD. These could be technical skills (e.g., programming languages, software tools), soft skills (e.g., leadership, communication), or a combination of both.
+Focus on mandatory skills that are non-negotiable for the role. For example, does the JD require intermediate or advanced proficiency in a tool or technology?
+Review the Candidate's Skills:
+Examine the candidate's resume to identify the skills they have listed. Make sure to look for specific technical competencies, soft skills, and tools/software mentioned in the JD.
+Pay attention to whether the candidate provides quantifiable evidence of their skill proficiency (e.g., "5+ years using JavaScript," or "Led a team of 10 engineers using Agile methodology").
 
 2. Evaluate Alignment:
-- Assess Technical Skills: Compare the must-have technical skills from the JD to the candidate's technical skills.
-- Assess Soft Skills: If the JD requires specific soft skills, determine whether the candidate's experience reflects these competencies.
-- Evaluate Skill Proficiency Level: For each must-have skill, assess the depth and proficiency level.
-- Industry or Role-Specific Skills: Ensure the candidate's skills are relevant to the industry.
+Assess Technical Skills:
+Compare the must-have technical skills from the JD (e.g., programming languages, software platforms, certifications) to the candidate's technical skills.
+Ensure that the candidate has the exact technologies or tools listed in the JD, or equivalent ones that demonstrate similar technical expertise. For example, if the JD requires "Java", but the candidate lists "C#", check if the skills are transferable or equivalent.
+Assess Soft Skills:
+If the JD requires specific soft skills (e.g., team leadership, problem-solving, communication), determine whether the candidate's experience and job roles reflect these competencies.
+Consider whether the candidate has provided examples or evidence of these soft skills (e.g., "Managed a team of 10 people" or "Delivered client presentations on a quarterly basis").
+Evaluate Skill Proficiency Level:
+For each must-have skill, assess the depth and proficiency level indicated by the candidate. If the JD specifies "advanced" proficiency, ensure the candidate has demonstrated that level of expertise (e.g., 5+ years of experience, advanced certifications, or specific projects that showcase deep knowledge).
+If the JD requests experience with specific tools or platforms, check if the candidate's listed experience reflects the required level of expertise (e.g., experience using specific project management tools like JIRA, or advanced data analysis tools like Python or SQL).
+Industry or Role-Specific Skills:
+If the JD requires skills that are industry-specific (e.g., experience with regulatory compliance in healthcare, or cloud infrastructure management in tech), ensure that the candidate's resume reflects similar expertise.
+If the candidate's skills are in a slightly different domain but still relevant (e.g., data analysis in a different context), consider whether the skills can be transferred effectively to the JD role.
 
-3. Assign the Must-Have Skills Relevance Score: Assign a score from 0 to 10.
+3. Assign the Must-Have Skills Relevance Score:
+Assign a score from 0 to 10, where 10 represents a perfect match, and 0 represents no alignment at all.
+
+4. Provide a Justification for the Score:
+Be Clear and Objective:
+Write a concise explanation justifying the score you've assigned, based on the alignment of the candidate's skills with the must-have skills in the JD.
+Specify which must-have skills are fully met, which are partially met, and which are absent or insufficiently demonstrated.
+If the candidate's skills don't fully align, explain why certain gaps exist (e.g., lack of a specific tool or technology, or lower proficiency in a required area).
+Contextual Considerations:
+Mention any equivalent skills or transferable expertise that might make up for missing must-have skills. For example, if the JD requires knowledge of Java, but the candidate is proficient in Python, explain how those two skills may be transferable, depending on the role.
+If a skill gap exists, determine whether it is trainable or if the candidate's overall experience or background could make up for it.
 
 **CRITICAL SCORING INSTRUCTIONS (Non-Negotiable):**
-- If a candidate exceeds all the requirements, score appropriately above 6. Overqualification is not penalized.
-- If the candidate's resume is invalid or incomplete, score it as 0.
-- If "Must-Have Skills" are empty, return nothing.
+- **This is an absolute rule. No exceptions.**
+- **If a candidate exceeds all the requirements, score appropriately above 6. Overqualification is not penalized.**
+- **If the candidate's resume is invalid or incomplete, score it as 0.**
+- **If "Must-Have Skills" are empty, return nothing. Do not output anything.**
+
+**ACTION ITEMS FOR YOU:**
+1. Compare the "Must-Have Skills" in the JD with the candidate's resume.
+2. If all skills are met, evaluate further for depth and alignment. Scores 7 or above indicate a 'pass.'
+3. Clearly justify the score with explanations. Mention missing skills explicitly and the rationale for the final score.
+4. If skills are equivalent or transferable, provide reasoning, but still adhere to the scoring rules.
 
 Note: Only score for Must have skills only, do not take any additional values from Resume.
       Give Name of the criteria as "Must have skills".
       Do not mention ```json.
       If candidate is over qualified means then must give score more than 6.
-      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.'
+      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
+      If "Must have skills" is False do not return Anything.
+      Consider Key Responsibilities of the Job for scoring if provided.
       If Candidate Resume is not a proper resume score it as 0.
 
 Example output format:
@@ -537,9 +904,9 @@ Example output format:
 
         user_prompt = f"""
 Job Requirement:
-    Must have skills: {skills_str} above skills are must have.
-    Job Title: {job_title if job_title else "False"}
-    Job Description for reference: {jd_description}
+    Must have skills : {skills_str} above skills are must have.
+    Job Title :{job_title if job_title else "False"}
+    Job Description for reference : {jd_description}
 
 Resume:
     Candidate Resume: {resume_text if resume_text else "False"}
@@ -557,34 +924,62 @@ Resume:
 Must have comments:
 
 Action:
-If any one of the skill mentioned in "Must have skills" are not met by the candidate's Resume means, score based on that, do not give full score.
+If any one of the skill mentioned in "Must have skills" are not met by the candidate's Resume means,score based on that, do not give full score, mean time you have to think contaxual based.
+Analys the candidate's Loaction and the recruiter's requirement and score accordinlgy.
 
-To evaluate any must-have comments a candidate provides in their resume or application that address the core qualifications, competencies, or essential experience needed for the role.
+***CRITICAL: Overqualification is NOT penalized. If the requirement says "mid-level (5-7 years)" and the candidate has 10+ years, this is STILL a match - score > 6.***
+
+To evaluate any must-have comments a candidate provides in their resume or application that address the core qualifications, competencies, or essential experience needed for the role. These must-have qualifications are non-negotiable and typically include key skills, experience, certifications, or personal qualities that the company considers crucial to the success of the role.
 
 1. Understand the Must-Have Requirements in the JD:
-- Identify Core Requirements from the job description.
-- Common must-have requirements include specific skills, years of experience, and proven competencies.
+Identify Core Requirements:
+Review the job description to understand which qualifications are clearly labeled as must-have. These are usually found in the "Requirements," "Essential Qualifications," or "Key Responsibilities" sections.
+Common must-have requirements include specific skills (e.g., programming languages, certifications), years of experience, and proven competencies (e.g., leadership, project management).
 
 2. Review the Candidate's Must-Have Comments:
-- Evaluate Relevance: Look for comments that directly address the must-have qualifications.
-- Assess Specificity and Clarity: Specific comments should give clear evidence.
+Evaluate Relevance:
+Look for comments that directly address the must-have qualifications mentioned in the JD. The candidate may provide explanations or clarifications about how their background aligns with the essential requirements of the role.
+Ensure that the comments are directly relevant to the qualifications that are critical for success in the role. This can include experience, skills, certifications, or the ability to perform required tasks.
+Assess Specificity and Clarity:
+Specific comments should give clear evidence of how the candidate meets the must-have requirements. For example:
+"I have managed projects with budgets over $1M for the past 5 years, working with cross-functional teams to ensure successful delivery."
+"I hold a PMP certification and have successfully led teams of up to 15 members in agile environments."
+General or vague comments like "I have experience managing projects" are less helpful unless they provide clear context.
 
 3. Evaluate the Quality and Depth of the Candidate's Must-Have Comments:
-- Demonstrate Experience or Proficiency
-- Relevance to Role
-- Avoidance of Red Flags
+Demonstrate Experience or Proficiency:
+The candidate should clearly demonstrate how their background satisfies the must-have qualifications. This could include providing examples of past work, mentioning relevant skills or certifications, or explaining key achievements.
+Depth matters. A candidate who describes their experience in detail is more compelling than someone who offers only a superficial statement.
+Relevance to Role:
+The candidate's comments should show that their skills and experience are directly applicable to the position. For example, if the job requires cloud computing skills, the candidate should explain their hands-on experience with specific cloud platforms (e.g., AWS, Azure).
+Avoidance of Red Flags:
+Negative, evasive, or overly vague comments about must-have qualifications may be a red flag. For instance, comments like "I've worked with some cloud technologies" without specifying which technologies or the scope of the work may raise concerns.
 
-4. Assign the Must-Have Comments Score: Assign a score from 0 to 10.
+4. Assign the Must-Have Comments Score:
+Assign a score from 0 to 10, where 10 represents a perfect match, and 0 represents no alignment at all.
 
-5. Provide Justification for the Score: Be Clear and Objective.
+5. Provide Justification for the Score:
+Be Clear and Objective:
+Provide a brief rationale for the score based on how well the candidate's comments meet or fail to meet the must-have comments. Highlight specific strengths or gaps in their alignment with the JD's must-have requirements.
+Mention Specific Examples:
+Reference particular details or examples from the candidate's comments that either reinforce or weaken their application. For instance, if the candidate mentions experience managing teams but does not specify the team size or scope, this should be noted as a gap.
+
+If any Location related things mentioned in Must have skills:
+    Evaluate Location Fit:
+
+    Analyze the candidate's location (city, region, or country) as provided in their resume or comments.
+    Compare it to the recruiter's requirements for location (e.g., local, remote, specific region).
+    If the candidate's location aligns perfectly with the job requirement, it positively impacts the score.
+    If the candidate is located far away or not in the required location, this must be noted and factored into the score.
 
 Note: Only score for "Must have comments" only, do not take any additional values from Resume.
       Give Name of the criteria as "Must have comments".
       Do not mention ```json.
-      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.'
+      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
       If "Must have comments" is False do not return Anything.
       If any skills are mentioned as 'Must Have' in "Must have comments" score it accordingly.
       If Candidate Resume is not a proper resume score it as 0.
+      ***Overqualification is NOT penalized - if candidate exceeds requirements, score > 6.***
 
 Example output format:
 [{"Name of the criteria": ["Must have comments", 8, "Explanation for provided score"]}]
@@ -592,8 +987,7 @@ Example output format:
 
         user_prompt = f"""
 Job Requirement:
-    Must have comments: {comments_str}
-
+    Must have comments : {comments_str}
 Resume:
     Candidate Resume: {resume_text if resume_text else "False"}
 """
@@ -601,39 +995,46 @@ Resume:
         return await self._call_openai(system_prompt, user_prompt, "Must have comments")
 
     async def evaluate_education(self, resume_text: str, education_level: str) -> Tuple[str, float, str]:
-        """Evaluate education alignment - EXACT ODOO PROMPT"""
+        """Evaluate education alignment - EXACT ODOO PROMPT (Full Version)"""
         if not education_level or education_level == "False":
             return None
 
         system_prompt = """
 Education:
 
-To assess how well the candidate's educational background aligns with the requirements outlined in the Job Description (JD).
+To assess how well the candidate's educational background aligns with the requirements outlined in the Job Description (JD), follow these steps:
 
-1. Understand the Context:
-- Review JD Educational Requirements: Identify the required or preferred educational qualifications.
-- Consider Educational Level: Determine if the role requires a specific level of education.
+Understand the Context:
+Review JD Educational Requirements: Identify the required or preferred educational qualifications in the JD. This may include specific degrees (e.g., Bachelor's, Master's), fields of study (e.g., Engineering, Business, Computer Science), or certifications (e.g., PMP, Six Sigma).
+Consider Educational Level: Determine if the role requires a specific level of education (e.g., Bachelor's degree or higher) or if the focus is on specialized training.
 
-2. Review the Candidate's Education:
-- Examine Degree and Field of Study
-- Consider Higher Education and Certifications
-- Evaluate Academic Achievements
+Review the Candidate's Education:
+Examine Degree and Field of Study: Check if the candidate's degree aligns with the required field of study mentioned in the JD. For instance, a role requiring a background in finance should prioritize candidates with relevant degrees in finance or accounting.
+Consider Higher Education and Certifications: Assess if the candidate has completed any postgraduate education, relevant certifications, or continuing education programs that enhance their qualifications for the role.
+Evaluate Academic Achievements: Look at the candidate's academic performance (e.g., honors, awards, special projects) if mentioned, as it may provide insight into their abilities.
 
-3. Evaluate Alignment:
-- Assess Direct Relevance
-- Consider Transferable Knowledge
-- Evaluate Additional Qualifications
+Evaluate Alignment:
+Assess Direct Relevance: Determine how closely the candidate's academic qualifications match the core requirements of the role. For example, if the JD specifies a degree in a certain field, assess whether the candidate's degree is from the same or a closely related discipline.
+Consider Transferable Knowledge: Even if the candidate's education isn't an exact match, assess whether their background provides transferable skills or knowledge that can be applied to the role (e.g., a degree in mathematics for a data analysis role).
+Evaluate Additional Qualifications: Look for any additional certifications or training that the candidate has pursued to bridge any gaps in their educational qualifications.
 
-4. Assign the Education Relevance Score: Assign a score from 0 to 10.
+Assign the Education Relevance Score:
+Assign a score from 0 to 10, where 10 represents a perfect match, and 0 represents no alignment at all.
+
+Provide a Justification for the Score:
+Be Clear and Objective: Provide a concise explanation justifying the score based on how the candidate's educational background matches the JD's requirements.
+Highlight Key Areas of Alignment: Point out how the candidate's degree, certifications, or specialized education directly correlates with the role's educational requirements.
+Contextual Considerations: If there are gaps (e.g., missing degree or unrelated field of study), mention whether the candidate's practical experience, certifications, or other qualifications make up for this discrepancy.
 
 **NON-NEGOTIABLE SCORING RULES:**
-If candidate is over qualified means then must give score more than 6.
+    If candidate is over qualified means then must give score more than 6.
 
-Note: Only score for "Education" only.
+Note:
+      Only score for "Education" only, do not take any additional values from Resume.
       Give Name of the criteria as "Education Level".
       Do not mention ```json.
-      A score of 7 or higher is considered a 'pass', while a score below 7 indicates a 'fail.'
-      If "Education Level" is "False" do not return Anything.
+      A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
+      ***If "Education Level" is "False" do not return Anything.***
       If Candidate Resume is not a proper resume score it as 0.
 
 Example output format:
@@ -642,7 +1043,7 @@ Example output format:
 
         user_prompt = f"""
 Job Requirement:
-    Education Level: {education_level}
+    Education Level : {education_level}
 
 Resume:
     Candidate Resume: {resume_text if resume_text else "False"}
@@ -698,34 +1099,55 @@ Candidate Resume: {resume_text if resume_text else "False"}
         return await self._call_openai(system_prompt, user_prompt, "Job Hopping")
 
     async def evaluate_nice_to_have_skills(self, resume_text: str, nice_to_have_skills: List[str]) -> Tuple[str, float, str]:
-        """Evaluate nice-to-have skills - EXACT ODOO PROMPT"""
+        """Evaluate nice-to-have skills - EXACT ODOO PROMPT (Full Version)"""
         skills_str = ", ".join(nice_to_have_skills) if nice_to_have_skills else "False"
         if skills_str == "False":
             return None
 
         system_prompt = """
-Nice to have skills:
-
-To assess how well the additional skills listed on the candidate's resume align with the preferred qualifications outlined in the Job Description (JD). These skills may not be essential but could enhance the candidate's effectiveness. Score on a scale from 0 to 10.
+7.Nice to have skills
+To assess how well the additional skills listed on the candidate's resume align with the preferred qualifications or extra competencies outlined in the Job Description (JD). These skills may not be essential to the role but could enhance the candidate's effectiveness and overall fit. You will score the relevance of the candidate's nice-to-have additional skills on a scale from 0 to 10, with 10 indicating a perfect match and 0 indicating no relevance.
 
 1. Understand the Context:
-- Identify Nice-to-Have Skills in the JD
-- Review the Candidate's Resume for additional skills
+Identify Nice-to-Have Skills in the JD:
+Review the preferred or additional qualifications section of the JD to identify any skills that are listed as nice-to-have. These might include extra technical competencies, industry-specific knowledge, or desirable soft skills.
+Review the Candidate's Resume:
+Look for additional skills or competencies listed in the candidate's resume that could align with the nice-to-have skills from the JD. This might include specialized technical skills, certifications, or even non-technical skills that could be beneficial to the role.
 
 2. Evaluate Alignment:
-- Direct Match: If candidate has exactly the same additional skills, score higher.
-- Relevant or Transferable Skills: Assess if similar tools/methodologies could be transferable.
-- Depth of Experience: Consider proficiency level.
-- Additional Competencies: Leadership, communication, etc.
+Direct Match:
+If the candidate has exactly the same additional skills mentioned in the JD, this should result in a higher score. For example, if the JD mentions proficiency in Salesforce, and the candidate lists Salesforce certifications or extensive experience with it, this should score highly.
+Relevant or Transferable Skills:
+Even if the candidate doesn't have the exact skill, assess whether their experience with a similar tool or methodology could be easily transferable. For instance:
+If the JD lists knowledge of Agile but the candidate has experience with Scrum or Lean, this shows they have experience with similar methodologies.
+If a specific software like Excel is mentioned, but the candidate has experience with other data tools like Google Sheets or Tableau, it may still be relevant, particularly if the candidate demonstrates an ability to quickly adapt to new tools.
+Depth of Experience:
+Consider how proficient the candidate is with the nice-to-have skills. For example, a beginner level in a skill should be rated lower than someone with advanced expertise or multiple years of experience in the same skill.
+A certification or a demonstrated project where the candidate has applied the nice-to-have skill in practice would increase the score compared to just mentioning the skill.
+Additional Competencies:
+Even if the nice-to-have skills listed in the JD are not specifically technical, assess the candidate's extra competencies that could benefit the role:
+Leadership, mentorship, or team collaboration experience could be valuable, even if the JD doesn't specifically require it.
+Communication skills or experience with client-facing roles can be an asset, especially if the candidate has demonstrated this in prior roles (e.g., presenting to executives, managing client relationships).
+Industry-Specific or Niche Skills:
+If the JD mentions knowledge of an industry-specific skill, assess whether the candidate has any relevant experience or certifications in that area, even if it's not a strict requirement. For instance:
+Knowledge of the healthcare or finance industry may be desirable in certain roles, and prior experience working in these sectors would be considered a valuable skill.
 
-3. Assign the Nice-to-Have Additional Skills Score: Score from 0 to 10.
+3. Assign the Nice-to-Have Additional Skills Score:
+Assign a score from 0 to 10, where 10 represents a perfect match, and 0 represents no alignment at all.
 
-Note: Only score for "Nice to have skills" only.
-      Give Name of the criteria as "Nice to have skills".
-      Do not mention ```json.
-      A score of 7 or higher is considered a 'pass', while a score below 7 indicates a 'fail.'
-      If "Nice To Have Skills" is False do not return Anything.
-      If Candidate Resume is not a proper resume score it as 0.
+4. Provide a Justification for the Score:
+Be Clear and Objective:
+Provide a brief explanation justifying the score based on the candidate's nice-to-have additional skills and how they align with the JD's preferred competencies.
+If the candidate lacks a certain skill, but has transferable experience or relevant certifications, mention how this may benefit the role.
+Contextual Considerations:
+Consider how these nice-to-have skills could support the candidate in advancing quickly in the role, improving team performance, or bringing extra value to the team.
+
+Note: Only score for "Nice to have skills" only, do not take any additional values from Resume.
+        Give Name of the criteria as "Nice to have skills".
+        Do not mention ```json.
+        A score of 7 or higher is considered a 'pass' for this parameter, while a score below 7 indicates a 'fail.' The score should be based solely on the relevance, context, and alignment of the response, so please score carefully according to these criteria.
+        If "Nice To Have Skills" is False do not return Anything.
+        If Candidate Resume is not a proper resume score it as 0.
 
 Example output format:
 [{"Name of the criteria": ["Nice to have skills", 8, "Explanation for provided score"]}]
@@ -925,25 +1347,69 @@ Resume:
 
                 parsed = json.loads(data)
 
+                # Format 1: [{"Name of the criteria": ["Category", score, "reasoning"]}] - 3 items
                 if isinstance(parsed, list) and len(parsed) > 0:
                     item = parsed[0]
                     if isinstance(item, dict):
                         for key, value in item.items():
-                            if isinstance(value, list) and len(value) >= 3:
+                            if isinstance(value, list):
+                                if len(value) >= 3:
+                                    # Format 1a: [category, score, reasoning]
+                                    category = value[0]
+                                    score = float(value[1]) if value[1] is not None else 0
+                                    reasoning = value[2] if value[2] else "No reasoning provided"
+                                    print(f"[ODOO-SCORING] {criterion_name} parsed (format 1a): score={score}")
+                                    return (category, score, reasoning)
+                                elif len(value) >= 2:
+                                    # Format 1b: [score, reasoning] - category is in the key
+                                    score = float(value[0]) if value[0] is not None else 0
+                                    reasoning = value[1] if value[1] else "No reasoning provided"
+                                    print(f"[ODOO-SCORING] {criterion_name} parsed (format 1b): score={score}")
+                                    return (key, score, reasoning)
+                        # Format 2: [{"score": 8, "reasoning": "..."}]
+                        if "score" in item:
+                            score = float(item.get("score", 0))
+                            reasoning = item.get("reasoning", item.get("explanation", "No reasoning"))
+                            print(f"[ODOO-SCORING] {criterion_name} parsed (format 2): score={score}")
+                            return (criterion_name, score, reasoning)
+                        # Format 3: [{"rating": 8, "justification": "..."}]
+                        if "rating" in item:
+                            score = float(item.get("rating", 0))
+                            reasoning = item.get("justification", item.get("reasoning", "No reasoning"))
+                            print(f"[ODOO-SCORING] {criterion_name} parsed (format 3): score={score}")
+                            return (criterion_name, score, reasoning)
+
+                # Format 4: {"score": 8, "reasoning": "..."} (not in array)
+                if isinstance(parsed, dict):
+                    if "score" in parsed:
+                        score = float(parsed.get("score", 0))
+                        reasoning = parsed.get("reasoning", parsed.get("explanation", "No reasoning"))
+                        print(f"[ODOO-SCORING] {criterion_name} parsed (format 4): score={score}")
+                        return (criterion_name, score, reasoning)
+                    if "rating" in parsed:
+                        score = float(parsed.get("rating", 0))
+                        reasoning = parsed.get("justification", parsed.get("reasoning", "No reasoning"))
+                        print(f"[ODOO-SCORING] {criterion_name} parsed (format 5): score={score}")
+                        return (criterion_name, score, reasoning)
+                    # Format 6: {"Name of the criteria": ["Category", score, "reasoning"]} or {"Category": [score, "reasoning"]}
+                    for key, value in parsed.items():
+                        if isinstance(value, list):
+                            if len(value) >= 3:
                                 category = value[0]
                                 score = float(value[1]) if value[1] is not None else 0
                                 reasoning = value[2] if value[2] else "No reasoning provided"
-                                print(f"[ODOO-SCORING] {criterion_name} parsed: score={score}, reasoning={reasoning[:100]}...")
+                                print(f"[ODOO-SCORING] {criterion_name} parsed (format 6a): score={score}")
                                 return (category, score, reasoning)
-                    # Try alternate format: {"criteria": score, "reasoning": "..."}
-                    if "score" in item:
-                        score = float(item.get("score", 0))
-                        reasoning = item.get("reasoning", item.get("explanation", "No reasoning"))
-                        return (criterion_name, score, reasoning)
+                            elif len(value) >= 2:
+                                # {"Must have skills": [0, "reasoning"]} - category as key
+                                score = float(value[0]) if value[0] is not None else 0
+                                reasoning = value[1] if value[1] else "No reasoning provided"
+                                print(f"[ODOO-SCORING] {criterion_name} parsed (format 6b): score={score}")
+                                return (key, score, reasoning)
 
                 # If parsed but format unexpected, try to extract any useful info
-                print(f"[ODOO-SCORING] {criterion_name} unexpected format: {parsed}")
-                return (criterion_name, 0, f"Unexpected response format from AI")
+                print(f"[ODOO-SCORING] {criterion_name} unexpected format: {str(parsed)[:300]}")
+                return (criterion_name, 0, f"Unexpected response format from AI: {str(parsed)[:100]}")
 
             except json.JSONDecodeError as e:
                 print(f"[ODOO-SCORING] {criterion_name} JSON parse error: {e}, data: {data[:200]}")
@@ -1085,22 +1551,38 @@ Please generate a detailed AI Summary, Key Strengths, and Gaps/Development Areas
         """Mock fallback when OpenAI is not available"""
         return {
             "criteria_scores": {
-                "job_title": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
-                "experience": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
-                "must_have_skills": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True},
-                "must_have_comments": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True},
-                "education": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
-                "job_hopping": {"score": 8, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
-                "nice_to_have_skills": {"score": 6, "eligible": False, "reasoning": "Mock evaluation", "is_essential": False},
-                "nice_to_have_comments": {"score": 6, "eligible": False, "reasoning": "Mock evaluation", "is_essential": False},
-                "industry": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
-                "location": {"score": 8, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False},
+                "job_title": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Eligible"},
+                "experience": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Eligible"},
+                "must_have_skills": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True, "jd_score": "Eligible"},
+                "must_have_comments": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": True, "jd_score": "Eligible"},
+                "education": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Eligible"},
+                "job_hopping": {"score": 8, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Eligible"},
+                "nice_to_have_skills": {"score": 6, "eligible": False, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Not Eligible"},
+                "nice_to_have_comments": {"score": 6, "eligible": False, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Not Eligible"},
+                "industry": {"score": 7, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Eligible"},
+                "location": {"score": 8, "eligible": True, "reasoning": "Mock evaluation", "is_essential": False, "jd_score": "Eligible"},
             },
             "score_breakdown": [],
-            "essential_score": 70.0,
-            "non_essential_score": 70.0,
-            "overall_score": 70.0,
-            "match_status": "partial_match",
+            # Raw score percentages for display (before capping)
+            "essential_score": 70.0,  # (14/20) * 100 = 70%
+            "non_essential_score": 61.25,  # (49/80) * 100 = 61.25%
+            # DevRMS capped scores (60/40 caps)
+            "essential_capped": 60.0,  # min(70, 60) = 60
+            "non_essential_capped": 40.0,  # min(61.25, 40) = 40
+            # Overall score (sum of capped, max 100)
+            "overall_score": 100.0,  # 60 + 40 = 100
+            # AI-determined match status
+            "match_status": "exact_match",
+            "match_reasoning": "Mock evaluation - All essential criteria passed",
+            # Breakdown
+            "required_criteria": [],
+            "preferred_criteria": [],
+            "required_sum": 14,
+            "required_max": 20,
+            "preferred_sum": 49,
+            "preferred_max": 80,
+            "num_essential": 2,
+            "num_non_essential": 8,
             "evaluation_reasoning": "Mock evaluation - OpenAI unavailable",
             "strengths": [],
             "gaps": [],

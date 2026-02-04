@@ -31,7 +31,25 @@ from app.services.email import send_password_reset_otp, verify_password_reset_ot
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_current_user, CurrentUser
-from app.services.activity_logging import log_login, log_logout
+from app.services.activity_logging import log_login, log_logout, log_activity_async
+
+
+def log_login_failed(email: str, reason: str, error_message: str, ip_address: str = None):
+    """Log failed login attempt to control plane (fire-and-forget)"""
+    # For failed logins, we don't have tenant_id - use a placeholder UUID
+    from uuid import UUID
+    placeholder_tenant = UUID("00000000-0000-0000-0000-000000000000")
+    log_activity_async(
+        tenant_id=placeholder_tenant,
+        user_id=None,
+        user_email=email,
+        activity_type="USER_LOGIN_FAILED",
+        metadata={
+            "reason": reason,
+            "error_message": error_message,
+        },
+        ip_address=ip_address,
+    )
 from app.models.user import User
 import re
 
@@ -72,6 +90,14 @@ async def login(
             )
         except Exception:
             pass  # Don't fail login on audit error
+
+        # Log failed login to control plane (fire-and-forget)
+        log_login_failed(
+            email=request.email,
+            reason=result.code.value,
+            error_message=result.message,
+            ip_address=req.client.host if req.client else None,
+        )
 
         # Return user-friendly error message based on error code
         raise HTTPException(
@@ -200,20 +226,50 @@ async def get_current_user_info(
     from datetime import datetime
     from sqlalchemy import text
 
-    # Get plan_id from tenant record
+    # Get plan_id and tenant status info from tenant record
     plan_id = None
     is_trial = None
+    tenant_status = None
+    suspension_reason = None
+    suspension_notes = None
+    suspended_at = None
+
     try:
         result = await db.execute(
-            text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+            text("""
+                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at
+                FROM tenants WHERE id = :tenant_id
+            """),
             {"tenant_id": current_user.tenant_id}
         )
         row = result.fetchone()
         if row:
             plan_id = row[0]
             is_trial = plan_id == 1 if plan_id else True
+            tenant_status = row[1]
+            db_suspension_reason = row[2]
+            suspension_notes = row[3]
+            suspended_at = row[4]
+
+            # Map suspension reason code to user-friendly message
+            if tenant_status == "SUSPENDED" and db_suspension_reason:
+                reason_map = {
+                    "POLICY_VIOLATION": "Your account has been suspended due to a policy violation. Please contact support for more information.",
+                    "NON_PAYMENT": "Your account has been suspended due to payment issues. Please update your payment method to restore access.",
+                    "SECURITY_CONCERN": "Your account has been suspended for security review. Our team is investigating and will contact you shortly.",
+                    "ABUSE": "Your account has been suspended due to a terms of service violation. Please contact support for details.",
+                    "REQUESTED_BY_TENANT": "Your account has been suspended at your organization's request. Please contact your administrator.",
+                    "OTHER": "Your account has been suspended. Please contact support for assistance.",
+                }
+                suspension_reason = reason_map.get(db_suspension_reason, db_suspension_reason)
+
+                # If suspension_notes contains a custom message from control plane, use it
+                if suspension_notes:
+                    suspension_reason = f"{suspension_reason} Reason: {suspension_notes}"
     except Exception as e:
-        print(f"[AUTH] Error fetching plan_id: {e}")
+        print(f"[AUTH] Error fetching tenant info: {e}")
+
+    # Suspension reason is read from local DB (synced by control plane when tenant is suspended)
 
     # Only tenant admins can upgrade plan and manage billing
     can_upgrade_plan = current_user.is_tenant_admin or current_user.role.lower() == "admin"
@@ -221,19 +277,48 @@ async def get_current_user_info(
 
     # Get display name for role
     from app.utils.role_utils import get_role_display_name
-    role_display = get_role_display_name(current_user.role)
 
+    # Check if user has a custom role assigned in user_roles table
+    custom_role_name = None
+    custom_role_code = None
+    try:
+        # Query user_roles to find custom role
+        result = await db.execute(
+            text("""
+                SELECT r.code, r.name
+                FROM user_roles ur
+                JOIN roles r ON ur.role_id = r.id
+                WHERE ur.user_id = :user_id AND ur.is_active = true
+                ORDER BY ur.assigned_at DESC
+                LIMIT 1
+            """),
+            {"user_id": str(current_user.id)}
+        )
+        role_row = result.fetchone()
+        if role_row:
+            custom_role_code = role_row[0]
+            custom_role_name = role_row[1]
+            print(f"[AUTH] User has custom role: {custom_role_code} ({custom_role_name})")
+    except Exception as e:
+        print(f"[AUTH] Error fetching custom role: {e}")
+
+    # Use custom role if available, otherwise use base role
+    final_role = custom_role_code if custom_role_code else current_user.role
+    role_display = custom_role_name if custom_role_name else get_role_display_name(current_user.role)
+
+    # Build full permissions response with ALL granular permissions
     return UserResponse(
         id=current_user.id,
         tenant_id=current_user.tenant_id,
         email=current_user.email,
         name=current_user.name,
-        role=current_user.role,
+        role=final_role,  # Use custom role if available
         role_display=role_display,
         phone=None,  # CurrentUser doesn't have phone
         avatar_url=None,  # CurrentUser doesn't have avatar_url
         is_active=True,  # If we got here, user is active
         permissions=PermissionsResponse(
+            # Legacy permissions
             can_create_jd=current_user.can_create_jd,
             can_manage_jd=current_user.can_manage_jd,
             can_upload_resumes=current_user.can_upload_resumes,
@@ -243,6 +328,65 @@ async def get_current_user_info(
             can_view_analytics=current_user.can_view_analytics,
             can_manage_settings=current_user.can_manage_settings,
             can_manage_users=current_user.can_manage_users,
+            can_manage_roles=getattr(current_user, 'can_manage_roles', False),
+            can_view_billing=getattr(current_user, 'can_view_billing', False),
+            can_view_invoices=getattr(current_user, 'can_view_invoices', False),
+            can_view_usage=getattr(current_user, 'can_view_usage', False),
+            # Granular permissions - Job Descriptions
+            can_read_jd=getattr(current_user, 'can_view_jd', False),  # Frontend expects can_read_jd
+            can_view_jd=getattr(current_user, 'can_view_jd', False),
+            can_update_jd=getattr(current_user, 'can_update_jd', False),
+            can_delete_jd=getattr(current_user, 'can_delete_jd', False),
+            # Granular permissions - Resumes
+            can_view_resumes_granular=getattr(current_user, 'can_view_resumes_granular', False),
+            can_create_resumes=getattr(current_user, 'can_create_resumes', False),
+            can_update_resumes=getattr(current_user, 'can_update_resumes', False),
+            can_delete_resumes=getattr(current_user, 'can_delete_resumes', False),
+            # Granular permissions - Internal Database
+            can_view_internal_db=getattr(current_user, 'can_view_internal_db', False),
+            can_create_internal_db=getattr(current_user, 'can_create_internal_db', False),
+            can_update_internal_db=getattr(current_user, 'can_update_internal_db', False),
+            can_delete_internal_db=getattr(current_user, 'can_delete_internal_db', False),
+            # Granular permissions - Assessments
+            can_view_assessments=getattr(current_user, 'can_view_assessments', False),
+            can_update_assessments=getattr(current_user, 'can_update_assessments', False),
+            can_delete_assessments=getattr(current_user, 'can_delete_assessments', False),
+            # Granular permissions - Analytics
+            can_view_analytics_granular=getattr(current_user, 'can_view_analytics_granular', False),
+            can_export_analytics=getattr(current_user, 'can_export_analytics', False),
+            # Granular permissions - Settings
+            can_view_settings=getattr(current_user, 'can_view_settings', False),
+            can_update_settings=getattr(current_user, 'can_update_settings', False),
+            can_delete_settings=getattr(current_user, 'can_delete_settings', False),
+            # Granular permissions - Users
+            can_view_users=getattr(current_user, 'can_view_users', False),
+            can_create_users=getattr(current_user, 'can_create_users', False),
+            can_update_users=getattr(current_user, 'can_update_users', False),
+            can_delete_users=getattr(current_user, 'can_delete_users', False),
+            # Granular permissions - Roles
+            can_view_roles=getattr(current_user, 'can_view_roles', False),
+            can_create_roles=getattr(current_user, 'can_create_roles', False),
+            can_update_roles=getattr(current_user, 'can_update_roles', False),
+            can_delete_roles=getattr(current_user, 'can_delete_roles', False),
+            # Granular permissions - Billing
+            can_view_billing_granular=getattr(current_user, 'can_view_billing_granular', False),
+            can_manage_billing=getattr(current_user, 'can_manage_billing', False),
+            can_update_billing=getattr(current_user, 'can_update_billing', False),
+            # Granular permissions - Invoices
+            can_view_invoices_granular=getattr(current_user, 'can_view_invoices_granular', False),
+            can_create_invoices=getattr(current_user, 'can_create_invoices', False),
+            can_update_invoices=getattr(current_user, 'can_update_invoices', False),
+            can_delete_invoices=getattr(current_user, 'can_delete_invoices', False),
+            # Granular permissions - Usage
+            can_view_usage_granular=getattr(current_user, 'can_view_usage_granular', False),
+            can_manage_usage=getattr(current_user, 'can_manage_usage', False),
+            # Feature flags permissions
+            can_run_scoring=getattr(current_user, 'can_run_scoring', False),
+            can_run_ai_interviews=getattr(current_user, 'can_run_ai_interviews', False),
+            can_run_ai_match=getattr(current_user, 'can_run_ai_match', False),
+            can_bulk_operations=getattr(current_user, 'can_bulk_operations', False),
+            can_export=getattr(current_user, 'can_export', False),
+            can_api_access=getattr(current_user, 'can_api_access', False),
         ),
         last_login=None,  # CurrentUser doesn't track this
         created_at=datetime.utcnow(),  # Placeholder
@@ -250,6 +394,11 @@ async def get_current_user_info(
         is_trial=is_trial,
         can_upgrade_plan=can_upgrade_plan,
         can_manage_billing=can_manage_billing_flag,
+        # Tenant status info for frontend display
+        tenant_status=tenant_status,
+        suspension_reason=suspension_reason,
+        suspension_notes=suspension_notes,
+        suspended_at=suspended_at,
     )
 
 

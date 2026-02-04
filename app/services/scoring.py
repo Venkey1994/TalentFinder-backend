@@ -102,6 +102,10 @@ class ScoringService:
         """
         job_id = f"score_{jd_id}_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}"
 
+        # Debug: Log input count
+        print(f"[SCORING-DEBUG] Input resume_ids count: {len(resume_ids)}")
+        print(f"[SCORING-DEBUG] Unique resume_ids: {len(set(str(r) for r in resume_ids))}")
+
         # Get all resumes
         query = select(Resume).where(
             and_(
@@ -113,6 +117,13 @@ class ScoringService:
             query = query.where(Resume.tenant_id == tenant_id)
         result = await self.db.execute(query)
         resumes = result.scalars().all()
+
+        # Debug: Log found count and missing IDs
+        print(f"[SCORING-DEBUG] Resumes found in DB: {len(resumes)}")
+        found_ids = {str(r.id) for r in resumes}
+        missing_ids = [str(rid) for rid in resume_ids if str(rid) not in found_ids]
+        if missing_ids:
+            print(f"[SCORING-DEBUG] Missing resume IDs: {missing_ids}")
 
         items = []
         for resume_id in resume_ids:

@@ -885,10 +885,19 @@ class ProvisioningService:
                     CREATE TABLE IF NOT EXISTS assessments (
                         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                         tenant_id UUID NOT NULL,
+                        sequence_number INTEGER,
                         jd_id UUID REFERENCES job_descriptions(id) ON DELETE CASCADE,
+                        jd_version INTEGER DEFAULT 1,
                         created_by UUID NOT NULL,
+                        jd_experience_level VARCHAR(50),
+                        jd_complexity VARCHAR(50),
+                        jd_primary_domain VARCHAR(100),
+                        jd_skill_depth JSONB DEFAULT '[]',
+                        jd_coding_required BOOLEAN DEFAULT FALSE,
+                        jd_supported_languages JSONB DEFAULT '[]',
                         title VARCHAR(500) NOT NULL,
                         description TEXT,
+                        version INTEGER DEFAULT 1,
                         duration_minutes INTEGER DEFAULT 30,
                         hr_enabled BOOLEAN DEFAULT TRUE,
                         hr_percentage INTEGER DEFAULT 0,
@@ -900,6 +909,7 @@ class ProvisioningService:
                         coding_percentage INTEGER DEFAULT 0,
                         coding_topics JSONB DEFAULT '[]',
                         coding_languages JSONB DEFAULT '[]',
+                        proctoring_enabled BOOLEAN DEFAULT TRUE,
                         status VARCHAR(50) DEFAULT 'draft',
                         published_at TIMESTAMP,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -977,6 +987,35 @@ class ProvisioningService:
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """))
+
+                # Create assessment_version_history table for tracking assessment changes
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS assessment_version_history (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        assessment_id UUID NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
+                        version INTEGER NOT NULL,
+                        title VARCHAR(255),
+                        description TEXT,
+                        hr_enabled BOOLEAN,
+                        hr_percentage INTEGER,
+                        hr_topics JSONB,
+                        technical_enabled BOOLEAN,
+                        technical_percentage INTEGER,
+                        technical_topics JSONB,
+                        coding_enabled BOOLEAN,
+                        coding_percentage INTEGER,
+                        coding_topics JSONB,
+                        coding_languages JSONB,
+                        changed_by UUID NOT NULL REFERENCES users(id),
+                        changed_by_name VARCHAR(255),
+                        change_summary TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+
+                # Create indexes for assessment_version_history
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_version_history_assessment_id ON assessment_version_history(assessment_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_version_history_version ON assessment_version_history(version)"))
 
                 # Create indexes
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_resumes_tenant ON resumes(tenant_id)"))
@@ -1385,6 +1424,139 @@ class ProvisioningService:
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_user ON team_membership_history(user_id, event_at)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_membership_team ON team_membership_history(team_id, event_at)"))
 
+                # ============================================
+                # Team Chat Tables
+                # ============================================
+
+                # Create chat_channels table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_channels (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT,
+                        type VARCHAR(20) NOT NULL DEFAULT 'channel',
+                        is_private BOOLEAN NOT NULL DEFAULT FALSE,
+                        created_by UUID NOT NULL,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channels_tenant_id ON chat_channels(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channels_type ON chat_channels(type)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channels_created_by ON chat_channels(created_by)"))
+
+                # Create chat_channel_members table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_channel_members (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        role VARCHAR(20) NOT NULL DEFAULT 'member',
+                        is_muted BOOLEAN NOT NULL DEFAULT FALSE,
+                        last_read_at TIMESTAMP WITH TIME ZONE,
+                        joined_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        CONSTRAINT uq_chat_channel_members UNIQUE (channel_id, user_id)
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channel_members_user_id ON chat_channel_members(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_channel_members_channel_id ON chat_channel_members(channel_id)"))
+
+                # Create chat_messages table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_messages (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        content TEXT NOT NULL,
+                        message_type VARCHAR(20) NOT NULL DEFAULT 'text',
+                        reply_to_id UUID REFERENCES chat_messages(id) ON DELETE SET NULL,
+                        is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+                        is_edited BOOLEAN NOT NULL DEFAULT FALSE,
+                        is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
+                        metadata JSONB,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_channel_id ON chat_messages(channel_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_user_id ON chat_messages(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_created_at ON chat_messages(created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_channel_created ON chat_messages(channel_id, created_at)"))
+
+                # Create chat_message_reactions table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS chat_message_reactions (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        message_id UUID NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        emoji VARCHAR(50) NOT NULL,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        CONSTRAINT uq_chat_message_reactions UNIQUE (message_id, user_id, emoji)
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_message_reactions_message_id ON chat_message_reactions(message_id)"))
+
+                # ============================================
+                # Notifications Table
+                # ============================================
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS notifications (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        user_id UUID NOT NULL,
+                        type VARCHAR(20) NOT NULL DEFAULT 'info',
+                        category VARCHAR(50) NOT NULL DEFAULT 'system',
+                        title VARCHAR(255) NOT NULL,
+                        message TEXT NOT NULL,
+                        action_label VARCHAR(100),
+                        action_url VARCHAR(500),
+                        entity_type VARCHAR(50),
+                        entity_id UUID,
+                        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+                        read_at TIMESTAMP WITH TIME ZONE,
+                        extra_data JSONB,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        expires_at TIMESTAMP WITH TIME ZONE
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_tenant_id ON notifications(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_user_id ON notifications(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_user_unread ON notifications(user_id, is_read)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_user_created ON notifications(user_id, created_at)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_notifications_tenant_user ON notifications(tenant_id, user_id)"))
+
+                # Create teams table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS teams (
+                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                        tenant_id UUID NOT NULL,
+                        name VARCHAR(255) NOT NULL,
+                        description TEXT,
+                        team_lead_id UUID,
+                        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                        created_by UUID,
+                        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_teams_tenant_id ON teams(tenant_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_teams_team_lead_id ON teams(team_lead_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_teams_is_active ON teams(is_active)"))
+
+                # Create team_members table
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS team_members (
+                        team_id UUID NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+                        user_id UUID NOT NULL,
+                        added_at TIMESTAMP WITH TIME ZONE DEFAULT NOW() NOT NULL,
+                        PRIMARY KEY (team_id, user_id)
+                    )
+                """))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_members_user_id ON team_members(user_id)"))
+                await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_team_members_team_id ON team_members(team_id)"))
+
                 # Create indexes for unit pool tables
                 await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_tenant_unit_pools_tenant_type ON tenant_unit_pools(tenant_id, unit_type)"))
                 await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_tenant_date ON unit_consumption_logs(tenant_id, created_at)"))
@@ -1441,40 +1613,145 @@ class ProvisioningService:
                     ('jd:read', 'View Job Description', 'View job descriptions', 'jd', 'read', TRUE),
                     ('jd:update', 'Update Job Description', 'Edit existing job descriptions', 'jd', 'update', TRUE),
                     ('jd:delete', 'Delete Job Description', 'Delete job descriptions', 'jd', 'delete', TRUE),
+                    ('jd:export', 'Export Job Descriptions', 'Export JD data to various formats', 'jd', 'export', TRUE),
+                    ('jd:duplicate', 'Duplicate Job Description', 'Create copies of existing JDs', 'jd', 'duplicate', TRUE),
+
                     -- Resumes
                     ('resumes:create', 'Upload Resumes', 'Upload and create resume records', 'resumes', 'create', TRUE),
                     ('resumes:read', 'View Resumes', 'View resume details', 'resumes', 'read', TRUE),
                     ('resumes:update', 'Update Resumes', 'Edit resume information', 'resumes', 'update', TRUE),
                     ('resumes:delete', 'Delete Resumes', 'Delete resumes from system', 'resumes', 'delete', TRUE),
+                    ('resumes:download', 'Download Resumes', 'Download resume files', 'resumes', 'download', TRUE),
+                    ('resumes:parse', 'Parse Resumes', 'Run AI parsing on resumes', 'resumes', 'parse', TRUE),
+                    ('resumes:score', 'Score Resumes', 'Run AI scoring against JDs', 'resumes', 'score', TRUE),
+                    ('resumes:export', 'Export Resumes', 'Export resume data in bulk', 'resumes', 'export', TRUE),
+                    ('resumes:bulk_upload', 'Bulk Upload Resumes', 'Upload multiple resumes at once', 'resumes', 'bulk_upload', TRUE),
+
+                    -- My Resumes (Own Uploads)
+                    ('my_resumes:read', 'View My Resumes', 'View own uploaded resumes', 'my_resumes', 'read', TRUE),
+                    ('my_resumes:update', 'Update My Resumes', 'Edit own uploaded resumes', 'my_resumes', 'update', TRUE),
+                    ('my_resumes:delete', 'Delete My Resumes', 'Delete own uploaded resumes', 'my_resumes', 'delete', TRUE),
+
                     -- Internal Database
                     ('internal_db:read', 'Access Internal Database', 'Access internal candidate database', 'internal_db', 'read', TRUE),
+                    ('internal_db:create', 'Add to Internal DB', 'Add candidates to internal database', 'internal_db', 'create', TRUE),
+                    ('internal_db:delete', 'Delete from Internal DB', 'Remove candidates from internal database', 'internal_db', 'delete', TRUE),
+                    ('internal_db:export', 'Export Internal DB', 'Export internal database', 'internal_db', 'export', TRUE),
+
                     -- Assessments
                     ('assessments:create', 'Create Assessments', 'Create new assessments', 'assessments', 'create', TRUE),
                     ('assessments:read', 'View Assessments', 'View assessment details', 'assessments', 'read', TRUE),
                     ('assessments:update', 'Update Assessments', 'Edit assessments', 'assessments', 'update', TRUE),
                     ('assessments:delete', 'Delete Assessments', 'Delete assessments', 'assessments', 'delete', TRUE),
+                    ('assessments:invite', 'Invite Candidates', 'Send assessment invitations', 'assessments', 'invite', TRUE),
+                    ('assessments:review', 'Review Assessments', 'Review and evaluate submissions', 'assessments', 'review', TRUE),
+                    ('assessments:export', 'Export Assessment Results', 'Export assessment data', 'assessments', 'export', TRUE),
+
+                    -- Candidates
+                    ('candidates:create', 'Add Candidates', 'Add new candidate profiles', 'candidates', 'create', TRUE),
+                    ('candidates:read', 'View Candidates', 'View candidate information', 'candidates', 'read', TRUE),
+                    ('candidates:update', 'Update Candidates', 'Edit candidate profiles', 'candidates', 'update', TRUE),
+                    ('candidates:delete', 'Delete Candidates', 'Remove candidate records', 'candidates', 'delete', TRUE),
+                    ('candidates:export', 'Export Candidates', 'Export candidate data', 'candidates', 'export', TRUE),
+
                     -- Analytics
                     ('analytics:read', 'View Analytics', 'Access analytics dashboard', 'analytics', 'read', TRUE),
+                    ('analytics:export', 'Export Analytics', 'Export analytics reports', 'analytics', 'export', TRUE),
+                    ('analytics:custom_reports', 'Create Custom Reports', 'Build custom analytics reports', 'analytics', 'custom_reports', TRUE),
+
+                    -- Reports
+                    ('reports:read', 'View Reports', 'Access system reports', 'reports', 'read', TRUE),
+                    ('reports:create', 'Create Reports', 'Generate new reports', 'reports', 'create', TRUE),
+                    ('reports:export', 'Export Reports', 'Download reports in various formats', 'reports', 'export', TRUE),
+                    ('reports:schedule', 'Schedule Reports', 'Set up automated report generation', 'reports', 'schedule', TRUE),
+
+                    -- Notifications
+                    ('notifications:read', 'View Notifications', 'View system notifications', 'notifications', 'read', TRUE),
+                    ('notifications:manage', 'Manage Notifications', 'Configure notification preferences', 'notifications', 'manage', TRUE),
+                    ('notifications:send', 'Send Notifications', 'Send notifications to users', 'notifications', 'send', TRUE),
+
+                    -- Email Templates
+                    ('email_templates:read', 'View Email Templates', 'View email template library', 'email_templates', 'read', TRUE),
+                    ('email_templates:create', 'Create Email Templates', 'Create custom email templates', 'email_templates', 'create', TRUE),
+                    ('email_templates:update', 'Update Email Templates', 'Edit email templates', 'email_templates', 'update', TRUE),
+                    ('email_templates:delete', 'Delete Email Templates', 'Remove email templates', 'email_templates', 'delete', TRUE),
+
+                    -- File Management
+                    ('files:upload', 'Upload Files', 'Upload files to system', 'files', 'upload', TRUE),
+                    ('files:read', 'View Files', 'View and download files', 'files', 'read', TRUE),
+                    ('files:delete', 'Delete Files', 'Remove files from system', 'files', 'delete', TRUE),
+                    ('files:manage_storage', 'Manage Storage', 'View and manage storage usage', 'files', 'manage_storage', TRUE),
+
                     -- Settings
                     ('settings:read', 'View Settings', 'View system settings', 'settings', 'read', TRUE),
                     ('settings:update', 'Update Settings', 'Modify system settings', 'settings', 'update', TRUE),
+                    ('settings:integrations', 'Manage Integrations', 'Configure external integrations', 'settings', 'integrations', TRUE),
+                    ('settings:branding', 'Manage Branding', 'Customize company branding', 'settings', 'branding', TRUE),
+
                     -- Users
                     ('users:create', 'Create Users', 'Invite and create new users', 'users', 'create', TRUE),
                     ('users:read', 'View Users', 'View user list and details', 'users', 'read', TRUE),
                     ('users:update', 'Update Users', 'Edit user information', 'users', 'update', TRUE),
                     ('users:delete', 'Delete Users', 'Remove users from system', 'users', 'delete', TRUE),
+                    ('users:manage_permissions', 'Manage User Permissions', 'Assign and modify user permissions', 'users', 'manage_permissions', TRUE),
+                    ('users:impersonate', 'Impersonate Users', 'Login as another user for support', 'users', 'impersonate', TRUE),
+
                     -- Roles
                     ('roles:create', 'Create Roles', 'Create custom roles', 'roles', 'create', TRUE),
                     ('roles:read', 'View Roles', 'View role list and permissions', 'roles', 'read', TRUE),
                     ('roles:update', 'Update Roles', 'Modify role permissions', 'roles', 'update', TRUE),
                     ('roles:delete', 'Delete Roles', 'Delete custom roles', 'roles', 'delete', TRUE),
+
                     -- Billing (RBAC03)
-                    ('billing:read', 'View Billing', 'View billing information', 'billing', 'read', TRUE),
-                    ('billing:update', 'Manage Billing', 'Manage billing settings', 'billing', 'update', TRUE),
+                    ('billing:read', 'View Billing', 'View billing information and payment methods', 'billing', 'read', TRUE),
+                    ('billing:update', 'Manage Billing', 'Update billing information and payment methods', 'billing', 'update', TRUE),
+
                     -- Invoices
-                    ('invoices:read', 'View Invoices', 'View invoice history', 'invoices', 'read', TRUE),
-                    -- Usage
-                    ('usage:read', 'View Usage', 'View usage statistics', 'usage', 'read', TRUE)
+                    ('invoices:create', 'Create Invoices', 'Generate new invoices', 'invoices', 'create', TRUE),
+                    ('invoices:read', 'View Invoices', 'View invoices and payment history', 'invoices', 'read', TRUE),
+                    ('invoices:update', 'Update Invoices', 'Edit invoice details', 'invoices', 'update', TRUE),
+                    ('invoices:download', 'Download Invoices', 'Download invoice PDFs', 'invoices', 'download', TRUE),
+
+                    -- Usage & Quotas
+                    ('usage:read', 'View Usage', 'View usage metrics and quota information', 'usage', 'read', TRUE),
+                    ('usage:update', 'Manage Usage', 'Update usage quotas and limits', 'usage', 'update', TRUE),
+                    ('usage:export', 'Export Usage Data', 'Export usage reports', 'usage', 'export', TRUE),
+
+                    -- Audit Logs
+                    ('audit:read', 'View Audit Logs', 'Access system audit logs', 'audit', 'read', TRUE),
+                    ('audit:export', 'Export Audit Logs', 'Export audit trail data', 'audit', 'export', TRUE),
+
+                    -- Activity Logs
+                    ('activity:read', 'View Activity Logs', 'View user activity logs', 'activity', 'read', TRUE),
+                    ('activity:export', 'Export Activity Logs', 'Export activity log data', 'activity', 'export', TRUE),
+
+                    -- API Access
+                    ('api:access', 'API Access', 'Access REST API endpoints', 'api', 'access', TRUE),
+                    ('api:create_keys', 'Create API Keys', 'Generate API access keys', 'api', 'create_keys', TRUE),
+                    ('api:manage_keys', 'Manage API Keys', 'View and revoke API keys', 'api', 'manage_keys', TRUE),
+
+                    -- Webhooks
+                    ('webhooks:create', 'Create Webhooks', 'Set up webhook endpoints', 'webhooks', 'create', TRUE),
+                    ('webhooks:read', 'View Webhooks', 'View webhook configurations', 'webhooks', 'read', TRUE),
+                    ('webhooks:update', 'Update Webhooks', 'Edit webhook settings', 'webhooks', 'update', TRUE),
+                    ('webhooks:delete', 'Delete Webhooks', 'Remove webhook endpoints', 'webhooks', 'delete', TRUE),
+
+                    -- Tags & Labels
+                    ('tags:create', 'Create Tags', 'Create custom tags and labels', 'tags', 'create', TRUE),
+                    ('tags:read', 'View Tags', 'View available tags', 'tags', 'read', TRUE),
+                    ('tags:update', 'Update Tags', 'Edit existing tags', 'tags', 'update', TRUE),
+                    ('tags:delete', 'Delete Tags', 'Remove tags from system', 'tags', 'delete', TRUE),
+
+                    -- Comments & Notes
+                    ('comments:create', 'Add Comments', 'Add comments to records', 'comments', 'create', TRUE),
+                    ('comments:read', 'View Comments', 'View comments on records', 'comments', 'read', TRUE),
+                    ('comments:update', 'Edit Comments', 'Edit own comments', 'comments', 'update', TRUE),
+                    ('comments:delete', 'Delete Comments', 'Remove comments', 'comments', 'delete', TRUE),
+
+                    -- Import/Export
+                    ('import:bulk_data', 'Bulk Import Data', 'Import data from external sources', 'import', 'bulk_data', TRUE),
+                    ('export:bulk_data', 'Bulk Export Data', 'Export system data in bulk', 'export', 'bulk_data', TRUE)
+
                     ON CONFLICT (code) DO NOTHING
                 """))
 
@@ -1547,7 +1824,7 @@ class ProvisioningService:
                     ON CONFLICT (role_id, permission_id) DO NOTHING
                 """))
 
-                print(f"[PROVISIONING] Seeded RBAC data (28 permissions, 4 roles: admin, recruiter, billing_manager, viewer) in database: {database_name}")
+                print(f"[PROVISIONING] Seeded RBAC data (100 granular permissions, 4 roles: admin, recruiter, billing_manager, viewer) in database: {database_name}")
 
             await engine.dispose()
             return True

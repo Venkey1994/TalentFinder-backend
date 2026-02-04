@@ -95,6 +95,8 @@ class ResumeResponse(BaseModel):
     version: int = 1
     version_count: int = 1  # Total number of versions for this candidate
     is_duplicate: bool = False
+    is_archived: bool = False
+    archived_at: Optional[datetime] = None
 
     created_at: datetime
     updated_at: datetime
@@ -174,6 +176,9 @@ class ResumeVersionResponse(BaseModel):
     version: int
     file_name: str
     created_at: datetime
+    uploaded_by: Optional[UUID] = None
+    uploaded_by_name: Optional[str] = None
+    file_size_kb: Optional[float] = None
 
     class Config:
         from_attributes = True

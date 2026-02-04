@@ -101,11 +101,16 @@ class Resume(Base):
 
     # Text & Embedding
     extracted_text = Column(Text)
-    # Vector embedding for similarity search (1536 dimensions for text-embedding-3-large)
-    # Note: Requires pgvector extension: CREATE EXTENSION IF NOT EXISTS vector;
-    # Column type should be: embedding vector(1536)
-    # For now using JSONB to store embedding as array until pgvector is set up
-    embedding = Column(JSONB)  # Store as JSON array, will migrate to vector type
+    # Vector embedding for similarity search
+    # Stored as JSONB array for portability (will migrate to pgvector when needed)
+    embedding = Column(JSONB)  # Store as JSON array of floats
+
+    # Embedding Metadata (CRITICAL for future model upgrades)
+    # These fields enable migration to new embedding models without breaking existing data
+    embedding_model_name = Column(String(100), default="bge-small-en-v1.5")  # e.g., "bge-small-en-v1.5"
+    embedding_model_version = Column(String(20), default="1.5")  # e.g., "1.5"
+    embedding_dimension = Column(Integer, default=384)  # e.g., 384 for bge-small
+    embedding_created_at = Column(DateTime)  # When embedding was generated
 
     # Metadata
     status = Column(String(20), default="processing")
@@ -117,6 +122,8 @@ class Resume(Base):
     duplicate_of = Column(UUID(as_uuid=True), ForeignKey("resumes.id"))
     is_valid_resume = Column(Boolean, default=False)
 
+    is_archived = Column(Boolean, default=False)
+    archived_at = Column(DateTime, nullable=True)
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

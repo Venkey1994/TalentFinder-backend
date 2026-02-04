@@ -25,6 +25,8 @@ from app.services.usage_tracking import UsageTrackingService, QuotaType
 from app.services.provisioning import ProvisioningService
 from app.services.unit_pool import UnitPoolService
 from app.services.email import send_subscription_activation_email, send_activation_failure_alert
+from app.services.notification import NotificationService
+from app.services.websocket_manager import ws_manager
 from app.config import settings
 import logging
 
@@ -812,8 +814,24 @@ async def select_plan(
                                 )
                                 if queue_response.status_code < 400:
                                     print(f"[SELECT-PLAN] Synced queued upgrade to admin API: {queue_response.json()}")
+                                elif queue_response.status_code == 400:
+                                    # Handle validation errors (e.g., DATABASE_TO_SCHEMA blocked)
+                                    error_detail = "Plan upgrade validation failed"
+                                    try:
+                                        error_data = queue_response.json()
+                                        error_detail = error_data.get("detail", error_detail)
+                                    except Exception:
+                                        error_detail = queue_response.text or error_detail
+                                    print(f"[SELECT-PLAN] Admin API queue validation error: {error_detail}")
+                                    raise HTTPException(
+                                        status_code=status.HTTP_400_BAD_REQUEST,
+                                        detail=error_detail
+                                    )
                                 else:
                                     print(f"[SELECT-PLAN] Warning: Admin API queue sync failed: {queue_response.text}")
+                        except HTTPException:
+                            # Re-raise HTTP exceptions (validation errors)
+                            raise
                         except Exception as admin_err:
                             print(f"[SELECT-PLAN] Warning: Could not sync queue to admin API: {admin_err}")
                             # Don't fail the request if admin sync fails - local queue is enough
@@ -1116,8 +1134,24 @@ async def select_plan(
                     )
                     if response.status_code in [200, 201]:
                         print(f"[SELECT-PLAN] Successfully updated external API for tenant {tenant_id}")
+                    elif response.status_code == 400:
+                        # Handle validation errors from Admin API (e.g., DATABASE_TO_SCHEMA blocked)
+                        error_detail = "Plan selection failed"
+                        try:
+                            error_data = response.json()
+                            error_detail = error_data.get("detail", error_detail)
+                        except Exception:
+                            error_detail = response.text or error_detail
+                        print(f"[SELECT-PLAN] Admin API validation error: {error_detail}")
+                        raise HTTPException(
+                            status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=error_detail
+                        )
                     else:
                         print(f"[SELECT-PLAN] External API returned {response.status_code}: {response.text}")
+            except HTTPException:
+                # Re-raise HTTP exceptions (validation errors from Admin API)
+                raise
             except Exception as ext_err:
                 print(f"[SELECT-PLAN] Warning: Could not update external API: {ext_err}")
 
@@ -1232,6 +1266,35 @@ async def select_plan(
                 logger.info(f"[PS02] Sent activation email to {admin_email}")
         except Exception as email_err:
             logger.error(f"[PS02] Failed to send activation email: {email_err}")
+
+        # PS02: Send dashboard activation notification
+        try:
+            notification_service = NotificationService(db)
+            notification_id = await notification_service.create_notification(
+                tenant_id=UUID(tenant_id),
+                user_id=current_user.id,
+                title="Subscription Activated",
+                message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                type="success",
+                category="system",
+                action_label="View Dashboard",
+                action_url="/dashboard",
+            )
+            logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
+
+            # Broadcast via WebSocket for real-time update
+            await ws_manager.broadcast_notification(
+                user_id=str(current_user.id),
+                notification_data={
+                    "id": str(notification_id),
+                    "title": "Subscription Activated",
+                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    "type": "success",
+                    "category": "system",
+                }
+            )
+        except Exception as notif_err:
+            logger.error(f"[PS02] Failed to create activation notification: {notif_err}")
 
         # PS02: Initialize shared unit pools (RS, AS, AIU)
         try:

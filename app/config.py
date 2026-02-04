@@ -23,26 +23,29 @@ class Settings(BaseSettings):
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     ENVIRONMENT: str = "development"
-    FRONTEND_URL: str = "http://localhost:3000"  # Frontend URL for email links
+    FRONTEND_URL: str = ""  # Required: Set in .env (e.g., "http://localhost:3000")
+
+    # Startup options
+    SKIP_TENANT_MIGRATIONS: bool = False  # Set to true to skip tenant schema migrations on startup
 
     # Database - ALL values MUST come from environment
     DATABASE_HOST: str = ""  # Required: Set in .env
     DATABASE_PORT: int = 5432
-    DATABASE_NAME: str = "landlord_stg"  # Landlord database
-    SHARED_DATABASE_NAME: str = "talentflow_shared"  # Shared database for SCHEMA-based tenants
+    DATABASE_NAME: str = ""  # Required: Set in .env (e.g., "landlord_stg")
+    SHARED_DATABASE_NAME: str = ""  # Required: Set in .env (e.g., "talentflow_shared")
     DATABASE_USER: str = ""  # Required: Set in .env
     DATABASE_PASSWORD: str = ""  # Required: Set in .env
 
     @property
     def DATABASE_URL(self) -> str:
-        if not all([self.DATABASE_HOST, self.DATABASE_USER, self.DATABASE_PASSWORD]):
-            raise ValueError("Database configuration missing. Set DATABASE_HOST, DATABASE_USER, DATABASE_PASSWORD in .env")
+        if not all([self.DATABASE_HOST, self.DATABASE_NAME, self.DATABASE_USER, self.DATABASE_PASSWORD]):
+            raise ValueError("Database configuration missing. Set DATABASE_HOST, DATABASE_NAME, DATABASE_USER, DATABASE_PASSWORD in .env")
         return f"postgresql+asyncpg://{self.DATABASE_USER}:{self.DATABASE_PASSWORD}@{self.DATABASE_HOST}:{self.DATABASE_PORT}/{self.DATABASE_NAME}"
 
     @property
     def DATABASE_URL_SYNC(self) -> str:
-        if not all([self.DATABASE_HOST, self.DATABASE_USER, self.DATABASE_PASSWORD]):
-            raise ValueError("Database configuration missing. Set DATABASE_HOST, DATABASE_USER, DATABASE_PASSWORD in .env")
+        if not all([self.DATABASE_HOST, self.DATABASE_NAME, self.DATABASE_USER, self.DATABASE_PASSWORD]):
+            raise ValueError("Database configuration missing. Set DATABASE_HOST, DATABASE_NAME, DATABASE_USER, DATABASE_PASSWORD in .env")
         return f"postgresql://{self.DATABASE_USER}:{self.DATABASE_PASSWORD}@{self.DATABASE_HOST}:{self.DATABASE_PORT}/{self.DATABASE_NAME}"
 
     def get_tenant_database_url(self, database_name: str, sync: bool = False) -> str:
@@ -69,6 +72,7 @@ class Settings(BaseSettings):
 
     # Admin/Upstream API
     ADMIN_API_URL: str = ""  # Required: Set in .env
+    ADMIN_API_KEY: str = ""  # Optional: API key for control plane authentication
 
     # File Storage
     UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
@@ -80,12 +84,15 @@ class Settings(BaseSettings):
         return [ft.strip() for ft in self.ALLOWED_FILE_TYPES.split(",")]
 
     # SMTP Email Configuration - All credentials MUST come from environment
-    SMTP_HOST: str = "smtp.gmail.com"
+    SMTP_HOST: str = ""  # Required: Set in .env (e.g., "smtp.gmail.com")
     SMTP_PORT: int = 587
     SMTP_USER: str = ""  # Required: Set in .env
     SMTP_PASSWORD: str = ""  # Required: Set in .env (use app password for Gmail)
     SMTP_FROM_NAME: str = "TalentFlow"
     SMTP_FROM_EMAIL: str = ""  # Required: Set in .env
+
+    # Alembic Configuration
+    ALEMBIC_VERSION_TABLE: str = ""  # Required: Set in .env (e.g., "alembic_version_dataplane")
 
     # CORS (comma-separated string in .env, converted to list)
     CORS_ORIGINS: str = ""  # Required: Set in .env (e.g., "http://localhost:3000,https://app.example.com")
@@ -108,9 +115,15 @@ class Settings(BaseSettings):
         """Validate that required environment variables are set"""
         required = {
             "DATABASE_HOST": self.DATABASE_HOST,
+            "DATABASE_PORT": self.DATABASE_PORT,
+            "DATABASE_NAME": self.DATABASE_NAME,
+            "SHARED_DATABASE_NAME": self.SHARED_DATABASE_NAME,
             "DATABASE_USER": self.DATABASE_USER,
             "DATABASE_PASSWORD": self.DATABASE_PASSWORD,
             "JWT_SECRET_KEY": self.JWT_SECRET_KEY,
+            "FRONTEND_URL": self.FRONTEND_URL,
+            "SMTP_HOST": self.SMTP_HOST,
+            "ALEMBIC_VERSION_TABLE": self.ALEMBIC_VERSION_TABLE,
         }
         missing = [k for k, v in required.items() if not v]
         if missing:

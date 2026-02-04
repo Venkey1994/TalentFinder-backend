@@ -53,14 +53,38 @@ class RBACService:
     @staticmethod
     async def get_roles(
         db: AsyncSession,
-        include_counts: bool = True
+        include_counts: bool = True,
+        current_user_id: UUID = None
     ) -> List[RoleListItem]:
-        """Get all roles for the tenant with optional user/permission counts"""
-        result = await db.execute(
-            select(Role)
-            .options(selectinload(Role.role_permissions), selectinload(Role.user_roles))
-            .order_by(Role.priority.desc(), Role.name)
+        """
+        Get roles for the tenant with optional user/permission counts.
+
+        Returns:
+        - All seeded roles (created_by IS NULL) - visible to everyone
+        - Custom roles created by the current user (created_by = current_user_id) - owner-specific
+        """
+        from sqlalchemy import or_
+
+        query = select(Role).options(
+            selectinload(Role.role_permissions),
+            selectinload(Role.user_roles)
         )
+
+        # Filter: Show seeded roles (created_by IS NULL) + roles created by current user
+        if current_user_id:
+            query = query.where(
+                or_(
+                    Role.created_by.is_(None),  # Seeded roles - visible to all
+                    Role.created_by == current_user_id  # Custom roles - visible to creator only
+                )
+            )
+        else:
+            # If no user provided, only show seeded roles
+            query = query.where(Role.created_by.is_(None))
+
+        query = query.order_by(Role.priority.desc(), Role.name)
+
+        result = await db.execute(query)
         roles = result.scalars().all()
 
         role_items = []
@@ -82,6 +106,7 @@ class RBACService:
                 priority=role.priority,
                 parent_role_id=role.parent_role_id,
                 parent_role_name=parent_name,
+                created_by=role.created_by,  # NULL = seeded, UUID = custom
                 permission_count=len(role.role_permissions) if include_counts else 0,
                 user_count=len([ur for ur in role.user_roles if ur.is_active]) if include_counts else 0,
             ))
@@ -131,13 +156,14 @@ class RBACService:
         if existing:
             raise ValueError(f"Role with code '{role_data.code}' already exists")
 
-        # Create role
+        # Create role - set created_by to track owner (makes it owner-specific)
         role = Role(
             code=role_data.code,
             name=role_data.name,
             description=role_data.description,
             priority=role_data.priority,
             parent_role_id=role_data.parent_role_id,
+            created_by=created_by,  # Set creator - this makes the role visible only to this owner
             is_system=False,
             is_default=False,
         )

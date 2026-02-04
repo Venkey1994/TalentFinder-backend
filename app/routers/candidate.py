@@ -609,6 +609,36 @@ async def run_background_scoring_legacy(scoring_info: dict):
             await db.commit()
             print(f"[SCORING] Results stored successfully for attempt {attempt_id}")
 
+            # Generate AI-powered candidate insights (Tech & Coding only)
+            try:
+                from app.agents.candidate_insights_agent import CandidateInsightsAgent
+                from app.config import settings
+
+                if settings.OPENAI_API_KEY:
+                    print(f"[INSIGHTS] Generating AI-powered candidate insights...")
+
+                    # Get the result ID
+                    result_query = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt.id)
+                    )
+                    result = result_query.scalar_one_or_none()
+
+                    if result:
+                        insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights = await insights_agent.generate_insights(
+                            db=db,
+                            attempt_id=str(attempt.id),
+                            result_id=str(result.id)
+                        )
+                        print(f"[INSIGHTS] AI insights generated successfully")
+                    else:
+                        print(f"[INSIGHTS] Warning: Could not find result to attach insights")
+                else:
+                    print(f"[INSIGHTS] Skipping - OpenAI API key not configured")
+            except Exception as insights_error:
+                print(f"[INSIGHTS] Error generating insights: {insights_error}")
+                # Don't fail the entire process if insights generation fails
+
             # UN04: Consume 1 AS unit after successful scoring via Admin API
             tenant_id = scoring_info.get('tenant_id')
             if tenant_id:
@@ -1222,6 +1252,25 @@ async def _generate_questions_background(
             assessment_config_input = build_assessment_config(assessment, jd)
 
             print(f"[BACKGROUND] Generating questions for: {jd.title if jd else 'Unknown'}")
+            print(f"[BACKGROUND] JD Input: title={jd_input.get('title')}, has_description={bool(jd_input.get('description'))}, required_skills={len(jd_input.get('required_skills', []))}")
+            print(f"[BACKGROUND] Assessment Config: duration={assessment_config_input.get('total_duration_minutes')} min, rounds={len(assessment_config_input.get('rounds', []))}")
+            print(f"[BACKGROUND] Rounds config: {[(r.get('type'), r.get('weightage_percent')) for r in assessment_config_input.get('rounds', [])]}")
+
+            # Validate configuration before generation
+            if not jd_input.get('title'):
+                raise ValueError("JD title is missing")
+            if not jd_input.get('description'):
+                raise ValueError("JD description is missing")
+            if assessment_config_input.get('total_duration_minutes', 0) <= 0:
+                raise ValueError(f"Invalid duration: {assessment_config_input.get('total_duration_minutes')} minutes")
+            if len(assessment_config_input.get('rounds', [])) == 0:
+                raise ValueError("No assessment rounds configured")
+
+            total_weightage = sum(r.get('weightage_percent', 0) for r in assessment_config_input.get('rounds', []))
+            if total_weightage == 0:
+                raise ValueError("Total weightage is 0 - all rounds have 0% weightage")
+
+            print(f"[BACKGROUND] Validation passed, total weightage: {total_weightage}%")
 
             # Generate questions with retry logic
             generated_data = None
@@ -1247,7 +1296,10 @@ async def _generate_questions_background(
 
                 except Exception as gen_error:
                     last_error = gen_error
-                    print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {gen_error}")
+                    print(f"[BACKGROUND] Generation attempt {retry_num + 1} failed: {type(gen_error).__name__}: {gen_error}")
+                    import traceback
+                    print(f"[BACKGROUND] Full traceback:")
+                    traceback.print_exc()
 
                     if retry_num < MAX_RETRIES - 1:
                         delay = RETRY_DELAYS[retry_num]
@@ -2499,10 +2551,6 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             if question.attempt_id != attempt.id:
                 raise HTTPException(status_code=403, detail="Question does not belong to this attempt")
 
-            # Check if the answer is already locked (submitted) - cannot edit
-            if question.is_locked:
-                raise HTTPException(status_code=403, detail="This answer has been submitted and cannot be edited")
-
             # Check if this is a new answer or editing a previous one
             is_editing_previous = question.status == "answered"
 
@@ -2510,16 +2558,22 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             # is_draft=True (default) means draft (editable), is_draft=False means locked (submitted)
             should_lock = not answer.is_draft if answer.is_draft is not None else False
 
-            # Update question with answer (use helper methods for alternate field names)
-            question.candidate_answer_text = answer.text_response
-            question.candidate_answer_video_url = answer.get_video_url()
-            question.candidate_selected_options = answer.selected_options
-            question.candidate_code_submission = answer.code_submission
-            question.candidate_code_language = answer.get_code_language()
-            question.time_taken_seconds = answer.time_taken_seconds or 0
-            question.answered_at = datetime.utcnow()
-            question.status = "answered"
-            question.is_locked = should_lock  # Lock answer if is_draft=False
+            # If answer is already locked, make this operation idempotent
+            # This handles duplicate submissions (double-click, network retry, race conditions)
+            # We skip updating the answer content but still return the next question
+            answer_was_already_locked = question.is_locked
+
+            if not answer_was_already_locked:
+                # Only update answer content if not already locked
+                question.candidate_answer_text = answer.text_response
+                question.candidate_answer_video_url = answer.get_video_url()
+                question.candidate_selected_options = answer.selected_options
+                question.candidate_code_submission = answer.code_submission
+                question.candidate_code_language = answer.get_code_language()
+                question.time_taken_seconds = answer.time_taken_seconds or 0
+                question.answered_at = datetime.utcnow()
+                question.status = "answered"
+                question.is_locked = should_lock  # Lock answer if is_draft=False
 
             attempt.auto_saved_at = datetime.utcnow()
 
@@ -3031,6 +3085,36 @@ async def run_background_scoring(
 
             await db.commit()
             print(f"[BACKGROUND_SCORING] [OK] Scoring results stored for attempt {attempt_id}")
+
+            # Generate AI-powered candidate insights (Tech & Coding only)
+            try:
+                from app.agents.candidate_insights_agent import CandidateInsightsAgent
+                from app.config import settings
+
+                if settings.OPENAI_API_KEY:
+                    print(f"[BACKGROUND_INSIGHTS] Generating AI-powered candidate insights...")
+
+                    # Get the result ID
+                    result_query = await db.execute(
+                        select(AssessmentResult).where(AssessmentResult.attempt_id == attempt_id)
+                    )
+                    result = result_query.scalar_one_or_none()
+
+                    if result:
+                        insights_agent = CandidateInsightsAgent(openai_api_key=settings.OPENAI_API_KEY)
+                        insights = await insights_agent.generate_insights(
+                            db=db,
+                            attempt_id=str(attempt_id),
+                            result_id=str(result.id)
+                        )
+                        print(f"[BACKGROUND_INSIGHTS] AI insights generated successfully")
+                    else:
+                        print(f"[BACKGROUND_INSIGHTS] Warning: Could not find result to attach insights")
+                else:
+                    print(f"[BACKGROUND_INSIGHTS] Skipping - OpenAI API key not configured")
+            except Exception as insights_error:
+                print(f"[BACKGROUND_INSIGHTS] Error generating insights: {insights_error}")
+                # Don't fail the entire process if insights generation fails
 
     except Exception as scoring_error:
         print(f"[BACKGROUND_SCORING] [ERROR] Scoring failed: {scoring_error}")

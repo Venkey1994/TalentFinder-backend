@@ -178,41 +178,36 @@ def process_resume_task(
             print(f"  - candidate_email: {candidate_email}")
             print(f"  - candidate_name: {parsed.candidate_name}")
 
-            # STRICT VALIDATION - Check if AI flagged as valid
-            if parsed.is_valid_resume:
-                print(f"[CELERY-RESUME] ✅ ACCEPTED - AI validated as resume: {file_name}")
-            # If AI says invalid, do additional checks
-            else:
-                # Check if we have PERSONAL contact info (email of ONE person)
-                # This helps distinguish resumes from job descriptions
-                has_personal_contact = bool(candidate_email and parsed.candidate_name)
+            # ==========================================
+            # STRICT VALIDATION 1: Must be a valid resume
+            # ==========================================
+            if not parsed.is_valid_resume:
+                error_msg = "Invalid Resume. The uploaded file does not appear to be a valid resume."
 
-                # For DOC/DOCX files with personal contact, be slightly lenient
-                # (parsing may be messy but if we have email+name it's likely a resume)
-                if is_doc_or_docx and has_personal_contact and has_any_resume_content:
-                    print(f"[CELERY-RESUME] ⚠️  OVERRIDE - DOC/DOCX with personal contact ({candidate_email}): {file_name}")
-                    parsed.is_valid_resume = True
-                # Otherwise, reject if AI flagged as invalid
-                else:
-                    # Use dynamic error message based on detected document type
-                    doc_type = parsed.detected_document_type or 'unknown'
-                    rejection_reason = parsed.rejection_reason or "This document does not appear to be a valid resume"
+                print(f"[CELERY-RESUME] ❌ REJECTED - Invalid Resume: {file_name}")
 
-                    # Create user-friendly error message
-                    error_msg = f"Invalid Resume - {rejection_reason}. Please upload only personal resume/CV documents."
+                update_batch_item(
+                    db, batch_item_id, "error", None, error_msg,
+                    candidate_email=candidate_email
+                )
+                update_batch_counts(db, batch_id)
+                return {"status": "error", "error": error_msg}
 
-                    print(f"[CELERY-RESUME] ❌ REJECTED - Not a valid resume: {file_name}")
-                    print(f"[CELERY-RESUME] Document Type: {doc_type}")
-                    print(f"[CELERY-RESUME] Rejection Reason: {rejection_reason}")
-                    print(f"[CELERY-RESUME] Additional Info: is_doc_or_docx={is_doc_or_docx}, has_personal_contact={has_personal_contact}, has_content={has_any_resume_content}")
+            # ==========================================
+            # STRICT VALIDATION 2: Must have email
+            # ==========================================
+            if not candidate_email:
+                error_msg = "Resume must contain a valid email address for identification."
+                print(f"[CELERY-RESUME] ❌ REJECTED - No email found: {file_name}")
 
-                    update_batch_item(
-                        db, batch_item_id, "error", None, error_msg,
-                        candidate_email=candidate_email
-                    )
-                    update_batch_counts(db, batch_id)
-                    # Don't delete file - let cleanup job handle it later
-                    return {"status": "error", "error": error_msg}
+                update_batch_item(
+                    db, batch_item_id, "error", None, error_msg,
+                    candidate_email=None
+                )
+                update_batch_counts(db, batch_id)
+                return {"status": "error", "error": error_msg}
+
+            print(f"[CELERY-RESUME] ✅ ACCEPTED - Valid resume with email ({candidate_email}): {file_name}")
 
         # CRITICAL FIX: Store email and name in batch item IMMEDIATELY after extraction
         # This ensures duplicate detection works even if first file fails before creating resume
@@ -659,7 +654,7 @@ def process_resume_task(
         # Track usage via external API
         try:
             from app.services.usage_tracking import track_usage_external_sync
-            track_usage_external_sync(
+            usage_result = track_usage_external_sync(
                 api_key=tenant_id,
                 quota_type="RU",
                 amount=1,
@@ -674,6 +669,7 @@ def process_resume_task(
                     "version": version_number,
                 }
             )
+            print(f"[CELERY-QUOTA] {file_name}: {usage_result}")
         except Exception as e:
             print(f"[CELERY-RESUME] Usage tracking error: {e}")
 

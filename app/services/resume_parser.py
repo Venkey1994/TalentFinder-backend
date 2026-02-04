@@ -11,8 +11,8 @@ import subprocess
 import platform
 import shutil
 from io import BytesIO
-from typing import Optional, List, Dict, Any
-from pydantic import BaseModel
+from typing import Optional, List, Dict, Any, Union
+from pydantic import BaseModel, field_validator
 from openai import AsyncOpenAI, OpenAI
 
 # Try to import optional dependencies
@@ -291,6 +291,100 @@ class ParsedLanguage(BaseModel):
     proficiency: Optional[str] = None  # Native, Fluent, Conversational, Basic
 
 
+def calculate_experience_years_from_history(experience_list: List[Dict[str, Any]]) -> Optional[float]:
+    """
+    Calculate total experience years from work history entries.
+    Uses start_date and end_date to compute actual experience.
+    This is more accurate than the summary which may be inflated.
+    """
+    if not experience_list:
+        return None
+
+    from datetime import datetime
+    import re
+
+    total_months = 0
+
+    for exp in experience_list:
+        if not isinstance(exp, dict):
+            continue
+
+        start_str = exp.get('start_date') or exp.get('start') or ''
+        end_str = exp.get('end_date') or exp.get('end') or ''
+
+        if not start_str:
+            continue
+
+        # Parse start date
+        start_date = None
+        try:
+            # Try various date formats
+            for fmt in ['%b %Y', '%B %Y', '%m/%Y', '%Y-%m', '%Y']:
+                try:
+                    start_date = datetime.strptime(start_str.strip(), fmt)
+                    break
+                except ValueError:
+                    continue
+
+            # Try to extract year and month from text like "Jan 2020" or "2020"
+            if not start_date:
+                year_match = re.search(r'(\d{4})', start_str)
+                if year_match:
+                    year = int(year_match.group(1))
+                    month = 1
+                    # Try to find month
+                    month_names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun',
+                                   'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+                    for i, m in enumerate(month_names):
+                        if m in start_str.lower():
+                            month = i + 1
+                            break
+                    start_date = datetime(year, month, 1)
+        except Exception:
+            continue
+
+        if not start_date:
+            continue
+
+        # Parse end date (or use current date if "Present")
+        end_date = datetime.now()
+        if end_str and end_str.lower() not in ['present', 'current', 'now', 'ongoing', '']:
+            try:
+                for fmt in ['%b %Y', '%B %Y', '%m/%Y', '%Y-%m', '%Y']:
+                    try:
+                        end_date = datetime.strptime(end_str.strip(), fmt)
+                        break
+                    except ValueError:
+                        continue
+
+                if end_date == datetime.now():  # Still not parsed
+                    year_match = re.search(r'(\d{4})', end_str)
+                    if year_match:
+                        year = int(year_match.group(1))
+                        month = 12
+                        month_names = ['jan', 'feb', 'mar', 'apr', 'may', 'jun',
+                                       'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+                        for i, m in enumerate(month_names):
+                            if m in end_str.lower():
+                                month = i + 1
+                                break
+                        end_date = datetime(year, month, 1)
+            except Exception:
+                pass
+
+        # Calculate months for this job
+        if end_date > start_date:
+            months = (end_date.year - start_date.year) * 12 + (end_date.month - start_date.month)
+            total_months += max(0, months)
+
+    if total_months > 0:
+        years = round(total_months / 12, 1)
+        print(f"[RESUME-PARSER] Calculated experience from history: {years} years ({total_months} months)")
+        return years
+
+    return None
+
+
 class ParsedResume(BaseModel):
     candidate_name: Optional[str] = None
     email: Optional[str] = None
@@ -325,6 +419,17 @@ class ParsedResume(BaseModel):
     is_valid_resume: bool = False
     detected_document_type: Optional[str] = None  # Type of document if not a resume
     rejection_reason: Optional[str] = None  # Detailed reason for rejection
+
+    @field_validator('additional_info', mode='before')
+    @classmethod
+    def convert_additional_info_to_string(cls, v):
+        """Convert list to string if OpenAI returns a list instead of string"""
+        if v is None:
+            return None
+        if isinstance(v, list):
+            # Join list items with newlines
+            return '\n'.join(str(item) for item in v)
+        return str(v)
 
 
 class ResumeParserService:
@@ -361,10 +466,83 @@ class ResumeParserService:
                     # Some encrypted PDFs can be detected here
                     pass
 
-                for page in pdf.pages:
+                for page_num, page in enumerate(pdf.pages):
+                    page_text_parts = []
+
+                    # Method 1: Standard text extraction
                     page_text = page.extract_text()
                     if page_text:
-                        text += page_text + "\n"
+                        page_text_parts.append(page_text)
+
+                    # Method 2: Extract ALL words/characters and rebuild text
+                    # This captures text boxes, headers, and text in different layers
+                    try:
+                        words = page.extract_words(
+                            keep_blank_chars=True,
+                            x_tolerance=3,
+                            y_tolerance=3,
+                            extra_attrs=['fontname', 'size']
+                        )
+                        if words:
+                            # Sort words by position (top to bottom, left to right)
+                            sorted_words = sorted(words, key=lambda w: (round(w['top'], 1), w['x0']))
+
+                            # Group words into lines based on y-position
+                            lines = []
+                            current_line = []
+                            current_y = None
+                            y_threshold = 5  # pixels tolerance for same line
+
+                            for word in sorted_words:
+                                word_y = round(word['top'], 1)
+                                if current_y is None or abs(word_y - current_y) <= y_threshold:
+                                    current_line.append(word['text'])
+                                    current_y = word_y if current_y is None else current_y
+                                else:
+                                    if current_line:
+                                        lines.append(' '.join(current_line))
+                                    current_line = [word['text']]
+                                    current_y = word_y
+
+                            if current_line:
+                                lines.append(' '.join(current_line))
+
+                            words_text = '\n'.join(lines)
+
+                            # Only use words extraction if it found content not in standard extraction
+                            # This helps capture headers and text boxes
+                            if words_text and (not page_text or len(words_text) > len(page_text) * 0.8):
+                                # Check if words extraction has content not in page_text
+                                if page_text:
+                                    # Look for name-like patterns at the start that might be missing
+                                    first_lines = words_text.split('\n')[:3]
+                                    for line in first_lines:
+                                        line_clean = line.strip()
+                                        if line_clean and line_clean not in page_text:
+                                            # This line is missing from standard extraction
+                                            page_text_parts.insert(0, line_clean)
+                                            print(f"[PDF-PARSER] Found missing header text: {line_clean[:50]}...")
+                                else:
+                                    page_text_parts.append(words_text)
+                    except Exception as word_err:
+                        print(f"[PDF-PARSER] Words extraction failed: {word_err}")
+
+                    # Method 3: Extract from annotations (text boxes, comments)
+                    try:
+                        if hasattr(page, 'annots') and page.annots:
+                            for annot in page.annots:
+                                if annot and 'contents' in annot and annot['contents']:
+                                    annot_text = annot['contents'].strip()
+                                    if annot_text and annot_text not in str(page_text_parts):
+                                        page_text_parts.insert(0, annot_text)
+                                        print(f"[PDF-PARSER] Found annotation text: {annot_text[:50]}...")
+                    except Exception as annot_err:
+                        pass  # Annotations may not be available
+
+                    # Combine all text for this page
+                    combined_page_text = '\n'.join(page_text_parts)
+                    if combined_page_text:
+                        text += combined_page_text + "\n"
 
                     # Also extract from tables
                     tables = page.extract_tables()
@@ -374,6 +552,12 @@ class ResumeParserService:
                                 row_text = " | ".join(str(cell) if cell else "" for cell in row)
                                 if row_text.strip():
                                     text += row_text + "\n"
+
+                    # Log first page extraction for debugging
+                    if page_num == 0:
+                        first_100_chars = text[:100].replace('\n', ' ')
+                        print(f"[PDF-PARSER] First page starts with: {first_100_chars}...")
+
         except Exception as e:
             error_msg = str(e).lower()
             print(f"[PDF-PARSER] Error extracting PDF with pdfplumber: {e}")
@@ -563,8 +747,49 @@ class ResumeParserService:
             raise ValueError("DOCX parsing library not available")
 
         text = ""
+        header_text = ""
         try:
             doc = Document(BytesIO(file_content))
+
+            # IMPORTANT: Extract from headers FIRST (name/contact info often here!)
+            try:
+                for section in doc.sections:
+                    # Extract from header
+                    if section.header:
+                        for para in section.header.paragraphs:
+                            if para.text.strip():
+                                header_text += para.text.strip() + "\n"
+                        # Also check tables in header
+                        for table in section.header.tables:
+                            for row in table.rows:
+                                row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
+                                if row_text:
+                                    header_text += row_text + "\n"
+                    # Extract from footer (sometimes has contact info)
+                    if section.footer:
+                        for para in section.footer.paragraphs:
+                            if para.text.strip():
+                                header_text += para.text.strip() + "\n"
+                if header_text:
+                    print(f"[DOCX-PARSER] Extracted header/footer text: {header_text[:100]}...")
+            except Exception as header_err:
+                print(f"[DOCX-PARSER] Header extraction warning: {header_err}")
+
+            # Extract text from text boxes/shapes (name often in text box!)
+            try:
+                from docx.oxml.ns import qn
+                # Find all text boxes in the document
+                for element in doc.element.iter():
+                    # Check for text box content (w:txbxContent)
+                    if element.tag.endswith('txbxContent'):
+                        for child in element.iter():
+                            if child.text and child.text.strip():
+                                textbox_text = child.text.strip()
+                                if textbox_text and textbox_text not in header_text:
+                                    header_text += textbox_text + "\n"
+                                    print(f"[DOCX-PARSER] Found text box content: {textbox_text[:50]}...")
+            except Exception as textbox_err:
+                print(f"[DOCX-PARSER] Text box extraction warning: {textbox_err}")
 
             # Extract from paragraphs
             for para in doc.paragraphs:
@@ -577,6 +802,12 @@ class ResumeParserService:
                     row_text = " | ".join(cell.text.strip() for cell in row.cells if cell.text.strip())
                     if row_text:
                         text += row_text + "\n"
+
+            # Prepend header text to the beginning (so name appears first!)
+            if header_text:
+                text = header_text + "\n" + text
+                print(f"[DOCX-PARSER] Added {len(header_text)} chars from headers/textboxes")
+
         except Exception as e:
             error_msg = str(e).lower()
             print(f"[DOCX-PARSER] Error extracting DOCX: {e}")
@@ -777,12 +1008,26 @@ class ResumeParserService:
             # Method 1: Convert DOC to DOCX using LibreOffice (BEST APPROACH)
             # This preserves formatting and allows proper parsing with python-docx
             output_dir = tempfile.gettempdir()
-            libreoffice_paths = [
-                '/usr/bin/soffice',
-                '/usr/bin/libreoffice',
-                'soffice',
-                'libreoffice',
-            ]
+
+            # Platform-specific LibreOffice paths
+            current_platform = platform.system().lower()
+            if current_platform == 'windows':
+                libreoffice_paths = [
+                    r'C:\Program Files\LibreOffice\program\soffice.exe',
+                    r'C:\Program Files (x86)\LibreOffice\program\soffice.exe',
+                    r'C:\Program Files\LibreOffice 7\program\soffice.exe',
+                    r'C:\Program Files\LibreOffice 24\program\soffice.exe',
+                    'soffice.exe',
+                    'soffice',
+                ]
+            else:
+                libreoffice_paths = [
+                    '/usr/bin/soffice',
+                    '/usr/bin/libreoffice',
+                    '/Applications/LibreOffice.app/Contents/MacOS/soffice',
+                    'soffice',
+                    'libreoffice',
+                ]
 
             docx_converted = False
             for lo_path in libreoffice_paths:
@@ -822,6 +1067,55 @@ class ResumeParserService:
                 except Exception as e:
                     print(f"[DOC] LibreOffice error: {e}")
                     continue
+
+            # Method 1.5: Windows-specific - Use Microsoft Word COM automation
+            if not docx_converted and current_platform == 'windows':
+                try:
+                    import win32com.client
+                    print("[DOC] Trying Microsoft Word COM automation on Windows...")
+                    word = win32com.client.Dispatch("Word.Application")
+                    word.Visible = False
+                    try:
+                        doc = word.Documents.Open(tmp_path, ReadOnly=True)
+                        # Get all text including headers
+                        full_text = ""
+
+                        # Extract headers from all sections
+                        for section in doc.Sections:
+                            for header in section.Headers:
+                                header_text = header.Range.Text.strip()
+                                if header_text:
+                                    full_text += header_text + "\n"
+                                    print(f"[DOC] Word extracted header: {header_text[:50]}...")
+
+                        # Extract main content
+                        main_text = doc.Content.Text
+                        if main_text:
+                            full_text += main_text
+
+                        # Extract footers
+                        for section in doc.Sections:
+                            for footer in section.Footers:
+                                footer_text = footer.Range.Text.strip()
+                                if footer_text:
+                                    full_text += "\n" + footer_text
+
+                        doc.Close(False)
+                        if full_text.strip():
+                            text = full_text.strip()
+                            docx_converted = True
+                            print(f"[DOC] Word COM extracted {len(text)} chars")
+                    except Exception as word_err:
+                        print(f"[DOC] Word document open error: {word_err}")
+                    finally:
+                        try:
+                            word.Quit()
+                        except:
+                            pass
+                except ImportError:
+                    print("[DOC] win32com not installed - install with: pip install pywin32")
+                except Exception as com_err:
+                    print(f"[DOC] Word COM automation failed: {com_err}")
 
             # Method 2: Fallback to antiword if DOCX conversion failed or got little text
             if not docx_converted or len(text.strip()) < 50:
@@ -1043,8 +1337,13 @@ class ResumeParserService:
         Parse resume text using OpenAI.
         Based on location.py Validate_resume_content and resume_parsing_function.
         """
-        if not self.client or not text.strip():
-            return ParsedResume(is_valid_resume=False)
+        if not self.client:
+            print("[RESUME-PARSER] ERROR: OpenAI client not initialized. Check OPENAI_API_KEY in .env")
+            return ParsedResume(is_valid_resume=False, rejection_reason="OpenAI API key not configured")
+
+        if not text.strip():
+            print("[RESUME-PARSER] ERROR: No text extracted from resume file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         try:
             # Comprehensive parsing prompt with strict document classification
@@ -1054,7 +1353,25 @@ You will receive text extracted from a document file (PDF, DOC, DOCX).
 The text may have formatting issues, noise, or special characters due to file conversion.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-CRITICAL: EXTRACT ALL CONTENT - EVERY SECTION
+CRITICAL EXTRACTION RULES - FOLLOW EXACTLY
+━━━━━━━━━━━━━━━━━━━━━━
+1. READ THE RESUME COMPLETELY from start to end before extracting.
+2. IDENTIFY ALL DISTINCT SECTIONS present in the resume - do not skip any section.
+3. FOR EACH SECTION:
+   - Assign a meaningful section name based on its actual content
+   - Extract ALL information EXACTLY as written - word for word
+   - Preserve the original phrasing, don't paraphrase
+4. DO NOT MERGE SECTIONS unless they clearly belong together.
+   - Keep "Projects" separate from "Work Experience"
+   - Keep "Awards" separate from "Certifications"
+   - Keep "Volunteer Experience" separate from "Work Experience"
+5. DO NOT INVENT OR INFER MISSING INFORMATION.
+   - If a field is not in the resume, use null or empty array
+   - Never assume or guess values like experience years, proficiency levels, etc.
+   - Only extract what is explicitly written
+
+━━━━━━━━━━━━━━━━━━━━━━
+EXTRACT ALL CONTENT - EVERY SECTION
 ━━━━━━━━━━━━━━━━━━━━━━
 You MUST extract ALL information from the resume completely. Extract EVERY section:
 
@@ -1064,17 +1381,17 @@ REQUIRED - Extract with FULL details:
 - Education (ALL degrees with complete details)
 - Skills (ALL technical AND soft skills mentioned)
 - Certifications (ALL with issuer and dates)
-- Languages (ALL with proficiency levels from resume, not assumed)
+- Languages (ALL with proficiency levels EXACTLY as written in resume, not assumed)
 
-ALSO EXTRACT THESE IF PRESENT:
+ALSO EXTRACT THESE IF PRESENT (as SEPARATE sections):
 - Projects (ALL projects with name, description, technologies used, URLs)
 - Publications (ALL papers, articles, books with full details)
 - Awards & Honors (ALL awards with issuer and description)
 - Hobbies & Interests (ALL mentioned)
-- Volunteer Experience (ALL with details)
+- Volunteer Experience (ALL with details - keep separate from work experience)
 - References (if listed)
 - LinkedIn, GitHub, Portfolio URLs
-- Any other sections in the resume
+- Any other sections in the resume (use additional_info for unlisted sections)
 
 DO NOT summarize or truncate ANY content. Extract EXACTLY as written in the resume.
 If a section exists in the resume, it MUST appear in your output.
@@ -1176,14 +1493,14 @@ OUTPUT SCHEMA - EXTRACT ALL SECTIONS
 ━━━━━━━━━━━━━━━━━━━━━━
 Return JSON with ALL sections found in the resume:
 {
-  "candidate_name": "Full name",
+  "candidate_name": "Full name of the PERSON (e.g., 'John Smith', 'Jerome Opon') - NOT their job title, NOT the company name. This is the human's actual name that appears at the top of the resume. Exclude credentials like MBA, PMP, CSM from the name field.",
   "email": "email@example.com",
   "phone": "+1234567890",
   "location": "City, Country",
   "linkedin": "linkedin.com/in/username",
   "github": "github.com/username",
   "portfolio": "portfolio-url.com",
-  "current_title": "Current job title",
+  "current_title": "Current job title/position (e.g., 'Senior IT Project Manager', 'Software Engineer') - NOT the person's name",
   "current_company": "Current company",
   "previous_company": "Previous company",
   "professional_summary": "COMPLETE professional summary - ALL sentences, no truncation",
@@ -1279,11 +1596,19 @@ Return JSON with ALL sections found in the resume:
 }
 
 CRITICAL RULES:
-1. Extract EVERY section that exists in the resume
-2. DO NOT truncate or summarize - include COMPLETE text
-3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
-4. If a section exists in resume but not in schema, put it in additional_info
-5. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
+1. READ the resume COMPLETELY before extracting - don't skip any part
+2. IDENTIFY ALL DISTINCT SECTIONS - each section in the resume must be captured
+3. Extract EVERY section EXACTLY as written - word for word, no paraphrasing
+4. DO NOT MERGE SECTIONS - keep Projects, Awards, Volunteer separate from other sections
+5. DO NOT INVENT OR INFER - if data is missing, use null/empty, never guess
+6. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
+7. If a section exists in resume but not in schema, put it in additional_info
+8. NAME vs TITLE DISTINCTION:
+   - candidate_name = PERSON'S NAME (e.g., "Jerome Opon", "John Smith") - usually 2-3 words, a human name
+   - current_title = JOB TITLE (e.g., "Senior IT Project Manager", "Software Engineer") - describes their role
+   - If resume shows "Jerome Opon - Senior IT Project Manager", then candidate_name="Jerome Opon" and current_title="Senior IT Project Manager"
+   - NEVER put job titles like "Manager", "Engineer", "Director" in candidate_name
+9. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
    - If JOB DESCRIPTION/POSTING → is_valid_resume = false, detected_document_type = "job_description", rejection_reason = "This appears to be a job posting or job description, not a personal resume"
    - If SCORECARD → is_valid_resume = false, detected_document_type = "scorecard", rejection_reason = "This appears to be an interview scorecard or assessment form"
    - If INVOICE/FINANCIAL → is_valid_resume = false, detected_document_type = "invoice", rejection_reason = "This appears to be an invoice or financial document"
@@ -1344,6 +1669,19 @@ CRITICAL RULES:
             print(f"[RESUME-PARSER] Final current_title: {current_title}")
             print(f"[RESUME-PARSER] Final current_company: {current_company}")
 
+            # Calculate experience from work history (more accurate than summary)
+            experience_list = data.get('experience', [])
+            calculated_exp = calculate_experience_years_from_history(experience_list)
+            ai_extracted_exp = data.get('total_experience_years')
+
+            # Prefer calculated experience from work history over AI-extracted from summary
+            if calculated_exp is not None:
+                final_experience = calculated_exp
+                print(f"[RESUME-PARSER] Using CALCULATED experience: {final_experience} years (AI said: {ai_extracted_exp})")
+            else:
+                final_experience = ai_extracted_exp
+                print(f"[RESUME-PARSER] Using AI-extracted experience: {final_experience} years (could not calculate from history)")
+
             return ParsedResume(
                 candidate_name=data.get('candidate_name'),
                 email=data.get('email'),
@@ -1356,7 +1694,7 @@ CRITICAL RULES:
                 skills=data.get('skills', []),
                 technical_skills=data.get('technical_skills', []),
                 soft_skills=data.get('soft_skills', []),
-                total_experience_years=data.get('total_experience_years'),
+                total_experience_years=final_experience,
                 experience=data.get('experience', []),
                 education=data.get('education', []),
                 certifications=data.get('certifications', []),
@@ -1390,14 +1728,27 @@ CRITICAL RULES:
 
     async def parse_resume(self, file_content: bytes, filename: str) -> ParsedResume:
         """Main method to extract text and parse resume"""
+        print(f"[RESUME-PARSER] Starting parse for: {filename}")
+        print(f"[RESUME-PARSER] File size: {len(file_content)} bytes")
+
         # Extract text
-        text = self.extract_text(file_content, filename)
+        try:
+            text = self.extract_text(file_content, filename)
+            print(f"[RESUME-PARSER] Text extracted: {len(text) if text else 0} chars")
+            if text:
+                print(f"[RESUME-PARSER] Text preview: {text[:200]}...")
+        except Exception as e:
+            print(f"[RESUME-PARSER] ERROR during text extraction: {e}")
+            return ParsedResume(is_valid_resume=False, rejection_reason=f"Text extraction failed: {str(e)}")
 
         if not text:
-            return ParsedResume(is_valid_resume=False)
+            print("[RESUME-PARSER] ERROR: No text extracted from file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         # Parse with AI
+        print("[RESUME-PARSER] Calling OpenAI for parsing...")
         parsed = await self.parse_resume_with_ai(text)
+        print(f"[RESUME-PARSER] Parse complete. candidate_name: {parsed.candidate_name}, is_valid: {parsed.is_valid_resume}")
 
         return parsed
 
@@ -1405,8 +1756,13 @@ CRITICAL RULES:
         """
         Synchronous version of parse_resume_with_ai for Celery tasks.
         """
-        if not self.sync_client or not text.strip():
-            return ParsedResume(is_valid_resume=False)
+        if not self.sync_client:
+            print("[RESUME-PARSER-SYNC] ERROR: OpenAI client not initialized. Check OPENAI_API_KEY in .env")
+            return ParsedResume(is_valid_resume=False, rejection_reason="OpenAI API key not configured")
+
+        if not text.strip():
+            print("[RESUME-PARSER-SYNC] ERROR: No text extracted from resume file")
+            return ParsedResume(is_valid_resume=False, rejection_reason="No text could be extracted from the file")
 
         try:
             system_prompt = """You are an expert resume parser and information extractor.
@@ -1415,7 +1771,25 @@ You will receive text extracted from a document file (PDF, DOC, DOCX).
 The text may have formatting issues, noise, or special characters due to file conversion.
 
 ━━━━━━━━━━━━━━━━━━━━━━
-CRITICAL: EXTRACT ALL CONTENT - EVERY SECTION
+CRITICAL EXTRACTION RULES - FOLLOW EXACTLY
+━━━━━━━━━━━━━━━━━━━━━━
+1. READ THE RESUME COMPLETELY from start to end before extracting.
+2. IDENTIFY ALL DISTINCT SECTIONS present in the resume - do not skip any section.
+3. FOR EACH SECTION:
+   - Assign a meaningful section name based on its actual content
+   - Extract ALL information EXACTLY as written - word for word
+   - Preserve the original phrasing, don't paraphrase
+4. DO NOT MERGE SECTIONS unless they clearly belong together.
+   - Keep "Projects" separate from "Work Experience"
+   - Keep "Awards" separate from "Certifications"
+   - Keep "Volunteer Experience" separate from "Work Experience"
+5. DO NOT INVENT OR INFER MISSING INFORMATION.
+   - If a field is not in the resume, use null or empty array
+   - Never assume or guess values like experience years, proficiency levels, etc.
+   - Only extract what is explicitly written
+
+━━━━━━━━━━━━━━━━━━━━━━
+EXTRACT ALL CONTENT - EVERY SECTION
 ━━━━━━━━━━━━━━━━━━━━━━
 You MUST extract ALL information from the resume completely. Extract EVERY section:
 
@@ -1425,17 +1799,17 @@ REQUIRED - Extract with FULL details:
 - Education (ALL degrees with complete details)
 - Skills (ALL technical AND soft skills mentioned)
 - Certifications (ALL with issuer and dates)
-- Languages (ALL with proficiency levels from resume, not assumed)
+- Languages (ALL with proficiency levels EXACTLY as written in resume, not assumed)
 
-ALSO EXTRACT THESE IF PRESENT:
+ALSO EXTRACT THESE IF PRESENT (as SEPARATE sections):
 - Projects (ALL projects with name, description, technologies used, URLs)
 - Publications (ALL papers, articles, books with full details)
 - Awards & Honors (ALL awards with issuer and description)
 - Hobbies & Interests (ALL mentioned)
-- Volunteer Experience (ALL with details)
+- Volunteer Experience (ALL with details - keep separate from work experience)
 - References (if listed)
 - LinkedIn, GitHub, Portfolio URLs
-- Any other sections in the resume
+- Any other sections in the resume (use additional_info for unlisted sections)
 
 DO NOT summarize or truncate ANY content. Extract EXACTLY as written in the resume.
 If a section exists in the resume, it MUST appear in your output.
@@ -1537,14 +1911,14 @@ OUTPUT SCHEMA - EXTRACT ALL SECTIONS
 ━━━━━━━━━━━━━━━━━━━━━━
 Return JSON with ALL sections found in the resume:
 {
-  "candidate_name": "Full name",
+  "candidate_name": "Full name of the PERSON (e.g., 'John Smith', 'Jerome Opon') - NOT their job title, NOT the company name. This is the human's actual name that appears at the top of the resume. Exclude credentials like MBA, PMP, CSM from the name field.",
   "email": "email@example.com",
   "phone": "+1234567890",
   "location": "City, Country",
   "linkedin": "linkedin.com/in/username",
   "github": "github.com/username",
   "portfolio": "portfolio-url.com",
-  "current_title": "Current job title",
+  "current_title": "Current job title/position (e.g., 'Senior IT Project Manager', 'Software Engineer') - NOT the person's name",
   "current_company": "Current company",
   "previous_company": "Previous company",
   "professional_summary": "COMPLETE professional summary - ALL sentences, no truncation",
@@ -1640,11 +2014,19 @@ Return JSON with ALL sections found in the resume:
 }
 
 CRITICAL RULES:
-1. Extract EVERY section that exists in the resume
-2. DO NOT truncate or summarize - include COMPLETE text
-3. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
-4. If a section exists in resume but not in schema, put it in additional_info
-5. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
+1. READ the resume COMPLETELY before extracting - don't skip any part
+2. IDENTIFY ALL DISTINCT SECTIONS - each section in the resume must be captured
+3. Extract EVERY section EXACTLY as written - word for word, no paraphrasing
+4. DO NOT MERGE SECTIONS - keep Projects, Awards, Volunteer separate from other sections
+5. DO NOT INVENT OR INFER - if data is missing, use null/empty, never guess
+6. Languages: Extract proficiency EXACTLY as written, don't assume "Fluent" or "Native"
+7. If a section exists in resume but not in schema, put it in additional_info
+8. NAME vs TITLE DISTINCTION:
+   - candidate_name = PERSON'S NAME (e.g., "Jerome Opon", "John Smith") - usually 2-3 words, a human name
+   - current_title = JOB TITLE (e.g., "Senior IT Project Manager", "Software Engineer") - describes their role
+   - If resume shows "Jerome Opon - Senior IT Project Manager", then candidate_name="Jerome Opon" and current_title="Senior IT Project Manager"
+   - NEVER put job titles like "Manager", "Engineer", "Director" in candidate_name
+9. STRICT VALIDATION WITH DOCUMENT TYPE DETECTION:
    - If JOB DESCRIPTION/POSTING → is_valid_resume = false, detected_document_type = "job_description", rejection_reason = "This appears to be a job posting or job description, not a personal resume"
    - If SCORECARD → is_valid_resume = false, detected_document_type = "scorecard", rejection_reason = "This appears to be an interview scorecard or assessment form"
    - If INVOICE/FINANCIAL → is_valid_resume = false, detected_document_type = "invoice", rejection_reason = "This appears to be an invoice or financial document"
@@ -1691,6 +2073,18 @@ CRITICAL RULES:
                     second_exp = experience_list[1] if isinstance(experience_list[1], dict) else {}
                     previous_company = second_exp.get('company') or second_exp.get('company_name') or second_exp.get('employer')
 
+            # Calculate experience from work history (more accurate than summary)
+            calculated_exp = calculate_experience_years_from_history(experience_list)
+            ai_extracted_exp = data.get('total_experience_years')
+
+            # Prefer calculated experience from work history over AI-extracted from summary
+            if calculated_exp is not None:
+                final_experience = calculated_exp
+                print(f"[RESUME-PARSER-SYNC] Using CALCULATED experience: {final_experience} years (AI said: {ai_extracted_exp})")
+            else:
+                final_experience = ai_extracted_exp
+                print(f"[RESUME-PARSER-SYNC] Using AI-extracted experience: {final_experience} years")
+
             return ParsedResume(
                 candidate_name=data.get('candidate_name'),
                 email=data.get('email'),
@@ -1703,7 +2097,7 @@ CRITICAL RULES:
                 skills=data.get('skills', []),
                 technical_skills=data.get('technical_skills', []),
                 soft_skills=data.get('soft_skills', []),
-                total_experience_years=data.get('total_experience_years'),
+                total_experience_years=final_experience,
                 experience=data.get('experience', []),
                 education=data.get('education', []),
                 certifications=data.get('certifications', []),

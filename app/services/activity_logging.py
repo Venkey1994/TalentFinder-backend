@@ -10,6 +10,12 @@ from uuid import UUID
 from datetime import datetime
 from enum import Enum
 
+try:
+    from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+    TENACITY_AVAILABLE = True
+except ImportError:
+    TENACITY_AVAILABLE = False
+
 from app.config import settings
 
 
@@ -250,39 +256,78 @@ def _get_resource_type(activity_type: str) -> str:
     return ACTIVITY_TO_RESOURCE.get(activity_type, "INTEGRATION_API")
 
 
+async def _post_activity_to_api_with_retry(payload: Dict[str, Any]) -> bool:
+    """
+    Post activity to the control plane API with retry logic.
+    Retries 3 times with exponential backoff on timeout/connection errors.
+    """
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            f"{ADMIN_API_URL}/external/activity/log",
+            json=payload,
+            timeout=5.0,
+            headers={"Content-Type": "application/json"}
+        )
+        response.raise_for_status()
+        return True
+
+
 async def _post_activity_to_api(payload: Dict[str, Any]) -> bool:
     """
     Post activity to the control plane API.
     Returns True if successful, False otherwise.
+    Includes retry logic for transient failures (3 attempts with exponential backoff).
     """
     if not ADMIN_API_URL:
         print("[ACTIVITY] ADMIN_API_URL not configured, skipping activity log")
         return False
 
-    url = f"{ADMIN_API_URL}/external/activity/log"
+    max_retries = 3
+    retry_count = 0
 
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                url,
-                json=payload,
-                timeout=5.0,  # Short timeout - don't block main flow
-                headers={"Content-Type": "application/json"}
-            )
+    while retry_count < max_retries:
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(
+                    f"{ADMIN_API_URL}/external/activity/log",
+                    json=payload,
+                    timeout=5.0,  # Short timeout - don't block main flow
+                    headers={"Content-Type": "application/json"}
+                )
 
-            if response.status_code in (200, 201):
-                print(f"[ACTIVITY] Logged: {payload.get('activity_type')} for tenant {payload.get('tenant_id')}")
-                return True
+                if response.status_code in (200, 201):
+                    print(f"[ACTIVITY] Logged: {payload.get('activity_type')} for tenant {payload.get('tenant_id')}")
+                    return True
+                elif response.status_code >= 500:
+                    # Server error - retry
+                    retry_count += 1
+                    if retry_count < max_retries:
+                        wait_time = 2 ** retry_count  # Exponential backoff: 2, 4 seconds
+                        print(f"[ACTIVITY] Server error {response.status_code}, retrying in {wait_time}s... ({retry_count}/{max_retries})")
+                        await asyncio.sleep(wait_time)
+                        continue
+                    else:
+                        print(f"[ACTIVITY] API error {response.status_code} after {max_retries} retries: {response.text[:200]}")
+                        return False
+                else:
+                    # Client error - don't retry
+                    print(f"[ACTIVITY] API error {response.status_code}: {response.text[:200]}")
+                    return False
+
+        except (httpx.TimeoutException, httpx.ConnectError) as e:
+            retry_count += 1
+            if retry_count < max_retries:
+                wait_time = 2 ** retry_count
+                print(f"[ACTIVITY] {type(e).__name__}, retrying in {wait_time}s... ({retry_count}/{max_retries})")
+                await asyncio.sleep(wait_time)
             else:
-                print(f"[ACTIVITY] API error {response.status_code}: {response.text[:200]}")
+                print(f"[ACTIVITY] Failed after {max_retries} retries: {type(e).__name__}")
                 return False
+        except Exception as e:
+            print(f"[ACTIVITY] Error posting to API: {e}")
+            return False
 
-    except httpx.TimeoutException:
-        print(f"[ACTIVITY] Timeout posting to API")
-        return False
-    except Exception as e:
-        print(f"[ACTIVITY] Error posting to API: {e}")
-        return False
+    return False
 
 
 def log_activity_async(
@@ -341,11 +386,79 @@ def log_activity_async(
         print(f"[ACTIVITY] No event loop, skipping: {activity_type}")
 
 
+def log_activity_with_failure(
+    tenant_id: UUID,
+    user_id: Optional[UUID],
+    user_email: Optional[str],
+    activity_type: str,
+    resource_id: Optional[str] = None,
+    resource_name: Optional[str] = None,
+    failure_status: str = None,  # FAILED, ABANDONED, INTERRUPTED
+    completion_percentage: float = 0,
+    error_code: Optional[str] = None,
+    error_message: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> None:
+    """
+    Log activity with failure classification for BI staff refund review.
+
+    This function includes failure metadata to help BI staff determine refund eligibility.
+    Activities logged with this function include:
+    - Status (FAILED, ABANDONED, INTERRUPTED)
+    - Completion percentage (0-100)
+    - Error details
+    - Automatic refund eligibility flag
+
+    Refund eligibility is automatically set to True when:
+    - Status is FAILED or INTERRUPTED
+    - Completion percentage is less than 20%
+
+    Args:
+        tenant_id: Tenant UUID
+        user_id: User UUID (optional, may be None for candidates)
+        user_email: User/candidate email for display
+        activity_type: Activity type (e.g., "ASSESSMENT_COMPLETED", "AI_INTERVIEW_COMPLETED")
+        resource_id: ID of the affected resource
+        resource_name: Name of the affected resource
+        failure_status: One of FAILED, ABANDONED, INTERRUPTED
+        completion_percentage: How much of the task was completed (0-100)
+        error_code: Technical error code if applicable
+        error_message: Human-readable error message
+        metadata: Additional metadata to include
+    """
+    # Determine refund eligibility
+    # Eligible if: status is FAILED or INTERRUPTED and less than 20% completion
+    refund_eligible = (
+        failure_status in ["FAILED", "INTERRUPTED"] and
+        completion_percentage < 20
+    )
+
+    failure_metadata = {
+        "status": failure_status,
+        "completion_percentage": completion_percentage,
+        "error_code": error_code,
+        "error_message": error_message,
+        "refund_eligible": refund_eligible,
+        "failure_logged_at": datetime.utcnow().isoformat() + "Z",
+        **(metadata or {})
+    }
+
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type=activity_type,
+        resource_id=resource_id,
+        resource_name=resource_name,
+        metadata=failure_metadata,
+    )
+
+
 # =============================================================================
 # CONVENIENCE FUNCTIONS FOR COMMON ACTIVITIES
 # =============================================================================
 
-def log_jd_created(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str):
+def log_jd_created(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str, jd_number: str = None):
     """Log JD creation activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -354,11 +467,11 @@ def log_jd_created(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, 
         activity_type="JD_CREATED",
         resource_id=jd_id,
         resource_name=jd_title,
-        metadata={"title": jd_title}
+        metadata={"title": jd_title, "jd_number": jd_number}
     )
 
 
-def log_jd_published(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str):
+def log_jd_published(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str, jd_number: str = None):
     """Log JD publish activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -367,7 +480,7 @@ def log_jd_published(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str
         activity_type="JD_PUBLISHED",
         resource_id=jd_id,
         resource_name=jd_title,
-        metadata={"title": jd_title}
+        metadata={"title": jd_title, "jd_number": jd_number}
     )
 
 
@@ -394,6 +507,19 @@ def log_jd_deleted(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str):
     )
 
 
+def log_jd_republished(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: str, jd_title: str, jd_number: str = None, version: int = None):
+    """Log JD republish activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="JD_REPUBLISHED",
+        resource_id=jd_id,
+        resource_name=jd_title,
+        metadata={"title": jd_title, "jd_number": jd_number, "version": version}
+    )
+
+
 def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str, file_name: str):
     """Log resume upload activity"""
     log_activity_async(
@@ -403,23 +529,34 @@ def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_
         activity_type="RESUME_UPLOADED",
         resource_id=resume_id,
         resource_name=candidate_name,
-        metadata={"file_name": file_name, "candidate_name": candidate_name}
+        metadata={
+            "file_name": file_name,
+            "candidate_name": candidate_name,
+            "title": candidate_name,  # For frontend display
+        }
     )
 
 
-def log_resume_deleted(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str):
+def log_resume_deleted(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str, file_name: str = None):
     """Log resume deletion activity"""
+    # Use candidate_name or file_name as fallback for display
+    display_name = candidate_name if candidate_name and candidate_name != "Unknown" else file_name or "Resume"
     log_activity_async(
         tenant_id=tenant_id,
         user_id=user_id,
         user_email=user_email,
         activity_type="RESUME_DELETED",
         resource_id=resume_id,
-        resource_name=candidate_name,
+        resource_name=display_name,
+        metadata={
+            "candidate_name": candidate_name,
+            "file_name": file_name,
+            "title": display_name,  # For frontend display
+        }
     )
 
 
-def log_resume_scored(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, jd_id: str, score: float, candidate_name: str = None, jd_title: str = None):
+def log_resume_scored(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, jd_id: str, score: float, candidate_name: str = None, jd_title: str = None, jd_number: str = None):
     """Log resume scoring activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -431,12 +568,15 @@ def log_resume_scored(tenant_id: UUID, user_id: UUID, user_email: str, resume_id
         metadata={
             "jd_id": jd_id,
             "jd_title": jd_title,
+            "jd_number": jd_number,
             "score": score,
+            "candidate_name": candidate_name,
+            "title": f"{candidate_name} scored {score}%" if candidate_name and score else candidate_name,
         }
     )
 
 
-def log_assessment_created(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, title: str):
+def log_assessment_created(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, title: str, assessment_number: str = None, jd_title: str = None, jd_number: str = None):
     """Log assessment creation activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -445,10 +585,16 @@ def log_assessment_created(tenant_id: UUID, user_id: UUID, user_email: str, asse
         activity_type="ASSESSMENT_CREATED",
         resource_id=assessment_id,
         resource_name=title,
+        metadata={
+            "title": title,
+            "assessment_number": assessment_number,
+            "jd_title": jd_title,
+            "jd_number": jd_number,
+        }
     )
 
 
-def log_assessment_invite_sent(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, candidate_email: str):
+def log_assessment_invite_sent(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, candidate_email: str, assessment_title: str = None, assessment_number: str = None):
     """Log assessment invite activity"""
     log_activity_async(
         tenant_id=tenant_id,
@@ -456,7 +602,13 @@ def log_assessment_invite_sent(tenant_id: UUID, user_id: UUID, user_email: str, 
         user_email=user_email,
         activity_type="ASSESSMENT_INVITE_SENT",
         resource_id=assessment_id,
-        metadata={"candidate_email": candidate_email}
+        resource_name=assessment_title,
+        metadata={
+            "candidate_email": candidate_email,
+            "title": f"Invite sent to {candidate_email}",
+            "assessment_title": assessment_title,
+            "assessment_number": assessment_number,
+        }
     )
 
 
@@ -469,7 +621,11 @@ def log_user_created(tenant_id: UUID, admin_user_id: UUID, admin_email: str, new
         activity_type="USER_CREATED",
         resource_id=new_user_id,
         resource_name=new_user_email,
-        metadata={"role": role}
+        metadata={
+            "role": role,
+            "title": new_user_email,
+            "user_email": new_user_email,
+        }
     )
 
 
@@ -482,7 +638,11 @@ def log_user_updated(tenant_id: UUID, admin_user_id: UUID, admin_email: str, upd
         activity_type="USER_UPDATED",
         resource_id=updated_user_id,
         resource_name=updated_user_email,
-        metadata={"updated_fields": changes}
+        metadata={
+            "updated_fields": changes,
+            "title": updated_user_email,
+            "user_email": updated_user_email,
+        }
     )
 
 

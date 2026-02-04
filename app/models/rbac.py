@@ -37,6 +37,10 @@ class Role(Base):
     Role model - represents roles that can be assigned to users
     Supports role hierarchy via parent_role_id
     Stored in tenant database (no tenant_id needed)
+
+    Visibility rules:
+    - Seeded roles (created_by=NULL): Visible to ALL owners
+    - Custom roles (created_by=UUID): Only visible to the owner who created them
     """
     __tablename__ = "roles"
 
@@ -48,6 +52,7 @@ class Role(Base):
     is_default = Column(Boolean, default=False)  # Default role for new users
     priority = Column(Integer, default=0)  # Higher priority = more permissions in conflicts
     parent_role_id = Column(Integer, ForeignKey("roles.id", ondelete="SET NULL"))
+    created_by = Column(UUID(as_uuid=True), nullable=True, index=True)  # NULL = seeded role (visible to all), UUID = custom role (visible to creator only)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

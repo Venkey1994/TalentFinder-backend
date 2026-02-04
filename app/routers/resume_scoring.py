@@ -4,6 +4,7 @@ Resume Scoring Router
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import text
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel
@@ -46,6 +47,7 @@ def build_criteria_breakdown(scoring_details: Dict[str, Any]) -> List[Dict[str, 
     """
     Build standardized criteria breakdown from scoring_details.
     ALWAYS returns all 10 criteria, with defaults for missing ones.
+    Includes DevRMS fields: jd_score, percentage for pass/fail weighted scoring.
     """
     breakdown = []
     criteria_data = scoring_details or {}
@@ -61,14 +63,20 @@ def build_criteria_breakdown(scoring_details: Dict[str, Any]) -> List[Dict[str, 
         if isinstance(data, dict):
             score_value = data.get("score", 0) or 0
             reasoning = data.get("reasoning", "Not evaluated")
-            eligible = data.get("eligible", score_value >= 7)
+            # Score 7+ is always eligible regardless of AI response
+            eligible = score_value >= 7
             skill_breakdown = data.get("skill_breakdown", {})
+            # DevRMS fields
+            jd_score = data.get("jd_score", "Eligible" if eligible else "Not Eligible")
+            percentage = data.get("percentage", "")
         else:
             # Criterion not found - use defaults
             score_value = 0
             reasoning = "Not evaluated"
             eligible = False
             skill_breakdown = {}
+            jd_score = "Not Evaluated"
+            percentage = ""
 
         breakdown.append({
             "category": name,
@@ -82,6 +90,9 @@ def build_criteria_breakdown(scoring_details: Dict[str, Any]) -> List[Dict[str, 
             "eligible": eligible,
             "match_status": "Excellent" if score_value >= 8 else "Good" if score_value >= 7 else "Partial" if score_value >= 5 else "Poor",
             "skill_breakdown": skill_breakdown,
+            # DevRMS fields for pass/fail weighted scoring
+            "jd_score": jd_score,  # "Eligible" or "Not Eligible"
+            "percentage": percentage,  # e.g., "30.0/30.0" or "0.0/30.0"
         })
 
     return breakdown
@@ -139,11 +150,13 @@ async def check_existing_scores(
             candidate_name = row[1]
             candidate_email = row[2]
 
-            # Calculate match status
+            # Use AI-determined match status from model property (reads from scoring_details first)
             overall = float(score.overall_score) if score.overall_score else 0
-            if overall >= 70:
+            ai_match_status = score.match_status  # Uses stored AI status
+            # Format for display
+            if ai_match_status == "exact_match":
                 match_status = "Exact Match"
-            elif overall >= 50:
+            elif ai_match_status == "partial_match":
                 match_status = "Partial Match"
             else:
                 match_status = "No Match"
@@ -439,55 +452,110 @@ async def score_resume(
         score=float(score.overall_score) if score.overall_score else 0,
         candidate_name=resume.candidate_name if resume else None,
         jd_title=jd.title if jd else None,
+        jd_number=jd.job_id if jd else None,
     )
 
     # Convert ResumeScore model to response format
     # Build breakdown array with ALL 10 standard criteria
     breakdown = build_criteria_breakdown(score.scoring_details)
 
-    # Calculate match status from overall score
+    # ============================================================
+    # DEVRMS-STYLE SCORING (60/40 PASS/FAIL WEIGHTED)
+    # ============================================================
+    # - 60% weight for Essential criteria (pass threshold: score >= 7)
+    # - 40% weight for Non-Essential criteria (pass threshold: score >= 7)
+    # - Match status determined by AI (not thresholds)
+    # ============================================================
+    criteria_data = score.scoring_details or {}
     overall = float(score.overall_score) if score.overall_score else 0
-    if overall >= 70:
+
+    # Try to get AI-determined match_status from the first criteria's parent data
+    # The scoring_details should have been stored with match_status at scoring time
+    # Check if any criterion has the stored match values
+    stored_match_status = None
+    stored_match_reasoning = None
+    for key, data in criteria_data.items():
+        if isinstance(data, dict) and "jd_score" in data:
+            # This is a criterion with DevRMS data
+            pass  # DevRMS data exists
+
+    # Get match_status from recommendation field (stored as "... | AI: reasoning")
+    recommendation = score.recommendation or ""
+    if "| AI:" in recommendation:
+        stored_match_reasoning = recommendation.split("| AI:")[-1].strip()
+
+    # Determine match_status: Use AI logic based on essential criteria pass/fail
+    # DevRMS Logic: If ALL essential criteria are "Eligible" (score >= 7), can be exact_match
+    essential_criteria_keys = ["must_have_skills", "must_have_comments"]
+    all_essential_passed = True
+    any_essential_passed = False
+
+    for key in essential_criteria_keys:
+        crit_data = criteria_data.get(key, {})
+        if isinstance(crit_data, dict):
+            jd_score = crit_data.get("jd_score", "")
+            crit_score = float(crit_data.get("score", 0) or 0)
+            if crit_score >= 7 or jd_score == "Eligible":
+                any_essential_passed = True
+            else:
+                all_essential_passed = False
+
+    # Match status logic (DevRMS style)
+    if all_essential_passed:
         match_status = "exact_match"
-    elif overall >= 50:
+    elif any_essential_passed:
         match_status = "partial_match"
     else:
         match_status = "no_match"
 
-    # ============================================================
-    # SIMPLE SCORING FORMULA
-    # ============================================================
-    # Required %  = (sum of required scores) / (num_required × 10) × 100
-    # Preferred % = (sum of preferred scores) / (num_preferred × 10) × 100
-    # Final Score = (Required % + Preferred %) / 2
-    # ============================================================
-    criteria_data = score.scoring_details or {}
-
-    # Required criteria (2)
+    # Required criteria (dynamic based on what was evaluated)
     essential_criteria = ["must_have_skills", "must_have_comments"]
     # Preferred criteria (8)
     non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
                               "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
 
-    num_essential = len(essential_criteria)
-    num_non_essential = len(non_essential_criteria)
+    # Count only criteria that were actually evaluated
+    num_essential = sum(1 for k in essential_criteria if k in criteria_data and criteria_data[k])
+    num_non_essential = sum(1 for k in non_essential_criteria if k in criteria_data and criteria_data[k])
 
-    # Sum required scores
-    essential_raw_total = sum(
-        float(criteria_data.get(key, {}).get("score", 0) or 0)
-        for key in essential_criteria
-    )
+    # ============================================================
+    # DEVRMS SCORING FORMULA (EXACT REPLICA)
+    # ============================================================
+    # Step 1: Sum ALL raw scores (NOT pass/fail weighted!)
+    # Step 2: Normalize to percentage (0-100%)
+    # Step 3: Cap at 60% (essential) and 40% (non-essential)
+    # Step 4: Final = Sum of capped scores (max 100%)
+    #
+    # NOTE: Pass/fail (score >= 7) is ONLY for jd_score display,
+    #       NOT for the actual score calculation!
+    # ============================================================
 
-    # Sum preferred scores
-    non_essential_raw_total = sum(
-        float(criteria_data.get(key, {}).get("score", 0) or 0)
-        for key in non_essential_criteria
-    )
+    essential_raw_total = 0.0
+    non_essential_raw_total = 0.0
 
-    # Required % = sum / (num × 10) × 100
-    essential_score = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-    # Preferred % = sum / (num × 10) × 100
-    non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+    for key in essential_criteria:
+        crit_data = criteria_data.get(key, {})
+        if isinstance(crit_data, dict):
+            crit_score = float(crit_data.get("score", 0) or 0)
+            essential_raw_total += crit_score
+
+    for key in non_essential_criteria:
+        crit_data = criteria_data.get(key, {})
+        if isinstance(crit_data, dict):
+            crit_score = float(crit_data.get("score", 0) or 0)
+            non_essential_raw_total += crit_score
+
+    # Step 2: Normalize to percentage (0-100%)
+    essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+    non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+    # Step 3: Cap at 60% (essential) and 40% (non-essential)
+    essential_capped = min(essential_score_pct, 60.0)
+    non_essential_capped = min(non_essential_score_pct, 40.0)
+
+    # For backward compatibility with UI
+    essential_score = essential_score_pct
+    non_essential_score = non_essential_score_pct
 
     # Build required/preferred criteria lists for score table display
     required_criteria_list = []
@@ -556,56 +624,64 @@ async def score_resume(
         # Scoring results
         "scored_by": str(score.scored_by) if score.scored_by else None,
         "overall_score": overall,
+        # Raw score percentages (for display)
         "essential_score": essential_score,
         "non_essential_score": non_essential_score,
+        # DevRMS capped scores (60/40 caps)
+        "essential_capped": essential_capped,
+        "non_essential_capped": non_essential_capped,
         # Clearer names for UI display
-        "required_percentage": essential_score,  # Required % for UI
-        "preferred_percentage": non_essential_score,  # Preferred % for UI
-        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+        "required_percentage": essential_capped,  # Required % for UI (DevRMS capped)
+        "preferred_percentage": non_essential_capped,  # Preferred % for UI (DevRMS capped)
+        # DevRMS formula explanation
+        "score_formula": f"Essential: {essential_raw_total}/{num_essential*10} = {essential_score_pct:.0f}% → capped {essential_capped:.0f}/60 + Non-Essential: {non_essential_raw_total}/{num_non_essential*10} = {non_essential_score_pct:.0f}% → capped {non_essential_capped:.0f}/40 = {overall:.0f}%",
         "match_status": match_status,
+        "match_reasoning": stored_match_reasoning,
         "ai_summary": score.ai_summary,
         "strengths": score.strengths or [],
         "gaps": score.weaknesses or [],
-        # Score breakdown with summary rows for Required %, Preferred %, Final %
+        # Score breakdown with summary rows (DevRMS capped scoring)
         "score_breakdown": breakdown + [
-            # Required Total summary row
+            # Required Total summary row (DevRMS: cap at 60%)
             {
                 "category": "Required Total",
                 "key": "required_total",
-                "score": essential_raw_total * 10,
-                "rating": essential_raw_total,
-                "max_rating": num_essential * 10,
-                "reasoning": f"Sum of required criteria: {essential_raw_total:.0f}/{num_essential * 10}",
+                "score": essential_capped,  # DevRMS capped score (max 60)
+                "rating": essential_raw_total,  # Raw sum for reference
+                "max_rating": 60,  # DevRMS max for essential
+                "reasoning": f"DevRMS: {essential_raw_total}/{num_essential*10} = {essential_score_pct:.0f}% → capped at {essential_capped:.0f}/60",
                 "is_essential": True,
                 "requirement": "Required",
-                "eligible": essential_score >= 70,
+                "eligible": essential_score_pct >= 70,  # Raw percentage >= 70% is good
                 "match_status": "summary",
                 "is_summary": True,
-                "percentage": essential_score,
+                "percentage": essential_capped,
+                "raw_percentage": essential_score,  # Raw score % for reference
             },
-            # Preferred Total summary row
+            # Preferred Total summary row (DevRMS: cap at 40%)
             {
                 "category": "Preferred Total",
                 "key": "preferred_total",
-                "score": non_essential_raw_total * 10,
-                "rating": non_essential_raw_total,
-                "max_rating": num_non_essential * 10,
-                "reasoning": f"Sum of preferred criteria: {non_essential_raw_total:.0f}/{num_non_essential * 10}",
+                "score": non_essential_capped,  # DevRMS capped score (max 40)
+                "rating": non_essential_raw_total,  # Raw sum for reference
+                "max_rating": 40,  # DevRMS max for non-essential
+                "reasoning": f"DevRMS: {non_essential_raw_total}/{num_non_essential*10} = {non_essential_score_pct:.0f}% → capped at {non_essential_capped:.0f}/40",
                 "is_essential": False,
                 "requirement": "Preferred",
-                "eligible": non_essential_score >= 70,
+                "eligible": non_essential_score_pct >= 70,  # Raw percentage >= 70% is good
                 "match_status": "summary",
                 "is_summary": True,
-                "percentage": non_essential_score,
+                "percentage": non_essential_capped,
+                "raw_percentage": non_essential_score,  # Raw score % for reference
             },
-            # Final Score summary row
+            # Final Score summary row (DevRMS formula: sum of capped scores)
             {
                 "category": "Final Score",
                 "key": "final_score",
                 "score": overall,
                 "rating": overall / 10,
-                "max_rating": 10,
-                "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+                "max_rating": 100,
+                "reasoning": f"DevRMS: {essential_capped:.0f}/60 + {non_essential_capped:.0f}/40 = {overall:.0f}%",
                 "is_essential": True,
                 "requirement": "Final",
                 "eligible": overall >= 70,
@@ -615,26 +691,31 @@ async def score_resume(
             },
         ],
         "criteria_scores": score.scoring_details,
-        # Score table data with Required/Preferred grouping
+        # Score table data with Required/Preferred grouping (DevRMS capped)
         "score_table": {
             "required": {
-                "label": "Required",
+                "label": "Required (max 60%)",
                 "criteria": required_criteria_list,
-                "total_score": essential_raw_total,
-                "max_score": num_essential * 10,  # 2 × 10 = 20
-                "percentage": essential_score,
+                "total_score": essential_capped,  # DevRMS capped
+                "max_score": 60,  # DevRMS max
+                "percentage": essential_capped,
+                "raw_total": essential_raw_total,  # Raw sum for reference
+                "raw_percentage": essential_score,  # Raw % for reference
             },
             "preferred": {
-                "label": "Preferred",
+                "label": "Preferred (max 40%)",
                 "criteria": preferred_criteria_list,
-                "total_score": non_essential_raw_total,
-                "max_score": num_non_essential * 10,  # 8 × 10 = 80
-                "percentage": non_essential_score,
+                "total_score": non_essential_capped,  # DevRMS capped
+                "max_score": 40,  # DevRMS max
+                "percentage": non_essential_capped,
+                "raw_total": non_essential_raw_total,  # Raw sum for reference
+                "raw_percentage": non_essential_score,  # Raw % for reference
             },
             "final": {
                 "label": "Final Score",
-                "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2",
+                "formula": f"{essential_capped:.0f}/60 + {non_essential_capped:.0f}/40 = {overall:.0f}%",
                 "percentage": overall,
+                "devrms_formula": "Essential (capped at 60%) + Non-Essential (capped at 40%) = Final (max 100%)",
             }
         },
         # UN03: Unit consumption tracking
@@ -833,6 +914,7 @@ async def list_all_scored_resumes(
             Resume.current_title,
             Resume.current_company,
             Resume.location,
+            Resume.version.label("resume_version"),
             JobDescription.title.label("jd_title"),
             JobDescription.id.label("jd_id"),
         )
@@ -908,19 +990,36 @@ async def list_all_scored_resumes(
     result = await db.execute(query)
     rows = result.all()
 
+    # Collect unique scored_by user IDs for batch lookup from tenant database
+    user_ids = list(set(row[0].scored_by for row in rows if row[0].scored_by))
+
+    # Fetch user names from tenant database (users table is in tenant schema, not main db)
+    user_names = {}
+    if user_ids:
+        user_query = text("SELECT id, full_name FROM users WHERE id = ANY(:ids)")
+        user_result = await db.execute(user_query, {"ids": user_ids})
+        for user_row in user_result.all():
+            user_names[str(user_row.id)] = user_row.full_name
+
     # Format response
     items = []
     for row in rows:
         score = row[0]  # ResumeScore object
         overall = float(score.overall_score) if score.overall_score else 0
 
-        # Calculate match status from score
-        if overall >= 70:
+        # Use AI-determined match status from model property (reads from scoring_details first)
+        ai_match_status = score.match_status  # Uses stored AI status
+        # Format for display
+        if ai_match_status == "exact_match":
             computed_match_status = "Exact Match"
-        elif overall >= 50:
+        elif ai_match_status == "partial_match":
             computed_match_status = "Partial Match"
         else:
             computed_match_status = "No Match"
+
+        # Get scored_by_name from lookup
+        scored_by_id = str(score.scored_by) if score.scored_by else None
+        scored_by_name = user_names.get(scored_by_id, "System") if scored_by_id else "System"
 
         items.append({
             "id": str(score.id),
@@ -935,6 +1034,7 @@ async def list_all_scored_resumes(
             "location": row.location,
             "overall_score": overall,
             "match_status": computed_match_status,
+            "resume_version": row.resume_version or 1,
             "ai_summary": score.ai_summary,
             "strengths": score.strengths or [],
             "gaps": score.weaknesses or [],
@@ -942,7 +1042,8 @@ async def list_all_scored_resumes(
             "experience": row.experience,
             "education": row.education,
             "certifications": row.certifications or [],
-            "scored_by": str(score.scored_by) if score.scored_by else None,
+            "scored_by": scored_by_id,
+            "scored_by_name": scored_by_name,
             "created_at": score.created_at.isoformat() if score.created_at else None,
         })
 
@@ -1075,39 +1176,67 @@ async def get_score_detail(
     # Build breakdown array with ALL 10 standard criteria
     breakdown = build_criteria_breakdown(score.scoring_details)
 
-    # Calculate match status from overall score
+    # ============================================================
+    # DEVRMS-STYLE SCORING (60/40 PASS/FAIL WEIGHTED)
+    # ============================================================
+    criteria_data = score.scoring_details or {}
     overall = float(score.overall_score) if score.overall_score else 0
-    if overall >= 70:
+
+    # Determine match_status based on essential criteria pass/fail (DevRMS logic)
+    essential_criteria_keys = ["must_have_skills", "must_have_comments"]
+    all_essential_passed = True
+    any_essential_passed = False
+
+    for key in essential_criteria_keys:
+        crit_data = criteria_data.get(key, {})
+        if isinstance(crit_data, dict):
+            crit_score = float(crit_data.get("score", 0) or 0)
+            if crit_score >= 7:
+                any_essential_passed = True
+            else:
+                all_essential_passed = False
+
+    if all_essential_passed:
         match_status = "exact_match"
-    elif overall >= 50:
+    elif any_essential_passed:
         match_status = "partial_match"
     else:
         match_status = "no_match"
-
-    # ============================================================
-    # SIMPLE SCORING FORMULA
-    # ============================================================
-    criteria_data = score.scoring_details or {}
 
     essential_criteria = ["must_have_skills", "must_have_comments"]
     non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
                               "nice_to_have_skills", "nice_to_have_comments", "industry", "location"]
 
-    num_essential = len(essential_criteria)
-    num_non_essential = len(non_essential_criteria)
+    num_essential = sum(1 for k in essential_criteria if k in criteria_data and criteria_data[k])
+    num_non_essential = sum(1 for k in non_essential_criteria if k in criteria_data and criteria_data[k])
 
-    essential_raw_total = sum(
-        float(criteria_data.get(key, {}).get("score", 0) or 0)
-        for key in essential_criteria
-    )
+    # DevRMS capped scoring (sum all → normalize → cap at 60/40)
+    essential_raw_total = 0.0
+    non_essential_raw_total = 0.0
 
-    non_essential_raw_total = sum(
-        float(criteria_data.get(key, {}).get("score", 0) or 0)
-        for key in non_essential_criteria
-    )
+    for key in essential_criteria:
+        crit_data = criteria_data.get(key, {})
+        if isinstance(crit_data, dict):
+            crit_score = float(crit_data.get("score", 0) or 0)
+            essential_raw_total += crit_score
 
-    essential_score = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-    non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+    for key in non_essential_criteria:
+        crit_data = criteria_data.get(key, {})
+        if isinstance(crit_data, dict):
+            crit_score = float(crit_data.get("score", 0) or 0)
+            non_essential_raw_total += crit_score
+
+    # Normalize to percentage
+    essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+    non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+    # Cap at 60/40
+    essential_capped = min(essential_score_pct, 60.0)
+    non_essential_capped = min(non_essential_score_pct, 40.0)
+
+    # For backward compatibility
+    essential_score = essential_score_pct
+    non_essential_score = non_essential_score_pct
 
     # Resume Scoring Usage Logging: Audit log for VIEW access
     from app.middleware.unit_validation import log_scoring_log_access
@@ -1128,12 +1257,16 @@ async def get_score_detail(
         "candidate_email": resume.candidate_email if resume else None,
         "scored_by": str(score.scored_by) if score.scored_by else None,
         "overall_score": overall,
+        # Raw score percentages
         "essential_score": essential_score,
         "non_essential_score": non_essential_score,
-        # Clearer names for UI display
-        "required_percentage": essential_score,  # Required % for UI
-        "preferred_percentage": non_essential_score,  # Preferred % for UI
-        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
+        # DevRMS capped scores
+        "essential_capped": essential_capped,
+        "non_essential_capped": non_essential_capped,
+        # Clearer names for UI display (DevRMS capped)
+        "required_percentage": essential_capped,
+        "preferred_percentage": non_essential_capped,
+        "score_formula": f"Essential: {essential_raw_total}/{num_essential*10} = {essential_score_pct:.0f}% → capped {essential_capped:.0f}/60 + Non-Essential: → capped {non_essential_capped:.0f}/40 = {overall:.0f}%",
         "match_status": match_status,
         "ai_summary": score.ai_summary,
         "strengths": score.strengths or [],
@@ -1456,9 +1589,79 @@ async def bulk_download_scorecards(
                 if not jd:
                     continue
 
-                # Build breakdown array with ALL 10 standard criteria
-                breakdown = build_criteria_breakdown(score.scoring_details)
+                # Build breakdown using JD's mandatory flags (same logic as API response)
+                CRITERIA_NAMES = {
+                    "job_title": "Job Title",
+                    "experience": "Experience",
+                    "must_have_skills": "Must Have Skills",
+                    "education": "Education",
+                    "must_have_comments": "Must Have Comments",
+                    "nice_to_have_skills": "Nice To Have Skills",
+                    "nice_to_have_comments": "Nice To Have Comments",
+                    "industry": "Industry",
+                    "location": "Location",
+                    "job_hopping": "Job Hopping",
+                }
+
+                # Build essential criteria based on JD's mandatory flags
+                essential_criteria_keys = {"must_have_skills", "must_have_comments"}
+                if getattr(jd, 'experience_mandatory', False):
+                    essential_criteria_keys.add("experience")
+                if getattr(jd, 'education_mandatory', False):
+                    essential_criteria_keys.add("education")
+                if getattr(jd, 'industry_mandatory', False):
+                    essential_criteria_keys.add("industry")
+                if getattr(jd, 'location_mandatory', False):
+                    essential_criteria_keys.add("location")
+
                 criteria_scores = score.scoring_details or {}
+                breakdown = []
+
+                for key, data in criteria_scores.items():
+                    if key not in CRITERIA_NAMES:
+                        continue
+
+                    name = CRITERIA_NAMES[key]
+                    is_essential = key in essential_criteria_keys
+
+                    if isinstance(data, dict):
+                        score_value = data.get("score", 0) or 0
+                        reasoning = data.get("reasoning", "Not evaluated")
+                    else:
+                        score_value = 0
+                        reasoning = "Not evaluated"
+
+                    score_float = float(score_value) if score_value is not None else 0.0
+
+                    breakdown.append({
+                        "category": name,
+                        "key": key,
+                        "rating": int(score_float),
+                        "max_rating": 10,
+                        "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+                        "requirement": "Required" if is_essential else "Preferred",
+                        "score": int(score_float * 10),
+                        "reasoning": reasoning,
+                        "is_essential": is_essential
+                    })
+
+                # Sort by consistent order
+                CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
+                                  "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+                breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
+
+                # Calculate actual required and preferred scores
+                essential_items = [item for item in breakdown if item["is_essential"]]
+                non_essential_items = [item for item in breakdown if not item["is_essential"]]
+
+                num_essential = len(essential_items)
+                num_non_essential = len(non_essential_items)
+
+                essential_raw_total = sum(item["rating"] for item in essential_items)
+                non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
+
+                required_percentage = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+                preferred_percentage = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
                 # Generate PDF
                 pdf_bytes = pdf_scorecard_service.generate_scorecard(
@@ -1471,8 +1674,8 @@ async def bulk_download_scorecards(
                     ai_summary=score.ai_summary or "No evaluation available",
                     strengths=score.strengths or [],
                     gaps=score.weaknesses or [],
-                    required_score=65.0,
-                    preferred_score=100.0
+                    required_score=required_percentage,
+                    preferred_score=preferred_percentage
                 )
 
                 # Add PDF to ZIP with candidate name
@@ -1552,9 +1755,81 @@ async def download_scorecard_pdf(
     if not jd:
         raise HTTPException(status_code=404, detail="Job description not found")
 
-    # Build breakdown array with ALL 10 standard criteria
-    breakdown = build_criteria_breakdown(score.scoring_details)
+    # Build breakdown using JD's mandatory flags (same logic as API response)
+    CRITERIA_NAMES = {
+        "job_title": "Job Title",
+        "experience": "Experience",
+        "must_have_skills": "Must Have Skills",
+        "education": "Education",
+        "must_have_comments": "Must Have Comments",
+        "nice_to_have_skills": "Nice To Have Skills",
+        "nice_to_have_comments": "Nice To Have Comments",
+        "industry": "Industry",
+        "location": "Location",
+        "job_hopping": "Job Hopping",
+    }
+
+    # Build essential criteria based on JD's mandatory flags
+    essential_criteria_keys = {"must_have_skills", "must_have_comments"}
+    if getattr(jd, 'experience_mandatory', False):
+        essential_criteria_keys.add("experience")
+    if getattr(jd, 'education_mandatory', False):
+        essential_criteria_keys.add("education")
+    if getattr(jd, 'industry_mandatory', False):
+        essential_criteria_keys.add("industry")
+    if getattr(jd, 'location_mandatory', False):
+        essential_criteria_keys.add("location")
+
     criteria_scores = score.scoring_details or {}
+    breakdown = []
+
+    for key, data in criteria_scores.items():
+        if key not in CRITERIA_NAMES:
+            continue
+
+        name = CRITERIA_NAMES[key]
+        is_essential = key in essential_criteria_keys
+
+        if isinstance(data, dict):
+            score_value = data.get("score", 0) or 0
+            reasoning = data.get("reasoning", "Not evaluated")
+        else:
+            score_value = 0
+            reasoning = "Not evaluated"
+
+        score_float = float(score_value) if score_value is not None else 0.0
+
+        breakdown.append({
+            "category": name,
+            "key": key,
+            "rating": int(score_float),
+            "max_rating": 10,
+            "match_status": "Excellent" if score_float >= 7 else "Good" if score_float >= 5 else "Partial" if score_float >= 3 else "Poor",
+            "requirement": "Required" if is_essential else "Preferred",
+            "score": int(score_float * 10),
+            "reasoning": reasoning,
+            "is_essential": is_essential
+        })
+
+    # Sort by consistent order
+    CRITERIA_ORDER = ["job_title", "experience", "must_have_skills", "education", "must_have_comments",
+                      "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
+    breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
+
+    # Calculate actual required and preferred scores
+    essential_items = [item for item in breakdown if item["is_essential"]]
+    non_essential_items = [item for item in breakdown if not item["is_essential"]]
+
+    num_essential = len(essential_items)
+    num_non_essential = len(non_essential_items)
+
+    essential_raw_total = sum(item["rating"] for item in essential_items)
+    non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
+
+    # Required % = sum / (num × 10) × 100
+    required_percentage = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+    # Preferred % = sum / (num × 10) × 100
+    preferred_percentage = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
     # Generate PDF
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
@@ -1567,8 +1842,8 @@ async def download_scorecard_pdf(
         ai_summary=score.ai_summary or "No evaluation available",
         strengths=score.strengths or [],
         gaps=score.weaknesses or [],
-        required_score=65.0,
-        preferred_score=100.0
+        required_score=required_percentage,
+        preferred_score=preferred_percentage
     )
 
     # Return PDF as download

@@ -405,13 +405,14 @@ async def track_resume_upload(
     user_id: Optional[UUID] = None,
     file_size_kb: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Track resume upload usage (RU quota)"""
+    """Track resume upload usage (RU quota) - records to both local DB and external API"""
     service = UsageTrackingService(db)
     metadata = {}
     if file_size_kb:
         metadata["file_size_kb"] = file_size_kb
 
-    return await service.record_usage(
+    # Record locally
+    local_result = await service.record_usage(
         tenant_id=tenant_id,
         quota_type=QuotaType.RESUME_UPLOAD,
         amount=1,
@@ -420,6 +421,23 @@ async def track_resume_upload(
         user_id=user_id,
         metadata=metadata if metadata else None,
     )
+
+    # Also record to external admin API (this is the source of truth for quota)
+    try:
+        external_result = await track_usage_external(
+            api_key=str(tenant_id),
+            quota_type="RU",
+            amount=1,
+            operation_type="resume_upload",
+            resource_id=resume_id,
+            tenant_id=str(tenant_id),
+            metadata=metadata if metadata else None,
+        )
+        print(f"[USAGE] Resume upload tracked externally: {external_result}")
+    except Exception as e:
+        print(f"[USAGE] Failed to track resume upload externally: {e}")
+
+    return local_result
 
 
 async def track_resume_scoring(
