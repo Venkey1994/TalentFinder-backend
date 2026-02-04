@@ -604,36 +604,52 @@ async def check_quota_external(
                         total_remaining = -1
                         can_fulfill = True  # Unlimited always allows
                     else:
+                        # Get subscription remaining
                         sub_remaining = subscription.get("remaining")
                         if sub_remaining is None:
                             sub_remaining = max(0, limit - used)
+                        elif isinstance(sub_remaining, (int, float)):
+                            sub_remaining = float(sub_remaining)
+                        elif isinstance(sub_remaining, str):
+                            try:
+                                sub_remaining = float(sub_remaining)
+                            except ValueError:
+                                sub_remaining = 0
                         else:
-                            sub_remaining = int(sub_remaining) if str(sub_remaining).isdigit() else 0
+                            sub_remaining = 0
 
+                        # Get addon remaining
                         addon_remaining = addon.get("remaining", 0)
-                        if isinstance(addon_remaining, str) and addon_remaining.isdigit():
-                            addon_remaining = int(addon_remaining)
-                        elif not isinstance(addon_remaining, (int, float)):
+                        if isinstance(addon_remaining, (int, float)):
+                            addon_remaining = float(addon_remaining)
+                        elif isinstance(addon_remaining, str):
+                            try:
+                                addon_remaining = float(addon_remaining)
+                            except ValueError:
+                                addon_remaining = 0
+                        else:
                             addon_remaining = 0
 
+                        # Calculate total remaining
                         total_remaining = q.get("total_remaining")
                         if total_remaining is None:
                             total_remaining = sub_remaining + addon_remaining
+                        elif isinstance(total_remaining, (int, float)):
+                            total_remaining = float(total_remaining)
+                        elif isinstance(total_remaining, str):
+                            try:
+                                total_remaining = float(total_remaining)
+                            except ValueError:
+                                total_remaining = sub_remaining + addon_remaining
                         else:
-                            total_remaining = int(total_remaining) if str(total_remaining).isdigit() else sub_remaining + addon_remaining
+                            total_remaining = sub_remaining + addon_remaining
 
                         can_fulfill = total_remaining >= amount
 
                     print(f"[QUOTA-CHECK] External API success: {quota_type} - remaining={total_remaining}, can_fulfill={can_fulfill}, unlimited={is_unlimited}")
 
-                    # If external API returns 0 limit, try local fallback (external might not have correct data)
-                    if limit == 0 and not is_unlimited:
-                        print(f"[QUOTA-CHECK] External API returned limit=0, trying local fallback")
-                        local_result = await get_local_quota()
-                        if local_result and local_result.get("limit", 0) > 0:
-                            print(f"[QUOTA-CHECK] Using local quota instead: {local_result}")
-                            return local_result
-
+                    # External API is the source of truth - use its data even if limit/remaining is 0
+                    # Do NOT fall back to local when external API succeeds
                     return {
                         "allowed": can_fulfill,
                         "available": can_fulfill,

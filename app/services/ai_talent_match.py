@@ -4,14 +4,14 @@ Production-grade implementation with 3-stage matching pipeline:
 
 STAGE 1: BI-ENCODER RETRIEVAL (Fast, broad matching)
   - Model: bge-small-en-v1.5 (384 dimensions)
-  - Output: Top 50 candidates with similarity >= 0.5
+  - Output: ALL candidates with similarity >= 0.5 (no limit)
   - Latency: ~100ms for 10,000 resumes
 
 STAGE 2: CROSS-ENCODER RERANKING (Accurate, focused)
   - Model: ms-marco-MiniLM-L-6-v2 (cross-encoder)
-  - Input: Top 50 from Stage 1
-  - Output: Top 10 candidates with relevance scores
-  - Latency: ~500ms for 50 candidates
+  - Input: All candidates from Stage 1
+  - Output: ALL candidates with relevance scores (no limit)
+  - Latency: varies based on candidate count
 
 STAGE 3: SCORE NORMALIZATION (1-10 scale)
   - Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
@@ -23,7 +23,43 @@ NO OpenAI or paid API for embeddings/reranking - uses local models only.
 Author: TalentFlow RMS
 """
 import json
+import logging
+import os
 from datetime import datetime
+
+# ============================================================
+# FILE LOGGING SETUP
+# ============================================================
+LOG_DIR = "/var/log/talentflow"
+LOG_FILE = os.path.join(LOG_DIR, "ai_talent_match.log")
+
+# Create log directory if not exists
+try:
+    os.makedirs(LOG_DIR, exist_ok=True)
+except Exception:
+    LOG_DIR = "/tmp"
+    LOG_FILE = os.path.join(LOG_DIR, "ai_talent_match.log")
+
+# Setup file logger
+ai_match_logger = logging.getLogger("ai_talent_match")
+ai_match_logger.setLevel(logging.DEBUG)
+
+# File handler
+try:
+    file_handler = logging.FileHandler(LOG_FILE)
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(logging.Formatter(
+        '%(asctime)s | %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S'
+    ))
+    ai_match_logger.addHandler(file_handler)
+except Exception as e:
+    print(f"[AI-MATCH] Could not setup file logging: {e}")
+
+def log_match(msg: str):
+    """Log to both console and file"""
+    print(f"[AI-MATCH] {msg}")
+    ai_match_logger.info(msg)
 from typing import Optional, List, Dict, Any, Set, Tuple
 from uuid import UUID
 from decimal import Decimal
@@ -73,12 +109,12 @@ DEFAULT_MODEL = "bge-small-en-v1.5"
 # ============================================================
 # MATCHING PIPELINE CONFIGURATION
 # ============================================================
-# Stage 1: Bi-encoder retrieval
-STAGE1_TOP_K = 50               # Maximum candidates from vector search
-STAGE1_MIN_SIMILARITY = 0.5     # Minimum similarity threshold
+# Stage 1: Bi-encoder retrieval (FAST - no limit)
+STAGE1_TOP_K = 10000            # No practical limit - return all matches
+STAGE1_MIN_SIMILARITY = 0.75    # Minimum similarity threshold (strong matches only)
 
-# Stage 2: Cross-encoder reranking
-STAGE2_TOP_K = 10               # Maximum candidates after reranking
+# Stage 2: Cross-encoder reranking (SLOW - limit for performance)
+STAGE2_TOP_K = 100              # Rerank top 100 for accurate scores (rest use bi-encoder score)
 
 _model_cache: Dict[str, Any] = {}
 
@@ -132,14 +168,14 @@ class AITalentMatchService:
     STAGE 1: BI-ENCODER RETRIEVAL
     - Model: bge-small-en-v1.5 (384 dimensions)
     - Fast cosine similarity search
-    - Output: Top 50 candidates with similarity >= 0.5
+    - Output: ALL candidates with similarity >= 0.5 (no limit)
     - Latency: ~100ms for 10,000 resumes
 
     STAGE 2: CROSS-ENCODER RERANKING
     - Model: ms-marco-MiniLM-L-6-v2
     - Scores each (JD, resume) pair for relevance
-    - Output: Top 10 candidates with accurate scores
-    - Latency: ~500ms for 50 candidates
+    - Output: ALL candidates with accurate scores (no limit)
+    - Latency: varies based on candidate count
 
     STAGE 3: SCORE NORMALIZATION
     - Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
@@ -270,7 +306,7 @@ Only return the structured format above. No explanations."""
         jd_id: Optional[UUID] = None,
         search_query: Optional[str] = None,
         min_similarity: float = 0.5,
-        max_results: int = 9,
+        max_results: int = 10000,  # No practical limit
     ) -> AITalentMatchSession:
         """Create a new match session"""
         session = AITalentMatchSession(
@@ -304,18 +340,52 @@ Only return the structured format above. No explanations."""
             query_embedding: JD embedding vector
             tenant_id: Tenant ID for isolation
             min_similarity: Minimum similarity threshold (default: 0.5)
-            top_k: Maximum candidates to return (default: 50)
+            top_k: Maximum candidates to return (default: no limit)
             exclude_ids: Resume IDs to exclude
 
         Returns:
-            Top 50 candidates with similarity >= 0.5, sorted by similarity desc
+            ALL candidates with similarity >= threshold, sorted by similarity desc
         """
-        print(f"[AI-MATCH STAGE 1] Bi-encoder retrieval: threshold={min_similarity}, top_k={top_k}")
+        # Enforce minimum threshold
+        if min_similarity < STAGE1_MIN_SIMILARITY:
+            log_match(f"Enforcing minimum threshold: {min_similarity} -> {STAGE1_MIN_SIMILARITY}")
+            min_similarity = STAGE1_MIN_SIMILARITY
+
+        log_match(f"=" * 80)
+        log_match(f"STAGE 1: BI-ENCODER RETRIEVAL | Threshold: {min_similarity} | Top K: {top_k}")
+        log_match(f"Query embedding: {len(query_embedding)} dimensions | Sample: {query_embedding[:3]}")
+
+        # DEBUG: First check total resumes for this tenant
+        debug_query = select(func.count()).select_from(Resume).where(Resume.tenant_id == tenant_id)
+        debug_result = await self.db.execute(debug_query)
+        total_resumes = debug_result.scalar()
+        log_match(f"Total resumes for tenant: {total_resumes}")
+
+        # DEBUG: Check resumes with embeddings (latest version only)
+        debug_query2 = select(func.count()).select_from(Resume).where(
+            Resume.tenant_id == tenant_id,
+            Resume.is_latest_version == True,
+            Resume.embedding.isnot(None)
+        )
+        debug_result2 = await self.db.execute(debug_query2)
+        with_embeddings = debug_result2.scalar()
+        log_match(f"Latest version resumes with embeddings: {with_embeddings}")
+
+        # DEBUG: Check resume statuses
+        debug_query3 = select(Resume.status, func.count()).where(
+            Resume.tenant_id == tenant_id
+        ).group_by(Resume.status)
+        debug_result3 = await self.db.execute(debug_query3)
+        statuses = debug_result3.fetchall()
+        log_match(f"Resume statuses: {dict(statuses)}")
+        log_match(f"-" * 80)
 
         # Get resumes with embeddings - FILTER BY TENANT_ID for tenant isolation
+        # Only include: active, latest version resumes with embeddings
         query = select(Resume).where(
             Resume.tenant_id == tenant_id,
             Resume.is_active == True,
+            Resume.is_latest_version == True,    # Only latest version of each resume
             Resume.embedding.isnot(None),
         )
         if exclude_ids:
@@ -324,7 +394,9 @@ Only return the structured format above. No explanations."""
         result = await self.db.execute(query)
         resumes = result.scalars().all()
 
-        print(f"[AI-MATCH STAGE 1] Scanning {len(resumes)} resumes with embeddings")
+        log_match(f"Scanning {len(resumes)} resumes with embeddings...")
+        log_match(f"{'NAME':<25} | {'TITLE':<25} | {'SKILLS':<30} | {'SIMILARITY':<10} | MATCH")
+        log_match(f"-" * 120)
 
         # Calculate cosine similarity for each resume
         matches = []
@@ -339,6 +411,13 @@ Only return the structured format above. No explanations."""
                 resume_embedding = list(resume_embedding.values()) if resume_embedding else []
 
             similarity = self._cosine_similarity(query_embedding, resume_embedding)
+
+            # Log similarity scores, title, skills to file
+            skills_str = ', '.join(resume.skills[:3]) if resume.skills else 'NO SKILLS'
+            name = (resume.candidate_name or 'Unknown')[:24]
+            title = (resume.current_title or 'No Title')[:24]
+            match_status = '✓ MATCH' if similarity >= min_similarity else '✗ SKIP'
+            log_match(f"{name:<25} | {title:<25} | {skills_str:<30} | {similarity:.4f}    | {match_status}")
 
             if similarity >= min_similarity:
                 matches.append({
@@ -357,7 +436,9 @@ Only return the structured format above. No explanations."""
         matches.sort(key=lambda x: x["similarity_score"], reverse=True)
         top_matches = matches[:top_k]
 
-        print(f"[AI-MATCH STAGE 1] Found {len(matches)} candidates >= {min_similarity}, returning top {len(top_matches)}")
+        log_match(f"-" * 120)
+        log_match(f"STAGE 1 SUMMARY: {len(resumes)} scanned → {len(matches)} matched (>= {min_similarity}) → {len(top_matches)} returned")
+        log_match(f"=" * 80)
         return top_matches
 
     def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
@@ -395,11 +476,11 @@ Only return the structured format above. No explanations."""
 
         Args:
             jd_text: Job description text
-            candidates: Top 50 candidates from Stage 1
-            top_k: Maximum candidates to return (default: 10)
+            candidates: All candidates from Stage 1
+            top_k: Maximum candidates to return (default: no limit)
 
         Returns:
-            Top 10 candidates with normalized scores (1-10 scale)
+            ALL candidates with normalized scores (1-10 scale)
         """
         print(f"[AI-MATCH STAGE 2] Cross-encoder reranking {len(candidates)} candidates")
 
@@ -725,6 +806,7 @@ Include ALL candidates. Return valid JSON only."""
             # Uses bge-small-en-v1.5 for fast vector similarity search
             # ============================================================
             print(f"[AI-MATCH] ========== STAGE 1: BI-ENCODER RETRIEVAL ==========")
+            print(f"[AI-MATCH] Search text: '{search_text[:200]}...' (len={len(search_text)})")
 
             query_embedding = self._get_embedding(search_text)
             if not query_embedding:
@@ -747,27 +829,50 @@ Include ALL candidates. Return valid JSON only."""
                 return session
 
             # ============================================================
-            # STAGE 2: CROSS-ENCODER RERANKING
+            # STAGE 2: CROSS-ENCODER RERANKING (only top N for performance)
             # Uses ms-marco-MiniLM-L-6-v2 for accurate relevance scoring
             # ============================================================
             print(f"[AI-MATCH] ========== STAGE 2: CROSS-ENCODER RERANKING ==========")
 
+            # Only rerank top N candidates for performance (cross-encoder is slow)
+            candidates_to_rerank = stage1_candidates[:stage2_top_k]
+            remaining_candidates = stage1_candidates[stage2_top_k:]
+
             reranked_candidates = self._cross_encoder_rerank(
                 jd_text=jd_text_for_rerank,
-                candidates=stage1_candidates,
+                candidates=candidates_to_rerank,
                 top_k=stage2_top_k,
             )
 
-            print(f"[AI-MATCH] Stage 2 complete: {len(reranked_candidates)} candidates (top {stage2_top_k})")
+            print(f"[AI-MATCH] Stage 2 complete: {len(reranked_candidates)} reranked, {len(remaining_candidates)} use bi-encoder score")
 
             # ============================================================
-            # STAGE 3: SCORE NORMALIZATION (already done in cross-encoder)
-            # Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
+            # STAGE 3: COMBINE ALL RESULTS
+            # - Reranked candidates: use cross-encoder normalized score
+            # - Remaining candidates: use bi-encoder similarity normalized
             # ============================================================
-            print(f"[AI-MATCH] ========== STAGE 3: RESULTS WITH NORMALIZED SCORES ==========")
+            print(f"[AI-MATCH] ========== STAGE 3: COMBINING ALL RESULTS ==========")
 
-            # Create match results from reranked candidates
-            for match in reranked_candidates:
+            # Normalize remaining candidates using bi-encoder similarity
+            if remaining_candidates:
+                similarities = [c.get("similarity_score", 0) for c in remaining_candidates]
+                min_sim = min(similarities) if similarities else 0
+                max_sim = max(similarities) if similarities else 1
+
+                for i, c in enumerate(remaining_candidates):
+                    sim = c.get("similarity_score", 0)
+                    c["normalized_score"] = normalize_score_1_to_10(sim, min_sim, max_sim)
+                    c["cross_encoder_raw"] = sim
+                    c["rank"] = len(reranked_candidates) + i + 1
+                    c["metadata"] = {"source": "bi-encoder", "similarity_score": sim}
+
+            # Combine all candidates: reranked first, then remaining
+            all_candidates = reranked_candidates + remaining_candidates
+
+            print(f"[AI-MATCH] Total candidates: {len(all_candidates)} (reranked: {len(reranked_candidates)}, bi-encoder: {len(remaining_candidates)})")
+
+            # Create match results from ALL candidates
+            for match in all_candidates:
                 match_result = AITalentMatchResult(
                     session_id=session.id,
                     resume_id=match["id"],
@@ -785,12 +890,12 @@ Include ALL candidates. Return valid JSON only."""
                 self.db.add(match_result)
 
             session.status = "completed"
-            session.total_matches = len(reranked_candidates)
+            session.total_matches = len(all_candidates)
             session.completed_at = datetime.utcnow()
 
             # Build results list BEFORE commit (to avoid schema isolation issues)
             results_list = []
-            for match in reranked_candidates:
+            for match in all_candidates:
                 normalized_score = match.get("normalized_score", 5.0)
 
                 results_list.append({
@@ -838,13 +943,15 @@ Include ALL candidates. Return valid JSON only."""
                     "stage1_threshold": min_similarity,
                     "stage1_candidates": len(stage1_candidates),
                     "stage2_model": "ms-marco-MiniLM-L-6-v2",
-                    "stage2_candidates": len(reranked_candidates),
+                    "stage2_reranked": len(reranked_candidates),
+                    "stage2_biencoder": len(remaining_candidates),
+                    "total_returned": len(all_candidates),
                     "cross_encoder_available": CE_AVAILABLE,
                 },
             }
 
             await self.db.commit()
-            print(f"[AI-MATCH] Pipeline complete: {len(stage1_candidates)} → {len(reranked_candidates)} candidates")
+            print(f"[AI-MATCH] Pipeline complete: {len(stage1_candidates)} total → {len(reranked_candidates)} reranked + {len(remaining_candidates)} bi-encoder = {len(all_candidates)} returned")
 
             # Create a simple object to return with the stored data
             class SessionResult:

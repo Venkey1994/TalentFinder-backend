@@ -544,6 +544,10 @@ class AuditService:
             if user:
                 user_name = user.get("name") or user.get("email") or "Unknown User"
                 user_email = user.get("email")
+            elif log.details and "candidate_name" in log.details:
+                # For assessment attempts by candidates (no user_id), show candidate name
+                user_name = log.details["candidate_name"]
+                user_email = log.details.get("candidate_email")
 
             action_value = log.action if isinstance(log.action, str) else str(log.action)
             logs_with_users.append({
