@@ -150,11 +150,13 @@ async def check_existing_scores(
             candidate_name = row[1]
             candidate_email = row[2]
 
-            # Calculate match status
+            # Use AI-determined match status from model property (reads from scoring_details first)
             overall = float(score.overall_score) if score.overall_score else 0
-            if overall >= 70:
+            ai_match_status = score.match_status  # Uses stored AI status
+            # Format for display
+            if ai_match_status == "exact_match":
                 match_status = "Exact Match"
-            elif overall >= 50:
+            elif ai_match_status == "partial_match":
                 match_status = "Partial Match"
             else:
                 match_status = "No Match"
@@ -1005,10 +1007,12 @@ async def list_all_scored_resumes(
         score = row[0]  # ResumeScore object
         overall = float(score.overall_score) if score.overall_score else 0
 
-        # Calculate match status from score
-        if overall >= 70:
+        # Use AI-determined match status from model property (reads from scoring_details first)
+        ai_match_status = score.match_status  # Uses stored AI status
+        # Format for display
+        if ai_match_status == "exact_match":
             computed_match_status = "Exact Match"
-        elif overall >= 50:
+        elif ai_match_status == "partial_match":
             computed_match_status = "Partial Match"
         else:
             computed_match_status = "No Match"
