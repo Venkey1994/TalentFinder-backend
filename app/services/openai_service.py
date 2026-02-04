@@ -259,12 +259,8 @@ Return the output in this exact JSON format:
         "salary_max": null,
         "salary_currency": "INR",
         "compensation_type": "monthly",
-        "must_have_comments": [
-            "Extract ALL mandatory conditions from the generated JD"
-        ],
-        "nice_to_have_comments": [
-            "Extract optional/preferred conditions from the generated JD"
-        ]
+        "must_have_comments": [],
+        "nice_to_have_comments": []
     }}
 }}
 
@@ -319,21 +315,16 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
      * If user specifies exact years without optional language = experience_mandatory: true
      * "preferred X years" or "ideally X years" = experience_mandatory: false
 6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
-7. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
-   - "Must have", "Required", "Mandatory", "Essential", "Critical"
-   - "You must", "Candidate must", "Should have"
-   - Hard requirements with no flexibility indicated
-8. For nice_to_have_comments: **CRITICAL: Perform contextual analysis to identify and extract BOTH explicit AND implied "Nice to Have" requirements.** Extract based on language cues:
-   - **Explicit indicators:** "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
-   - **Implied optional:** "Familiarity with", "Exposure to", "Knowledge of", "Understanding of" (when not marked as required)
-   - **Secondary qualifications:** Additional certifications beyond core requirements, secondary skills, extra experience areas
-   - **Soft preferences:** Communication skills, cultural fit indicators, team preferences (unless explicitly required)
-   - **DO NOT include:** Mandatory requirements, critical skills, essential qualifications, or anything with "must/required" language
-   - **Examples:**
-     * "Familiarity with microservices architecture" → nice_to_have_comment
-     * "AWS certification is a plus" → nice_to_have_comment
-     * "Understanding of DevOps practices preferred" → nice_to_have_comment
-     * "Experience with Docker would be beneficial" → nice_to_have_comment
+7. For must_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill mandatory CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to must_have_skills), certifications (go to certifications field), education requirements, experience requirements
+   - **ONLY extract** actual CONDITIONS like: "Must be willing to relocate", "Must have valid work visa", "Must be available for night shifts", "Must be willing to travel 50%", "Must pass background check"
+   - **If the JD does NOT have such explicit non-skill conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a condition/note**
+8. For nice_to_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill PREFERRED CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to nice_to_have_skills), certifications, education, experience - these have their own fields
+   - **ONLY extract** actual PREFERRED CONDITIONS like: "Willingness to learn new technologies is a plus", "Flexibility with work hours preferred", "Own transportation would be beneficial"
+   - **If the JD does NOT have such explicit non-skill preferred conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a preferred condition/note**
 9. For experience_level: ONLY set if experience is explicitly mentioned (see rule 5). Map to one of these exact values based on years mentioned:
    - "entry" = 0-2 years (Entry Level)
    - "junior" = 2-4 years (Junior Level)
@@ -700,12 +691,8 @@ Return the output in this exact JSON format:
         "salary_max": null,
         "salary_currency": "INR",
         "compensation_type": "monthly",
-        "must_have_comments": [
-            "Extract ALL mandatory conditions from the generated JD"
-        ],
-        "nice_to_have_comments": [
-            "Extract optional/preferred conditions from the generated JD"
-        ]
+        "must_have_comments": [],
+        "nice_to_have_comments": []
     }}
 }}
 
@@ -760,21 +747,16 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
      * If user specifies exact years without optional language = experience_mandatory: true
      * "preferred X years" or "ideally X years" = experience_mandatory: false
 6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
-7. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
-   - "Must have", "Required", "Mandatory", "Essential", "Critical"
-   - "You must", "Candidate must", "Should have"
-   - Hard requirements with no flexibility indicated
-8. For nice_to_have_comments: **CRITICAL: Perform contextual analysis to identify and extract BOTH explicit AND implied "Nice to Have" requirements.** Extract based on language cues:
-   - **Explicit indicators:** "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
-   - **Implied optional:** "Familiarity with", "Exposure to", "Knowledge of", "Understanding of" (when not marked as required)
-   - **Secondary qualifications:** Additional certifications beyond core requirements, secondary skills, extra experience areas
-   - **Soft preferences:** Communication skills, cultural fit indicators, team preferences (unless explicitly required)
-   - **DO NOT include:** Mandatory requirements, critical skills, essential qualifications, or anything with "must/required" language
-   - **Examples:**
-     * "Familiarity with microservices architecture" → nice_to_have_comment
-     * "AWS certification is a plus" → nice_to_have_comment
-     * "Understanding of DevOps practices preferred" → nice_to_have_comment
-     * "Experience with Docker would be beneficial" → nice_to_have_comment
+7. For must_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill mandatory CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to must_have_skills), certifications (go to certifications field), education requirements, experience requirements
+   - **ONLY extract** actual CONDITIONS like: "Must be willing to relocate", "Must have valid work visa", "Must be available for night shifts", "Must be willing to travel 50%", "Must pass background check"
+   - **If the JD does NOT have such explicit non-skill conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a condition/note**
+8. For nice_to_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill PREFERRED CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to nice_to_have_skills), certifications, education, experience - these have their own fields
+   - **ONLY extract** actual PREFERRED CONDITIONS like: "Willingness to learn new technologies is a plus", "Flexibility with work hours preferred", "Own transportation would be beneficial"
+   - **If the JD does NOT have such explicit non-skill preferred conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a preferred condition/note**
 9. For experience_level: ONLY set if experience is explicitly mentioned (see rule 5). Map to one of these exact values based on years mentioned:
    - "entry" = 0-2 years (Entry Level)
    - "junior" = 2-4 years (Junior Level)
