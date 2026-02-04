@@ -32,7 +32,7 @@ class AIMatchRunRequest(BaseModel):
     """Request to run AI Talent Match"""
     jd_id: Optional[UUID] = Field(None, description="Job Description ID to match against")
     search_query: Optional[str] = Field(None, description="Custom search query (alternative to JD)")
-    min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
+    min_similarity: float = Field(0.75, ge=0.0, le=1.0, description="Minimum similarity threshold (0.75 recommended)")
     embedding_model: str = Field("bge-small-en-v1.5", description="Local embedding model to use")
 
 
