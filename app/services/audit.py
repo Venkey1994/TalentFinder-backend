@@ -105,6 +105,9 @@ PYTHON_TO_PG_ACTION_MAP = {
     "billing_operation_blocked": "BILLING_OPERATION_BLOCKED",
     "operational_action_blocked": "OPERATIONAL_ACTION_BLOCKED",
     "billing_permission_granted": "BILLING_PERMISSION_GRANTED",
+    # Addon & Usage
+    "addon_purchase": "ADDON_PURCHASE",
+    "usage_recorded": "USAGE_RECORDED",
     # Viewer role
     "viewer_role_assigned": "VIEWER_ROLE_ASSIGNED",
     "viewer_role_revoked": "VIEWER_ROLE_REVOKED",
@@ -236,6 +239,9 @@ ACTION_CATEGORY_MAP = {
     "subscription_downgrade": "compliance",
     "subscription_cancel": "compliance",
     "downgrade_notification_sent": "compliance",
+    # Addon & Usage
+    "addon_purchase": "compliance",
+    "usage_recorded": "data_access",
     # User Limit Enforcement (RBAC01)
     "user_limit_exceeded": "authorization",
     "user_limit_approaching": "authorization",
@@ -767,6 +773,8 @@ class AuditService:
             AuditAction.EXPORT_CSV: "Data exported to CSV",
             AuditAction.VIEW: "Resource viewed",
             AuditAction.SEARCH: "Search performed",
+            AuditAction.ADDON_PURCHASE: "Addon purchased",
+            AuditAction.USAGE_RECORDED: "Usage recorded",
         }
         return labels.get(action, action.value.replace("_", " ").title())
 
@@ -830,6 +838,8 @@ class AuditService:
             "export_csv": "Data exported to CSV",
             "view": "Resource viewed",
             "search": "Search performed",
+            "addon_purchase": "Addon purchased",
+            "usage_recorded": "Usage recorded",
         }
         return labels.get(action_str, action_str.replace("_", " ").title())
 
@@ -845,12 +855,16 @@ async def log_audit(
     details: Optional[Dict[str, Any]] = None,
     ip_address: Optional[str] = None,
     user_agent: Optional[str] = None,
+    units_consumed: int = 0,
+    unit_type: Optional[str] = None,
     auto_commit: bool = False,
 ) -> AuditLog:
     """
     Convenience function to log an audit action.
 
     Args:
+        units_consumed: Number of units consumed (for billing/usage tracking)
+        unit_type: Type of unit consumed (RS, AS, AIU, RU, etc.)
         auto_commit: Whether to commit the transaction (default: False for use within existing transactions)
     """
     service = AuditService(db)
@@ -863,5 +877,7 @@ async def log_audit(
         details=details,
         ip_address=ip_address,
         user_agent=user_agent,
+        units_consumed=units_consumed,
+        unit_type=unit_type,
         auto_commit=auto_commit,
     )

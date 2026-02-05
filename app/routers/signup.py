@@ -11,6 +11,7 @@ from typing import Optional, Union, Tuple
 from pydantic import BaseModel, EmailStr, model_validator
 import httpx
 import logging
+import json
 
 from app.database import get_db
 from app.dependencies import get_client_ip
@@ -862,6 +863,41 @@ async def complete_registration(
                                 "category": "system",
                             }
                         )
+
+                        # Log audit entry for trial signup (Usage & Billing visibility)
+                        try:
+                            import uuid as audit_uuid
+                            audit_details = {
+                                "event": "tenant_signup",
+                                "plan_id": selected_plan_id,
+                                "plan_name": "Free Trial",
+                                "signup_type": "trial",
+                                "source": "complete_registration",
+                            }
+                            await tenant_db.execute(
+                                text("""
+                                    INSERT INTO audit_logs (
+                                        id, tenant_id, user_id, action, entity_type, entity_id,
+                                        details, units_consumed, unit_type, created_at
+                                    ) VALUES (
+                                        :id, :tenant_id, :user_id, 'tenant_signup',
+                                        'subscription', :entity_id, :details, 0, NULL, :created_at
+                                    )
+                                """),
+                                {
+                                    "id": audit_uuid.uuid4(),
+                                    "tenant_id": str(tenant_uuid),
+                                    "user_id": str(user_id),
+                                    "entity_id": str(tenant_uuid),
+                                    "details": json.dumps(audit_details),
+                                    "created_at": datetime.utcnow(),
+                                }
+                            )
+                            await tenant_db.commit()
+                            logger.info(f"[SIGNUP] Logged tenant_signup audit for trial")
+                        except Exception as audit_err:
+                            logger.warning(f"[SIGNUP] Audit log failed (non-fatal): {audit_err}")
+
             except Exception as notif_err:
                 logger.warning(f"[SIGNUP] Failed to create trial activation notification: {notif_err}")
                 # Don't fail signup if notification fails
@@ -1135,6 +1171,43 @@ async def process_signup_payment(
                 )
                 await tenant_db.commit()
                 print(f"[SIGNUP-PAYMENT] Updated company_settings with paid plan (Admin API sync successful)")
+
+                # Log audit entry for subscription activation (Usage & Billing visibility)
+                try:
+                    import uuid as audit_uuid
+                    audit_details = {
+                        "event": "subscription_activation",
+                        "plan_id": plan_id,
+                        "plan_name": plan_data.get("plan_name"),
+                        "billing_interval": billing_interval,
+                        "total_amount": total_amount,
+                        "currency": plan_data.get("currency", "INR"),
+                        "invoice_number": invoice_number,
+                        "payment_intent_id": stripe_payment_intent,
+                        "source": "signup_payment",
+                    }
+                    await tenant_db.execute(
+                        text("""
+                            INSERT INTO audit_logs (
+                                id, tenant_id, user_id, action, entity_type, entity_id,
+                                details, units_consumed, unit_type, created_at
+                            ) VALUES (
+                                :id, :tenant_id, NULL, 'subscription_activation',
+                                'subscription', :entity_id, :details, 0, NULL, :created_at
+                            )
+                        """),
+                        {
+                            "id": audit_uuid.uuid4(),
+                            "tenant_id": str(tenant_uuid),
+                            "entity_id": str(tenant_uuid),
+                            "details": json.dumps(audit_details),
+                            "created_at": now,
+                        }
+                    )
+                    await tenant_db.commit()
+                    print(f"[SIGNUP-PAYMENT] Logged subscription_activation audit")
+                except Exception as audit_err:
+                    print(f"[SIGNUP-PAYMENT] Audit log failed (non-fatal): {audit_err}")
 
                 # Send dashboard activation notification for paid signup
                 try:
