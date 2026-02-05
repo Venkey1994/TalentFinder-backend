@@ -33,6 +33,9 @@ class AssessmentCreate(BaseModel):
     # Proctoring
     proctoring_enabled: bool = True  # Enable/disable proctoring for this assessment
 
+    # Status - allows users to create as draft or published
+    status: Optional[AssessmentStatus] = AssessmentStatus.DRAFT  # Default to draft
+
 
 class AssessmentUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=2, max_length=255)
