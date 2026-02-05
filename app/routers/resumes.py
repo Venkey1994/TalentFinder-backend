@@ -131,6 +131,13 @@ async def list_resumes(
     experience_min: Optional[float] = None,
     experience_max: Optional[float] = None,
     location: Optional[str] = None,
+    education: Optional[str] = Query(None, description="Education level filter"),
+    current_company: Optional[str] = Query(None, description="Current company filter"),
+    previous_company: Optional[str] = Query(None, description="Previous company filter"),
+    notice_period: Optional[str] = Query(None, description="Notice period filter"),
+    upload_date_from: Optional[str] = Query(None, description="Upload date from (YYYY-MM-DD)"),
+    upload_date_to: Optional[str] = Query(None, description="Upload date to (YYYY-MM-DD)"),
+    source_type: Optional[str] = Query(None, description="Source type filter"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
@@ -143,6 +150,14 @@ async def list_resumes(
     - **source**: 'my-resumes' shows only user's uploads, 'internal-db' shows all tenant resumes
     - **folder_id**: Filter by folder (only for my-resumes)
     - **search**: Search by name, email, phone, skills
+    - **skills**: Comma-separated list of skills to filter by
+    - **experience_min/max**: Experience years range
+    - **location**: Filter by location
+    - **education**: Filter by education level
+    - **current_company/previous_company**: Filter by company
+    - **notice_period**: Filter by notice period
+    - **upload_date_from/to**: Filter by upload date range
+    - **source_type**: Filter by source type
     - **include_actions**: If true, includes available actions metadata for each resume (role-enforced)
 
     **Actions from Search Results**: Set `include_actions=true` to get action metadata for each resume.
@@ -163,6 +178,16 @@ async def list_resumes(
         folder_id=folder_id,
         search=search,
         skills=skills_list,
+        experience_min=experience_min,
+        experience_max=experience_max,
+        location=location,
+        education=education,
+        current_company=current_company,
+        previous_company=previous_company,
+        notice_period=notice_period,
+        upload_date_from=upload_date_from,
+        upload_date_to=upload_date_to,
+        source_type=source_type,
         page=page,
         page_size=page_size,
     )
