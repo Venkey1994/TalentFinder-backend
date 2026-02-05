@@ -1009,24 +1009,26 @@ async def create_assessment(
         )
 
     # 🛡️ QUOTA CHECK: Verify AS units availability before creating assessment
-    from app.services.usage_tracking import check_quota_external
+    # COMMENTED OUT: No units deducted on assessment creation
+    # from app.services.usage_tracking import check_quota_external
 
-    print(f"[ASSESSMENT-CREATE] Checking AS quota for tenant: {current_user.tenant_id}")
-    quota_check = await check_quota_external(
-        tenant_id=str(current_user.tenant_id),
-        quota_type="AS",
-        amount=1  # 1 unit required to create an assessment
-    )
+    # print(f"[ASSESSMENT-CREATE] Checking AS quota for tenant: {current_user.tenant_id}")
+    # quota_check = await check_quota_external(
+    #     tenant_id=str(current_user.tenant_id),
+    #     quota_type="AS",
+    #     amount=1  # 1 unit required to create an assessment
+    # )
 
-    if not quota_check.get("allowed", False):
-        remaining = quota_check.get("remaining", 0)
-        print(f"[ASSESSMENT-CREATE] ✗ Insufficient AS units. Remaining: {remaining}")
-        raise HTTPException(
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail=f"Insufficient Assessment Units. You have {remaining} AS units remaining. Creating an assessment requires 1 AS unit. Please purchase more units to continue."
-        )
+    # if not quota_check.get("allowed", False):
+    #     remaining = quota_check.get("remaining", 0)
+    #     print(f"[ASSESSMENT-CREATE] ✗ Insufficient AS units. Remaining: {remaining}")
+    #     raise HTTPException(
+    #         status_code=status.HTTP_402_PAYMENT_REQUIRED,
+    #         detail=f"Insufficient Assessment Units. You have {remaining} AS units remaining. Creating an assessment requires 1 AS unit. Please purchase more units to continue."
+    #     )
 
-    print(f"[ASSESSMENT-CREATE] ✓ Quota check passed. Remaining: {quota_check.get('remaining', 0)}")
+    # print(f"[ASSESSMENT-CREATE] ✓ Quota check passed. Remaining: {quota_check.get('remaining', 0)}")
+    print(f"[ASSESSMENT-CREATE] Creating assessment (no unit check/deduction on creation)")
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
     assessment = await assessment_service.create_assessment(
@@ -1084,8 +1086,13 @@ async def create_assessment(
 
     # Create Version 1 in version history
     try:
-        from app.models.assessment import AssessmentVersionHistory
+        from app.models.assessment import AssessmentVersionHistory, AssessmentStatus
         import uuid
+
+        # Set appropriate change summary based on status
+        change_summary = "Initial assessment created as draft"
+        if assessment.status == AssessmentStatus.PUBLISHED or assessment.status == "published":
+            change_summary = "Initial assessment created and published"
 
         version_history = AssessmentVersionHistory(
             id=uuid.uuid4(),
@@ -1105,7 +1112,7 @@ async def create_assessment(
             coding_languages=assessment.coding_languages,
             changed_by=current_user.id,
             changed_by_name=current_user.name,
-            change_summary="Initial assessment created and published",
+            change_summary=change_summary,
             created_at=assessment.created_at,
         )
         db.add(version_history)
@@ -1116,39 +1123,43 @@ async def create_assessment(
         # Don't fail the request if version history fails
 
     # 💰 DEDUCT AS UNIT: Assessment created successfully, deduct 1 AS unit
-    from app.services.usage_tracking import track_usage_external
+    # COMMENTED OUT: No units deducted on assessment creation
+    # Units will be deducted when candidate completes the assessment instead
+    # from app.services.usage_tracking import track_usage_external
 
-    try:
-        print(f"[ASSESSMENT-CREATE] Deducting 1 AS unit for assessment creation")
-        deduction_result = await track_usage_external(
-            api_key=str(current_user.tenant_id),
-            quota_type="AS",
-            amount=1,
-            operation_type="assessment_creation",
-            resource_id=str(assessment.id),
-            tenant_id=str(current_user.tenant_id),
-            metadata={
-                "assessment_id": str(assessment.id),
-                "assessment_number": assessment_number,
-                "title": assessment.title,
-                "jd_id": str(assessment.jd_id),
-                "jd_title": jd_title,
-                "created_by": str(current_user.id),
-                "created_by_email": current_user.email,
-            }
-        )
+    # try:
+    #     print(f"[ASSESSMENT-CREATE] Deducting 1 AS unit for assessment creation")
+    #     deduction_result = await track_usage_external(
+    #         api_key=str(current_user.tenant_id),
+    #         quota_type="AS",
+    #         amount=1,
+    #         operation_type="assessment_creation",
+    #         resource_id=str(assessment.id),
+    #         tenant_id=str(current_user.tenant_id),
+    #         metadata={
+    #             "assessment_id": str(assessment.id),
+    #             "assessment_number": assessment_number,
+    #             "title": assessment.title,
+    #             "jd_id": str(assessment.jd_id),
+    #             "jd_title": jd_title,
+    #             "created_by": str(current_user.id),
+    #             "created_by_email": current_user.email,
+    #         }
+    #     )
 
-        if deduction_result.get("status") == "success":
-            print(f"[ASSESSMENT-CREATE] ✓ Successfully deducted 1 AS unit. Remaining: {deduction_result.get('remaining_units', 'unknown')}")
-        else:
-            error_msg = deduction_result.get("error", "Unknown error")
-            print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Failed to deduct AS unit from control plane: {error_msg}")
-            # Note: We don't fail the request here since assessment is already created
-            # This is logged for monitoring purposes
+    #     if deduction_result.get("status") == "success":
+    #         print(f"[ASSESSMENT-CREATE] ✓ Successfully deducted 1 AS unit. Remaining: {deduction_result.get('remaining_units', 'unknown')}")
+    #     else:
+    #         error_msg = deduction_result.get("error", "Unknown error")
+    #         print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Failed to deduct AS unit from control plane: {error_msg}")
+    #         # Note: We don't fail the request here since assessment is already created
+    #         # This is logged for monitoring purposes
 
-    except Exception as e:
-        print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Exception during AS unit deduction: {e}")
-        # Don't fail the request if deduction logging fails
+    # except Exception as e:
+    #     print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Exception during AS unit deduction: {e}")
+    #     # Don't fail the request if deduction logging fails
+
+    print(f"[ASSESSMENT-CREATE] ✓ Assessment created successfully (no unit deduction)")
 
     return AssessmentResponse(
         id=assessment.id,

@@ -347,6 +347,16 @@ class AssessmentService:
                 )
                 next_sequence_number = (max_seq_result.scalar() or 0) + 1
 
+                # Get status from request or default to DRAFT
+                from app.models.assessment import AssessmentStatus as ASStatus
+                request_status = getattr(data, 'status', ASStatus.DRAFT)
+
+                # If status is PUBLISHED, set published_at timestamp
+                published_at_time = None
+                if request_status == ASStatus.PUBLISHED or request_status == "published":
+                    from datetime import datetime
+                    published_at_time = datetime.utcnow()
+
                 assessment = Assessment(
                     tenant_id=tenant_id,
                     sequence_number=next_sequence_number,  # Persistent sequence for AS-001, AS-002, etc.
@@ -374,6 +384,8 @@ class AssessmentService:
                     coding_topics=data.coding_topics or [],
                     coding_languages=data.coding_languages or [],
                     proctoring_enabled=getattr(data, 'proctoring_enabled', True),  # Use configured proctoring or default to True
+                    status=request_status,  # Use status from request or default to DRAFT
+                    published_at=published_at_time,  # Set published_at if status is PUBLISHED
                 )
                 self.db.add(assessment)
                 await self.db.flush()
