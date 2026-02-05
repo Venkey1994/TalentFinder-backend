@@ -1008,6 +1008,26 @@ async def create_assessment(
             detail="Section percentages must sum to 100%",
         )
 
+    # 🛡️ QUOTA CHECK: Verify AS units availability before creating assessment
+    from app.services.usage_tracking import check_quota_external
+
+    print(f"[ASSESSMENT-CREATE] Checking AS quota for tenant: {current_user.tenant_id}")
+    quota_check = await check_quota_external(
+        tenant_id=str(current_user.tenant_id),
+        quota_type="AS",
+        amount=1  # 1 unit required to create an assessment
+    )
+
+    if not quota_check.get("allowed", False):
+        remaining = quota_check.get("remaining", 0)
+        print(f"[ASSESSMENT-CREATE] ✗ Insufficient AS units. Remaining: {remaining}")
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=f"Insufficient Assessment Units. You have {remaining} AS units remaining. Creating an assessment requires 1 AS unit. Please purchase more units to continue."
+        )
+
+    print(f"[ASSESSMENT-CREATE] ✓ Quota check passed. Remaining: {quota_check.get('remaining', 0)}")
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
     assessment = await assessment_service.create_assessment(
         tenant_id=current_user.tenant_id,
@@ -1094,6 +1114,41 @@ async def create_assessment(
     except Exception as e:
         print(f"[VERSION_HISTORY] Failed to create version history: {e}")
         # Don't fail the request if version history fails
+
+    # 💰 DEDUCT AS UNIT: Assessment created successfully, deduct 1 AS unit
+    from app.services.usage_tracking import track_usage_external
+
+    try:
+        print(f"[ASSESSMENT-CREATE] Deducting 1 AS unit for assessment creation")
+        deduction_result = await track_usage_external(
+            api_key=str(current_user.tenant_id),
+            quota_type="AS",
+            amount=1,
+            operation_type="assessment_creation",
+            resource_id=str(assessment.id),
+            tenant_id=str(current_user.tenant_id),
+            metadata={
+                "assessment_id": str(assessment.id),
+                "assessment_number": assessment_number,
+                "title": assessment.title,
+                "jd_id": str(assessment.jd_id),
+                "jd_title": jd_title,
+                "created_by": str(current_user.id),
+                "created_by_email": current_user.email,
+            }
+        )
+
+        if deduction_result.get("status") == "success":
+            print(f"[ASSESSMENT-CREATE] ✓ Successfully deducted 1 AS unit. Remaining: {deduction_result.get('remaining_units', 'unknown')}")
+        else:
+            error_msg = deduction_result.get("error", "Unknown error")
+            print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Failed to deduct AS unit from control plane: {error_msg}")
+            # Note: We don't fail the request here since assessment is already created
+            # This is logged for monitoring purposes
+
+    except Exception as e:
+        print(f"[ASSESSMENT-CREATE] ⚠️ Warning: Exception during AS unit deduction: {e}")
+        # Don't fail the request if deduction logging fails
 
     return AssessmentResponse(
         id=assessment.id,
@@ -2139,6 +2194,7 @@ async def list_invitations(
         total_questions = None
         time_spent_minutes = None
         overall_score = None
+        hr_score = None
         technical_score = None
         coding_score = None
         passed = None
@@ -2158,8 +2214,6 @@ async def list_invitations(
                 time_spent_minutes = attempt.time_spent_seconds // 60
 
             # Get section scores - CORRECT METHOD: Calculate from questions
-            hr_score = None
-
             # Only calculate scores for completed attempts
             if attempt.completed_at:
                 # Calculate scores from actual questions

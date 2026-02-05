@@ -1728,7 +1728,59 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 
 -- Import/Export
 ('import:bulk_data', 'Bulk Import Data', 'Import data from external sources', 'import', 'bulk_data', TRUE),
-('export:bulk_data', 'Bulk Export Data', 'Export system data in bulk', 'export', 'bulk_data', TRUE)
+('export:bulk_data', 'Bulk Export Data', 'Export system data in bulk', 'export', 'bulk_data', TRUE),
+
+-- Scoring (Frontend-expected codes)
+('scoring:read', 'View Scoring Results', 'View resume scoring results', 'scoring', 'read', TRUE),
+('scoring:score', 'Score Resumes', 'Run resume scoring operations', 'scoring', 'score', TRUE),
+('scoring:export', 'Export Scoring Data', 'Export scoring results', 'scoring', 'export', TRUE),
+('scoring:download', 'Download Scoring Results', 'Download scoring reports', 'scoring', 'download', TRUE),
+('scoring:delete', 'Delete Scoring Results', 'Delete scoring data', 'scoring', 'delete', TRUE),
+
+-- AI Match (Frontend-expected codes)
+('ai_match:read', 'View AI Match Results', 'View AI talent matching results', 'ai_match', 'read', TRUE),
+('ai_match:run', 'Run AI Match', 'Execute AI talent matching', 'ai_match', 'run', TRUE),
+('ai_match:apply', 'Apply AI Match', 'Apply AI matching to candidates', 'ai_match', 'apply', TRUE),
+('ai_match:delete', 'Delete AI Match Results', 'Delete AI matching data', 'ai_match', 'delete', TRUE),
+('ai_match:export', 'Export AI Match Results', 'Export AI matching data', 'ai_match', 'export', TRUE),
+
+-- My Resumes Upload (Frontend-expected code)
+('my_resumes:upload', 'Upload My Resumes', 'Upload resumes to personal database', 'my_resumes', 'upload', TRUE),
+
+-- Internal Database Upload (Frontend-expected code)
+('internal_db:upload', 'Upload to Internal DB', 'Upload candidates to internal database', 'internal_db', 'upload', TRUE),
+
+-- Current Plan (Frontend-expected codes)
+('current_plan:read', 'View Current Plan', 'View current subscription plan details', 'current_plan', 'read', TRUE),
+('current_plan:upgrade', 'Upgrade Plan', 'Upgrade subscription plan', 'current_plan', 'upgrade', TRUE),
+
+-- Billing/Refund/Dispute History with 'view' action (Frontend-expected codes)
+('billing_history:view', 'View Billing History', 'View billing transaction history', 'billing_history', 'view', TRUE),
+('refund_history:view', 'View Refund History', 'View refund transaction history', 'refund_history', 'view', TRUE),
+('dispute_history:view', 'View Dispute History', 'View payment dispute history', 'dispute_history', 'view', TRUE),
+
+-- General Settings (Frontend-expected codes)
+('general_settings:read', 'View General Settings', 'View general application settings', 'general_settings', 'read', TRUE),
+('general_settings:update', 'Update General Settings', 'Modify general application settings', 'general_settings', 'update', TRUE),
+
+-- Permissions & Roles (Frontend-expected codes)
+('permissions_roles:read', 'View Permissions & Roles', 'View permissions and roles configuration', 'permissions_roles', 'read', TRUE),
+('permissions_roles:update', 'Update Permissions & Roles', 'Modify permissions and roles', 'permissions_roles', 'update', TRUE),
+
+-- API Management (Frontend-expected codes)
+('api_management:read', 'View API Settings', 'View API management settings', 'api_management', 'read', TRUE),
+('api_management:update', 'Update API Settings', 'Modify API management configuration', 'api_management', 'update', TRUE),
+
+-- Branding (Frontend-expected codes)
+('branding:read', 'View Branding', 'View branding and customization settings', 'branding', 'read', TRUE),
+('branding:update', 'Update Branding', 'Modify branding and customization', 'branding', 'update', TRUE),
+
+-- Support (Frontend-expected code)
+('support:read', 'Access Support', 'Access support and help resources', 'support', 'read', TRUE),
+
+-- Security Settings (Frontend-expected codes)
+('security_settings:read', 'View Security Settings', 'View security configuration settings', 'security_settings', 'read', TRUE),
+('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE)
 
 ON CONFLICT (code) DO NOTHING
 """
@@ -1764,20 +1816,21 @@ RBAC_SEED_ROLE_PERMISSIONS = [
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
-    # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB permissions
+    # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB, Scoring, AI Match, My Resumes permissions
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db', 'scoring', 'ai_match', 'my_resumes', 'resume_scoring', 'ai_talent_match')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
-    # RBAC03: Billing Manager gets billing, invoices, and usage read permissions only
+    # RBAC03: Billing Manager gets billing, invoices, usage, billing_history, refund_history, dispute_history, current_plan read permissions
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
+       WHERE r.code = 'billing_manager' AND p.action IN ('read', 'view') AND p.module IN ('billing', 'invoices', 'usage', 'billing_history', 'refund_history', 'dispute_history', 'current_plan')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
     # Viewer gets read-only permissions for JD, Resumes, Analytics
+    # Viewer gets read-only permissions for JD, Resumes, Analytics, Scoring, AI Match
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
+       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics', 'scoring', 'ai_match', 'resume_scoring', 'ai_talent_match')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
 ]
 

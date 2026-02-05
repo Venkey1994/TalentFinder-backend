@@ -37,9 +37,10 @@ from app.utils.file_validation import (
     MIN_BULK_UPLOAD_FILES,
     MAX_BULK_UPLOAD_FILES,
 )
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, enforce_read_only_check
 from app.database import get_db as get_main_db
 from app.services.activity_logging import log_resume_uploaded, log_resume_deleted, log_activity_async
+from app.services.plan_downgrade import ReadOnlyModeException
 
 
 def log_resume_moved(tenant_id, user_id, user_email, resume_id, candidate_name, folder_id, folder_name):
@@ -588,6 +589,20 @@ async def upload_single_resume(
 
     **Returns:** Resume object on success, 409 on duplicate/version detection.
     """
+    # PS06: Check if tenant is in read-only mode (downgrade enforcement)
+    try:
+        await enforce_read_only_check(current_user, "resume_upload", main_db)
+    except ReadOnlyModeException as e:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "READ_ONLY_MODE",
+                "message": e.message,
+                "violations": e.violations,
+                "action_attempted": "resume_upload",
+            }
+        )
+
     from app.services.usage_tracking import check_quota_external, track_resume_upload
 
     # AC4: Pre-processing validation
@@ -901,6 +916,20 @@ async def upload_bulk_resumes(
 
     Returns a batch ID to track progress - files are processed in background.
     """
+    # PS06: Check if tenant is in read-only mode (downgrade enforcement)
+    try:
+        await enforce_read_only_check(current_user, "bulk_resume_upload", main_db)
+    except ReadOnlyModeException as e:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "READ_ONLY_MODE",
+                "message": e.message,
+                "violations": e.violations,
+                "action_attempted": "bulk_resume_upload",
+            }
+        )
+
     import os
     import aiofiles
     from uuid import uuid4

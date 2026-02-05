@@ -462,10 +462,12 @@ class ScoringService:
             breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
             # ============================================================
-            # SIMPLE SCORING FORMULA
-            # Required %  = (sum of required scores) / (num × 10) × 100
-            # Preferred % = (sum of preferred scores) / (num × 10) × 100
-            # Final Score = (Required % + Preferred %) / 2
+            # DEVRMS SCORING FORMULA (EXACT REPLICA)
+            # ============================================================
+            # Step 1: Sum ALL raw scores (NOT pass/fail weighted!)
+            # Step 2: Normalize to percentage (0-100%)
+            # Step 3: Cap at 60% (essential) and 40% (non-essential)
+            # Step 4: Final = Sum of capped scores (max 100%)
             # ============================================================
             essential_items = [item for item in breakdown if item["is_essential"]]
             non_essential_items = [item for item in breakdown if not item["is_essential"]]
@@ -478,10 +480,20 @@ class ScoringService:
             essential_raw_total = sum(item["rating"] for item in essential_items)
             non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
 
-            # Required % = sum / (num × 10) × 100
-            essential_score = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-            # Preferred % = sum / (num × 10) × 100
-            non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+            # Step 2: Normalize to percentage (0-100%)
+            essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+            non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+            # Step 3: Cap at 60% (essential) and 40% (non-essential) - DevRMS weighted formula
+            essential_capped = min(essential_score_pct * 0.6, 60.0)  # Max 60 points from required
+            non_essential_capped = min(non_essential_score_pct * 0.4, 40.0)  # Max 40 points from preferred
+
+            # For backward compatibility with UI - show raw percentages
+            essential_score = essential_score_pct
+            non_essential_score = non_essential_score_pct
+
+            # Step 4: Final = Sum of capped scores (max 100%)
+            overall_score = round(essential_capped + non_essential_capped, 2)
 
             # Build required/preferred criteria lists for score table display
             required_criteria_list = []
@@ -523,64 +535,69 @@ class ScoringService:
                 "experience_details": resume.experience or [],
                 "certifications": resume.certifications or [],
                 "languages": resume.languages or [],
-                # Scoring results (simple formula: (Required% + Preferred%) / 2)
-                "overall_score": round((essential_score + non_essential_score) / 2, 2),  # Final score
-                "essential_score": essential_score,  # Required score percentage
-                "non_essential_score": non_essential_score,  # Preferred score percentage
+                # Scoring results (DevRMS: Required capped at 60% + Preferred capped at 40%)
+                "overall_score": overall_score,  # Final score = essential_capped + non_essential_capped
+                "essential_score": essential_score,  # Required score percentage (raw)
+                "non_essential_score": non_essential_score,  # Preferred score percentage (raw)
+                # DevRMS capped values
+                "essential_capped": essential_capped,  # Capped at 60%
+                "non_essential_capped": non_essential_capped,  # Capped at 40%
                 # Clearer names for UI display
-                "required_percentage": essential_score,  # Required % for UI
-                "preferred_percentage": non_essential_score,  # Preferred % for UI
-                "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
+                "required_percentage": essential_capped,  # Required contribution to final (max 60)
+                "preferred_percentage": non_essential_capped,  # Preferred contribution to final (max 40)
+                "score_formula": f"Required: {essential_score:.0f}% × 0.6 = {essential_capped:.0f} + Preferred: {non_essential_score:.0f}% × 0.4 = {non_essential_capped:.0f} = {overall_score:.0f}%",
                 "match_status": match_status_val,
                 "ai_summary": score.ai_summary,
                 "strengths": score.strengths or [],
                 "gaps": score.weaknesses or [],
-                # Detailed scoring breakdown with summary rows
+                # Detailed scoring breakdown with summary rows (DevRMS formula)
                 "score_breakdown": breakdown + [
-                    # Summary row for Required total
+                    # Summary row for Required total (max 60% contribution)
                     {
                         "category": "Required Total",
                         "key": "required_total",
-                        "score": essential_raw_total * 10,  # Convert to 0-100
-                        "rating": essential_raw_total,
-                        "max_rating": num_essential * 10,
-                        "reasoning": f"Sum of required criteria: {essential_raw_total:.0f}/{num_essential * 10}",
+                        "score": essential_capped,  # Capped contribution (max 60)
+                        "rating": essential_raw_total,  # Raw sum of scores
+                        "max_rating": num_essential * 10,  # Max possible raw score
+                        "reasoning": f"DevRMS: {essential_raw_total:.0f}/{num_essential * 10} = {essential_score:.0f}% × 0.6 = {essential_capped:.0f}/60",
                         "is_essential": True,
                         "requirement": "Required",
                         "eligible": essential_score >= 70,
                         "match_status": "summary",
                         "is_summary": True,
-                        "percentage": essential_score,
+                        "percentage": essential_capped,  # Contribution to final score
+                        "raw_percentage": essential_score,  # Raw percentage before weighting
                     },
-                    # Summary row for Preferred total
+                    # Summary row for Preferred total (max 40% contribution)
                     {
                         "category": "Preferred Total",
                         "key": "preferred_total",
-                        "score": non_essential_raw_total * 10,  # Convert to 0-100
-                        "rating": non_essential_raw_total,
-                        "max_rating": num_non_essential * 10,
-                        "reasoning": f"Sum of preferred criteria: {non_essential_raw_total:.0f}/{num_non_essential * 10}",
+                        "score": non_essential_capped,  # Capped contribution (max 40)
+                        "rating": non_essential_raw_total,  # Raw sum of scores
+                        "max_rating": num_non_essential * 10,  # Max possible raw score
+                        "reasoning": f"DevRMS: {non_essential_raw_total:.0f}/{num_non_essential * 10} = {non_essential_score:.0f}% × 0.4 = {non_essential_capped:.0f}/40",
                         "is_essential": False,
                         "requirement": "Preferred",
                         "eligible": non_essential_score >= 70,
                         "match_status": "summary",
                         "is_summary": True,
-                        "percentage": non_essential_score,
+                        "percentage": non_essential_capped,  # Contribution to final score
+                        "raw_percentage": non_essential_score,  # Raw percentage before weighting
                     },
-                    # Final score row
+                    # Final score row (sum of capped scores)
                     {
                         "category": "Final Score",
                         "key": "final_score",
-                        "score": round((essential_score + non_essential_score) / 2, 2),
-                        "rating": round((essential_score + non_essential_score) / 2, 2) / 10,
+                        "score": overall_score,  # Sum of capped scores (max 100)
+                        "rating": overall_score / 10,
                         "max_rating": 10,
-                        "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
+                        "reasoning": f"DevRMS: {essential_capped:.0f}/60 + {non_essential_capped:.0f}/40 = {overall_score:.0f}%",
                         "is_essential": True,
                         "requirement": "Final",
-                        "eligible": round((essential_score + non_essential_score) / 2, 2) >= 70,
+                        "eligible": overall_score >= 70,
                         "match_status": "summary",
                         "is_summary": True,
-                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                        "percentage": overall_score,
                     },
                 ],
                 # Update criteria_scores with current is_essential values from JD's mandatory flags
@@ -591,26 +608,29 @@ class ScoringService:
                     } if isinstance(data, dict) else data
                     for key, data in (score.scoring_details or {}).items()
                 },
-                # Score table data with Required/Preferred grouping (dynamic based on JD mandatory flags)
+                # Score table data with Required/Preferred grouping (DevRMS weighted formula)
                 "score_table": {
                     "required": {
-                        "label": "Required",
+                        "label": "Required (max 60%)",
                         "criteria": required_criteria_list,
                         "total_score": essential_raw_total,
                         "max_score": num_essential * 10,
-                        "percentage": essential_score,
+                        "raw_percentage": essential_score,  # Raw percentage before weighting
+                        "percentage": essential_capped,  # Weighted contribution (max 60)
                     },
                     "preferred": {
-                        "label": "Preferred",
+                        "label": "Preferred (max 40%)",
                         "criteria": preferred_criteria_list,
                         "total_score": non_essential_raw_total,
                         "max_score": num_non_essential * 10,
-                        "percentage": non_essential_score,
+                        "raw_percentage": non_essential_score,  # Raw percentage before weighting
+                        "percentage": non_essential_capped,  # Weighted contribution (max 40)
                     },
                     "final": {
                         "label": "Final Score",
-                        "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2",
-                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                        "formula": f"Required ({essential_score:.0f}% × 0.6 = {essential_capped:.0f}) + Preferred ({non_essential_score:.0f}% × 0.4 = {non_essential_capped:.0f}) = {overall_score:.0f}%",
+                        "percentage": overall_score,
+                        "devrms_formula": "Required (capped at 60%) + Preferred (capped at 40%) = Final (max 100%)",
                     }
                 },
                 "created_at": score.created_at.isoformat() if score.created_at else None,

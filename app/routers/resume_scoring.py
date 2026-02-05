@@ -484,29 +484,33 @@ async def score_resume(
     if "| AI:" in recommendation:
         stored_match_reasoning = recommendation.split("| AI:")[-1].strip()
 
-    # Determine match_status: Use AI logic based on essential criteria pass/fail
-    # DevRMS Logic: If ALL essential criteria are "Eligible" (score >= 7), can be exact_match
+    # Determine match_status: Use DevRMS logic with must_have_skills as HARD requirement
+    # CRITICAL: If must_have_skills fails (score < 7), result is ALWAYS "no_match"
     essential_criteria_keys = ["must_have_skills", "must_have_comments"]
-    all_essential_passed = True
-    any_essential_passed = False
 
-    for key in essential_criteria_keys:
-        crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            jd_score = crit_data.get("jd_score", "")
-            crit_score = float(crit_data.get("score", 0) or 0)
-            if crit_score >= 7 or jd_score == "Eligible":
-                any_essential_passed = True
-            else:
-                all_essential_passed = False
+    # Check must_have_skills first - it's a HARD requirement
+    must_have_skills_data = criteria_data.get("must_have_skills", {})
+    must_have_skills_score = float(must_have_skills_data.get("score", 0) or 0) if isinstance(must_have_skills_data, dict) else 0
 
-    # Match status logic (DevRMS style)
-    if all_essential_passed:
-        match_status = "exact_match"
-    elif any_essential_passed:
-        match_status = "partial_match"
-    else:
+    if must_have_skills_score < 7:
+        # must_have_skills failed - ALWAYS no_match regardless of other criteria
         match_status = "no_match"
+        print(f"[SCORING-API] Must Have Skills failed ({must_have_skills_score}/10) - forcing No Match")
+    else:
+        # must_have_skills passed, check other essential criteria
+        all_essential_passed = True
+        for key in essential_criteria_keys:
+            crit_data = criteria_data.get(key, {})
+            if isinstance(crit_data, dict):
+                crit_score = float(crit_data.get("score", 0) or 0)
+                if crit_score < 7:
+                    all_essential_passed = False
+
+        # Match status logic (DevRMS style)
+        if all_essential_passed:
+            match_status = "exact_match"
+        else:
+            match_status = "partial_match"
 
     # Required criteria (dynamic based on what was evaluated)
     essential_criteria = ["must_have_skills", "must_have_comments"]
@@ -1005,7 +1009,52 @@ async def list_all_scored_resumes(
     items = []
     for row in rows:
         score = row[0]  # ResumeScore object
-        overall = float(score.overall_score) if score.overall_score else 0
+
+        # ============================================================
+        # RECALCULATE overall_score using DevRMS formula from stored criteria
+        # This ensures correct scores even for old data stored with wrong formula
+        # ============================================================
+        scoring_details = score.scoring_details or {}
+
+        # Essential criteria (always required)
+        essential_criteria = {"must_have_skills", "must_have_comments"}
+        non_essential_criteria = {"job_title", "experience", "education", "nice_to_have_skills",
+                                   "nice_to_have_comments", "industry", "location", "job_hopping"}
+
+        # Calculate raw totals from stored criteria scores
+        essential_raw_total = 0.0
+        non_essential_raw_total = 0.0
+        num_essential = 0
+        num_non_essential = 0
+
+        for key, data in scoring_details.items():
+            if key.startswith("_"):  # Skip metadata keys like _match_status
+                continue
+            if not isinstance(data, dict):
+                continue
+            crit_score = float(data.get("score", 0) or 0)
+
+            if key in essential_criteria:
+                essential_raw_total += crit_score
+                num_essential += 1
+            elif key in non_essential_criteria:
+                non_essential_raw_total += crit_score
+                num_non_essential += 1
+
+        # Calculate percentages
+        essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+        non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+        # DevRMS weighted formula: Required contributes up to 60%, Preferred up to 40%
+        essential_capped = min(essential_score_pct * 0.6, 60.0)
+        non_essential_capped = min(non_essential_score_pct * 0.4, 40.0)
+
+        # Final score = sum of weighted contributions (max 100%)
+        overall = round(essential_capped + non_essential_capped, 2)
+
+        # Fallback to stored value if no criteria data
+        if num_essential == 0 and num_non_essential == 0:
+            overall = float(score.overall_score) if score.overall_score else 0
 
         # Use AI-determined match status from model property (reads from scoring_details first)
         ai_match_status = score.match_status  # Uses stored AI status
@@ -1033,6 +1082,10 @@ async def list_all_scored_resumes(
             "current_company": row.current_company,
             "location": row.location,
             "overall_score": overall,
+            "essential_score": essential_score_pct,
+            "non_essential_score": non_essential_score_pct,
+            "essential_capped": essential_capped,
+            "non_essential_capped": non_essential_capped,
             "match_status": computed_match_status,
             "resume_version": row.resume_version or 1,
             "ai_summary": score.ai_summary,
@@ -1183,25 +1236,36 @@ async def get_score_detail(
     overall = float(score.overall_score) if score.overall_score else 0
 
     # Determine match_status based on essential criteria pass/fail (DevRMS logic)
+    # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
     essential_criteria_keys = ["must_have_skills", "must_have_comments"]
-    all_essential_passed = True
-    any_essential_passed = False
 
-    for key in essential_criteria_keys:
-        crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            crit_score = float(crit_data.get("score", 0) or 0)
-            if crit_score >= 7:
-                any_essential_passed = True
-            else:
-                all_essential_passed = False
+    # Check must_have_skills first - it's a HARD requirement
+    must_have_skills_data = criteria_data.get("must_have_skills", {})
+    must_have_skills_score = float(must_have_skills_data.get("score", 0) or 0) if isinstance(must_have_skills_data, dict) else 0
 
-    if all_essential_passed:
-        match_status = "exact_match"
-    elif any_essential_passed:
-        match_status = "partial_match"
-    else:
+    if must_have_skills_score < 7:
+        # must_have_skills failed - ALWAYS no_match regardless of other criteria
         match_status = "no_match"
+    else:
+        # must_have_skills passed, now check other essential criteria
+        all_essential_passed = True
+        any_essential_passed = False
+
+        for key in essential_criteria_keys:
+            crit_data = criteria_data.get(key, {})
+            if isinstance(crit_data, dict):
+                crit_score = float(crit_data.get("score", 0) or 0)
+                if crit_score >= 7:
+                    any_essential_passed = True
+                else:
+                    all_essential_passed = False
+
+        if all_essential_passed:
+            match_status = "exact_match"
+        elif any_essential_passed:
+            match_status = "partial_match"
+        else:
+            match_status = "no_match"
 
     essential_criteria = ["must_have_skills", "must_have_comments"]
     non_essential_criteria = ["job_title", "experience", "education", "job_hopping",

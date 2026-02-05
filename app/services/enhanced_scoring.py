@@ -704,6 +704,14 @@ Return JSON:
 
     def _determine_match_status(self, essential_score: float, evaluations: List[Dict]) -> str:
         """Determine match status based on essential criteria"""
+        # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
+        must_have_skills_eval = next((e for e in evaluations if e.get("name") == "Must Have Skills"), None)
+        must_have_skills_score = must_have_skills_eval.get("score", 0) if must_have_skills_eval else 0
+
+        if must_have_skills_score < 7:
+            # must_have_skills failed - ALWAYS no_match regardless of other criteria
+            return "no_match"
+
         eligible_count = sum(1 for e in evaluations if e["type"] == "essential" and e["score"] >= 7)
         total_essential = sum(1 for e in evaluations if e["type"] == "essential")
 
