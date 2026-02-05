@@ -461,14 +461,19 @@ async def get_quota_status(
     Calls external admin API (talentflowapi.mo.vc/api/v1/external/usage/{tenant_id}/quota-status)
     which is the SINGLE SOURCE OF TRUTH for all quota data including addons.
 
-    Returns (from external API):
+    Returns (from external API) - TENANT-SPECIFIC DATA ONLY:
     - is_trial: true/false
     - quota_source: "FREE_TRIAL" or "SUBSCRIPTION_PLAN"
     - plan_name: "Free Trial (STANDARD)" or "Professional" etc.
     - trial_info: Trial details + credits (if trial)
-    - plan_info: Plan ID, name, tier (if subscription)
+    - plan_info: Tenant-specific plan data (if subscription)
+        - plan_id, plan_name, plan_tier
+        - subscribed_price: What this tenant actually pays (not common plan price)
+        - billing_period: MONTHLY/ANNUAL
+        - allocated_quotas: Quotas allocated to this specific tenant
+        - isolation_type: SCHEMA/DATABASE/DEDICATED
     - quotas: RU, RS, AS, AIU, max_jobs, max_seats with subscription + addon details
-    - billing_period: start/end dates
+    - billing_period: start/end dates for this tenant
     """
     tenant_id = str(current_user.tenant_id)
 

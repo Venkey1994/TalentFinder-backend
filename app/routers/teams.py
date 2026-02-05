@@ -462,6 +462,7 @@ async def create_team(
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         # Return formatted team
@@ -571,6 +572,7 @@ async def update_team(
             details={"team_name": request.name or row[2]},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         # Fetch updated team
@@ -651,6 +653,7 @@ async def delete_team(
             details={"team_name": team_name},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         return None
@@ -735,6 +738,7 @@ async def add_team_members(
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         # Fetch updated team
@@ -829,6 +833,7 @@ async def remove_team_member(
             details={"team_name": team_name, "member_id": str(member_id)},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         return None
