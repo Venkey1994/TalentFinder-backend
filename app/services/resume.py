@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import os
 import aiofiles
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func, or_
+from sqlalchemy import select, update, delete, func, or_, String
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
@@ -110,6 +110,13 @@ class ResumeService:
         experience_min: Optional[float] = None,
         experience_max: Optional[float] = None,
         location: Optional[str] = None,
+        education: Optional[str] = None,
+        current_company: Optional[str] = None,
+        previous_company: Optional[str] = None,
+        notice_period: Optional[str] = None,
+        upload_date_from: Optional[str] = None,
+        upload_date_to: Optional[str] = None,
+        source_type: Optional[str] = None,
         status: Optional[str] = None,
         page: int = 1,
         page_size: int = 20,
@@ -138,6 +145,7 @@ class ResumeService:
                     Resume.file_name.ilike(search_filter),
                     Resume.current_title.ilike(search_filter),
                     Resume.current_company.ilike(search_filter),
+                    Resume.phone.ilike(search_filter),
                 )
             )
 
@@ -154,6 +162,42 @@ class ResumeService:
 
         if location:
             query = query.where(Resume.location.ilike(f"%{location}%"))
+
+        if education:
+            # Search in education JSON array - look for degree field
+            query = query.where(
+                func.cast(Resume.education, String).ilike(f"%{education}%")
+            )
+
+        if current_company:
+            query = query.where(Resume.current_company.ilike(f"%{current_company}%"))
+
+        if previous_company:
+            query = query.where(Resume.previous_company.ilike(f"%{previous_company}%"))
+
+        if notice_period:
+            query = query.where(Resume.notice_period.ilike(f"%{notice_period}%"))
+
+        if upload_date_from:
+            from datetime import datetime
+            try:
+                date_from = datetime.strptime(upload_date_from, "%Y-%m-%d")
+                query = query.where(Resume.created_at >= date_from)
+            except ValueError:
+                pass  # Invalid date format, skip filter
+
+        if upload_date_to:
+            from datetime import datetime, timedelta
+            try:
+                date_to = datetime.strptime(upload_date_to, "%Y-%m-%d")
+                # Include the entire day
+                date_to = date_to + timedelta(days=1)
+                query = query.where(Resume.created_at < date_to)
+            except ValueError:
+                pass  # Invalid date format, skip filter
+
+        if source_type:
+            query = query.where(Resume.source.ilike(f"%{source_type}%"))
 
         # Count total
         count_query = select(func.count()).select_from(query.subquery())
