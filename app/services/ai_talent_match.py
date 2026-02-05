@@ -123,7 +123,7 @@ DEFAULT_MODEL = "bge-small-en-v1.5"
 # ============================================================
 # Stage 1: Bi-encoder retrieval (FAST - no limit)
 STAGE1_TOP_K = 10000            # No practical limit - return all matches
-STAGE1_MIN_SIMILARITY = 0.65   # Minimum similarity threshold (0.65 = balanced filter for bge-small)
+STAGE1_MIN_SIMILARITY = 0.68   # Minimum similarity threshold (0.68 = stricter filter for bge-small)
 
 # Stage 2: Cross-encoder reranking (SLOW - limit for performance)
 STAGE2_TOP_K = 100              # Rerank top 100 for accurate scores (rest use bi-encoder score)
