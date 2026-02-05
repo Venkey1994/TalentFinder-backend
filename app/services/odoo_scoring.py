@@ -621,31 +621,40 @@ STEP 4: Write reasoning that explains:
             match_status = matching.lower().replace(" ", "_")
 
             # ============================================================
-            # CRITICAL: Override AI decision if ALL essential criteria failed
-            # This ensures "No Match" when must_have_skills completely fails
+            # CRITICAL: Override AI decision based on must_have_skills
+            # must_have_skills is a HARD REQUIREMENT - if it fails, NO MATCH
             # ============================================================
-            essential_all_failed = True
-            essential_any_passed = False
-            failed_essential_names = []
 
-            for key in essential_criteria:
-                data = criteria_scores.get(key, {})
-                score = data.get("score", 0)
-                if score >= 7:
-                    essential_any_passed = True
-                    essential_all_failed = False
-                else:
-                    failed_essential_names.append(key.replace("_", " ").title())
+            # Check must_have_skills first - it's a hard requirement
+            must_have_skills_data = criteria_scores.get("must_have_skills", {})
+            must_have_skills_score = must_have_skills_data.get("score", 0) if isinstance(must_have_skills_data, dict) else 0
 
-            # If ALL essential criteria failed, force "No Match"
-            if essential_all_failed and len(essential_criteria) > 0:
+            # If must_have_skills fails, ALWAYS force "no_match" regardless of AI decision
+            if must_have_skills_score < 7:
                 match_status = "no_match"
-                reasoning = f"All essential criteria failed (Not Eligible): {', '.join(failed_essential_names)}. " + reasoning
-                print(f"[ODOO-SCORING] OVERRIDE: All essential criteria failed - forcing No Match")
-            # If AI said "exact_match" but some essential failed, downgrade to "partial_match"
-            elif match_status == "exact_match" and not essential_any_passed:
-                match_status = "partial_match"
-                print(f"[ODOO-SCORING] OVERRIDE: AI said exact_match but essential criteria not all passed - downgrading to Partial Match")
+                reasoning = f"Must Have Skills failed (score: {must_have_skills_score}/10). This is a hard requirement - candidate does not have the essential skills for this role. " + reasoning
+                print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills failed ({must_have_skills_score}/10) - forcing No Match")
+            else:
+                # must_have_skills passed, check other essential criteria
+                essential_all_passed = True
+                failed_essential_names = []
+
+                for key in essential_criteria:
+                    data = criteria_scores.get(key, {})
+                    score = data.get("score", 0) if isinstance(data, dict) else 0
+                    if score < 7:
+                        essential_all_passed = False
+                        failed_essential_names.append(key.replace("_", " ").title())
+
+                # If all essential criteria passed, it's exact_match
+                if essential_all_passed and len(essential_criteria) > 0:
+                    match_status = "exact_match"
+                    print(f"[ODOO-SCORING] All essential criteria passed - Exact Match")
+                # If must_have_skills passed but others failed, it's partial_match
+                elif failed_essential_names:
+                    match_status = "partial_match"
+                    reasoning = f"Must Have Skills passed, but other criteria failed: {', '.join(failed_essential_names)}. " + reasoning
+                    print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills passed but other essential criteria failed - Partial Match")
 
             print(f"[ODOO-SCORING] Final Match Status: {match_status}")
             return (match_status, reasoning)
@@ -661,26 +670,33 @@ STEP 4: Write reasoning that explains:
     ) -> Tuple[str, str]:
         """
         Fallback threshold-based match status when AI is unavailable.
-        Uses DevRMS logic: essential criteria must all pass for exact match.
+        Uses DevRMS logic:
+        - must_have_skills is a HARD requirement - if it fails, result is NO MATCH
+        - All essential criteria must pass for exact match
         """
-        # Check if all essential criteria passed (score >= 7)
+        # CRITICAL: must_have_skills is a hard requirement
+        # If must_have_skills fails (score < 7), result is ALWAYS "no_match"
+        must_have_skills_data = criteria_scores.get("must_have_skills", {})
+        must_have_skills_score = must_have_skills_data.get("score", 0) if isinstance(must_have_skills_data, dict) else 0
+
+        if must_have_skills_score < 7:
+            return ("no_match", f"Must Have Skills failed (score: {must_have_skills_score}/10). This is a hard requirement.")
+
+        # Check if all other essential criteria passed (score >= 7)
         essential_all_passed = True
-        essential_any_passed = False
+        failed_criteria = []
 
         for key in essential_criteria:
             data = criteria_scores.get(key, {})
-            score = data.get("score", 0)
-            if score >= 7:
-                essential_any_passed = True
-            else:
+            score = data.get("score", 0) if isinstance(data, dict) else 0
+            if score < 7:
                 essential_all_passed = False
+                failed_criteria.append(key.replace("_", " ").title())
 
         if essential_all_passed and len(essential_criteria) > 0:
             return ("exact_match", "All essential criteria passed (score >= 7)")
-        elif essential_any_passed:
-            return ("partial_match", "Some essential criteria passed, but not all")
         else:
-            return ("no_match", "Essential criteria not met")
+            return ("partial_match", f"Must Have Skills passed, but other criteria failed: {', '.join(failed_criteria)}")
 
     async def evaluate_job_title(self, resume_text: str, job_title: str) -> Tuple[str, float, str]:
         """Evaluate job title alignment - EXACT ODOO PROMPT"""

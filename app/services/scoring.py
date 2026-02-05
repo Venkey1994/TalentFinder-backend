@@ -705,9 +705,14 @@ Respond ONLY with valid JSON, no markdown or explanation."""
         overall_score = round((essential_score * 0.6) + (non_essential_score * 0.4), 2)
 
         # Determine match status (using 6 essential criteria)
+        # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
         essential_scores = [job_title_score, experience_score, must_have_skills_score, must_have_comments_score, education_score, job_hopping_score]
         essential_eligible = sum(1 for s in essential_scores if s >= 7)
-        if essential_score >= 70 and essential_eligible >= 4:
+
+        if must_have_skills_score < 7:
+            # must_have_skills failed - ALWAYS no_match regardless of other criteria
+            match_status = "no_match"
+        elif essential_score >= 70 and essential_eligible >= 4:
             match_status = "exact_match"
         elif essential_score >= 50 or essential_eligible >= 2:
             match_status = "partial_match"
