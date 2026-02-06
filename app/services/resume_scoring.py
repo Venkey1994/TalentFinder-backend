@@ -389,6 +389,24 @@ class ScoringService:
         result = await self.db.execute(query)
         rows = result.all()
 
+        # Get current/latest version for each candidate email
+        # This shows the current version of the resume, not the version that was scored
+        current_versions = {}
+        candidate_emails = list(set(resume.candidate_email for score, resume in rows if resume.candidate_email))
+        if candidate_emails:
+            try:
+                version_query = select(
+                    Resume.candidate_email,
+                    sql_func.max(Resume.version).label("max_version")
+                ).where(
+                    Resume.candidate_email.in_(candidate_emails),
+                    Resume.is_active == True
+                ).group_by(Resume.candidate_email)
+                version_result = await self.db.execute(version_query)
+                current_versions = {row[0]: row[1] for row in version_result.fetchall()}
+            except Exception as e:
+                print(f"[SCORING-SERVICE] Error fetching current versions: {e}")
+
         items = []
         for score, resume in rows:
             # Use AI-determined match status from scoring_details (stored during scoring)
@@ -639,8 +657,8 @@ class ScoringService:
                 "scored_by": None,  # Will be populated below
                 "scored_by_id": str(score.scored_by) if score.scored_by else None,
                 "scored_by_name": None,  # Will be populated below
-                # Resume version tracking
-                "resume_version": resume.version if resume.version else 1,
+                # Resume version tracking - show current/latest version by email
+                "resume_version": current_versions.get(resume.candidate_email, resume.version) or 1,
             })
 
         # Batch lookup user names for scored_by field
