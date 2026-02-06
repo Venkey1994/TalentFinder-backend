@@ -234,7 +234,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Include experience and salary ONLY if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years like '3+ years', '5 years'. OMIT if no numbers given)\\n- **Salary:** ₹X per annum/month (INCLUDE if user provided salary like '20,00,000', '5 LPA'. OMIT if no salary given)\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. CRITICAL: If user provides experience or salary values, ALWAYS include them. If not provided, omit those fields.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience and salary if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Compensation\\n- **Salary:** ₹X - ₹Y per month/annum (MANDATORY: INCLUDE this section if user provided ANY salary numbers like '70000 to 80000', '5 LPA', '20,00,000'. OMIT entire section ONLY if no salary mentioned at all)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned salary numbers, verify your description includes a ## Compensation section with those numbers. If they mentioned experience years, verify your description includes Years of Experience. Do NOT skip user-provided values.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -666,7 +666,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Include experience and salary ONLY if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years like '3+ years', '5 years'. OMIT if no numbers given)\\n- **Salary:** ₹X per annum/month (INCLUDE if user provided salary like '20,00,000', '5 LPA'. OMIT if no salary given)\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. CRITICAL: If user provides experience or salary values, ALWAYS include them. If not provided, omit those fields.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience and salary if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Compensation\\n- **Salary:** ₹X - ₹Y per month/annum (MANDATORY: INCLUDE this section if user provided ANY salary numbers like '70000 to 80000', '5 LPA', '20,00,000'. OMIT entire section ONLY if no salary mentioned at all)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned salary numbers, verify your description includes a ## Compensation section with those numbers. If they mentioned experience years, verify your description includes Years of Experience. Do NOT skip user-provided values.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -2233,16 +2233,51 @@ SCORING CALCULATION:
         if not self.is_available():
             return self._mock_assessment_questions()
 
-        prompt = f"""Generate assessment questions for a job candidate based on:
+        # RULES-BASED CONDITION: Determine source for each round type
+        # HR Topics: Use explicit topics if provided, otherwise use general behavioral
+        hr_source = ', '.join(hr_topics) if hr_topics else 'general behavioral'
+
+        # TECHNICAL TOPICS: PRIMARY PRIORITY - If explicit topics provided, USE ONLY THOSE
+        # Do NOT derive from JD if explicit topics are given
+        if technical_topics:
+            technical_instruction = f"""
+CRITICAL: Generate ONLY from these explicit topics: {', '.join(technical_topics)}
+DO NOT use JD skills or requirements. Focus exclusively on the provided topics.
+"""
+        else:
+            technical_instruction = f"""
+No explicit topics provided. Generate from JD skills and technical requirements below.
+"""
+
+        # Coding Topics: Use explicit topics if provided, otherwise use algorithms/problem-solving
+        coding_source = ', '.join(coding_topics) if coding_topics else 'algorithms and problem-solving'
+        coding_lang = ', '.join(coding_languages) if coding_languages else 'Python (default)'
+
+        prompt = f"""Generate assessment questions for a job candidate.
 
 JOB DESCRIPTION:
 {jd_text}
 
-Generate questions in these categories:
+RULES FOR QUESTION GENERATION:
 
-1. HR/Behavioral Questions ({hr_count} questions) - Topics: {', '.join(hr_topics) or 'general behavioral'}
-2. Technical Questions ({technical_count} questions) - Topics: {', '.join(technical_topics) or 'job-related technical'}
-3. Coding Questions ({coding_count} questions) - Languages: {', '.join(coding_languages) or 'any'}, Topics: {', '.join(coding_topics) or 'algorithms'}
+1. HR/Behavioral Questions ({hr_count} questions)
+   - Topics: {hr_source}
+   - Type: Text-based behavioral questions
+
+2. Technical Questions ({technical_count} questions)
+   {technical_instruction}
+   - Type: MCQ (Multiple Choice Questions)
+   - Difficulty: Match job requirements
+
+3. Coding Questions ({coding_count} questions)
+   - Topics: {coding_source}
+   - Languages: {coding_lang}
+   - Type: Code challenges with test cases
+
+IMPORTANT:
+- For Technical questions: If explicit topics are provided, generate EXCLUSIVELY from those topics
+- Do NOT mix JD-derived questions with explicit topics for Technical round
+- Each question must have clear evaluation criteria
 
 Return in JSON format:
 {{

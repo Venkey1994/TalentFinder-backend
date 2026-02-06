@@ -19,7 +19,7 @@ from uuid import UUID
 from pydantic import BaseModel
 import httpx
 
-from app.dependencies import get_current_user, CurrentUser
+from app.dependencies import get_current_user, CurrentUser, block_billing_manager_write
 from app.database import get_db
 from app.services.usage_tracking import UsageTrackingService, QuotaType
 from app.services.provisioning import ProvisioningService
@@ -526,6 +526,7 @@ async def select_plan(
     request: SelectPlanRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Select/Upgrade a plan - Simulates Stripe payment flow.
@@ -1530,6 +1531,7 @@ async def apply_queued_upgrade(
     request: ApplyQueuedUpgradeRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Apply a queued upgrade immediately.
@@ -1984,6 +1986,7 @@ async def upgrade_plan(
     request: UpgradePlanRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Upgrade a tenant's plan with immediate resource allocation (PS05 Requirement).
@@ -2320,6 +2323,7 @@ async def downgrade_plan(
     request: DowngradePlanRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Downgrade a tenant's plan with read-only enforcement (PS06 Requirement).

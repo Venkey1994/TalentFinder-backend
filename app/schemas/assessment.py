@@ -169,11 +169,22 @@ class InvitationResponse(BaseModel):
     current_question: Optional[int] = None  # Current question number
     total_questions: Optional[int] = None  # Total questions in assessment
     time_spent_minutes: Optional[int] = None  # Time spent in minutes
+    # Section Scores (Percentages 0-100)
     overall_score: Optional[float] = None  # Final score (if completed)
     hr_score: Optional[float] = None  # HR section score (if completed)
     technical_score: Optional[float] = None  # Technical section score (if completed)
     coding_score: Optional[float] = None  # Coding section score (if completed)
     passed: Optional[bool] = None  # Pass/fail status (if completed)
+
+    # Marks Breakdown (NEW - for detailed scoring info)
+    hr_marks_earned: Optional[float] = None
+    hr_total_marks: Optional[float] = None
+    technical_marks_earned: Optional[float] = None
+    technical_total_marks: Optional[float] = None
+    coding_marks_earned: Optional[float] = None
+    coding_total_marks: Optional[float] = None
+    total_marks_earned: Optional[float] = None
+    total_possible_marks: Optional[float] = None
 
     created_at: datetime
 
@@ -246,11 +257,22 @@ class AssessmentAttemptResponse(BaseModel):
     completed_at: Optional[datetime] = None
     time_spent_seconds: Optional[int] = None
 
+    # Section Scores (Percentages 0-100)
     hr_score: Optional[Decimal] = None
     technical_score: Optional[Decimal] = None
     coding_score: Optional[Decimal] = None
     overall_score: Optional[Decimal] = None
     passed: Optional[bool] = None
+
+    # Marks Breakdown (NEW - for detailed scoring info)
+    hr_marks_earned: Optional[float] = None
+    hr_total_marks: Optional[float] = None
+    technical_marks_earned: Optional[float] = None
+    technical_total_marks: Optional[float] = None
+    coding_marks_earned: Optional[float] = None
+    coding_total_marks: Optional[float] = None
+    total_marks_earned: Optional[float] = None
+    total_possible_marks: Optional[float] = None
     status: Optional[str] = None  # "in_progress", "completed", "pending"
 
     ai_evaluation: Optional[dict] = None

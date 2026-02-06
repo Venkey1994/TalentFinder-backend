@@ -138,7 +138,7 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
 
             await conn.execute(text("""
                 INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-                SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
+                SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, FALSE, 50, id
                 FROM roles WHERE code = 'viewer'
                 ON CONFLICT (code) DO NOTHING
             """))
@@ -149,13 +149,20 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 ON CONFLICT (code) DO NOTHING
             """))
 
+            # RBAC04: Standard User - Default role with zero implicit permissions
+            await conn.execute(text("""
+                INSERT INTO roles (code, name, description, is_system, is_default, priority)
+                VALUES ('standard_user', 'Standard User', 'Base role with zero implicit permissions - all features must be explicitly granted', TRUE, TRUE, 20)
+                ON CONFLICT (code) DO NOTHING
+            """))
+
             await conn.execute(text("""
                 INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
                 SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
                 FROM roles WHERE code = 'recruiter'
                 ON CONFLICT (code) DO NOTHING
             """))
-            print(f"  [RBAC-SEED] ✓ Seeded 4 roles (admin, recruiter, billing_manager, viewer)")
+            print(f"  [RBAC-SEED] ✓ Seeded 5 roles (admin, recruiter, billing_manager, viewer, standard_user)")
 
             # Assign Permissions to Roles
             await conn.execute(text("""
@@ -184,7 +191,10 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
                 ON CONFLICT (role_id, permission_id) DO NOTHING
             """))
-            print(f"  [RBAC-SEED] ✓ Assigned permissions to all roles")
+
+            # RBAC04: standard_user gets ZERO permissions by default (explicit grant required)
+            # No permissions assigned - users must be explicitly granted permissions
+            print(f"  [RBAC-SEED] ✓ Assigned permissions to all roles (standard_user: 0 by design)")
 
         await engine.dispose()
         return True
