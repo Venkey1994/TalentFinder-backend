@@ -74,7 +74,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
     Calculate section scores by summing up points from actual questions.
     This is the CORRECT way to calculate scores - always use question-level data.
 
-    Returns: dict with hr_score, technical_score, coding_score (all as percentages 0-100)
+    Returns: dict with scores (percentages 0-100) and marks (earned/total)
     """
     # Get all questions for this attempt
     questions_result = await db.execute(
@@ -86,7 +86,17 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
     scores = {
         'hr_score': None,
         'technical_score': None,
-        'coding_score': None
+        'coding_score': None,
+        # Section-wise marks breakdown
+        'hr_marks_earned': None,
+        'hr_total_marks': None,
+        'technical_marks_earned': None,
+        'technical_total_marks': None,
+        'coding_marks_earned': None,
+        'coding_total_marks': None,
+        # Overall marks
+        'total_marks_earned': None,
+        'total_possible_marks': None,
     }
 
     if not questions:
@@ -100,6 +110,8 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
             hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
             hr_earned = sum(float(q.score) if q.score else 0.0 for q in hr_questions)
             scores['hr_score'] = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
+            scores['hr_marks_earned'] = hr_earned
+            scores['hr_total_marks'] = hr_total
             logger.info(f"[SCORE_CALC] Attempt {attempt_id} HR: {hr_earned}/{hr_total} = {scores['hr_score']:.2f}%")
 
     # Calculate Technical score
@@ -109,6 +121,8 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
             tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
             tech_earned = sum(float(q.score) if q.score else 0.0 for q in tech_questions)
             scores['technical_score'] = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
+            scores['technical_marks_earned'] = tech_earned
+            scores['technical_total_marks'] = tech_total
             logger.info(f"[SCORE_CALC] Attempt {attempt_id} Tech: {tech_earned}/{tech_total} = {scores['technical_score']:.2f}%")
 
     # Calculate Coding score
@@ -118,9 +132,18 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
             coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
             coding_earned = sum(float(q.score) if q.score else 0.0 for q in coding_questions)
             scores['coding_score'] = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
+            scores['coding_marks_earned'] = coding_earned
+            scores['coding_total_marks'] = coding_total
             logger.info(f"[SCORE_CALC] Attempt {attempt_id} Coding: {coding_earned}/{coding_total} = {scores['coding_score']:.2f}%")
 
+    # Calculate total marks across all sections
+    total_possible = sum(float(q.points) if q.points else 10.0 for q in questions)
+    total_earned = sum(float(q.score) if q.score else 0.0 for q in questions)
+    scores['total_marks_earned'] = total_earned
+    scores['total_possible_marks'] = total_possible
+
     logger.info(f"[SCORE_CALC] Final scores for attempt {attempt_id}: {scores}")
+    logger.info(f"[SCORE_CALC] Total marks: {total_earned}/{total_possible}")
     return scores
 
 
@@ -2466,6 +2489,16 @@ async def list_assessment_results(
             overall_score_value = None
             passed_value = None
 
+            # Initialize marks variables
+            hr_marks_earned_value = None
+            hr_total_marks_value = None
+            technical_marks_earned_value = None
+            technical_total_marks_value = None
+            coding_marks_earned_value = None
+            coding_total_marks_value = None
+            total_marks_earned_value = None
+            total_possible_marks_value = None
+
             # Determine status based on attempt state
             if attempt is None:
                 # No attempt - candidate hasn't started yet
@@ -2479,6 +2512,16 @@ async def list_assessment_results(
                 hr_score_value = question_scores['hr_score']
                 technical_score_value = question_scores['technical_score']
                 coding_score_value = question_scores['coding_score']
+
+                # Extract marks data
+                hr_marks_earned_value = question_scores.get('hr_marks_earned')
+                hr_total_marks_value = question_scores.get('hr_total_marks')
+                technical_marks_earned_value = question_scores.get('technical_marks_earned')
+                technical_total_marks_value = question_scores.get('technical_total_marks')
+                coding_marks_earned_value = question_scores.get('coding_marks_earned')
+                coding_total_marks_value = question_scores.get('coding_total_marks')
+                total_marks_earned_value = question_scores.get('total_marks_earned')
+                total_possible_marks_value = question_scores.get('total_possible_marks')
 
                 # STEP 2: Calculate overall score from section scores
                 if technical_score_value is not None or coding_score_value is not None or hr_score_value is not None:
@@ -2569,6 +2612,15 @@ async def list_assessment_results(
                 overall_score=overall_score_value,
                 passed=passed_value,
                 status=attempt_status,
+                # Marks breakdown
+                hr_marks_earned=hr_marks_earned_value,
+                hr_total_marks=hr_total_marks_value,
+                technical_marks_earned=technical_marks_earned_value,
+                technical_total_marks=technical_total_marks_value,
+                coding_marks_earned=coding_marks_earned_value,
+                coding_total_marks=coding_total_marks_value,
+                total_marks_earned=total_marks_earned_value,
+                total_possible_marks=total_possible_marks_value,
             ))
 
         average_score = sum(scores) / len(scores) if scores else None
@@ -2596,6 +2648,15 @@ async def list_assessment_results(
                 "overall_score": float(item.overall_score) if item.overall_score is not None else None,
                 "passed": item.passed,
                 "status": item.status,
+                # Marks breakdown
+                "hr_marks_earned": float(item.hr_marks_earned) if item.hr_marks_earned is not None else None,
+                "hr_total_marks": float(item.hr_total_marks) if item.hr_total_marks is not None else None,
+                "technical_marks_earned": float(item.technical_marks_earned) if item.technical_marks_earned is not None else None,
+                "technical_total_marks": float(item.technical_total_marks) if item.technical_total_marks is not None else None,
+                "coding_marks_earned": float(item.coding_marks_earned) if item.coding_marks_earned is not None else None,
+                "coding_total_marks": float(item.coding_total_marks) if item.coding_total_marks is not None else None,
+                "total_marks_earned": float(item.total_marks_earned) if item.total_marks_earned is not None else None,
+                "total_possible_marks": float(item.total_possible_marks) if item.total_possible_marks is not None else None,
             }
             items_data.append(item_dict)
 
