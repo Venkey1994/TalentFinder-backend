@@ -81,6 +81,9 @@ except ImportError:
 
 router = APIRouter()
 
+# Resume version limit
+MAX_VERSIONS_PER_RESUME = 5
+
 
 @router.get("/actions/available")
 async def get_available_actions(
@@ -803,6 +806,18 @@ async def upload_single_resume(
                 except Exception as folder_err:
                     print(f"[DUPLICATE-CHECK] Folder lookup error (ignoring): {folder_err}")
 
+                # Get version count for this candidate
+                version_count = 1
+                try:
+                    versions = await resume_service.get_resume_versions(
+                        resume_id=existing.id,
+                        tenant_id=current_user.tenant_id,
+                    )
+                    version_count = len(versions) if versions else 1
+                    print(f"[DUPLICATE-CHECK] Version count for candidate: {version_count}")
+                except Exception as version_err:
+                    print(f"[DUPLICATE-CHECK] Version count error (using default): {version_err}")
+
                 # Return 409 with existing resume details for frontend popup
                 print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
                 raise HTTPException(
@@ -822,6 +837,7 @@ async def upload_single_resume(
                             "folder_path": folder_path,
                             "upload_date": existing.created_at.isoformat() if existing.created_at else None,
                             "version": existing.version or 1,
+                            "version_count": version_count,
                             "current_title": existing.current_title,
                             "skills": existing.skills or [],
                         },
@@ -1462,6 +1478,25 @@ async def resolve_duplicate_and_upload(
         )
 
     elif action == 'version':
+        # Check version limit before uploading new version
+        existing_versions = await resume_service.get_resume_versions(
+            resume_id=existing_resume_id,
+            tenant_id=current_user.tenant_id,
+        )
+
+        version_count = len(existing_versions)
+        if version_count >= MAX_VERSIONS_PER_RESUME:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "VERSION_LIMIT_EXCEEDED",
+                    "message": f"Cannot upload more than {MAX_VERSIONS_PER_RESUME} versions per resume. Current version count: {version_count}",
+                    "current_version_count": version_count,
+                    "max_versions": MAX_VERSIONS_PER_RESUME,
+                    "candidate_name": existing.candidate_name,
+                }
+            )
+
         # Upload as new version (linked to existing resume)
         resume_data, resume_id = await resume_service.upload_resume_version(
             tenant_id=current_user.tenant_id,

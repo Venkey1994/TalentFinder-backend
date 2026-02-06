@@ -675,7 +675,7 @@ async def get_current_user(
                 }
             )
 
-    print(f"[AUTH] Tenant {tenant_id}: db_name={db_name}, schema_name={schema_name}, isolation_type={isolation_type}")
+    # print(f"[AUTH] Tenant {tenant_id}: db_name={db_name}, schema_name={schema_name}, isolation_type={isolation_type}")
 
     # If user_id == tenant_id, this is a tenant admin login
     if user_id == tenant_id:
@@ -776,7 +776,7 @@ async def get_current_user(
             isolation_type=isolation_type or "DATABASE"  # Fixed: was "SCHEMA" causing data leakage
         ) as tenant_db:
             try:
-                print(f"[AUTH] Looking up user {user_id} in {db_name}.{schema_name or 'public'}")
+                # print(f"[AUTH] Looking up user {user_id} in {db_name}.{schema_name or 'public'}")
                 # Use raw SQL to ensure we get ALL columns including granular permissions
                 # IMPORTANT: Use schema-qualified table name for SCHEMA isolation
                 table_name = f'"{schema_name}".users' if schema_name else "users"
@@ -784,7 +784,7 @@ async def get_current_user(
                     SELECT * FROM {table_name}
                     WHERE id = :user_id AND is_active = true
                 """
-                print(f"[AUTH] Executing query: {query}")
+                # print(f"[AUTH] Executing query: {query}")
                 result = await tenant_db.execute(
                     text(query),
                     {"user_id": user_id}
@@ -811,10 +811,10 @@ async def get_current_user(
                             else:
                                 raise
 
-                    # Debug: Show which permission columns were loaded
-                    perm_columns = [k for k in row._mapping.keys() if k.startswith('can_')]
-                    print(f"[AUTH] Found user: {tenant_user.email} with {len(row._mapping.keys())} total columns")
-                    print(f"[AUTH] Loaded {len(perm_columns)} permission columns: {', '.join(perm_columns[:10])}...")
+                    # Debug: Show which permission columns were loaded (disabled for performance)
+                    # perm_columns = [k for k in row._mapping.keys() if k.startswith('can_')]
+                    # print(f"[AUTH] Found user: {tenant_user.email} with {len(row._mapping.keys())} total columns")
+                    # print(f"[AUTH] Loaded {len(perm_columns)} permission columns: {', '.join(perm_columns[:10])}...")
                 else:
                     tenant_user = None
                     print(f"[AUTH] User {user_id} NOT found or inactive in users table")
@@ -838,19 +838,19 @@ async def get_current_user(
         if role_str not in ["tenant_admin", "admin", "recruiter", "viewer", "billing_manager"]:
             role_str = "recruiter"
 
-        # DEBUG: Log what we're reading from database
-        print(f"\n{'='*80}")
-        print(f"[DEBUG AUTH] User: {tenant_user.email}, Role: {role_str}")
-        print(f"[DEBUG AUTH] Reading granular permissions from DB columns:")
-        can_view_jd_val = getattr(tenant_user, 'can_view_jd', None)
-        can_update_jd_val = getattr(tenant_user, 'can_update_jd', None)
-        can_delete_jd_val = getattr(tenant_user, 'can_delete_jd', None)
-        can_create_jd_val = getattr(tenant_user, 'can_create_jd', None)
-        print(f"[DEBUG AUTH]   can_view_jd = {can_view_jd_val} (type: {type(can_view_jd_val)})")
-        print(f"[DEBUG AUTH]   can_update_jd = {can_update_jd_val} (type: {type(can_update_jd_val)})")
-        print(f"[DEBUG AUTH]   can_delete_jd = {can_delete_jd_val} (type: {type(can_delete_jd_val)})")
-        print(f"[DEBUG AUTH]   can_create_jd = {can_create_jd_val} (type: {type(can_create_jd_val)})")
-        print(f"{'='*80}\n")
+        # DEBUG: Log what we're reading from database (disabled for performance)
+        # print(f"\n{'='*80}")
+        # print(f"[DEBUG AUTH] User: {tenant_user.email}, Role: {role_str}")
+        # print(f"[DEBUG AUTH] Reading granular permissions from DB columns:")
+        # can_view_jd_val = getattr(tenant_user, 'can_view_jd', None)
+        # can_update_jd_val = getattr(tenant_user, 'can_update_jd', None)
+        # can_delete_jd_val = getattr(tenant_user, 'can_delete_jd', None)
+        # can_create_jd_val = getattr(tenant_user, 'can_create_jd', None)
+        # print(f"[DEBUG AUTH]   can_view_jd = {can_view_jd_val} (type: {type(can_view_jd_val)})")
+        # print(f"[DEBUG AUTH]   can_update_jd = {can_update_jd_val} (type: {type(can_update_jd_val)})")
+        # print(f"[DEBUG AUTH]   can_delete_jd = {can_delete_jd_val} (type: {type(can_delete_jd_val)})")
+        # print(f"[DEBUG AUTH]   can_create_jd = {can_create_jd_val} (type: {type(can_create_jd_val)})")
+        # print(f"{'='*80}\n")
 
         # Determine if user is tenant_admin (gets full access)
         is_tenant_admin = (role_str == "tenant_admin")
@@ -1560,12 +1560,13 @@ def require_rbac_permission(permission_code: str) -> Callable:
                 # Fallback to JWT token value if no database connection
                 permission_value = getattr(current_user, legacy_permission, False) if legacy_permission else False
 
-            print(f"\n[DEBUG PERMISSION CHECK]")
-            print(f"  Permission code: {permission_code}")
-            print(f"  Mapped to: {legacy_permission}")
-            print(f"  User: {current_user.email}")
-            print(f"  Value from database: {permission_value}")
-            print(f"  Has permission: {bool(permission_value)}\n")
+            # DEBUG: Disabled for performance
+            # print(f"\n[DEBUG PERMISSION CHECK]")
+            # print(f"  Permission code: {permission_code}")
+            # print(f"  Mapped to: {legacy_permission}")
+            # print(f"  User: {current_user.email}")
+            # print(f"  Value from database: {permission_value}")
+            # print(f"  Has permission: {bool(permission_value)}\n")
 
             if legacy_permission and permission_value:
                 return current_user

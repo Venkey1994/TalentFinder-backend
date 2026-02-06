@@ -137,22 +137,61 @@ class ResumeService:
             query = query.where(Resume.status == status)
 
         if search:
-            search_filter = f"%{search}%"
-            query = query.where(
-                or_(
-                    Resume.candidate_name.ilike(search_filter),
-                    Resume.candidate_email.ilike(search_filter),
-                    Resume.file_name.ilike(search_filter),
-                    Resume.current_title.ilike(search_filter),
-                    Resume.current_company.ilike(search_filter),
-                    Resume.phone.ilike(search_filter),
-                )
-            )
+            # Split search query by spaces and commas for multi-keyword search
+            search_terms = [term.strip() for term in search.replace(',', ' ').split() if term.strip()]
+
+            if search_terms:
+                # Build OR conditions for each search term
+                search_conditions = []
+                for term in search_terms:
+                    search_filter = f"%{term}%"
+                    # Normalize phone search term (remove special chars)
+                    phone_search = ''.join(c for c in term if c.isdigit())
+
+                    term_conditions = [
+                        Resume.candidate_name.ilike(search_filter),
+                        Resume.candidate_email.ilike(search_filter),
+                        Resume.file_name.ilike(search_filter),
+                        Resume.current_title.ilike(search_filter),
+                        Resume.current_company.ilike(search_filter),
+                        Resume.location.ilike(search_filter),
+                    ]
+
+                    # Add phone search
+                    # For phone numbers, search both raw and with just digits
+                    term_conditions.append(Resume.phone.ilike(search_filter))
+                    if phone_search and len(phone_search) >= 3:
+                        # Also search for digit-only pattern in phone field
+                        # This helps match "+1 (555) 123-4567" when searching "5551234567"
+                        term_conditions.append(Resume.phone.ilike(f'%{phone_search}%'))
+
+                    # Search in skills JSON array (case-insensitive partial match)
+                    term_conditions.append(
+                        func.cast(Resume.skills, String).ilike(search_filter)
+                    )
+
+                    # Search in technical_skills JSON array
+                    term_conditions.append(
+                        func.cast(Resume.technical_skills, String).ilike(search_filter)
+                    )
+
+                    # Combine all conditions for this term with OR
+                    search_conditions.append(or_(*term_conditions))
+
+                # Combine all term conditions with OR (match ANY keyword)
+                query = query.where(or_(*search_conditions))
 
         if skills:
-            # Search in skills JSON array
+            # Search in skills JSON array (OR logic - match ANY skill)
+            skills_conditions = []
             for skill in skills:
-                query = query.where(Resume.skills.contains([skill]))
+                skill_filter = f"%{skill}%"
+                # Search in skills, technical_skills, and soft_skills arrays (partial match, case-insensitive)
+                skills_conditions.append(func.cast(Resume.skills, String).ilike(skill_filter))
+                skills_conditions.append(func.cast(Resume.technical_skills, String).ilike(skill_filter))
+
+            if skills_conditions:
+                query = query.where(or_(*skills_conditions))
 
         if experience_min is not None:
             query = query.where(Resume.experience_years >= experience_min)
