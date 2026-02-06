@@ -442,14 +442,14 @@ async def list_job_descriptions(
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
 
-    # JD02B: Filter by creator if source='my-jds'
-    created_by = current_user.id if source == "my-jds" else None
+    # All roles see all tenant JDs (same as tenant_admin)
+    created_by = None
 
     items, total = await jd_service.list_jds(
         tenant_id=current_user.tenant_id,
         status=status_str,
         search=search,
-        created_by=created_by,  # JD02B: Pass creator filter
+        created_by=created_by,
         sort_by=sort_by,  # JD04: Pass sort order
         page=page,
         page_size=page_size,
