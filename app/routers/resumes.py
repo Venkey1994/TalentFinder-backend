@@ -37,7 +37,16 @@ from app.utils.file_validation import (
     MIN_BULK_UPLOAD_FILES,
     MAX_BULK_UPLOAD_FILES,
 )
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, enforce_read_only_check
+from app.dependencies import (
+    get_current_user,
+    require_permission,
+    get_tenant_db,
+    CurrentUser,
+    enforce_read_only_check,
+    block_billing_manager_operational,
+    block_viewer_operation,
+    block_viewer_download
+)
 from app.database import get_db as get_main_db
 from app.services.activity_logging import log_resume_uploaded, log_resume_deleted, log_activity_async
 from app.services.plan_downgrade import ReadOnlyModeException
@@ -163,19 +172,14 @@ async def list_resumes(
 
     **Actions from Search Results**: Set `include_actions=true` to get action metadata for each resume.
     """
-    # Check internal DB access
-    if source == "internal-db" and not current_user.can_access_internal_db:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You don't have access to the internal database",
-        )
+    # All roles can access internal DB (same data as tenant_admin)
 
     resume_service = ResumeService(db)
     skills_list = skills.split(",") if skills else None
 
     items, total = await resume_service.list_resumes(
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,
+        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data
         folder_id=folder_id,
         search=search,
         skills=skills_list,
@@ -317,6 +321,36 @@ async def list_resumes(
             }
             response_items.append(item_dict)
 
+    # Log resume search audit (RESUME_STORAGE_CONTROLS) - only log when search is performed
+    if search or skills or experience_min or experience_max or location or education or current_company or previous_company or notice_period:
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_SEARCHED,
+                entity_type="resume",
+                entity_id=None,
+                details={
+                    "search_query": search,
+                    "source": source,
+                    "filters": {
+                        "skills": skills,
+                        "experience_min": experience_min,
+                        "experience_max": experience_max,
+                        "location": location,
+                        "education": education,
+                        "current_company": current_company,
+                        "previous_company": previous_company,
+                        "notice_period": notice_period,
+                    },
+                    "results_count": total,
+                },
+            )
+        except Exception as e:
+            logger.warning(f"[AUDIT] Failed to log resume search: {e}")
+
     return ResumeListResponse(
         items=response_items,
         total=total,
@@ -421,7 +455,7 @@ async def get_resume_actions(
     resume = await resume_service.get_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if not current_user.can_access_internal_db else None,
+        user_id=None,  # All roles see all tenant resumes (same as tenant_admin)
     )
 
     if not resume:
@@ -454,7 +488,7 @@ async def get_resume(
     resume = await resume_service.get_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if not current_user.can_access_internal_db else None,
+        user_id=None,  # All roles see all tenant resumes (same as tenant_admin)
     )
 
     if not resume:
@@ -496,6 +530,24 @@ async def get_resume(
     resume_dict = {c.name: getattr(resume, c.name) for c in resume.__table__.columns}
     resume_dict["uploaded_by_name"] = uploaded_by_name
     resume_dict["version_count"] = version_count
+
+    # Log resume view audit (RESUME_STORAGE_CONTROLS)
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_VIEWED,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "candidate_name": resume_dict.get("candidate_name", "Unknown"),
+                "source": "internal-db" if current_user.can_access_internal_db else "my-resumes",
+            },
+        )
+    except Exception as e:
+        logger.warning(f"[AUDIT] Failed to log resume view: {e}")
 
     return resume_dict
 
@@ -575,6 +627,8 @@ async def upload_single_resume(
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
+    _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
+    _viewer: CurrentUser = Depends(block_viewer_operation("resume_upload", "create")),  # RBAC05: Block Viewer
 ):
     """
     Upload a single resume file with SYNCHRONOUS processing.
@@ -895,6 +949,7 @@ async def upload_bulk_resumes(
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("bulk_resume_upload", "create")),  # RBAC05
 ):
     """
     Upload multiple resume files at once using async processing.
@@ -1457,6 +1512,7 @@ async def move_resume_to_folder(
     folder_id: Optional[UUID] = Body(None, embed=True),
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("resume_move", "update")),  # RBAC05
 ):
     """
     Move a resume to a different folder.
@@ -1507,6 +1563,7 @@ async def archive_resume(
     is_archived: bool = Body(..., embed=True),
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("resume_archive", "update")),  # RBAC05
 ):
     """
     Archive or unarchive a resume.
@@ -1540,6 +1597,7 @@ async def delete_resume(
     current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("resume_delete", "delete")),  # RBAC05
 ):
     """
     Delete a resume permanently.
@@ -1559,7 +1617,7 @@ async def delete_resume(
     success = await resume_service.delete_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
+        user_id=None,  # All roles can delete any tenant resume (same as tenant_admin)
     )
 
     if not success:
@@ -1677,6 +1735,7 @@ async def download_resume(
     token: Optional[str] = Query(None, description="Auth token for iframe/embed preview"),
     db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
+    _viewer: CurrentUser = Depends(block_viewer_download("PDF/Document")),  # RBAC05
 ):
     """
     Download/preview the resume file.
@@ -1710,6 +1769,24 @@ async def download_resume(
         '.txt': 'text/plain',
     }
     content_type = content_type_map.get(ext, 'application/octet-stream')
+
+    # Log resume download audit (RESUME_STORAGE_CONTROLS)
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_DOWNLOADED,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "file_name": filename,
+                "file_type": ext,
+            },
+        )
+    except Exception as e:
+        logger.warning(f"[AUDIT] Failed to log resume download: {e}")
 
     # Return file with attachment disposition to force download with original extension
     return FileResponse(
@@ -1931,7 +2008,7 @@ async def get_resume_stats(
     resume_service = ResumeService(db)
     stats = await resume_service.get_resume_stats(
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,
+        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal stats, Internal DB = all tenant stats
     )
     return stats
 

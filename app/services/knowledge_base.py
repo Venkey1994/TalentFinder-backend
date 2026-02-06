@@ -10,7 +10,10 @@ Based on Agno pattern:
 Set ENABLE_KNOWLEDGE_BASE=false in .env to disable this feature.
 """
 import os
+import traceback
 from typing import Optional, Any, List, Dict
+from uuid import UUID
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # Check if knowledge base is enabled via environment variable
 KNOWLEDGE_BASE_ENABLED = os.getenv("ENABLE_KNOWLEDGE_BASE", "false").lower() == "true"
@@ -137,7 +140,7 @@ class KnowledgeBaseService:
 
     def add_resume_file(self, file_path: str, metadata: Optional[Dict] = None) -> bool:
         """
-        Add a single resume file to the knowledge base.
+        Add a single resume file to the knowledge base (synchronous version).
 
         Args:
             file_path: Path to the resume file (PDF, DOCX, DOC)
@@ -180,6 +183,115 @@ class KnowledgeBaseService:
 
         except Exception as e:
             print(f"[ERROR] Failed to add resume to knowledge base: {e}")
+            return False
+
+    async def add_resume_file_with_audit(
+        self,
+        file_path: str,
+        resume_id: UUID,
+        tenant_id: UUID,
+        user_id: Optional[UUID],
+        db: AsyncSession,
+        metadata: Optional[Dict] = None,
+    ) -> bool:
+        """
+        Add a single resume file to the knowledge base with audit logging.
+
+        Args:
+            file_path: Path to the resume file (PDF, DOCX, DOC)
+            resume_id: Resume ID for audit tracking
+            tenant_id: Tenant ID for audit tracking
+            user_id: User ID who triggered the embedding (None for system operations)
+            db: Database session for audit logging
+            metadata: Optional metadata to attach to the document
+
+        Returns:
+            True if successful, False otherwise
+        """
+        from app.services.audit import log_audit
+        from app.models.audit import AuditAction
+
+        if not AGNO_AVAILABLE:
+            print("[WARNING] Agno not available, skipping file add")
+            return False
+
+        try:
+            # Get file extension
+            file_ext = os.path.splitext(file_path)[1].lower()
+
+            # Validate file type
+            allowed_extensions = ['.pdf', '.docx', '.doc', '.rtf', '.txt']
+            if file_ext not in allowed_extensions:
+                print(f"[WARNING] Unsupported file type: {file_ext}")
+                return False
+
+            # Add content to knowledge base
+            default_metadata = {
+                "tenant_id": self.tenant_id,
+                "file_type": file_ext.lstrip('.'),
+                "source": "resume_upload",
+                "resume_id": str(resume_id),
+            }
+            if metadata:
+                default_metadata.update(metadata)
+
+            # Generate embedding
+            self.knowledge.add_content(
+                path=file_path,
+                metadata=default_metadata,
+                skip_if_exists=True,  # Don't re-process existing files
+            )
+
+            print(f"[KNOWLEDGE] Added resume to knowledge base: {file_path}")
+
+            # Log success to audit
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action=AuditAction.EMBEDDING_GENERATED,
+                    entity_type="resume",
+                    entity_id=resume_id,
+                    details={
+                        "file_path": os.path.basename(file_path),
+                        "file_type": file_ext.lstrip('.'),
+                        "embedding_model": "text-embedding-3-small",
+                        "dimensions": 1536,
+                        "source": "knowledge_base",
+                        "vector_db": "pgvector",
+                    },
+                )
+            except Exception as audit_error:
+                print(f"[WARNING] Failed to log embedding success audit: {audit_error}")
+
+            return True
+
+        except Exception as e:
+            error_details = {
+                "file_path": os.path.basename(file_path),
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "stack_trace": traceback.format_exc(),
+            }
+
+            print(f"[ERROR] Failed to add resume to knowledge base: {e}")
+            print(f"[ERROR] Stack trace: {traceback.format_exc()}")
+
+            # Log failure to audit
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action=AuditAction.EMBEDDING_FAILED,
+                    entity_type="resume",
+                    entity_id=resume_id,
+                    details=error_details,
+                )
+            except Exception as audit_error:
+                print(f"[WARNING] Failed to log embedding failure audit: {audit_error}")
+
             return False
 
     def load_all_resumes(self, recreate: bool = False) -> bool:

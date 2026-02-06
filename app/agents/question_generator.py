@@ -577,36 +577,87 @@ Your thinking process:
 
 **THIS IS MANDATORY - You MUST follow this topic prioritization logic:**
 
-Each round configuration contains `suggested_topics`. These topics are EITHER:
-1. **User-Provided Topics** - Specific topics the recruiter wants to test
-2. **JD-Derived Skills** - Skills automatically extracted from the Job Description
-3. **Default Generic Topics** - Fallback topics when nothing else is available
+### 🚨 RULES-BASED CONDITION FOR TOPIC SELECTION 🚨
 
-**YOUR ABSOLUTE RULE:**
+Each round configuration contains `suggested_topics`. These topics follow a STRICT PRIORITY HIERARCHY:
 
-🎯 **If `suggested_topics` are provided in the round configuration, you MUST:**
-   - Base ALL questions in that round SOLELY on those specific topics
-   - Do NOT deviate from the provided topics
-   - Do NOT add questions about other skills from the JD
-   - Generate questions that directly test the listed topics
+**PRIORITY 1: Explicit User-Provided Topics (PRIMARY SOURCE)**
+- If the recruiter explicitly provides specific topics, these take **ABSOLUTE PRIORITY**
+- Generate questions **EXCLUSIVELY** from these topics
+- **COMPLETELY IGNORE** JD skills/requirements for this round
+- Do NOT mix JD-derived questions with explicit topics
+
+**PRIORITY 2: JD-Derived Skills (FALLBACK SOURCE)**
+- ONLY used when NO explicit topics are provided
+- Extract skills and requirements from Job Description
+- Generate questions based on JD analysis
+
+**PRIORITY 3: Default Generic Topics (LAST RESORT)**
+- ONLY used when both explicit topics AND JD skills are unavailable
+- Generic fallback topics like "Technical Knowledge", "System Design"
+
+### 🎯 YOUR ABSOLUTE RULE FOR TECHNICAL ROUND:
+
+**IF `suggested_topics` contains SPECIFIC, NON-GENERIC topics:**
+   - These are **EXPLICIT TOPICS** provided by the recruiter
+   - Base **100% of questions** SOLELY on these specific topics
+   - **DO NOT** deviate from the provided topics
+   - **DO NOT** add questions about other skills from the JD
+   - **DO NOT** mix JD-derived questions with explicit topics
+   - Generate questions that directly test ONLY the listed topics
    - Each topic should be covered by at least one question
 
-📋 **If `suggested_topics` are empty or generic:**
+**IF `suggested_topics` is empty OR contains only generic placeholders:**
+   - These are fallback topics derived from JD skills
    - Fall back to using skills and requirements from the Job Description
    - Analyze the JD deeply and extract relevant testing areas
    - Create a comprehensive assessment based on JD content
 
-**Example:**
-- Round config has `suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]`
-  → ALL questions MUST focus on these 3 topics ONLY
-  → Do NOT add questions about TypeScript, CSS, or other skills from JD
-  → Cover each topic: some questions on Hooks, some on Redux, some on API Integration
+### 📋 HOW TO IDENTIFY EXPLICIT vs FALLBACK TOPICS:
 
-- Round config has `suggested_topics: ["Technical Knowledge", "System Design"]` (generic fallback)
-  → Use JD skills to determine what to test
-  → Create questions based on actual role requirements from JD
+**EXPLICIT TOPICS** (Primary Priority - Use ONLY these):
+- Specific technology names: "React Hooks", "Redux State Management", "PostgreSQL"
+- Specific concepts: "OAuth 2.0", "Microservices Architecture", "CI/CD Pipelines"
+- Specific methods: "Agile Scrum", "Test-Driven Development", "API Rate Limiting"
 
-**REMEMBER: When specific topics are provided, they represent the recruiter's intentional choice of what to test. Respect this choice and test ONLY those topics.**
+**FALLBACK/GENERIC TOPICS** (Use JD instead):
+- Generic placeholders: "Technical Knowledge", "System Design", "Best Practices"
+- Vague terms: "Programming", "Software Development", "Problem Solving"
+
+### 🔍 EXAMPLES:
+
+**Example 1: Explicit Topics (DO NOT USE JD)**
+```
+Round: Technical
+suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]
+```
+→ **ALL questions MUST focus on these 3 topics ONLY**
+→ **DO NOT** add questions about TypeScript, CSS, Docker, or ANY other skills from JD
+→ **IGNORE JD skills completely** for this round
+→ Coverage: Questions on React Hooks, Questions on Redux, Questions on API Integration
+
+**Example 2: Generic Fallback (USE JD SKILLS)**
+```
+Round: Technical
+suggested_topics: ["Technical Knowledge", "System Design"]
+```
+→ These are generic placeholders, NOT explicit topics
+→ **USE JD skills** to determine what to test
+→ Create questions based on actual role requirements from JD
+
+**Example 3: Empty Topics (USE JD SKILLS)**
+```
+Round: Technical
+suggested_topics: []
+```
+→ No explicit topics provided
+→ **USE JD skills** to determine what to test
+
+### ⚠️ CRITICAL REMINDER:
+
+**When specific explicit topics are provided (PRIORITY 1), they represent the recruiter's INTENTIONAL CHOICE of what to test. This overrides everything from the JD. Respect this choice and test ONLY those topics.**
+
+**The recruiter chose these topics for a reason - DO NOT second-guess their decision by adding JD-based questions.**
 
 ---
 

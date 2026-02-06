@@ -1104,28 +1104,46 @@ class AssessmentService:
         attempt.technical_score = scores['technical_score']
         attempt.coding_score = scores['coding_score']
 
-        # Calculate overall score using weighted averages
-        overall_score = 0.0
-        total_weightage = 0.0
+        # Save individual round marks to database
+        attempt.hr_marks_earned = scores.get('hr_marks_earned')
+        attempt.hr_total_marks = scores.get('hr_total_marks')
+        attempt.technical_marks_earned = scores.get('technical_marks_earned')
+        attempt.technical_total_marks = scores.get('technical_total_marks')
+        attempt.coding_marks_earned = scores.get('coding_marks_earned')
+        attempt.coding_total_marks = scores.get('coding_total_marks')
 
-        if assessment.hr_enabled and assessment.hr_percentage and scores['hr_score'] is not None:
-            hr_pct = float(assessment.hr_percentage)
-            overall_score += (scores['hr_score'] * hr_pct) / 100
-            total_weightage += hr_pct
+        # Calculate overall score using SIMPLE TOTAL MARKS formula
+        # Formula: (total_marks_earned / total_possible_marks) * 100
+        # Each question is marked out of 10 points
 
-        if assessment.technical_enabled and assessment.technical_percentage and scores['technical_score'] is not None:
-            tech_pct = float(assessment.technical_percentage)
-            overall_score += (scores['technical_score'] * tech_pct) / 100
-            total_weightage += tech_pct
+        # Get all questions to calculate total marks
+        from app.models.assessment import AssessmentQuizAns
+        questions_result = await self.db.execute(
+            select(AssessmentQuizAns)
+            .where(AssessmentQuizAns.attempt_id == attempt_id)
+        )
+        all_questions = questions_result.scalars().all()
 
-        if assessment.coding_enabled and assessment.coding_percentage and scores['coding_score'] is not None:
-            coding_pct = float(assessment.coding_percentage)
-            overall_score += (scores['coding_score'] * coding_pct) / 100
-            total_weightage += coding_pct
+        if all_questions:
+            # Calculate total possible marks (each question = 10 marks)
+            total_possible_marks = sum(float(q.points) if q.points else 10.0 for q in all_questions)
 
-        # Normalize if weightages don't add up to 100
-        if total_weightage > 0 and total_weightage != 100:
-            overall_score = (overall_score * 100) / total_weightage
+            # Calculate total marks earned
+            total_marks_earned = sum(float(q.score) if q.score else 0.0 for q in all_questions)
+
+            # Overall score = (earned / possible) * 100
+            overall_score = (total_marks_earned / total_possible_marks * 100) if total_possible_marks > 0 else 0.0
+
+            # Save overall marks to database
+            attempt.total_marks_earned = total_marks_earned
+            attempt.total_possible_marks = total_possible_marks
+
+            logger.info(f"[SCORE_CALC] Overall Score: {total_marks_earned}/{total_possible_marks} = {overall_score:.2f}%")
+        else:
+            overall_score = 0.0
+            attempt.total_marks_earned = 0.0
+            attempt.total_possible_marks = 0.0
+            logger.warning(f"[SCORE_CALC] No questions found for overall score calculation")
 
         attempt.overall_score = overall_score
         attempt.completed_at = datetime.utcnow()

@@ -160,7 +160,7 @@ def upgrade() -> None:
     # Recruiter role (inherits from Viewer)
     conn.execute(text("""
         INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-        SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, v.id
+        SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, FALSE, 50, v.id
         FROM roles v
         WHERE v.code = 'viewer'
           AND NOT EXISTS (SELECT 1 FROM roles WHERE code = 'recruiter' OR name = 'Recruiter')
@@ -173,6 +173,13 @@ def upgrade() -> None:
         WHERE NOT EXISTS (SELECT 1 FROM roles WHERE code = 'billing_manager' OR name = 'Billing Manager')
     """))
 
+    # RBAC04: Standard User role (default role with zero implicit permissions)
+    conn.execute(text("""
+        INSERT INTO roles (code, name, description, is_system, is_default, priority)
+        SELECT 'standard_user', 'Standard User', 'Base role with zero implicit permissions - all features must be explicitly granted', TRUE, TRUE, 20
+        WHERE NOT EXISTS (SELECT 1 FROM roles WHERE code = 'standard_user' OR name = 'Standard User')
+    """))
+
     # Admin role (highest priority, inherits from Recruiter)
     conn.execute(text("""
         INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
@@ -181,7 +188,7 @@ def upgrade() -> None:
         WHERE r.code = 'recruiter'
           AND NOT EXISTS (SELECT 1 FROM roles WHERE code = 'admin' OR name = 'Admin')
     """))
-    print("[MIGRATION] ✓ Seeded roles (skipped any that already exist)")
+    print("[MIGRATION] ✓ Seeded 5 roles: admin, recruiter, viewer, billing_manager, standard_user (skipped any that already exist)")
 
     # 3. Assign Permissions to Roles
     print("[MIGRATION] Assigning permissions to roles...")
@@ -218,7 +225,10 @@ def upgrade() -> None:
         WHERE LOWER(r.code) = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
         ON CONFLICT (role_id, permission_id) DO NOTHING
     """))
-    print("[MIGRATION] ✓ Assigned permissions to roles")
+
+    # RBAC04: standard_user gets ZERO permissions by default (explicit grant required)
+    # No permissions assigned - users must be explicitly granted permissions
+    print("[MIGRATION] ✓ Assigned permissions to roles (standard_user: 0 by design)")
 
     print("[MIGRATION] ✅ RBAC data seeding complete!")
 

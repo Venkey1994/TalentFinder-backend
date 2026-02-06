@@ -326,6 +326,16 @@ class AssessmentAttempt(Base):
     overall_score = Column(DECIMAL(5, 2))
     passed = Column(Boolean)
 
+    # Marks Breakdown (added for detailed scoring transparency)
+    hr_marks_earned = Column(DECIMAL(10, 2))
+    hr_total_marks = Column(DECIMAL(10, 2))
+    technical_marks_earned = Column(DECIMAL(10, 2))
+    technical_total_marks = Column(DECIMAL(10, 2))
+    coding_marks_earned = Column(DECIMAL(10, 2))
+    coding_total_marks = Column(DECIMAL(10, 2))
+    total_marks_earned = Column(DECIMAL(10, 2))
+    total_possible_marks = Column(DECIMAL(10, 2))
+
     # AI Evaluation
     ai_evaluation = Column(JSONB, default={})
 

@@ -20,6 +20,7 @@ from app.routers import (
     folders,
     ai_talent_match,
     resume_scoring,
+    scoring_retry,
     assessments,
     reports,
     signup,
@@ -53,6 +54,7 @@ from app.routers import (
     notifications,
     websocket,
     user_settings,
+    user_column_preferences,
     sessions,
     api_keys,
     integrations,
@@ -390,6 +392,7 @@ app.include_router(resumes.router, prefix="/api/v1/resumes", tags=["Resumes"])
 app.include_router(folders.router, prefix="/api/v1/folders", tags=["Folders"])
 app.include_router(ai_talent_match.router, prefix="/api/v1/ai-match", tags=["AI Talent Match"])
 app.include_router(resume_scoring.router, prefix="/api/v1/scoring", tags=["Resume Scoring"])
+app.include_router(scoring_retry.router, prefix="", tags=["Resume Scoring - Retry"])
 app.include_router(assessments.router, prefix="/api/v1/assessments", tags=["Assessments"])
 app.include_router(proctoring.router, prefix="/api/v1/proctoring", tags=["Proctoring"])
 app.include_router(reports.router, prefix="/api/v1/reports", tags=["Reports & Exports"])
@@ -423,6 +426,7 @@ app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compli
 app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])
 app.include_router(notifications.router, prefix="/api/v1", tags=["Notifications"])
 app.include_router(user_settings.router, prefix="/api/v1/user-settings", tags=["User Settings"])
+app.include_router(user_column_preferences.router, prefix="/api/v1", tags=["User Column Preferences (RS-15)"])
 app.include_router(sessions.router, prefix="/api/v1/sessions", tags=["User Sessions"])
 app.include_router(api_keys.router, prefix="/api/v1/api-keys", tags=["API Keys"])
 app.include_router(integrations.router, prefix="/api/v1/integrations", tags=["Integrations"])

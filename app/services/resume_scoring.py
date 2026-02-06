@@ -283,11 +283,234 @@ class ScoringService:
         return list(scores), total
 
     async def export_scores_excel(
-        self, tenant_id: UUID, jd_id: UUID, resume_ids: Optional[List[UUID]] = None
+        self,
+        tenant_id: UUID,
+        jd_id: UUID,
+        user_id: UUID,
+        resume_ids: Optional[List[UUID]] = None,
+        match_status: Optional[str] = None,
+        search: Optional[str] = None,
+        min_score: Optional[float] = None,
+        max_score: Optional[float] = None,
     ) -> bytes:
-        """Export scores to Excel format"""
-        # TODO: Implement Excel export using openpyxl
-        return b""
+        """
+        Export scored resumes to Excel format with user column preferences.
+
+        RS-15: User-Level Column Preferences
+        - Only exports columns marked as visible in user preferences
+        - Respects user's display order
+        - Includes JD metadata, tenant name, and export timestamp
+        - Supports filtering by match_status, search, score range
+        """
+        from io import BytesIO
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+        from app.models.user_column_preference import UserColumnPreference
+        from app.models.tenant import Tenant
+
+        # 1. Get user's column preferences (only visible columns, ordered)
+        prefs_query = (
+            select(UserColumnPreference)
+            .where(
+                UserColumnPreference.user_id == user_id,
+                UserColumnPreference.module == "resume_scoring",
+                UserColumnPreference.visible == True,
+            )
+            .order_by(UserColumnPreference.display_order)
+        )
+        prefs_result = await self.db.execute(prefs_query)
+        visible_columns = prefs_result.scalars().all()
+
+        # If user has no preferences, use defaults
+        if not visible_columns:
+            from app.models.user_column_preference import DEFAULT_COLUMN_CONFIGS
+            default_cols = DEFAULT_COLUMN_CONFIGS["resume_scoring"]
+            visible_cols_data = [col for col in default_cols if col["visible"]]
+        else:
+            visible_cols_data = [
+                {
+                    "column_key": pref.column_key,
+                    "column_label": pref.column_label,
+                    "display_order": pref.display_order,
+                }
+                for pref in visible_columns
+            ]
+
+        # 2. Get JD metadata
+        jd_query = select(JobDescription).where(
+            JobDescription.id == jd_id,
+            JobDescription.tenant_id == tenant_id
+        )
+        jd_result = await self.db.execute(jd_query)
+        jd = jd_result.scalar_one_or_none()
+
+        # 3. Get tenant name
+        tenant_query = select(Tenant).where(Tenant.id == tenant_id)
+        tenant_result = await self.db.execute(tenant_query)
+        tenant = tenant_result.scalar_one_or_none()
+
+        # 4. Query scored resumes with filters
+        query = (
+            select(ResumeScore)
+            .options(selectinload(ResumeScore.resume))
+            .where(
+                ResumeScore.job_description_id == jd_id,
+                ResumeScore.tenant_id == tenant_id,
+            )
+        )
+
+        # Apply filters
+        if resume_ids:
+            query = query.where(ResumeScore.resume_id.in_(resume_ids))
+        if match_status:
+            query = query.where(ResumeScore.match_status == match_status)
+        if min_score is not None:
+            query = query.where(ResumeScore.overall_score >= min_score)
+        if max_score is not None:
+            query = query.where(ResumeScore.overall_score <= max_score)
+        if search:
+            # Join with Resume table for name search
+            query = query.join(Resume).where(Resume.name.ilike(f"%{search}%"))
+
+        # Order by score descending
+        query = query.order_by(ResumeScore.overall_score.desc())
+
+        result = await self.db.execute(query)
+        scores = result.scalars().all()
+
+        # 5. Create Excel workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Resume Scores"
+
+        # 6. Add header metadata (rows 1-5)
+        # Row 1: Title
+        ws.merge_cells('A1:F1')
+        title_cell = ws['A1']
+        title_cell.value = f"Resume Scoring Report - {jd.title if jd else 'Unknown JD'}"
+        title_cell.font = Font(bold=True, size=14, color="1F4E79")
+        title_cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        # Row 2: Organization
+        ws['A2'] = "Organization:"
+        ws['A2'].font = Font(bold=True)
+        ws['B2'] = tenant.name if tenant else "Unknown"
+        ws.merge_cells('B2:F2')
+
+        # Row 3: Export timestamp
+        ws['A3'] = "Exported:"
+        ws['A3'].font = Font(bold=True)
+        ws['B3'] = datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')
+        ws.merge_cells('B3:F3')
+
+        # Row 4: Total candidates
+        ws['A4'] = "Total Candidates:"
+        ws['A4'].font = Font(bold=True)
+        ws['B4'] = len(scores)
+
+        # Row 5: Filters applied (if any)
+        if match_status or search or min_score or max_score:
+            ws['A5'] = "Filters Applied:"
+            ws['A5'].font = Font(bold=True)
+            filters = []
+            if match_status:
+                filters.append(f"Match Status: {match_status}")
+            if search:
+                filters.append(f"Search: {search}")
+            if min_score is not None:
+                filters.append(f"Min Score: {min_score}")
+            if max_score is not None:
+                filters.append(f"Max Score: {max_score}")
+            ws['B5'] = ", ".join(filters)
+            ws.merge_cells('B5:F5')
+
+        # 7. Add column headers (row 7)
+        header_row = 7
+        header_font = Font(bold=True, color="FFFFFF", size=11)
+        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+        header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        border = Border(
+            left=Side(style='thin', color='FFFFFF'),
+            right=Side(style='thin', color='FFFFFF'),
+            top=Side(style='thin', color='FFFFFF'),
+            bottom=Side(style='thin', color='FFFFFF')
+        )
+
+        for col_idx, col_data in enumerate(visible_cols_data, 1):
+            cell = ws.cell(row=header_row, column=col_idx, value=col_data["column_label"])
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = header_alignment
+            cell.border = border
+
+        # 8. Add data rows (starting from row 8)
+        data_start_row = 8
+        for row_idx, score in enumerate(scores, data_start_row):
+            for col_idx, col_data in enumerate(visible_cols_data, 1):
+                value = self._get_column_value(score, col_data["column_key"])
+                cell = ws.cell(row=row_idx, column=col_idx, value=value)
+
+                # Apply formatting based on column type
+                if col_data["column_key"].endswith("_score"):
+                    # Score columns: numeric with 1 decimal
+                    if isinstance(value, (int, float)):
+                        cell.number_format = '0.0'
+                    cell.alignment = Alignment(horizontal="right")
+                elif col_data["column_key"] == "created_at":
+                    # Date columns: date format
+                    if value:
+                        cell.number_format = 'YYYY-MM-DD HH:MM'
+                    cell.alignment = Alignment(horizontal="center")
+                elif col_data["column_key"] in ["candidate_name", "match_status", "recommendation"]:
+                    # Text columns: left align
+                    cell.alignment = Alignment(horizontal="left", wrap_text=True)
+                else:
+                    # Long text columns: wrap text
+                    cell.alignment = Alignment(horizontal="left", wrap_text=True)
+
+        # 9. Auto-adjust column widths
+        for col_idx, col_data in enumerate(visible_cols_data, 1):
+            column_letter = ws.cell(row=header_row, column=col_idx).column_letter
+
+            # Calculate max length
+            max_length = len(col_data["column_label"])
+            for row_idx in range(data_start_row, data_start_row + len(scores)):
+                cell_value = ws.cell(row=row_idx, column=col_idx).value
+                if cell_value:
+                    max_length = max(max_length, len(str(cell_value)))
+
+            # Set width (with limits)
+            adjusted_width = min(max(max_length + 2, 12), 60)
+            ws.column_dimensions[column_letter].width = adjusted_width
+
+        # Set row height for header
+        ws.row_dimensions[header_row].height = 30
+
+        # 10. Save to BytesIO
+        output = BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        return output.getvalue()
+
+    def _get_column_value(self, score: ResumeScore, column_key: str):
+        """Extract column value from score object"""
+        mapping = {
+            "candidate_name": score.resume.name if score.resume else "Unknown",
+            "overall_score": float(score.overall_score) if score.overall_score is not None else 0.0,
+            "skills_score": float(score.skills_score) if score.skills_score is not None else 0.0,
+            "experience_score": float(score.experience_score) if score.experience_score is not None else 0.0,
+            "education_score": float(score.education_score) if score.education_score is not None else 0.0,
+            "cultural_fit_score": float(score.cultural_fit_score) if score.cultural_fit_score is not None else 0.0,
+            "match_status": score.match_status or "Unknown",
+            "ai_summary": score.ai_summary or "",
+            "recommendation": score.recommendation or "",
+            "strengths": ", ".join(score.strengths) if score.strengths else "",
+            "weaknesses": ", ".join(score.weaknesses) if score.weaknesses else "",
+            "scoring_model": score.scoring_model or "",
+            "created_at": score.created_at,
+        }
+        return mapping.get(column_key, "")
 
     async def export_scorecard_pdf(
         self, tenant_id: UUID, score_ids: List[UUID]
