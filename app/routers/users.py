@@ -414,29 +414,22 @@ async def get_user_limits(
     tenant_id: UUID,
 ) -> Dict[str, Any]:
     """
-    Get current active user count and maximum allowed users from Control Plane API.
-    Returns {"current": int, "max": int, "plan_name": str}
+    Get current user count and maximum allowed users from /quota-status API.
+    The Admin API /quota-status endpoint is the SINGLE SOURCE OF TRUTH for quota data
+    including subscription limits, used counts, and addon credits.
+    Returns {"current": int, "max": int, "plan_name": str, "remaining": int, "is_unlimited": bool}
     """
-    # Get active user count from tenant DB
-    try:
-        result = await tenant_db.execute(
-            text("SELECT COUNT(*) FROM users WHERE is_active = true")
-        )
-        active_count = result.scalar() or 0
-    except Exception as e:
-        print(f"[DEBUG] Error getting active user count: {e}")
-        # Rollback to clear failed transaction state
-        await tenant_db.rollback()
-        active_count = 0
-
-    # Fetch max_seats from Control Plane API
-    max_seats = -1  # Default to unlimited if API fails
+    # Defaults - fallback to local count + unlimited if API fails
+    max_seats = -1
     plan_name = "Unknown"
     is_unlimited = False
+    active_count = 0
+    remaining = -1
+    api_success = False
 
     try:
         async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
-            # Call Control Plane API to get quota status
+            # Call Control Plane API /quota-status - single source of truth
             response = await client.get(
                 f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status"
             )
@@ -446,34 +439,65 @@ async def get_user_limits(
                 quota_data = data.get("data", data)
                 quotas = quota_data.get("quotas", {})
 
-                print(f"[USER-LIMITS] Control Plane response: {data}")
+                print(f"[USER-LIMITS] Control Plane /quota-status response for tenant {tenant_id}: quotas keys={list(quotas.keys())}")
 
-                # Try multiple ways to get seat limit:
-                # 1. max_seats in quotas object (Control Plane API format)
                 if "max_seats" in quotas:
                     seats_quota = quotas["max_seats"]
                     subscription = seats_quota.get("subscription", {})
+                    addon = seats_quota.get("addon", {})
+
+                    # Get subscription limit
                     raw_limit = subscription.get("limit", -1)
                     is_unlimited = raw_limit == "unlimited" or raw_limit == -1
-                    max_seats = -1 if is_unlimited else int(raw_limit) if isinstance(raw_limit, (int, float)) else -1
-                    print(f"[USER-LIMITS] Got max_seats from quotas: {max_seats}")
 
-                # 2. Direct max_seats field in quota_data
-                elif "max_seats" in quota_data and not isinstance(quota_data["max_seats"], dict):
-                    raw_limit = quota_data["max_seats"]
-                    is_unlimited = raw_limit == "unlimited" or raw_limit == -1
-                    max_seats = -1 if is_unlimited else int(raw_limit) if isinstance(raw_limit, (int, float)) else -1
-                    print(f"[USER-LIMITS] Got max_seats direct: {max_seats}")
+                    if is_unlimited:
+                        sub_limit = -1
+                    elif isinstance(raw_limit, (int, float)):
+                        sub_limit = int(raw_limit)
+                    elif isinstance(raw_limit, str) and raw_limit.isdigit():
+                        sub_limit = int(raw_limit)
+                    else:
+                        sub_limit = -1
 
-                # 3. max_users field
-                elif "max_users" in quota_data:
-                    raw_limit = quota_data["max_users"]
-                    is_unlimited = raw_limit == "unlimited" or raw_limit == -1
-                    max_seats = -1 if is_unlimited else int(raw_limit) if isinstance(raw_limit, (int, float)) else -1
-                    print(f"[USER-LIMITS] Got max_users: {max_seats}")
+                    # Get addon purchased seats
+                    addon_purchased = addon.get("total_purchased", 0)
+                    if isinstance(addon_purchased, str) and addon_purchased.isdigit():
+                        addon_purchased = int(addon_purchased)
+                    elif not isinstance(addon_purchased, (int, float)):
+                        addon_purchased = 0
+
+                    # Total max = subscription limit + addon purchased
+                    max_seats = -1 if is_unlimited else sub_limit + int(addon_purchased)
+
+                    # Get used count from API (source of truth)
+                    api_used = subscription.get("used", 0)
+                    if isinstance(api_used, str) and api_used.isdigit():
+                        api_used = int(api_used)
+                    elif isinstance(api_used, (int, float)):
+                        api_used = int(api_used)
+                    else:
+                        api_used = 0
+                    active_count = api_used
+
+                    # Get total_remaining from API (accounts for subscription + addon)
+                    total_remaining = seats_quota.get("total_remaining")
+                    if total_remaining is not None:
+                        if isinstance(total_remaining, str) and total_remaining.lower() == "unlimited":
+                            remaining = -1
+                        elif isinstance(total_remaining, (int, float)):
+                            remaining = int(total_remaining)
+                        elif isinstance(total_remaining, str) and total_remaining.lstrip('-').isdigit():
+                            remaining = int(total_remaining)
+                        else:
+                            remaining = max(0, max_seats - active_count) if max_seats != -1 else -1
+                    else:
+                        remaining = max(0, max_seats - active_count) if max_seats != -1 else -1
+
+                    api_success = True
+                    print(f"[USER-LIMITS] /quota-status: used={active_count}, sub_limit={sub_limit}, addon={addon_purchased}, max_seats={max_seats}, remaining={remaining}, unlimited={is_unlimited}")
 
                 else:
-                    print(f"[USER-LIMITS] No seat limit found. Keys: {list(quota_data.keys())}, quotas: {list(quotas.keys())}")
+                    print(f"[USER-LIMITS] No max_seats in quotas. Keys: {list(quotas.keys())}")
 
                 # Get plan name from response
                 plan_name = (
@@ -491,11 +515,25 @@ async def get_user_limits(
     except Exception as e:
         print(f"[USER-LIMITS] Error fetching from Control Plane API: {e}")
 
+    # Fallback to local DB count if API failed
+    if not api_success:
+        print(f"[USER-LIMITS] API unavailable, falling back to local DB count for tenant {tenant_id}")
+        try:
+            result = await tenant_db.execute(
+                text("SELECT COUNT(*) FROM users WHERE is_active = true")
+            )
+            active_count = result.scalar() or 0
+        except Exception as e:
+            print(f"[USER-LIMITS] Error getting local active user count: {e}")
+            await tenant_db.rollback()
+            active_count = 0
+        remaining = max(0, max_seats - active_count) if max_seats != -1 else -1
+
     return {
         "current": active_count,
         "max": max_seats,
         "plan_name": plan_name,
-        "remaining": max(0, max_seats - active_count) if max_seats != -1 else -1,
+        "remaining": remaining if max_seats != -1 else -1,
         "is_unlimited": max_seats == -1 or is_unlimited,
     }
 

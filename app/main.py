@@ -405,7 +405,7 @@ app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Su
 app.include_router(subscription.router, prefix="/api/v1/subscriptions", tags=["Subscription & Usage"])  # Plural alias
 app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tags=["Support Tickets"])
 app.include_router(internal_tickets.router, prefix="/api/v1/internal-tickets", tags=["Internal Support Tickets"])
-app.include_router(websocket.router, tags=["WebSocket"])  # Real-time notifications
+app.include_router(websocket.router, prefix="/api/v1", tags=["WebSocket"])  # Real-time notifications
 app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
 app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=["External Usage (API Key Auth)"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])

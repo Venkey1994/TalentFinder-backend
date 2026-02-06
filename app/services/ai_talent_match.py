@@ -22,6 +22,7 @@ NO OpenAI or paid API for embeddings/reranking - uses local models only.
 
 Author: TalentFlow RMS
 """
+import hashlib
 import json
 import logging
 import os
@@ -93,6 +94,16 @@ except ImportError:
     CE_AVAILABLE = False
     cross_encoder_service = None
     print("Warning: cross_encoder_service not available")
+
+# Centralized embedding service (same model for resumes and JDs)
+try:
+    from app.services.embedding_service import embedding_service, EmbeddingService, DEFAULT_MODEL_ID
+    EMBEDDING_SERVICE_AVAILABLE = True
+except ImportError:
+    EMBEDDING_SERVICE_AVAILABLE = False
+    embedding_service = None
+    DEFAULT_MODEL_ID = "bge-small-en-v1.5"
+    print("Warning: embedding_service not available, using local model loading")
 
 # OpenAI for optional AI filtering only (not used for embeddings/reranking)
 try:
@@ -211,18 +222,27 @@ class AITalentMatchService:
                 print(f"Warning: Failed to initialize OpenAI client: {e}")
                 self.openai_client = None
 
-    def _get_embedding(self, text: str, jd_id: Optional[UUID] = None) -> List[float]:
+    @property
+    def model_name(self) -> str:
+        """Get the embedding model name (same as resume embeddings for consistency)"""
+        if EMBEDDING_SERVICE_AVAILABLE and embedding_service:
+            return embedding_service.model_name
+        return self.embedding_model_id
+
+    def _get_embedding(self, text: str) -> List[float]:
         """
-        Generate embedding using local sentence-transformer model.
+        Generate embedding using centralized embedding service.
+        IMPORTANT: Uses the SAME model as resume embeddings for consistent similarity matching.
         No OpenAI API cost!
-
-        Args:
-            text: Text to generate embedding for
-            jd_id: Optional JD ID for audit logging
-
-        Returns:
-            List of floats representing the embedding
         """
+        # Use centralized embedding service for consistency with resume embeddings
+        if EMBEDDING_SERVICE_AVAILABLE and embedding_service:
+            embedding_list = embedding_service.generate_embedding_sync(text)
+            if embedding_list:
+                log_match(f"Generated embedding with {len(embedding_list)} dimensions using {embedding_service.model_name} (centralized service)")
+                return embedding_list
+
+        # Fallback to local model loading if embedding service unavailable
         if not ST_AVAILABLE:
             raise ValueError("sentence-transformers not installed. Run: pip install sentence-transformers")
 
@@ -231,9 +251,8 @@ class AITalentMatchService:
             embedding = model.encode(text, convert_to_numpy=True)
             embedding_list = embedding.tolist()
 
-            log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id}")
-
-            return embedding_list
+        log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id} (fallback)")
+        return embedding_list
 
         except Exception as e:
             log_match(f"ERROR: Failed to generate embedding: {e}")
@@ -906,60 +925,45 @@ Include ALL candidates. Return valid JSON only."""
             log_match(f"Search text length: {len(search_text)} chars")
             log_match(f"Search text preview: {search_text_preview}...")
 
-            # Generate JD embedding
-            try:
-                query_embedding = self._get_embedding(search_text, jd_id=jd_id)
+            # Compute hash of JD text to check if embedding is still valid
+            current_text_hash = hashlib.sha256(search_text.encode('utf-8')).hexdigest()
+
+            # Check if JD has existing embedding that can be reused
+            query_embedding = None
+            embedding_reused = False
+
+            if jd_id and jd:
+                # Check if existing embedding is valid (same text hash and model)
+                if (jd.embedding and
+                    jd.embedding_text_hash == current_text_hash and
+                    jd.embedding_model_name == self.model_name):
+                    query_embedding = jd.embedding
+                    embedding_reused = True
+                    log_match(f"JD Embedding REUSED: existing embedding found with matching hash")
+                    log_match(f"  - Model: {jd.embedding_model_name}")
+                    log_match(f"  - Created: {jd.embedding_created_at}")
+
+            # Generate new embedding if not reused
+            if not query_embedding:
+                query_embedding = self._get_embedding(search_text)
                 if not query_embedding:
                     raise ValueError("Failed to generate embedding")
 
-                log_match(f"JD Embedding generated: {len(query_embedding)} dimensions | Sample: {query_embedding[:3]}")
+                # Store new embedding in JD for future reuse
+                if jd_id and jd:
+                    jd.embedding = query_embedding
+                    jd.embedding_model_name = self.model_name
+                    # Get model version from centralized service if available
+                    if EMBEDDING_SERVICE_AVAILABLE and embedding_service:
+                        jd.embedding_model_version = embedding_service.model_version
+                    else:
+                        jd.embedding_model_version = "1.5"
+                    jd.embedding_created_at = datetime.utcnow()
+                    jd.embedding_text_hash = current_text_hash
+                    await self.db.commit()
+                    log_match(f"JD Embedding GENERATED and STORED for future reuse (model: {jd.embedding_model_name} v{jd.embedding_model_version})")
 
-                # Log embedding generation audit
-                if jd_id:
-                    try:
-                        from app.services.audit import log_audit
-                        await log_audit(
-                            db=self.db,
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            action=AuditAction.EMBEDDING_GENERATED,
-                            entity_type="job_description",
-                            entity_id=jd_id,
-                            details={
-                                "embedding_model": self.embedding_model_id,
-                                "dimensions": len(query_embedding),
-                                "source": "ai_talent_match",
-                                "text_length": len(search_text),
-                            },
-                        )
-                    except Exception as audit_error:
-                        log_match(f"[WARNING] Failed to log JD embedding audit: {audit_error}")
-
-            except Exception as embedding_error:
-                log_match(f"[ERROR] Failed to generate JD embedding: {embedding_error}")
-
-                # Log embedding failure audit
-                if jd_id:
-                    try:
-                        from app.services.audit import log_audit
-                        await log_audit(
-                            db=self.db,
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            action=AuditAction.EMBEDDING_FAILED,
-                            entity_type="job_description",
-                            entity_id=jd_id,
-                            details={
-                                "embedding_model": self.embedding_model_id,
-                                "error": str(embedding_error),
-                                "error_type": type(embedding_error).__name__,
-                                "text_length": len(search_text),
-                            },
-                        )
-                    except Exception as audit_error:
-                        log_match(f"[WARNING] Failed to log JD embedding failure audit: {audit_error}")
-
-                raise ValueError(f"Failed to generate JD embedding: {embedding_error}")
+            log_match(f"JD Embedding {'reused' if embedding_reused else 'generated'}: {len(query_embedding)} dimensions | Sample: {query_embedding[:3]}")
 
             stage1_candidates = await self._vector_similarity_search(
                 query_embedding=query_embedding,
