@@ -1116,6 +1116,51 @@ def is_billing_manager(current_user: CurrentUser) -> bool:
     return role == "billing_manager"
 
 
+def block_billing_manager_write(
+    current_user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """
+    Block Billing Manager from ALL write operations (POST/PUT/DELETE/PATCH).
+    Billing Manager has READ-ONLY access to billing data.
+
+    Use this dependency on ALL write endpoints to enforce RBAC03.
+    """
+    if is_billing_manager(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "WRITE_OPERATION_BLOCKED",
+                "message": "Billing Manager role has read-only access. Write operations are not permitted.",
+                "role": "billing_manager",
+                "action_required": "Contact your Tenant Admin if you need write access to this resource.",
+            }
+        )
+    return current_user
+
+
+def block_billing_manager_operational(
+    current_user: CurrentUser = Depends(get_current_user),
+) -> CurrentUser:
+    """
+    Block Billing Manager from operational access (JD, Resumes, Assessments, Users, Settings).
+    Billing Manager should ONLY access billing, invoices, and usage data.
+
+    Use this dependency on operational endpoints to enforce RBAC03.
+    """
+    if is_billing_manager(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "OPERATIONAL_ACCESS_DENIED",
+                "message": "Billing Manager does not have access to operational features (Job Descriptions, Resumes, Assessments, Users, Settings).",
+                "role": "billing_manager",
+                "allowed_access": ["Billing", "Invoices", "Usage Statistics"],
+                "action_required": "Contact your Tenant Admin to request operational access.",
+            }
+        )
+    return current_user
+
+
 # ==========================================
 # RBAC05: VIEWER ROLE (READ-ONLY) CHECKS
 # ==========================================

@@ -75,6 +75,7 @@ from sqlalchemy.orm import selectinload
 from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
 from app.models.job_description import JobDescription
 from app.models.resume import Resume
+from app.models.audit import AuditAction
 from app.config import settings
 
 # Local sentence-transformer models for embeddings
@@ -245,12 +246,17 @@ class AITalentMatchService:
         if not ST_AVAILABLE:
             raise ValueError("sentence-transformers not installed. Run: pip install sentence-transformers")
 
-        model = get_embedding_model(self.embedding_model_id)
-        embedding = model.encode(text, convert_to_numpy=True)
-        embedding_list = embedding.tolist()
+        try:
+            model = get_embedding_model(self.embedding_model_id)
+            embedding = model.encode(text, convert_to_numpy=True)
+            embedding_list = embedding.tolist()
 
         log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id} (fallback)")
         return embedding_list
+
+        except Exception as e:
+            log_match(f"ERROR: Failed to generate embedding: {e}")
+            raise
 
     async def _get_jd_boolean_string(self, jd_text: str) -> str:
         """

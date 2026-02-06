@@ -15,7 +15,14 @@ from app.services.user import UserService
 from app.services.tenant_user import TenantUserService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
+from app.dependencies import (
+    get_current_user,
+    require_permission,
+    require_rbac_permission,
+    get_tenant_db,
+    CurrentUser,
+    ViewerPermissionExpansionBlockedException
+)
 from app.models.user import User, UserRole
 from app.config import settings
 from app.services.email import (
@@ -2372,6 +2379,23 @@ async def update_user(
                     # Use ONLY the manually selected permissions (custom granular selection)
                     # This allows users to select ONLY JD permissions without getting role defaults
                     print(f"[DEBUG] Using {len(request.permission_ids)} explicitly provided permissions (no merge with role defaults)")
+
+                    # RBAC05: Block operational permission assignment to Viewer role
+                    role_str = request.role.value if hasattr(request.role, 'value') else str(request.role) if request.role else existing_user.get("role", "")
+                    if role_str.lower() == "viewer" and request.permission_ids:
+                        # Check if any non-read permissions are being assigned
+                        perm_check = await db.execute(
+                            text("""
+                                SELECT p.id, p.action FROM permissions p
+                                WHERE p.id = ANY(:perm_ids)
+                            """),
+                            {"perm_ids": request.permission_ids}
+                        )
+                        non_read_perms = [row for row in perm_check.fetchall() if row[1] != 'read']
+
+                        if non_read_perms:
+                            print(f"[RBAC05] Blocked: Attempting to assign {len(non_read_perms)} non-read permissions to Viewer")
+                            raise ViewerPermissionExpansionBlockedException()
                 elif is_role_changing:
                     # Role is changing and no custom permissions provided → use new role's defaults
                     request.permission_ids = role_permission_ids

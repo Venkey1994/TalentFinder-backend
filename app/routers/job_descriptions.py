@@ -50,7 +50,16 @@ from app.services.activity_logging import (
 )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, require_permission,  require_rbac_permission,CurrentUser, get_tenant_db
+from app.dependencies import (
+    get_current_user,
+    require_permission,
+    require_rbac_permission,
+    CurrentUser,
+    get_tenant_db,
+    block_billing_manager_operational,
+    block_billing_manager_write,
+    block_viewer_operation
+)
 from app.models.job_description import JDStatus
 
 router = APIRouter()
@@ -621,6 +630,8 @@ async def create_job_description(
     request: JDCreate,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_creation", "create")),  # RBAC05: Block Viewer
 ):
     """
     Create a new job description as draft.
@@ -892,6 +903,8 @@ async def update_job_description(
     request: JDUpdate,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_update", "update")),  # RBAC05: Block Viewer
 ):
     """
     Update a job description.
@@ -934,6 +947,7 @@ async def publish_job_description(
     http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_publish", "update")),  # RBAC05
 ):
     """
     Publish a job description, making it available for scoring and assessments.
@@ -1018,6 +1032,7 @@ async def archive_job_description(
     http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_archive", "update")),  # RBAC05
 ):
     """
     Archive a job description.
@@ -1066,6 +1081,7 @@ async def disable_job_description(
     jd_id: UUID,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_disable", "update")),  # RBAC05
 ):
     """
     Disable a job description.
@@ -1098,6 +1114,7 @@ async def republish_job_description(
     http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_republish", "update")),  # RBAC05
 ):
     """
     Republish an edited JD that hasn't been used yet.
@@ -1199,6 +1216,8 @@ async def delete_job_description(
     http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:delete")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_deletion", "delete")),  # RBAC05: Block Viewer
 ):
     """
     Delete a job description (only drafts can be deleted).
