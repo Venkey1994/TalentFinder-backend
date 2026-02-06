@@ -2,7 +2,7 @@
 Reports Service
 """
 from datetime import datetime, date, timedelta
-from typing import Optional, List, Tuple
+from typing import Any, Dict, Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_

@@ -251,8 +251,8 @@ class AITalentMatchService:
             embedding = model.encode(text, convert_to_numpy=True)
             embedding_list = embedding.tolist()
 
-        log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id} (fallback)")
-        return embedding_list
+            log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id} (fallback)")
+            return embedding_list
 
         except Exception as e:
             log_match(f"ERROR: Failed to generate embedding: {e}")

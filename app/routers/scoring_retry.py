@@ -10,8 +10,7 @@ from uuid import UUID
 from datetime import datetime
 
 from app.database import get_db as get_main_db
-from app.tenant_db import get_tenant_db
-from app.dependencies import require_permission
+from app.dependencies import get_tenant_db, require_permission
 from app.models.user import User
 from app.models.resume_score import ResumeScore
 from app.utils.scoring_errors import (
