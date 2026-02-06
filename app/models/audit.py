@@ -85,6 +85,7 @@ class AuditAction(str, enum.Enum):
     ASSESSMENT_PUBLISH = "assessment_publish"
     ASSESSMENT_INVITE = "assessment_invite"
     ASSESSMENT_START = "assessment_start"
+    ASSESSMENT_EXIT = "assessment_exit"  # Candidate exited/abandoned mid-assessment
     ASSESSMENT_COMPLETE = "assessment_complete"
 
     # Master Data

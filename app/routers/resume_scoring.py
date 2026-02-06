@@ -433,6 +433,7 @@ async def score_resume(
 
     # Track usage to external admin API (quota decrease) - for new scoring only
     # Always call external API when a NEW score is created (not for existing/idempotent scores)
+    external_tracking_warning = None
     if unit_consumed or not existing_score:
         try:
             from app.services.usage_tracking import track_usage_external
@@ -453,9 +454,15 @@ async def score_resume(
                 tenant_id=str(current_user.tenant_id),
             )
             print(f"[SCORING] External API response: {result}")
+
+            # Check if external tracking succeeded
+            if result.get("status") == "error" or not result.get("recorded", False):
+                external_tracking_warning = f"Warning: External API tracking failed - {result.get('error', 'Unknown error')}"
+                print(f"[SCORING] WARNING: {external_tracking_warning}")
         except Exception as e:
             # Log error but don't fail the scoring operation
-            print(f"[SCORING] Failed to record usage to external API: {e}")
+            external_tracking_warning = f"Warning: External API unreachable - {str(e)}"
+            print(f"[SCORING] ERROR: {external_tracking_warning}")
 
     # Log to local audit trail
     try:
@@ -763,6 +770,7 @@ async def score_resume(
         # UN03: Unit consumption tracking
         "unit_consumed": unit_consumed,
         "remaining_units": remaining_units if unit_consumed else available_units,
+        "external_tracking_warning": external_tracking_warning,
         "created_at": score.created_at.isoformat() if score.created_at else None,
         # Scorecard PDF download URL - available immediately after scoring
         "scorecard_download_url": scorecard_download_url,

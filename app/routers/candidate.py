@@ -170,6 +170,15 @@ class StartAssessmentResponse(BaseModel):
     session_token: Optional[str] = None  # Unique session token for single-session enforcement
 
 
+class ExitAssessmentResponse(BaseModel):
+    """Response after candidate exits/abandons assessment"""
+    success: bool
+    message: str
+    exited_at: Optional[datetime] = None
+    time_spent_seconds: Optional[int] = None
+    already_completed: bool = False
+
+
 class RoundProgress(BaseModel):
     """Progress within current round"""
     current: int
@@ -3539,6 +3548,119 @@ async def check_time_based_deduction(token: str, request: Request, _: None = Dep
         import traceback
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/exit", response_model=ExitAssessmentResponse)
+async def exit_assessment(
+    token: str,
+    request: Request,
+    exit_reason: Optional[str] = None,
+    _: None = Depends(block_authenticated_admin_recruiter)
+):
+    """
+    Track when candidate exits/abandons the assessment before completion.
+    Records exit time and logs audit trail.
+
+    This endpoint should be called when:
+    - Candidate voluntarily closes the assessment tab
+    - Candidate navigates away
+    - Connection is lost (via beforeunload event)
+    - Session times out
+
+    AS-20: This endpoint is for candidates only.
+    """
+    from app.models.assessment import AssessmentInvitation, AssessmentAttempt, InvitationStatus
+    from app.services.audit import log_audit
+    from app.models.audit import AuditAction
+    from datetime import datetime
+
+    async with get_tenant_db_context_manager() as db:
+        # Get invitation
+        result = await db.execute(
+            select(AssessmentInvitation)
+            .options(
+                joinedload(AssessmentInvitation.assessment),
+                joinedload(AssessmentInvitation.attempts)
+            )
+            .filter(AssessmentInvitation.invitation_token == UUID(token))
+        )
+        invitation = result.scalar_one_or_none()
+
+        if not invitation:
+            raise HTTPException(status_code=404, detail="Invalid invitation")
+
+        # Get the active attempt
+        attempt = None
+        if invitation.attempts:
+            # Find the most recent attempt that has started but not completed
+            for att in sorted(invitation.attempts, key=lambda x: x.created_at, reverse=True):
+                if att.started_at and not att.completed_at:
+                    attempt = att
+                    break
+
+        if not attempt:
+            # No active attempt - candidate hasn't started or already completed
+            return ExitAssessmentResponse(
+                success=True,
+                message="No active assessment session to exit",
+                already_completed=invitation.status == InvitationStatus.COMPLETED
+            )
+
+        # Check if already completed
+        if attempt.completed_at:
+            return ExitAssessmentResponse(
+                success=True,
+                message="Assessment already completed",
+                already_completed=True
+            )
+
+        # Record exit time if not already set
+        if not attempt.exited_at:
+            attempt.exited_at = datetime.utcnow()
+
+            # Calculate time spent up to exit
+            if attempt.started_at:
+                time_spent = (attempt.exited_at - attempt.started_at).total_seconds()
+                attempt.time_spent_seconds = int(time_spent)
+
+            # Update invitation status to ABANDONED if appropriate
+            # Only mark as abandoned if not yet completed and exit was early
+            if invitation.status == InvitationStatus.STARTED:
+                invitation.status = InvitationStatus.ABANDONED
+
+        # Log audit trail for assessment exit
+        exit_details = {
+            "assessment_id": str(invitation.assessment_id),
+            "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+            "candidate_email": invitation.candidate_email,
+            "candidate_name": invitation.candidate_name,
+            "time_spent_seconds": attempt.time_spent_seconds,
+            "current_question": attempt.current_question_index or 0,
+            "total_questions": attempt.total_questions or 0,
+            "exit_reason": exit_reason or "Candidate exited assessment",
+        }
+
+        await log_audit(
+            db=db,
+            tenant_id=invitation.tenant_id,
+            user_id=None,  # Candidate has no user_id
+            action=AuditAction.ASSESSMENT_EXIT,
+            entity_type="assessment_attempt",
+            entity_id=attempt.id,
+            details=exit_details,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            auto_commit=False,
+        )
+
+        await db.commit()
+
+        return ExitAssessmentResponse(
+            success=True,
+            message="Assessment exit recorded",
+            exited_at=attempt.exited_at,
+            time_spent_seconds=attempt.time_spent_seconds,
+        )
 
 
 @router.post("/assessment/{token}/complete")

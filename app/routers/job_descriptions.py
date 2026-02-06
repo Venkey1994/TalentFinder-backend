@@ -54,6 +54,7 @@ from app.dependencies import (
     get_current_user,
     require_permission,
     require_rbac_permission,
+    require_tenant_admin,
     CurrentUser,
     get_tenant_db,
     block_billing_manager_operational,
@@ -496,7 +497,7 @@ async def list_job_descriptions(
 @router.get("/generate-stream")
 async def generate_job_description_stream(
     prompt: str = Query(..., min_length=10, description="Job description generation prompt"),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
 ):
     """
     Generate a job description using AI with SSE streaming.
@@ -1030,12 +1031,12 @@ async def publish_job_description(
 async def archive_job_description(
     jd_id: UUID,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
+    current_user: CurrentUser = Depends(require_tenant_admin),  # Only Tenant Admin can archive
     tenant_db: AsyncSession = Depends(get_tenant_db),
-    _viewer: CurrentUser = Depends(block_viewer_operation("jd_archive", "update")),  # RBAC05
 ):
     """
     Archive a job description.
+    Only Tenant Admin can archive JDs.
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.archive_jd(jd_id, current_user.tenant_id)
@@ -1079,14 +1080,13 @@ async def archive_job_description(
 @router.post("/{jd_id}/disable", response_model=JDResponse)
 async def disable_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
+    current_user: CurrentUser = Depends(require_tenant_admin),  # AC1: Only Tenant Admin can disable
     tenant_db: AsyncSession = Depends(get_tenant_db),
-    _viewer: CurrentUser = Depends(block_viewer_operation("jd_disable", "update")),  # RBAC05
 ):
     """
     Disable a job description.
 
-    AC1: Only Tenant Admin Can Disable
+    AC1: Only Tenant Admin Can Disable ✅ ENFORCED
     AC2: JD Status Changes to "Disabled"
     AC3: Disabled JDs Must Be Removed from All Modules
 
