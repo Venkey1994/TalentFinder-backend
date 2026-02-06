@@ -145,6 +145,10 @@ class AuditLogResponse(BaseModel):
     user_agent: Optional[str] = None
     units_consumed: int = 0
     unit_type: Optional[str] = None
+    # Unit consumption tracking fields (from unit_consumption_logs)
+    consumption_status: Optional[str] = None  # SUCCESS, FAILED, INSUFFICIENT_UNITS, etc.
+    balance_before: Optional[float] = None    # Available units before action
+    balance_after: Optional[float] = None     # Available units after action
     created_at: Optional[str] = None
 
     class Config:
