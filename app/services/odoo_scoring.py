@@ -1334,10 +1334,13 @@ Resume:
     async def _call_openai(self, system_prompt: str, user_prompt: str, criterion_name: str) -> Optional[Tuple[str, float, str]]:
         """Make OpenAI API call and parse response"""
         try:
+            # Append consistent reasoning length instruction to all criterion prompts
+            enhanced_system_prompt = system_prompt + "\n\nIMPORTANT: The explanation/reasoning MUST be exactly 2-3 sentences. Not too short (no single phrases) and not too long (no paragraphs). Provide specific details about what matched or didn't match."
+
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": enhanced_system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.1,

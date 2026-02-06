@@ -172,19 +172,14 @@ async def list_resumes(
 
     **Actions from Search Results**: Set `include_actions=true` to get action metadata for each resume.
     """
-    # Check internal DB access
-    if source == "internal-db" and not current_user.can_access_internal_db:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You don't have access to the internal database",
-        )
+    # All roles can access internal DB (same data as tenant_admin)
 
     resume_service = ResumeService(db)
     skills_list = skills.split(",") if skills else None
 
     items, total = await resume_service.list_resumes(
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,
+        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data
         folder_id=folder_id,
         search=search,
         skills=skills_list,
@@ -460,7 +455,7 @@ async def get_resume_actions(
     resume = await resume_service.get_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if not current_user.can_access_internal_db else None,
+        user_id=None,  # All roles see all tenant resumes (same as tenant_admin)
     )
 
     if not resume:
@@ -493,7 +488,7 @@ async def get_resume(
     resume = await resume_service.get_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if not current_user.can_access_internal_db else None,
+        user_id=None,  # All roles see all tenant resumes (same as tenant_admin)
     )
 
     if not resume:
@@ -1622,7 +1617,7 @@ async def delete_resume(
     success = await resume_service.delete_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
+        user_id=None,  # All roles can delete any tenant resume (same as tenant_admin)
     )
 
     if not success:
@@ -2013,7 +2008,7 @@ async def get_resume_stats(
     resume_service = ResumeService(db)
     stats = await resume_service.get_resume_stats(
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,
+        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal stats, Internal DB = all tenant stats
     )
     return stats
 

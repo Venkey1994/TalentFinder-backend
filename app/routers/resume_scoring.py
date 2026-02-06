@@ -1043,6 +1043,25 @@ async def list_all_scored_resumes(
         for user_row in user_result.all():
             user_names[str(user_row.id)] = user_row.full_name
 
+    # Get current/latest version for each candidate email
+    # This shows the current version of the resume, not the version that was scored
+    current_versions = {}
+    candidate_emails = list(set(row.candidate_email for row in rows if row.candidate_email))
+    if candidate_emails:
+        try:
+            from sqlalchemy import func as sql_func
+            version_query = select(
+                Resume.candidate_email,
+                sql_func.max(Resume.version).label("max_version")
+            ).where(
+                Resume.candidate_email.in_(candidate_emails),
+                Resume.is_active == True
+            ).group_by(Resume.candidate_email)
+            version_result = await db.execute(version_query)
+            current_versions = {row[0]: row[1] for row in version_result.fetchall()}
+        except Exception as e:
+            print(f"[SCORING] Error fetching current versions: {e}")
+
     # Format response
     items = []
     for row in rows:
@@ -1125,7 +1144,7 @@ async def list_all_scored_resumes(
             "essential_capped": essential_capped,
             "non_essential_capped": non_essential_capped,
             "match_status": computed_match_status,
-            "resume_version": row.resume_version or 1,
+            "resume_version": current_versions.get(row.candidate_email, row.resume_version) or 1,
             "ai_summary": score.ai_summary,
             "strengths": score.strengths or [],
             "gaps": score.weaknesses or [],

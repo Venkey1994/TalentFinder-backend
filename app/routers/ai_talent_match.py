@@ -91,15 +91,6 @@ async def run_ai_talent_match(
     current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Run AI Talent Match using RAG pipeline.
-
-    Two-stage matching:
-    1. Vector similarity search (fast, broad)
-    2. AI re-ranking with Gemini (accurate, filtered)
-
-    This is FREE and does not consume any units.
-    """
     if not request.jd_id and not request.search_query:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

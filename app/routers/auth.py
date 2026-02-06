@@ -32,7 +32,7 @@ from app.services.password_reset import PasswordResetService
 from app.services.email import send_password_reset_otp, verify_password_reset_otp
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, CurrentUser
+from app.dependencies import get_current_user, get_tenant_db, CurrentUser
 from app.services.activity_logging import log_login, log_logout, log_activity_async
 from app.tenant_db import TenantDatabaseManager
 
@@ -847,6 +847,7 @@ async def logout(
 async def get_current_user_info(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get current authenticated user info.
@@ -910,13 +911,13 @@ async def get_current_user_info(
     custom_role_name = None
     custom_role_code = None
     try:
-        # Query user_roles to find custom role
-        result = await db.execute(
+        # Query user_roles to find custom role (must use tenant_db - table is in tenant schema)
+        result = await tenant_db.execute(
             text("""
                 SELECT r.code, r.name
                 FROM user_roles ur
                 JOIN roles r ON ur.role_id = r.id
-                WHERE ur.user_id = :user_id AND ur.is_active = true
+                WHERE ur.user_id = CAST(:user_id AS UUID) AND ur.is_active = true
                 ORDER BY ur.assigned_at DESC
                 LIMIT 1
             """),
