@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 14  # Bumped to 14 for nice_to_have_comments column
+SCHEMA_VERSION = 15  # Bumped to 15 for JD embedding columns (AI Talent Match optimization)
 
 
 class TenantDatabaseManager:
@@ -759,6 +759,12 @@ class TenantDatabaseManager:
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS job_level VARCHAR(50)",
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS industry_type VARCHAR(100)",
             "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS current_version INTEGER DEFAULT 1",
+            # job_descriptions table - embedding columns for AI Talent Match optimization
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS embedding JSONB",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS embedding_model_name VARCHAR(100) DEFAULT 'bge-small-en-v1.5'",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS embedding_model_version VARCHAR(20) DEFAULT '1.5'",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS embedding_created_at TIMESTAMP",
+            "ALTER TABLE job_descriptions ADD COLUMN IF NOT EXISTS embedding_text_hash VARCHAR(64)",
             # assessments table
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS tenant_id UUID",
             "ALTER TABLE assessments ADD COLUMN IF NOT EXISTS sequence_number INTEGER",
@@ -865,6 +871,10 @@ class TenantDatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_batch_id ON scoring_batch_items(batch_id)",
             "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_resume_id ON scoring_batch_items(resume_id)",
             "CREATE INDEX IF NOT EXISTS idx_scoring_batch_items_status ON scoring_batch_items(status)",
+            # job_descriptions embedding indexes for AI Talent Match
+            "CREATE INDEX IF NOT EXISTS idx_job_descriptions_embedding_text_hash ON job_descriptions(embedding_text_hash)",
+            "CREATE INDEX IF NOT EXISTS idx_job_descriptions_tenant_id ON job_descriptions(tenant_id)",
+            "CREATE INDEX IF NOT EXISTS idx_job_descriptions_id_tenant ON job_descriptions(id, tenant_id)",
         ]
 
         try:
