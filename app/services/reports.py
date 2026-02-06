@@ -145,6 +145,7 @@ class ReportService:
             AuditLog.resource_id,
             AuditLog.admin_email,
             AuditLog.details,
+            AuditLog.ip_address,
             AuditLog.created_at,
         ).where(
             AuditLog.tenant_id == tenant_id
@@ -171,21 +172,26 @@ class ReportService:
             # Format action display
             action_display = self._format_action_display(str(row.action))
 
-            # Extract user name from admin_email or details
+            # Extract user name and email from admin_email or details
             user_name = None
+            user_email = None
             if row.admin_email:
+                user_email = row.admin_email
                 user_name = row.admin_email.split('@')[0].replace('.', ' ').title()
             elif row.details and isinstance(row.details, dict):
-                user_name = row.details.get('user_name') or row.details.get('email', 'System')
+                user_email = row.details.get('email')
+                user_name = row.details.get('user_name') or user_email
 
             activities.append({
                 "id": str(row.id),
                 "action": str(row.action),
                 "action_display": action_display,
                 "user_name": user_name or "System",
+                "user_email": user_email,
                 "entity_type": row.resource_type,
                 "entity_id": row.resource_id,
                 "details": row.details,
+                "ip_address": row.ip_address,
                 "time_ago": time_ago,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             })
