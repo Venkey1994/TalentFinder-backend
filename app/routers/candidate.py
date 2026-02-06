@@ -933,6 +933,49 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 )
                 has_questions = question_check.scalar_one_or_none() is not None
 
+            # ========== FALSE COMPLETION DETECTION ==========
+            # If attempt is marked completed but candidate never answered any questions,
+            # this was a false completion (e.g., from a bug or error during previous flow).
+            # Auto-reset so the candidate can actually take the assessment.
+            if attempt and attempt.completed_at and attempt_status == "completed":
+                answered_check = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        or_(
+                            AssessmentQuizAns.candidate_answer_text.isnot(None),
+                            AssessmentQuizAns.candidate_selected_options.isnot(None),
+                            AssessmentQuizAns.candidate_code_submission.isnot(None),
+                        )
+                    )
+                    .limit(1)
+                )
+                has_any_answer = answered_check.scalar_one_or_none() is not None
+
+                if not has_any_answer:
+                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given, resetting")
+                    # Reset the attempt - clear completion and start markers
+                    attempt.completed_at = None
+                    attempt.time_spent_seconds = None
+                    attempt.started_at = None
+                    attempt.session_token = None
+                    if attempt.questions_generated_at:
+                        # Questions already generated - set to ready so startAssessment can use them
+                        attempt.status = "ready"
+                    else:
+                        attempt.status = "not_started"
+
+                    # Reset the invitation status so can_start works
+                    invitation.status = InvitationStatus.STARTED if invitation.consent_accepted else InvitationStatus.PENDING
+                    invitation.completed_at = None
+
+                    await db.commit()
+
+                    # Re-evaluate attempt_status (started_at is now None)
+                    attempt_status = "not_started"
+                    print(f"[DEBUG] Attempt reset - new status: {attempt_status}, attempt.status: {attempt.status}, invitation status: {invitation.status}")
+            # ========== END FALSE COMPLETION DETECTION ==========
+
             # Determine can_start and can_resume
             already_completed = invitation.status == InvitationStatus.COMPLETED
             # Can only resume if attempt exists, started, has questions, and not completed
