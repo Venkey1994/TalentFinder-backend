@@ -13,7 +13,7 @@ class UserCreate(BaseModel):
     email: EmailStr
     password: str
     name: str
-    role: str = "recruiter"  # Accept any role string (from RBAC or legacy)
+    role: str = "standard_user"  # RBAC04: Default to standard_user (zero implicit permissions)
     phone: Optional[str] = None
     # RBAC integration: Accept role_id and permission_ids from frontend
     role_id: Optional[int] = None  # RBAC role ID

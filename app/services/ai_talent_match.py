@@ -74,6 +74,7 @@ from sqlalchemy.orm import selectinload
 from app.models.ai_talent_match import AITalentMatchSession, AITalentMatchResult
 from app.models.job_description import JobDescription
 from app.models.resume import Resume
+from app.models.audit import AuditAction
 from app.config import settings
 
 # Local sentence-transformer models for embeddings
@@ -210,20 +211,33 @@ class AITalentMatchService:
                 print(f"Warning: Failed to initialize OpenAI client: {e}")
                 self.openai_client = None
 
-    def _get_embedding(self, text: str) -> List[float]:
+    def _get_embedding(self, text: str, jd_id: Optional[UUID] = None) -> List[float]:
         """
         Generate embedding using local sentence-transformer model.
         No OpenAI API cost!
+
+        Args:
+            text: Text to generate embedding for
+            jd_id: Optional JD ID for audit logging
+
+        Returns:
+            List of floats representing the embedding
         """
         if not ST_AVAILABLE:
             raise ValueError("sentence-transformers not installed. Run: pip install sentence-transformers")
 
-        model = get_embedding_model(self.embedding_model_id)
-        embedding = model.encode(text, convert_to_numpy=True)
-        embedding_list = embedding.tolist()
+        try:
+            model = get_embedding_model(self.embedding_model_id)
+            embedding = model.encode(text, convert_to_numpy=True)
+            embedding_list = embedding.tolist()
 
-        log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id}")
-        return embedding_list
+            log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id}")
+
+            return embedding_list
+
+        except Exception as e:
+            log_match(f"ERROR: Failed to generate embedding: {e}")
+            raise
 
     async def _get_jd_boolean_string(self, jd_text: str) -> str:
         """
@@ -892,11 +906,60 @@ Include ALL candidates. Return valid JSON only."""
             log_match(f"Search text length: {len(search_text)} chars")
             log_match(f"Search text preview: {search_text_preview}...")
 
-            query_embedding = self._get_embedding(search_text)
-            if not query_embedding:
-                raise ValueError("Failed to generate embedding")
+            # Generate JD embedding
+            try:
+                query_embedding = self._get_embedding(search_text, jd_id=jd_id)
+                if not query_embedding:
+                    raise ValueError("Failed to generate embedding")
 
-            log_match(f"JD Embedding generated: {len(query_embedding)} dimensions | Sample: {query_embedding[:3]}")
+                log_match(f"JD Embedding generated: {len(query_embedding)} dimensions | Sample: {query_embedding[:3]}")
+
+                # Log embedding generation audit
+                if jd_id:
+                    try:
+                        from app.services.audit import log_audit
+                        await log_audit(
+                            db=self.db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.EMBEDDING_GENERATED,
+                            entity_type="job_description",
+                            entity_id=jd_id,
+                            details={
+                                "embedding_model": self.embedding_model_id,
+                                "dimensions": len(query_embedding),
+                                "source": "ai_talent_match",
+                                "text_length": len(search_text),
+                            },
+                        )
+                    except Exception as audit_error:
+                        log_match(f"[WARNING] Failed to log JD embedding audit: {audit_error}")
+
+            except Exception as embedding_error:
+                log_match(f"[ERROR] Failed to generate JD embedding: {embedding_error}")
+
+                # Log embedding failure audit
+                if jd_id:
+                    try:
+                        from app.services.audit import log_audit
+                        await log_audit(
+                            db=self.db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.EMBEDDING_FAILED,
+                            entity_type="job_description",
+                            entity_id=jd_id,
+                            details={
+                                "embedding_model": self.embedding_model_id,
+                                "error": str(embedding_error),
+                                "error_type": type(embedding_error).__name__,
+                                "text_length": len(search_text),
+                            },
+                        )
+                    except Exception as audit_error:
+                        log_match(f"[WARNING] Failed to log JD embedding failure audit: {audit_error}")
+
+                raise ValueError(f"Failed to generate JD embedding: {embedding_error}")
 
             stage1_candidates = await self._vector_similarity_search(
                 query_embedding=query_embedding,

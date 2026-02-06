@@ -8,6 +8,7 @@ from sqlalchemy import text
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel
+import asyncio
 
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.services.resume_scoring import ScoringService as ResumeScoringService
@@ -190,7 +191,7 @@ async def check_existing_scores(
 async def score_resume(
     request: ScoringRequest,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -287,12 +288,18 @@ async def score_resume(
         scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
 
         try:
-            # UN03 AC2: Execute scoring operation
-            score = await scoring_service.score_resume(
-                tenant_id=current_user.tenant_id,
-                jd_id=request.jd_id,
-                resume_id=request.resume_id,
-                user_id=current_user.id,
+            # UN03 AC2: Execute scoring operation with timeout
+            from app.agents.scoring_agent import SCORING_TIMEOUT_SECONDS
+            from app.utils.scoring_errors import create_timeout_error
+
+            score = await asyncio.wait_for(
+                scoring_service.score_resume(
+                    tenant_id=current_user.tenant_id,
+                    jd_id=request.jd_id,
+                    resume_id=request.resume_id,
+                    user_id=current_user.id,
+                ),
+                timeout=SCORING_TIMEOUT_SECONDS
             )
 
             # UN03 AC1 & AC4: Consume unit ONLY after successful scoring (atomic)
@@ -312,7 +319,7 @@ async def score_resume(
                 overall_score=float(score.overall_score) if score.overall_score else None,
             )
 
-            # UN03 AC6: Log successful scoring attempt
+            # UN03 AC6: Log successful scoring attempt with match_result
             await log_scoring_attempt(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
@@ -323,11 +330,28 @@ async def score_resume(
                 unit_consumed=unit_consumed,
                 score_id=score.id,
                 overall_score=float(score.overall_score) if score.overall_score else None,
+                match_result=score.match_status,  # Add match result
             )
+
+        except asyncio.TimeoutError:
+            # Timeout error - human-readable message
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message=f"AI scoring timeout: Processing took longer than {SCORING_TIMEOUT_SECONDS}s",
+            )
+            raise create_timeout_error(SCORING_TIMEOUT_SECONDS, "AI resume scoring")
 
         except ValueError as e:
             # UN03 AC3: No consumption on failure (validation/parsing error)
             # UN03 AC5: Retry is allowed - no unit consumed, can try again
+            from app.utils.scoring_errors import create_parsing_error, ScoringErrorCode, ScoringError
+
             await log_scoring_attempt(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
@@ -338,13 +362,28 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"Validation error: {str(e)}",
             )
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=str(e)
-            )
+
+            # Return user-friendly error
+            error_str = str(e).lower()
+            if "not found" in error_str:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=ScoringError.create_error_response(
+                        error_code=ScoringErrorCode.JD_NOT_FOUND,
+                        user_message=str(e),
+                        retry_allowed=False,
+                    )
+                )
+            else:
+                raise create_parsing_error(str(e))
+
         except Exception as e:
-            # UN03 AC3: No consumption on failure (LLM timeout, system error, etc.)
+            # UN03 AC3: No consumption on failure (LLM/AI errors, system errors)
             # UN03 AC5: Retry is allowed - no unit consumed, can try again
+            from app.utils.scoring_errors import categorize_exception
+            import json
+            from pydantic import ValidationError
+
             await log_scoring_attempt(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
@@ -355,10 +394,9 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"System error: {str(e)}",
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to score resume: {str(e)}"
-            )
+
+            # Categorize and return user-friendly error
+            raise categorize_exception(e)
 
     # Get JD and resume for response (common for both paths)
     # Use the same JD service instance that was used for scoring validation
@@ -735,7 +773,7 @@ async def score_resume(
 @router.post("/bulk")
 async def bulk_score_resumes(
     request: BulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -1345,16 +1383,120 @@ async def get_score_detail(
 @router.post("/export/excel")
 async def export_scored_resumes_excel(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    resume_ids: Optional[List[UUID]] = None,
+    match_status: Optional[str] = None,
+    search: Optional[str] = None,
+    min_score: Optional[float] = None,
+    max_score: Optional[float] = None,
+    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Export scored resumes to Excel.
+    Export scored resumes to Excel with user column preferences.
+
+    **RS-15: User-Level Column Preferences**
+    - Exports only columns marked as visible in user preferences
+    - Respects user's custom column order
+    - Includes JD metadata, tenant name, and export timestamp
+
+    **Column-Aware Export**:
+    - Hidden columns are automatically excluded
+    - User can customize columns before export via preferences API
+
+    **Filter-Aware Export**:
+    - Only exports resumes matching the provided filters
+    - Supports: match_status, search query, score range
+
+    **Metadata in Export**:
+    - Job Description name
+    - Organization/Tenant name
+    - Export timestamp (UTC)
+    - Total candidate count
+    - Applied filters
+
+    **Selection Validation**:
+    - If resume_ids provided as empty list, returns 400 error
+    - If resume_ids is null/not provided, exports all scored resumes for JD
     """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Excel export not yet implemented"
-    )
+    from io import BytesIO
+    from fastapi.responses import StreamingResponse
+    from datetime import datetime
+    from app.services.resume_scoring import ScoringService
+    from app.services.audit import log_audit
+    from app.models.audit import AuditAction
+
+    # Validation: No selection export check
+    if resume_ids is not None and len(resume_ids) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select at least one resume to export. Leave blank to export all scored resumes."
+        )
+
+    # Validation: Score range check
+    if min_score is not None and max_score is not None and min_score > max_score:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="min_score cannot be greater than max_score"
+        )
+
+    service = ScoringService(db)
+
+    try:
+        excel_bytes = await service.export_scores_excel(
+            tenant_id=current_user.tenant_id,
+            jd_id=jd_id,
+            user_id=current_user.id,
+            resume_ids=resume_ids,
+            match_status=match_status,
+            search=search,
+            min_score=min_score,
+            max_score=max_score,
+        )
+
+        if not excel_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No scored resumes found for export. Please score some resumes first."
+            )
+
+        # Audit logging
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.EXPORT_EXCEL,
+            entity_type="resume_score",
+            entity_id=jd_id,
+            details={
+                "jd_id": str(jd_id),
+                "resume_count": len(resume_ids) if resume_ids else "all",
+                "export_type": "resume_scoring",
+                "filters": {
+                    "match_status": match_status,
+                    "search": search,
+                    "min_score": min_score,
+                    "max_score": max_score,
+                }
+            },
+        )
+
+        # Generate filename with timestamp
+        filename = f"Resume_Scores_{jd_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+        return StreamingResponse(
+            BytesIO(excel_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+
+    except Exception as e:
+        print(f"[EXCEL-EXPORT] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Excel export failed: {str(e)}"
+        )
 
 
 @router.post("/export/scorecard")
@@ -1377,7 +1519,7 @@ async def export_scorecards_pdf(
 @router.post("/score-enhanced")
 async def score_resume_enhanced(
     request: ScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -1932,7 +2074,7 @@ class AsyncBulkScoringRequest(BaseModel):
 @router.post("/bulk-async")
 async def start_bulk_scoring_async(
     request: AsyncBulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):

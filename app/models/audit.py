@@ -57,6 +57,14 @@ class AuditAction(str, enum.Enum):
     RESUME_DELETE = "resume_delete"
     RESUME_VERSION = "resume_version"
     RESUME_MOVE = "resume_move"
+    RESUME_VIEWED = "resume_viewed"           # User views resume details
+    RESUME_SEARCHED = "resume_searched"       # User searches resumes
+    RESUME_DOWNLOADED = "resume_downloaded"   # User downloads resume file
+
+    # Embeddings
+    EMBEDDING_GENERATED = "embedding_generated"  # Embedding created successfully
+    EMBEDDING_FAILED = "embedding_failed"        # Embedding generation failed
+    EMBEDDING_UPDATED = "embedding_updated"      # Embedding regenerated
 
     # Folder
     FOLDER_CREATE = "folder_create"
