@@ -246,3 +246,18 @@ class ResetPasswordRequest(BaseModel):
 class ResetPasswordResponse(BaseModel):
     success: bool
     message: str
+
+
+# 2FA Login Schemas
+class TwoFactorRequiredResponse(BaseModel):
+    """Response when 2FA is required during login"""
+    requires_2fa: bool = True
+    temp_token: str  # Temporary token to complete 2FA verification
+    message: str = "Two-factor authentication required"
+    user_email: str  # For display purposes
+
+
+class Verify2FALoginRequest(BaseModel):
+    """Request to verify 2FA code during login"""
+    temp_token: str
+    otp_code: str = Field(..., min_length=6, max_length=6, pattern=r'^\d{6}$')

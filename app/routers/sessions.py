@@ -41,62 +41,29 @@ class SessionListResponse(BaseModel):
 # ========================================================================
 
 async def ensure_user_sessions_table(tenant_db):
-    """Create user_sessions table if it doesn't exist (extended version)"""
-    # First check if user_sessions already exists
-    check_sql = text("""
-        SELECT EXISTS (
-            SELECT FROM information_schema.tables
-            WHERE table_name = 'user_sessions'
+    """Create user_sessions table if it doesn't exist (schema-aware)"""
+    # Use CREATE TABLE IF NOT EXISTS - this is schema-aware when search_path is set
+    create_sql = text("""
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL,
+            refresh_token VARCHAR(512),
+            is_valid BOOLEAN DEFAULT true,
+            device_info VARCHAR(255),
+            ip_address VARCHAR(50),
+            location VARCHAR(255),
+            user_agent TEXT,
+            is_current BOOLEAN DEFAULT false,
+            last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    result = await tenant_db.execute(check_sql)
-    table_exists = result.scalar()
-
-    if table_exists:
-        # Add location column if it doesn't exist
-        alter_sql = text("""
-            DO $$
-            BEGIN
-                IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-                    WHERE table_name='user_sessions' AND column_name='location') THEN
-                    ALTER TABLE user_sessions ADD COLUMN location VARCHAR(255);
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-                    WHERE table_name='user_sessions' AND column_name='user_agent') THEN
-                    ALTER TABLE user_sessions ADD COLUMN user_agent TEXT;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-                    WHERE table_name='user_sessions' AND column_name='is_current') THEN
-                    ALTER TABLE user_sessions ADD COLUMN is_current BOOLEAN DEFAULT false;
-                END IF;
-                IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-                    WHERE table_name='user_sessions' AND column_name='last_active_at') THEN
-                    ALTER TABLE user_sessions ADD COLUMN last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP;
-                END IF;
-            END $$;
-        """)
-        await tenant_db.execute(alter_sql)
-        await tenant_db.commit()
-    else:
-        # Create full table
-        create_sql = text("""
-            CREATE TABLE user_sessions (
-                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                user_id UUID NOT NULL,
-                refresh_token VARCHAR(512),
-                is_valid BOOLEAN DEFAULT true,
-                device_info VARCHAR(255),
-                ip_address VARCHAR(50),
-                location VARCHAR(255),
-                user_agent TEXT,
-                is_current BOOLEAN DEFAULT false,
-                last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                expires_at TIMESTAMP,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+    try:
         await tenant_db.execute(create_sql)
         await tenant_db.commit()
+    except Exception as e:
+        print(f"[SESSION] Table creation (might already exist): {e}")
 
 
 def parse_user_agent(user_agent: str) -> str:
@@ -150,8 +117,16 @@ async def get_sessions(
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """Get all active sessions for current user"""
+    # Determine isolation type
+    isolation_type = current_user.isolation_type
+    if not isolation_type:
+        isolation_type = "SCHEMA" if (current_user.schema_name and current_user.schema_name != 'public') else "DATABASE"
+
+    print(f"[SESSION] Getting sessions for user {current_user.id}, db: {current_user.database_name}, schema: {current_user.schema_name}, isolation: {isolation_type}")
+
     if not current_user.database_name:
         # Return empty list for users without tenant DB
+        print("[SESSION] No database_name configured, returning empty")
         return SessionListResponse(sessions=[], total=0)
 
     try:
@@ -160,13 +135,13 @@ async def get_sessions(
             schema_name=current_user.schema_name,
             database_host=current_user.database_host,
             database_port=current_user.database_port,
-            isolation_type=current_user.isolation_type or "SCHEMA"
+            isolation_type=isolation_type
         ) as tenant_db:
             await ensure_user_sessions_table(tenant_db)
 
-            # Get current session token from request
-            auth_header = request.headers.get("authorization", "")
-            current_token = auth_header.replace("Bearer ", "") if auth_header else ""
+            # Cast user_id to string for consistent comparison
+            user_id_str = str(current_user.id)
+            print(f"[SESSION] Querying sessions for user_id: {user_id_str}")
 
             sql = text("""
                 SELECT id, device_info, ip_address, location,
@@ -174,31 +149,95 @@ async def get_sessions(
                        refresh_token, created_at
                 FROM user_sessions
                 WHERE user_id = :user_id AND is_valid = true
-                ORDER BY COALESCE(last_active_at, created_at) DESC
+                ORDER BY created_at DESC
             """)
-            result = await tenant_db.execute(sql, {"user_id": current_user.id})
+            result = await tenant_db.execute(sql, {"user_id": user_id_str})
             rows = result.fetchall()
+            print(f"[SESSION] Found {len(rows)} sessions")
 
             sessions = []
+            is_first = True  # The most recent session (first in DESC order) is the current one
             for row in rows:
-                # Check if this is the current session
-                is_current = current_token and row[5] and current_token in str(row[5])
-
                 sessions.append(SessionResponse(
                     id=row[0],
                     device_info=row[1] or "Unknown Device",
                     ip_address=row[2],
                     location=row[3] or "Unknown Location",
                     last_active_at=row[4],
-                    is_current=is_current,
+                    is_current=is_first,  # Only the most recent session is current
                     created_at=row[6],
                 ))
+                is_first = False
 
             return SessionListResponse(sessions=sessions, total=len(sessions))
 
     except Exception as e:
-        print(f"[DEBUG] Error getting sessions: {e}")
+        print(f"[SESSION] Error getting sessions: {e}")
+        import traceback
+        traceback.print_exc()
         return SessionListResponse(sessions=[], total=0)
+
+
+@router.delete("/other")
+async def revoke_other_sessions(
+    request: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """Revoke all sessions except the current one (most recent)"""
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No tenant database configured"
+        )
+
+    # Determine isolation type
+    isolation_type = current_user.isolation_type
+    if not isolation_type:
+        isolation_type = "SCHEMA" if (current_user.schema_name and current_user.schema_name != 'public') else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            database_name=current_user.database_name,
+            schema_name=current_user.schema_name,
+            database_host=current_user.database_host,
+            database_port=current_user.database_port,
+            isolation_type=isolation_type
+        ) as tenant_db:
+            # Keep only the most recent session (current), revoke all others
+            # First, get the ID of the most recent session
+            get_current_sql = text("""
+                SELECT id FROM user_sessions
+                WHERE user_id = :user_id AND is_valid = true
+                ORDER BY created_at DESC
+                LIMIT 1
+            """)
+            result = await tenant_db.execute(get_current_sql, {"user_id": current_user.id})
+            current_session = result.fetchone()
+
+            if current_session:
+                # Revoke all sessions except the most recent one
+                sql = text("""
+                    UPDATE user_sessions
+                    SET is_valid = false
+                    WHERE user_id = :user_id
+                      AND is_valid = true
+                      AND id != :current_session_id
+                """)
+                await tenant_db.execute(sql, {
+                    "user_id": current_user.id,
+                    "current_session_id": current_session[0]
+                })
+                await tenant_db.commit()
+                print(f"[SESSION] Revoked all other sessions for user {current_user.id}, kept session {current_session[0]}")
+
+            return {"message": "All other sessions have been revoked"}
+
+    except Exception as e:
+        print(f"[DEBUG] Error revoking other sessions: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to revoke sessions: {str(e)}"
+        )
 
 
 @router.delete("/{session_id}")
@@ -213,13 +252,18 @@ async def revoke_session(
             detail="No tenant database configured"
         )
 
+    # Determine isolation type
+    isolation_type = current_user.isolation_type
+    if not isolation_type:
+        isolation_type = "SCHEMA" if (current_user.schema_name and current_user.schema_name != 'public') else "DATABASE"
+
     try:
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
             database_host=current_user.database_host,
             database_port=current_user.database_port,
-            isolation_type=current_user.isolation_type or "SCHEMA"
+            isolation_type=isolation_type
         ) as tenant_db:
             sql = text("""
                 UPDATE user_sessions
@@ -249,62 +293,4 @@ async def revoke_session(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to revoke session: {str(e)}"
-        )
-
-
-@router.delete("/other")
-async def revoke_other_sessions(
-    request: Request,
-    current_user: CurrentUser = Depends(get_current_user),
-):
-    """Revoke all sessions except the current one"""
-    if not current_user.database_name:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No tenant database configured"
-        )
-
-    try:
-        async with TenantDatabaseManager.get_tenant_session_with_schema(
-            database_name=current_user.database_name,
-            schema_name=current_user.schema_name,
-            database_host=current_user.database_host,
-            database_port=current_user.database_port,
-            isolation_type=current_user.isolation_type or "SCHEMA"
-        ) as tenant_db:
-            # Get current token to preserve current session
-            auth_header = request.headers.get("authorization", "")
-            current_token = auth_header.replace("Bearer ", "") if auth_header else ""
-
-            if current_token:
-                # Revoke all sessions except the current one
-                sql = text("""
-                    UPDATE user_sessions
-                    SET is_valid = false
-                    WHERE user_id = :user_id
-                      AND is_valid = true
-                      AND (refresh_token IS NULL OR refresh_token NOT LIKE :token_pattern)
-                """)
-                await tenant_db.execute(sql, {
-                    "user_id": current_user.id,
-                    "token_pattern": f"%{current_token[:50]}%"  # Match partial token
-                })
-            else:
-                # If no current token, revoke all sessions
-                sql = text("""
-                    UPDATE user_sessions
-                    SET is_valid = false
-                    WHERE user_id = :user_id AND is_valid = true
-                """)
-                await tenant_db.execute(sql, {"user_id": current_user.id})
-
-            await tenant_db.commit()
-
-            return {"message": "All other sessions have been revoked"}
-
-    except Exception as e:
-        print(f"[DEBUG] Error revoking other sessions: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to revoke sessions: {str(e)}"
         )

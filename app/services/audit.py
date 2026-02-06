@@ -456,47 +456,50 @@ class AuditService:
         from sqlalchemy import text
 
         # Build WHERE conditions - use explicit UUID cast for proper type matching
-        conditions = ["(tenant_id = CAST(:tenant_id AS uuid) OR tenant_id IS NULL)"]
+        # Use 'a.' prefix for table alias in joined query
+        conditions = ["(a.tenant_id = CAST(:tenant_id AS uuid) OR a.tenant_id IS NULL)"]
         params = {"tenant_id": str(tenant_id)}
 
         if action:
-            conditions.append("action = :action")
+            conditions.append("a.action = :action")
             params["action"] = action.value
 
         if entity_type:
-            conditions.append("entity_type = :entity_type")
+            conditions.append("a.entity_type = :entity_type")
             params["entity_type"] = entity_type
 
         if entity_id:
-            conditions.append("entity_id = :entity_id")
+            conditions.append("a.entity_id = :entity_id")
             params["entity_id"] = str(entity_id)
 
         if user_id:
-            conditions.append("user_id = :user_id")
+            conditions.append("a.user_id = :user_id")
             params["user_id"] = str(user_id)
 
         if start_date:
             # Cast created_at to timestamp without timezone for comparison with naive datetime
-            conditions.append("created_at::timestamp >= :start_date")
+            conditions.append("a.created_at::timestamp >= :start_date")
             # Strip timezone from input date for consistent comparison
             start_date_naive = start_date.replace(tzinfo=None) if start_date.tzinfo else start_date
             params["start_date"] = start_date_naive
 
         if end_date:
             # Cast created_at to timestamp without timezone for comparison with naive datetime
-            conditions.append("created_at::timestamp <= :end_date")
+            conditions.append("a.created_at::timestamp <= :end_date")
             # Strip timezone from input date for consistent comparison
             end_date_naive = end_date.replace(tzinfo=None) if end_date.tzinfo else end_date
             params["end_date"] = end_date_naive
 
         if ip_address:
-            conditions.append("ip_address = :ip_address")
+            conditions.append("a.ip_address = :ip_address")
             params["ip_address"] = ip_address
 
         where_clause = " AND ".join(conditions)
+        # Create a version without table alias for count query
+        where_clause_no_alias = where_clause.replace('a.', '')
 
         # Count total
-        count_sql = f"SELECT COUNT(*) FROM audit_logs WHERE {where_clause}"
+        count_sql = f"SELECT COUNT(*) FROM audit_logs WHERE {where_clause_no_alias}"
         print(f"[AUDIT-QUERY] Count SQL: {count_sql}")
         print(f"[AUDIT-QUERY] Params: {params}")
         count_result = await self.db.execute(text(count_sql), params)
@@ -508,12 +511,15 @@ class AuditService:
         params["limit"] = page_size
         params["offset"] = offset
 
+        # Join with unit_consumption_logs to get balance_before, balance_after, status
         query_sql = f"""
-            SELECT id, tenant_id, user_id, action, entity_type, entity_id,
-                   details, ip_address, user_agent, units_consumed, unit_type, created_at
-            FROM audit_logs
+            SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
+                   a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
+                   c.status as consumption_status, c.balance_before, c.balance_after
+            FROM audit_logs a
+            LEFT JOIN unit_consumption_logs c ON c.audit_log_id = a.id
             WHERE {where_clause}
-            ORDER BY created_at DESC
+            ORDER BY a.created_at DESC
             LIMIT :limit OFFSET :offset
         """
 
@@ -565,6 +571,10 @@ class AuditService:
                 "user_agent": log.user_agent,
                 "units_consumed": log.units_consumed,
                 "unit_type": log.unit_type,
+                # Unit consumption tracking fields from joined unit_consumption_logs
+                "consumption_status": log.consumption_status if hasattr(log, 'consumption_status') else None,
+                "balance_before": float(log.balance_before) if hasattr(log, 'balance_before') and log.balance_before is not None else None,
+                "balance_after": float(log.balance_after) if hasattr(log, 'balance_after') and log.balance_after is not None else None,
                 "created_at": log.created_at.isoformat() if log.created_at else None,
             })
 
