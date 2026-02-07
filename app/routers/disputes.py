@@ -29,7 +29,7 @@ class RefundRequestPayload(BaseModel):
 @router.post("/disputes/request-refund")
 async def request_refund(
     payload: RefundRequestPayload,
-    current_user: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -37,7 +37,7 @@ async def request_refund(
 
     This creates a local dispute record and forwards it to Control Plane.
     """
-    logger.info(f"[DISPUTE] Refund request from tenant: {current_user['tenant_id']}")
+    logger.info(f"[DISPUTE] Refund request from tenant: {current_user.tenant_id}")
 
     # Validate reason
     valid_reasons = [
@@ -65,16 +65,16 @@ async def request_refund(
 
         # 1. Create local dispute record
         local_result = await dispute_service.create_dispute_local(
-            tenant_id=UUID(current_user["tenant_id"]),
+            tenant_id=current_user.tenant_id,
             consumption_log_id=payload.consumption_log_id,
             unit_type=payload.unit_type,
             units_to_refund=payload.units_to_refund,
             reason=payload.reason,
             description=payload.description,
-            requested_by_id=UUID(current_user["id"]),
-            requested_by_name=current_user.get("name", "Unknown"),
-            requested_by_email=current_user.get("email", ""),
-            requested_by_role=current_user.get("role", "tenant_user"),
+            requested_by_id=current_user.id,
+            requested_by_name=getattr(current_user, 'name', 'Unknown'),
+            requested_by_email=getattr(current_user, 'email', ''),
+            requested_by_role=getattr(current_user, 'role', 'tenant_user'),
             audit_trail=payload.audit_trail
         )
 
@@ -83,14 +83,14 @@ async def request_refund(
 
         # 2. Submit to Control Plane
         requested_by = {
-            "user_id": current_user["id"],
-            "name": current_user.get("name", "Unknown"),
-            "email": current_user.get("email", ""),
-            "role": current_user.get("role", "tenant_user")
+            "user_id": str(current_user.id),
+            "name": getattr(current_user, 'name', 'Unknown'),
+            "email": getattr(current_user, 'email', ''),
+            "role": getattr(current_user, 'role', 'tenant_user')
         }
 
         cp_result = await dispute_service.submit_dispute_to_control_plane(
-            tenant_id=UUID(current_user["tenant_id"]),
+            tenant_id=current_user.tenant_id,
             dispute_id=dispute_id,
             consumption_log_id=payload.consumption_log_id,
             unit_type=payload.unit_type,
@@ -132,7 +132,7 @@ async def list_disputes(
     status: Optional[str] = Query(None, description="Filter by status: PENDING_REVIEW | APPROVED | REJECTED"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
-    current_user: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -142,7 +142,7 @@ async def list_disputes(
         dispute_service = DisputeService(db)
 
         result = await dispute_service.get_tenant_disputes(
-            tenant_id=UUID(current_user["tenant_id"]),
+            tenant_id=current_user.tenant_id,
             status=status,
             limit=limit,
             offset=offset
@@ -164,7 +164,7 @@ async def list_disputes(
 @router.get("/disputes/{dispute_id}")
 async def get_dispute_details(
     dispute_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -179,7 +179,7 @@ async def get_dispute_details(
             raise HTTPException(status_code=404, detail="Dispute not found")
 
         # Verify tenant owns this dispute
-        if str(dispute["tenant_id"]) != current_user["tenant_id"]:
+        if str(dispute["tenant_id"]) != str(current_user.tenant_id):
             raise HTTPException(status_code=403, detail="Access denied")
 
         return {
