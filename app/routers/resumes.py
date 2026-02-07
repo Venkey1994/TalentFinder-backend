@@ -40,6 +40,7 @@ from app.utils.file_validation import (
 from app.dependencies import (
     get_current_user,
     require_permission,
+    require_any_permission,
     get_tenant_db,
     CurrentUser,
     enforce_read_only_check,

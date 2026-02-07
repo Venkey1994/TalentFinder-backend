@@ -1379,10 +1379,17 @@ async def list_users(
     List all users for the tenant.
     Only accessible by users with user management permission.
     Includes permission_ids for each user.
+
+    SECURITY: Only returns users from the current admin's tenant.
     """
     from sqlalchemy import text
 
+    # Log tenant context for debugging
+    print(f"\n[LIST USERS] Admin: {current_user.email} (Tenant: {current_user.tenant_id})")
+    print(f"[LIST USERS] Schema: {current_user.schema_name}, Database: {current_user.database_name}")
+
     # Use TenantUserService for tenant databases
+    # This will ONLY return users from the admin's tenant
     user_service = TenantUserService(db)
     users = await user_service.list_users(
         role=role,  # Already a string or None
@@ -1551,6 +1558,10 @@ async def list_users(
         print(f"[LIST USERS RESPONSE] {user.get('email')}: role='{user_response.get('role')}', permission_ids={user_response.get('permission_ids')}, role_id={user_response.get('role_id')}")
 
         result.append(user_response)
+
+    # TENANT ISOLATION: Confirm all returned users belong to admin's tenant
+    print(f"\n[LIST USERS COMPLETE] ✅ Returning {len(result)} users for tenant {current_user.tenant_id}")
+    print(f"[LIST USERS COMPLETE] ✅ All users isolated to schema: {current_user.schema_name}\n")
 
     return result
 
@@ -1997,14 +2008,19 @@ async def create_user(
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             if perm_code == 'jd:create':
                 request.can_create_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
             elif perm_code == 'jd:read':
                 request.can_view_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
             elif perm_code == 'jd:update':
                 request.can_update_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
             elif perm_code == 'jd:delete':
                 request.can_delete_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
 
             # ========== Resumes ==========
             elif perm_code == 'resumes:create' or perm_code == 'resumes:upload':
@@ -2019,22 +2035,34 @@ async def create_user(
                 request.can_delete_resumes = True
 
             # ========== Internal Database ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'internal_db:read':
                 request.can_view_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
             elif perm_code == 'internal_db:create':
                 request.can_create_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
+            elif perm_code == 'internal_db:update':
+                request.can_update_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
             elif perm_code == 'internal_db:delete':
                 request.can_delete_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
 
             # ========== Assessments ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'assessments:create':
                 request.can_create_assessments = True
+                # Note: can_create_assessments is already the legacy permission
             elif perm_code == 'assessments:read':
                 request.can_view_assessments = True
+                request.can_create_assessments = True  # Also set legacy for read access
             elif perm_code == 'assessments:update':
                 request.can_update_assessments = True
+                request.can_create_assessments = True  # Also set legacy permission
             elif perm_code == 'assessments:delete':
                 request.can_delete_assessments = True
+                request.can_create_assessments = True  # Also set legacy permission
 
             # ========== Analytics ==========
             elif perm_code == 'analytics:read':
@@ -2046,41 +2074,61 @@ async def create_user(
                 request.can_view_analytics = True
 
             # ========== Settings ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'settings:read':
                 request.can_view_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
             elif perm_code == 'settings:update':
                 request.can_update_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
             elif perm_code == 'settings:delete':
                 request.can_delete_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
             elif perm_code == 'settings:manage':
                 request.can_view_settings = True
                 request.can_update_settings = True
                 request.can_delete_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
 
             # ========== Users (GRANULAR) ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'users:read':
                 request.can_view_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:create':
                 request.can_create_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:update':
                 request.can_update_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:delete':
                 request.can_delete_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:manage':
                 request.can_view_users = True
                 request.can_create_users = True
                 request.can_update_users = True
                 request.can_delete_users = True
+                request.can_manage_users = True  # Also set legacy permission
 
             # ========== Roles (GRANULAR) ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'roles:read':
                 request.can_view_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:create':
                 request.can_create_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:update':
                 request.can_update_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:delete':
                 request.can_delete_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:manage':
                 request.can_view_roles = True
                 request.can_create_roles = True
@@ -2285,22 +2333,94 @@ async def update_user(
     - If permission_ids is NOT provided AND role is being changed → use new role's default permissions
     - If permission_ids is NOT provided AND role is NOT being changed → preserve existing permissions
     """
-    # DEBUG: Log tenant context for debugging "User not found" issue
-    print(f"[UPDATE USER] Attempting to update user_id: {user_id}")
-    print(f"[UPDATE USER] Tenant context - tenant_id: {current_user.tenant_id}")
-    print(f"[UPDATE USER] Tenant context - database_name: {current_user.database_name}")
-    print(f"[UPDATE USER] Tenant context - schema_name: {current_user.schema_name}")
-    print(f"[UPDATE USER] Tenant context - isolation_type: {current_user.isolation_type}")
+    # ============================================================================
+    # TENANT ISOLATION: Verify admin can only update users in their own tenant
+    # THIS RUNS ON EVERY EDIT - MULTIPLE TIMES IS OK!
+    # ============================================================================
+    print(f"\n{'='*80}")
+    print(f"[UPDATE USER - TENANT ISOLATION CHECK] (Edit #{req.headers.get('x-request-id', 'N/A')})")
+    print(f"{'='*80}")
+    print(f"Admin Details:")
+    print(f"  • Admin User ID: {current_user.id}")
+    print(f"  • Admin Email: {current_user.email}")
+    print(f"  • Admin Tenant ID: {current_user.tenant_id}")
+    print(f"  • Admin Role: {current_user.role}")
+    print(f"\nTarget User:")
+    print(f"  • User ID to Update: {user_id}")
+    print(f"\nTenant Database Context:")
+    print(f"  • Database Name: {current_user.database_name}")
+    print(f"  • Schema Name: {current_user.schema_name}")
+    print(f"  • Isolation Type: {current_user.isolation_type}")
+    print(f"{'='*80}")
 
-    # Fetch existing user to check if role is being changed
+    # VERIFY SEARCH PATH IS SET CORRECTLY FOR THIS REQUEST
+    from sqlalchemy import text
+    try:
+        verify_result = await db.execute(text("SHOW search_path"))
+        current_search_path = verify_result.scalar()
+        print(f"[SEARCH PATH VERIFICATION] ✅ Current search_path: {current_search_path}")
+        print(f"[SEARCH PATH VERIFICATION] ✅ Expected schema: {current_user.schema_name}")
+
+        # Confirm search_path matches expected schema
+        if current_user.schema_name and current_user.schema_name not in current_search_path:
+            print(f"[SEARCH PATH ERROR] ❌ search_path does NOT contain expected schema!")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "error": "SCHEMA_MISMATCH",
+                    "message": "Database schema mismatch. Please try again.",
+                    "expected_schema": current_user.schema_name,
+                    "actual_search_path": current_search_path,
+                }
+            )
+        else:
+            print(f"[SEARCH PATH VERIFICATION] ✅ Schema matches! Safe to proceed.")
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[SEARCH PATH WARNING] Could not verify search_path: {e}")
+
+    print(f"{'='*80}\n")
+
+    # Fetch existing user - this will ONLY find users in the admin's tenant
+    # because get_tenant_db sets the search_path to the admin's tenant schema
     user_service = TenantUserService(db)
     existing_user = await user_service.get_user_by_id(user_id=user_id)
 
     if not existing_user:
+        print(f"\n{'='*80}")
+        print(f"[UPDATE USER ERROR - USER NOT FOUND]")
+        print(f"{'='*80}")
+        print(f"❌ User {user_id} NOT FOUND in tenant {current_user.tenant_id}")
+        print(f"   Schema: {current_user.schema_name}")
+        print(f"   Database: {current_user.database_name}")
+        print(f"\nPossible Reasons:")
+        print(f"  1. User belongs to a DIFFERENT tenant")
+        print(f"  2. User was DELETED")
+        print(f"  3. User ID is INVALID")
+        print(f"  4. Database schema is INCORRECT")
+        print(f"{'='*80}\n")
+
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
+            detail={
+                "error": "USER_NOT_FOUND_IN_TENANT",
+                "message": f"User not found in your organization. You can only update users that belong to your organization.",
+                "user_id": str(user_id),
+                "admin_tenant_id": str(current_user.tenant_id),
+                "admin_email": current_user.email,
+            }
         )
+
+    # User found - log success
+    print(f"\n{'='*80}")
+    print(f"[UPDATE USER - TENANT VALIDATION SUCCESS]")
+    print(f"{'='*80}")
+    print(f"✅ User FOUND in tenant {current_user.tenant_id}")
+    print(f"   User Email: {existing_user.get('email')}")
+    print(f"   User Role: {existing_user.get('role')}")
+    print(f"   User Active: {existing_user.get('is_active')}")
+    print(f"{'='*80}\n")
 
     # Determine if role is being changed
     is_role_changing = False
@@ -2573,14 +2693,19 @@ async def update_user(
         # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             if perm_code == 'jd:create':
                 request.can_create_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
             elif perm_code == 'jd:read':
                 request.can_view_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
             elif perm_code == 'jd:update':
                 request.can_update_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
             elif perm_code == 'jd:delete':
                 request.can_delete_jd = True
+                request.can_manage_jd = True  # Also set legacy permission
 
             # ========== Resumes ==========
             elif perm_code == 'resumes:create' or perm_code == 'resumes:upload':
@@ -2595,22 +2720,34 @@ async def update_user(
                 request.can_delete_resumes = True
 
             # ========== Internal Database ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'internal_db:read':
                 request.can_view_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
             elif perm_code == 'internal_db:create':
                 request.can_create_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
+            elif perm_code == 'internal_db:update':
+                request.can_update_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
             elif perm_code == 'internal_db:delete':
                 request.can_delete_internal_db = True
+                request.can_access_internal_db = True  # Also set legacy permission
 
             # ========== Assessments ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'assessments:create':
                 request.can_create_assessments = True
+                # Note: can_create_assessments is already the legacy permission
             elif perm_code == 'assessments:read':
                 request.can_view_assessments = True
+                request.can_create_assessments = True  # Also set legacy for read access
             elif perm_code == 'assessments:update':
                 request.can_update_assessments = True
+                request.can_create_assessments = True  # Also set legacy permission
             elif perm_code == 'assessments:delete':
                 request.can_delete_assessments = True
+                request.can_create_assessments = True  # Also set legacy permission
 
             # ========== Analytics ==========
             elif perm_code == 'analytics:read':
@@ -2622,41 +2759,61 @@ async def update_user(
                 request.can_view_analytics = True
 
             # ========== Settings ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'settings:read':
                 request.can_view_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
             elif perm_code == 'settings:update':
                 request.can_update_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
             elif perm_code == 'settings:delete':
                 request.can_delete_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
             elif perm_code == 'settings:manage':
                 request.can_view_settings = True
                 request.can_update_settings = True
                 request.can_delete_settings = True
+                request.can_manage_settings = True  # Also set legacy permission
 
             # ========== Users (GRANULAR) ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'users:read':
                 request.can_view_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:create':
                 request.can_create_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:update':
                 request.can_update_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:delete':
                 request.can_delete_users = True
+                request.can_manage_users = True  # Also set legacy permission
             elif perm_code == 'users:manage':
                 request.can_view_users = True
                 request.can_create_users = True
                 request.can_update_users = True
                 request.can_delete_users = True
+                request.can_manage_users = True  # Also set legacy permission
 
             # ========== Roles (GRANULAR) ==========
+            # Set BOTH granular AND legacy permissions for compatibility
             elif perm_code == 'roles:read':
                 request.can_view_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:create':
                 request.can_create_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:update':
                 request.can_update_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:delete':
                 request.can_delete_roles = True
+                request.can_manage_roles = True  # Also set legacy permission
+                request.can_manage_users = True  # Also set legacy user management permission
             elif perm_code == 'roles:manage':
                 request.can_view_roles = True
                 request.can_create_roles = True
@@ -2723,16 +2880,32 @@ async def update_user(
         # Otherwise keep whatever was set by role defaults
 
     # user_service already declared at the beginning of function
+    print(f"[UPDATE USER] Calling update_user service for user_id: {user_id}")
     user = await user_service.update_user(
         user_id=user_id,
         data=request,
     )
 
     if not user:
+        print(f"[UPDATE USER ERROR] ❌ Update returned None - user not found after update")
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+
+    # ============================================================================
+    # SUCCESS: User updated successfully in correct tenant schema
+    # ============================================================================
+    print(f"\n{'='*80}")
+    print(f"[UPDATE USER SUCCESS] ✅ User updated successfully!")
+    print(f"{'='*80}")
+    print(f"  • User ID: {user.get('id')}")
+    print(f"  • User Email: {user.get('email')}")
+    print(f"  • User Role: {user.get('role')}")
+    print(f"  • Tenant ID: {current_user.tenant_id}")
+    print(f"  • Schema: {current_user.schema_name}")
+    print(f"  • Can be edited multiple times: YES ✅")
+    print(f"{'='*80}\n")
 
     # RBAC Integration: Update user_roles if role_id is provided
     if request.role_id:

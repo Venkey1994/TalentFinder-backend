@@ -303,7 +303,6 @@ class OdooScoringService:
                 reasoning = "Invalid result format"
 
             is_essential = criterion_key in essential_criteria
-            eligible = score_val >= 7  # Pass threshold
 
             # Sum raw scores (for display/debugging)
             if is_essential:
@@ -311,20 +310,20 @@ class OdooScoringService:
             else:
                 non_essential_raw_total += score_val
 
-            # PASS/FAIL weighted scoring (for final score calculation)
-            # Score >= 7 = PASS = gets full percentage allocation
-            # Score < 7 = FAIL = gets 0%
-            if eligible:  # PASS
-                if is_essential:
-                    essential_result += percentage_for_one_essential
-                    earned_pct = percentage_for_one_essential
-                else:
-                    non_essential_result += percentage_for_one_non_essential
-                    earned_pct = percentage_for_one_non_essential
-            else:  # FAIL
-                earned_pct = 0.0
+            # PROPORTIONAL SCORING - No threshold, use actual score percentage
+            # Calculate earned percentage based on actual score (0-10 scale)
+            # If score is 6/10 and max percentage is 30%, earned = (6/10) * 30 = 18%
+            if is_essential:
+                max_pct = percentage_for_one_essential
+                earned_pct = (score_val / 10.0) * max_pct
+                essential_result += earned_pct
+            else:
+                max_pct = percentage_for_one_non_essential
+                earned_pct = (score_val / 10.0) * max_pct
+                non_essential_result += earned_pct
 
-            jd_score = "Eligible" if eligible else "Not Eligible"
+            # Display score value directly without pass/fail threshold
+            jd_score = f"{score_val:.1f}/10"
 
             # Calculate percentage string for display (earned/max)
             if is_essential:
@@ -334,7 +333,7 @@ class OdooScoringService:
 
             criteria_scores[criterion_key] = {
                 "score": score_val,
-                "eligible": eligible,
+                "eligible": True,  # Always true now (no threshold)
                 "reasoning": reasoning,
                 "is_essential": is_essential,
                 "jd_score": jd_score,
@@ -374,27 +373,28 @@ class OdooScoringService:
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # Final score: Only add non-essential if essential >= 60%
-        # This matches DevRMS behavior where failing essential criteria means
-        # non-essential scores don't contribute
-        if essential_result >= 60.0:
-            overall_score = round(essential_result + non_essential_result, 2)
+        # Final score: Always add essential + non-essential (no threshold requirement)
+        overall_score = round(essential_result + non_essential_result, 2)
+
+        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, proportional weighted={essential_result:.2f}/60")
+        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, proportional weighted={non_essential_result:.2f}/40")
+        print(f"[ODOO-SCORING] Overall Score: {essential_result:.2f} + {non_essential_result:.2f} = {overall_score}%")
+
+        # ============================================================
+        # Determine match status based on overall score (proportional scoring)
+        # ============================================================
+        # Use overall_score (0-100%) to determine match status
+        if overall_score >= 70:
+            match_status = "exact_match"
+            match_reasoning = f"Strong match with {overall_score:.0f}% overall score. Candidate meets requirements well."
+        elif overall_score >= 50:
+            match_status = "partial_match"
+            match_reasoning = f"Partial match with {overall_score:.0f}% overall score. Candidate shows potential with some gaps."
         else:
-            overall_score = round(essential_result, 2)
+            match_status = "no_match"
+            match_reasoning = f"Limited match with {overall_score:.0f}% overall score. Significant gaps in key requirements."
 
-        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, pass/fail weighted={essential_result}/60")
-        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, pass/fail weighted={non_essential_result}/40")
-        print(f"[ODOO-SCORING] Overall Score: {essential_result} + {non_essential_result if essential_result >= 60 else 0} = {overall_score}%")
-        print(f"[ODOO-SCORING] (Non-essential {'added' if essential_result >= 60 else 'NOT added - essential < 60%'})")
-
-        # ============================================================
-        # Use AI to determine match status (like DevRMS find_relavant_irrelavant)
-        # ============================================================
-        match_status, match_reasoning = await self.determine_match_status_with_ai(
-            criteria_scores=criteria_scores,
-            essential_criteria=essential_criteria,
-            jd_description=jd_description if 'jd_description' in dir() else ""
-        )
+        print(f"[ODOO-SCORING] Match Status: {match_status} (based on {overall_score:.0f}% score)")
 
         # Build detailed breakdown for UI display - ONLY INCLUDE EVALUATED CRITERIA
         required_breakdown = []
@@ -842,8 +842,13 @@ Resume:
 
     async def evaluate_must_have_skills(self, resume_text: str, must_have_skills: List[str], job_title: str, jd_description: str) -> Tuple[str, float, str]:
         """Evaluate must-have skills alignment - EXACT ODOO PROMPT (Full Version)"""
-        skills_str = ", ".join(must_have_skills) if must_have_skills else "False"
-        if skills_str == "False":
+        # Check if must_have_skills is empty or None before processing
+        if not must_have_skills or len(must_have_skills) == 0:
+            return None
+
+        skills_str = ", ".join(must_have_skills)
+        # Additional check for empty string after join
+        if not skills_str or skills_str.strip() == "":
             return None
 
         system_prompt = """
@@ -930,8 +935,13 @@ Resume:
 
     async def evaluate_must_have_comments(self, resume_text: str, must_have_comments: List[str]) -> Tuple[str, float, str]:
         """Evaluate must-have comments/requirements - EXACT ODOO PROMPT"""
-        comments_str = ", ".join(must_have_comments) if must_have_comments else "False"
-        if comments_str == "False":
+        # Check if must_have_comments is empty or None before processing
+        if not must_have_comments or len(must_have_comments) == 0:
+            return None
+
+        comments_str = ", ".join(must_have_comments)
+        # Additional check for empty string after join
+        if not comments_str or comments_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1114,8 +1124,13 @@ Candidate Resume: {resume_text if resume_text else "False"}
 
     async def evaluate_nice_to_have_skills(self, resume_text: str, nice_to_have_skills: List[str]) -> Tuple[str, float, str]:
         """Evaluate nice-to-have skills - EXACT ODOO PROMPT (Full Version)"""
-        skills_str = ", ".join(nice_to_have_skills) if nice_to_have_skills else "False"
-        if skills_str == "False":
+        # Check if nice_to_have_skills is empty or None before processing
+        if not nice_to_have_skills or len(nice_to_have_skills) == 0:
+            return None
+
+        skills_str = ", ".join(nice_to_have_skills)
+        # Additional check for empty string after join
+        if not skills_str or skills_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1179,8 +1194,13 @@ Resume:
 
     async def evaluate_nice_to_have_comments(self, resume_text: str, nice_to_have_comments: List[str]) -> Tuple[str, float, str]:
         """Evaluate nice-to-have comments/preferences - EXACT ODOO PROMPT"""
-        comments_str = ", ".join(nice_to_have_comments) if nice_to_have_comments else "False"
-        if comments_str == "False":
+        # Check if nice_to_have_comments is empty or None before processing
+        if not nice_to_have_comments or len(nice_to_have_comments) == 0:
+            return None
+
+        comments_str = ", ".join(nice_to_have_comments)
+        # Additional check for empty string after join
+        if not comments_str or comments_str.strip() == "":
             return None
 
         system_prompt = """

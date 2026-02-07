@@ -2068,7 +2068,8 @@ async def download_scorecard_pdf(
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
         candidate_name=resume.candidate_name or "Unknown Candidate",
         job_title=jd.title,
-        job_id=str(jd.id)[:8].upper(),
+        job_id=jd.job_id or str(jd.id),  # Use human-readable job_id (e.g., JD-001) or fallback to UUID
+        jd_version=jd.current_version or 1,  # Pass JD version number
         overall_score=float(score.overall_score or 0),
         criteria_scores=criteria_scores,
         score_breakdown=breakdown,
