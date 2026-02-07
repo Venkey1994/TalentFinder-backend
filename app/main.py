@@ -59,6 +59,8 @@ from app.routers import (
     sessions,
     api_keys,
     integrations,
+    webhooks,
+    disputes,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -432,6 +434,8 @@ app.include_router(user_column_preferences.router, prefix="/api/v1", tags=["User
 app.include_router(sessions.router, prefix="/api/v1/sessions", tags=["User Sessions"])
 app.include_router(api_keys.router, prefix="/api/v1/api-keys", tags=["API Keys"])
 app.include_router(integrations.router, prefix="/api/v1/integrations", tags=["Integrations"])
+app.include_router(webhooks.router, prefix="/api/v1", tags=["Webhooks"])
+app.include_router(disputes.router, prefix="/api/v1", tags=["Disputes"])
 
 
 # ---------------------------

@@ -773,10 +773,23 @@ async def track_usage_external(
             if response.status_code == 200:
                 data = response.json()
                 print(f"[USAGE-EXTERNAL] SUCCESS - Recorded: {quota_type} x{amount}")
+
+                # Extract new fields from Control Plane response (DP01)
+                response_data = data.get("data", {})
+                consumption_id = response_data.get("consumption_id")
+                remaining_units = response_data.get("remaining_units", {})
+
+                if consumption_id:
+                    print(f"[USAGE-EXTERNAL] Consumption ID: {consumption_id}")
+                if remaining_units:
+                    print(f"[USAGE-EXTERNAL] Remaining units: {remaining_units}")
+
                 return {
                     "status": "success",
                     "recorded": True,
                     "data": data,
+                    "consumption_id": consumption_id,  # NEW: For dispute filing
+                    "remaining_units": remaining_units,  # NEW: Real-time balances
                 }
             elif response.status_code == 402:
                 # Quota exhausted
