@@ -2735,6 +2735,7 @@ async def get_result_details(
         .where(
             AssessmentAttempt.id == result_id,
             AssessmentAttempt.assessment_id == assessment_id,
+            AssessmentAttempt.tenant_id == current_user.tenant_id,  # SECURITY: Enforce tenant isolation
         )
     )
     attempt = result.unique().scalar_one_or_none()
@@ -2746,7 +2747,10 @@ async def get_result_details(
     assessment_query = await db.execute(
         select(Assessment)
         .options(joinedload(Assessment.job_description))
-        .where(Assessment.id == assessment_id)
+        .where(
+            Assessment.id == assessment_id,
+            Assessment.tenant_id == current_user.tenant_id,  # SECURITY: Enforce tenant isolation
+        )
     )
     assessment = assessment_query.unique().scalar_one_or_none()
 
@@ -3141,6 +3145,7 @@ async def delete_assessment_result(
         .where(
             AssessmentAttempt.id == result_id,
             AssessmentAttempt.assessment_id == assessment_id,
+            AssessmentAttempt.tenant_id == current_user.tenant_id,  # SECURITY: Enforce tenant isolation
         )
     )
     attempt = result.scalar_one_or_none()
@@ -3188,6 +3193,7 @@ async def delete_assessment_result(
         .where(
             AssessmentInvitation.id == result_id,
             AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.tenant_id == current_user.tenant_id,  # SECURITY: Enforce tenant isolation
         )
     )
     invitation = inv_result.scalar_one_or_none()
