@@ -130,6 +130,11 @@ class EnhancedScoringService:
             "non_essential_score": non_essential_score
         }
 
+        # DEBUG: Log what keys are being stored
+        print(f"[DEBUG] Scoring details keys: {list(criteria_dict.keys())}")
+        print(f"[DEBUG] job_hopping present: {'job_hopping' in criteria_dict}")
+        print(f"[DEBUG] location present: {'location' in criteria_dict}")
+
         # Extract strengths and weaknesses
         score.strengths = evaluation_results[9].get("strengths", [])
         score.weaknesses = evaluation_results[9].get("weaknesses", [])
