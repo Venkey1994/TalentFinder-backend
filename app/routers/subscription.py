@@ -2435,6 +2435,37 @@ async def downgrade_plan(
                 detail=f"Plan with ID {new_plan_id} not found"
             )
 
+        # Validate user count before downgrade - prevent downgrade if too many active users
+        new_max_seats = plan_data.get("max_seats", 5)
+        if new_max_seats > 0:  # Skip check for unlimited plans
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            ) as tenant_db:
+                # Count active users
+                result = await tenant_db.execute(
+                    text("SELECT COUNT(*) FROM users WHERE is_active = true")
+                )
+                active_users = result.scalar() or 0
+
+                if active_users > new_max_seats:
+                    users_to_deactivate = active_users - new_max_seats
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "error": "DOWNGRADE_BLOCKED_USER_LIMIT",
+                            "message": f"Cannot downgrade: You have {active_users} active users, but the new plan allows only {new_max_seats} users.",
+                            "active_users": active_users,
+                            "new_plan_max_seats": new_max_seats,
+                            "users_to_deactivate": users_to_deactivate,
+                            "action_required": f"Please deactivate {users_to_deactivate} user(s) before downgrading to this plan.",
+                            "new_plan_name": plan_data.get("plan_name", "Unknown"),
+                        }
+                    )
+
         # Execute downgrade with PlanDowngradeService
         downgrade_service = PlanDowngradeService(db)
 

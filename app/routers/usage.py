@@ -191,6 +191,28 @@ async def record_usage(
 
     except Exception as e:
         print(f"[USAGE] Error recording usage: {e}")
+
+        # Log audit for usage recording failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USAGE_RECORDING_FAILED,
+                entity_type="quota",
+                details={
+                    "quota_type": request.quota_type,
+                    "amount": request.amount or 1,
+                    "operation_type": request.operation_type,
+                    "resource_id": request.resource_id,
+                    "error_code": "USAGE_RECORDING_ERROR",
+                    "error_message": str(e),
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[USAGE] Audit log failed (non-fatal): {audit_err}")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to record usage: {str(e)}"
