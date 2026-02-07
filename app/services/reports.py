@@ -592,7 +592,8 @@ class ReportService:
         results = results_query.scalars().all()
 
         if not results:
-            raise ValueError("No assessment results found for this assessment")
+            print(f"[REPORTS] No results found for assessment {assessment_id}")
+            raise ValueError(f"No assessment results found for assessment {assessment_id}. The assessment may not have been completed by any candidates yet.")
 
         # Get first result as primary (or specific candidate if filtering)
         primary_result = results[0]
@@ -739,7 +740,19 @@ class ReportService:
         template = AssessmentPDFTemplate(tenant_config={
             'footer_text': f'© {datetime.utcnow().year} {tenant.name if tenant else "TalentFlow"}. All rights reserved.'
         })
+
+        print(f"[PDF GENERATION] Generating PDF for assessment {assessment_id}...")
         pdf_bytes = template.generate(assessment_data)
+
+        # Validate PDF was generated
+        if not pdf_bytes or len(pdf_bytes) == 0:
+            raise ValueError("PDF template returned empty bytes")
+
+        # Verify it's actually a PDF (PDF files start with %PDF)
+        if not pdf_bytes.startswith(b'%PDF'):
+            raise ValueError(f"Generated file is not a valid PDF (starts with: {pdf_bytes[:10]})")
+
+        print(f"[PDF GENERATION] ✓ PDF generated successfully ({len(pdf_bytes):,} bytes)")
 
         # Generate enhanced filename: {Candidate}_{JD}_{Timestamp}.pdf
         candidate_name = invitation.candidate_name.replace(' ', '_').replace('/', '_')
@@ -770,6 +783,7 @@ class ReportService:
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             for assessment_id in assessment_ids:
                 try:
+                    print(f"[BULK PDF] Generating PDF for assessment {assessment_id}...")
                     # Generate individual PDF with enhanced content
                     pdf_result = await self.export_assessment_report(
                         tenant_id=tenant_id,
@@ -781,15 +795,27 @@ class ReportService:
                     pdf_bytes = pdf_result["pdf_bytes"]
                     filename = pdf_result.get("filename", f"Assessment_{assessment_id}.pdf")
 
+                    # Verify we actually got PDF bytes
+                    if not pdf_bytes or len(pdf_bytes) == 0:
+                        raise ValueError("PDF generation returned empty bytes")
+
                     # Add to ZIP
                     zip_file.writestr(filename, pdf_bytes)
+                    print(f"[BULK PDF] ✓ Successfully added {filename} ({len(pdf_bytes)} bytes)")
 
                 except Exception as e:
-                    print(f"[REPORTS] Failed to generate PDF for assessment {assessment_id}: {e}")
-                    # Add error file to ZIP
+                    import traceback
+                    error_details = traceback.format_exc()
+                    print(f"[REPORTS] ❌ Failed to generate PDF for assessment {assessment_id}:")
+                    print(error_details)
+                    # IMPORTANT: Still add the error as a TXT file so user knows what failed
+                    # But we should fix the underlying issue
                     zip_file.writestr(
                         f"Error_{assessment_id}.txt",
-                        f"Failed to generate report: {str(e)}"
+                        f"Failed to generate PDF report for this assessment.\n\n"
+                        f"Error: {str(e)}\n\n"
+                        f"Please contact support if this issue persists.\n\n"
+                        f"Technical Details:\n{error_details}"
                     )
 
         zip_bytes = zip_buffer.getvalue()

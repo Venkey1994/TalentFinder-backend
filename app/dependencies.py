@@ -1627,25 +1627,39 @@ def require_rbac_permission(permission_code: str) -> Callable:
 
             # Fall back to legacy permission check if no RBAC roles or no tenant database
             # ✅ IMPORTANT: Query database for latest permission value, don't use JWT token
-            legacy_permission = _map_rbac_to_legacy_permission(permission_code)
+            # ✅ UPDATED: Check ALL possible permissions (granular + legacy)
+            permission_list = _map_rbac_to_legacy_permission(permission_code)
+            permission_value = False
 
-            if legacy_permission and current_user.database_name:
+            if permission_list and current_user.database_name:
                 # Query database for current permission value (not cached in JWT)
+                # Check ALL permissions in the list (granular first, then legacy)
                 async with TenantDatabaseManager.get_tenant_session(
                     current_user.database_name,
                     current_user.database_host,
                     current_user.database_port
                 ) as tenant_db:
                     from sqlalchemy import text
-                    result = await tenant_db.execute(
-                        text(f"SELECT {legacy_permission} FROM users WHERE id = :user_id"),
-                        {"user_id": current_user.id}
-                    )
-                    row = result.fetchone()
-                    permission_value = row[0] if row else False
-            else:
+                    for perm in permission_list:
+                        try:
+                            result = await tenant_db.execute(
+                                text(f"SELECT {perm} FROM users WHERE id = :user_id"),
+                                {"user_id": current_user.id}
+                            )
+                            row = result.fetchone()
+                            if row and row[0]:  # If ANY permission is True, grant access
+                                permission_value = True
+                                break
+                        except Exception:
+                            # Column might not exist, try next permission
+                            continue
+            elif permission_list:
                 # Fallback to JWT token value if no database connection
-                permission_value = getattr(current_user, legacy_permission, False) if legacy_permission else False
+                # Check ALL permissions in the list
+                for perm in permission_list:
+                    if getattr(current_user, perm, False):
+                        permission_value = True
+                        break
 
             # DEBUG: Disabled for performance
             # print(f"\n[DEBUG PERMISSION CHECK]")
@@ -1677,58 +1691,61 @@ def require_rbac_permission(permission_code: str) -> Callable:
     return permission_checker
 
 
-def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[str]:
-    """Map RBAC permission code to granular boolean permission field"""
+def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[list]:
+    """
+    Map RBAC permission code to list of possible permission fields (granular + legacy).
+    Returns a list to check multiple alternatives (granular first, then legacy fallback).
+    """
     mapping = {
-        # Job Descriptions - map to GRANULAR permissions
-        "jd:create": "can_create_jd",
-        "jd:read": "can_view_jd",  # Changed from can_manage_jd to can_view_jd
-        "jd:update": "can_update_jd",  # Changed from can_manage_jd to can_update_jd
-        "jd:delete": "can_delete_jd",  # Changed from can_manage_jd to can_delete_jd
-        # Resumes - map to GRANULAR permissions
-        "resumes:create": "can_create_resumes",  # Changed from can_upload_resumes
-        "resumes:read": "can_view_resumes_granular",  # Changed to granular version
-        "resumes:update": "can_update_resumes",  # Changed from can_upload_resumes
-        "resumes:delete": "can_delete_resumes",  # Changed from can_upload_resumes
-        # Internal Database - map to GRANULAR permissions
-        "internal_db:create": "can_create_internal_db",
-        "internal_db:read": "can_view_internal_db",  # Changed from can_access_internal_db
-        "internal_db:update": "can_update_internal_db",
-        "internal_db:delete": "can_delete_internal_db",
-        # Assessments - map to GRANULAR permissions
-        "assessments:create": "can_create_assessments",
-        "assessments:read": "can_view_assessments",  # Changed from can_create_assessments
-        "assessments:update": "can_update_assessments",  # Changed from can_create_assessments
-        "assessments:delete": "can_delete_assessments",  # Changed from can_create_assessments
-        # Analytics - map to GRANULAR permissions
-        "analytics:read": "can_view_analytics_granular",  # Changed to granular version
-        "analytics:export": "can_export_analytics",
-        # Settings - map to GRANULAR permissions
-        "settings:read": "can_view_settings",  # Changed from can_manage_settings
-        "settings:update": "can_update_settings",  # Changed from can_manage_settings
-        "settings:delete": "can_delete_settings",
-        # Users - map to GRANULAR permissions
-        "users:create": "can_create_users",  # Changed from can_manage_users
-        "users:read": "can_view_users",  # Changed from can_manage_users
-        "users:update": "can_update_users",  # Changed from can_manage_users
-        "users:delete": "can_delete_users",  # Changed from can_manage_users
-        # Roles - map to GRANULAR permissions
-        "roles:create": "can_create_roles",  # Changed from can_manage_users
-        "roles:read": "can_view_roles",  # Changed from can_manage_users
-        "roles:update": "can_update_roles",  # Changed from can_manage_users
-        "roles:delete": "can_delete_roles",  # Changed from can_manage_users
-        # Billing - GRANULAR permissions
-        "billing:read": "can_view_billing_granular",
-        "billing:update": "can_update_billing",
-        "billing:manage": "can_manage_billing",
-        # Invoices - GRANULAR permissions
-        "invoices:create": "can_create_invoices",
-        "invoices:read": "can_view_invoices_granular",
-        "invoices:update": "can_update_invoices",
-        "invoices:delete": "can_delete_invoices",
-        # Usage - GRANULAR permissions
-        "usage:read": "can_view_usage_granular",
-        "usage:manage": "can_manage_usage",
+        # Job Descriptions - Check granular first, then legacy
+        "jd:create": ["can_create_jd", "can_manage_jd"],
+        "jd:read": ["can_view_jd", "can_manage_jd"],
+        "jd:update": ["can_update_jd", "can_manage_jd"],
+        "jd:delete": ["can_delete_jd", "can_manage_jd"],
+        # Resumes - Check granular first, then legacy
+        "resumes:create": ["can_create_resumes", "can_upload_resumes"],
+        "resumes:read": ["can_view_resumes_granular", "can_view_resumes"],
+        "resumes:update": ["can_update_resumes", "can_upload_resumes"],
+        "resumes:delete": ["can_delete_resumes", "can_upload_resumes"],
+        # Internal Database - Check granular first, then legacy
+        "internal_db:create": ["can_create_internal_db", "can_access_internal_db"],
+        "internal_db:read": ["can_view_internal_db", "can_access_internal_db"],
+        "internal_db:update": ["can_update_internal_db", "can_access_internal_db"],
+        "internal_db:delete": ["can_delete_internal_db", "can_access_internal_db"],
+        # Assessments - Check granular first, then legacy
+        "assessments:create": ["can_create_assessments"],
+        "assessments:read": ["can_view_assessments", "can_create_assessments"],
+        "assessments:update": ["can_update_assessments", "can_create_assessments"],
+        "assessments:delete": ["can_delete_assessments", "can_create_assessments"],
+        # Analytics - Check granular first, then legacy
+        "analytics:read": ["can_view_analytics_granular", "can_view_analytics"],
+        "analytics:export": ["can_export_analytics", "can_view_analytics"],
+        # Settings - Check granular first, then legacy
+        "settings:read": ["can_view_settings", "can_manage_settings"],
+        "settings:update": ["can_update_settings", "can_manage_settings"],
+        "settings:delete": ["can_delete_settings", "can_manage_settings"],
+        # Users - Check granular first, then legacy
+        "users:create": ["can_create_users", "can_manage_users"],
+        "users:read": ["can_view_users", "can_manage_users"],
+        "users:update": ["can_update_users", "can_manage_users"],
+        "users:delete": ["can_delete_users", "can_manage_users"],
+        # Roles - Check granular first, then legacy
+        "roles:create": ["can_create_roles", "can_manage_users"],
+        "roles:read": ["can_view_roles", "can_manage_users"],
+        "roles:update": ["can_update_roles", "can_manage_users"],
+        "roles:delete": ["can_delete_roles", "can_manage_users"],
+        # Billing - Check granular first, then legacy
+        "billing:read": ["can_view_billing_granular", "can_view_billing"],
+        "billing:update": ["can_update_billing", "can_view_billing"],
+        "billing:manage": ["can_manage_billing", "can_view_billing"],
+        # Invoices - Check granular first, then legacy
+        "invoices:create": ["can_create_invoices", "can_view_invoices"],
+        "invoices:read": ["can_view_invoices_granular", "can_view_invoices"],
+        "invoices:update": ["can_update_invoices", "can_view_invoices"],
+        "invoices:delete": ["can_delete_invoices", "can_view_invoices"],
+        # Usage - Check granular first, then legacy
+        "usage:read": ["can_view_usage_granular", "can_view_usage"],
+        "usage:manage": ["can_manage_usage", "can_view_usage"],
     }
     return mapping.get(permission_code)
 
