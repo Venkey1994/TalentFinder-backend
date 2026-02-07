@@ -2,6 +2,7 @@
 OpenAI Service for AI-powered features
 """
 import json
+import re
 from typing import Optional, List, Dict, Any
 from openai import AsyncOpenAI, OpenAI, RateLimitError, APIError, APIConnectionError, AuthenticationError
 from app.config import settings
@@ -1267,7 +1268,7 @@ Education Level: Extract relevant education from mentioned in the job descriptio
 
 Nice to have skills: (Analyze the job description and extract any technical skills or knowledge areas that are considered "nice to have" for the role. These are skills that would be advantageous but are not essential for the role, such as "knowledge of" certain tools, technologies, or methodologies.
 
-Salary: Extract the salary from the JD. Don't include any spaces in the salary (eg: 2000-30000).
+Salary: Extract the salary from the JD ONLY if explicit salary numbers (like ₹50,000, 5 LPA, 20,00,000, 50000-80000) are clearly mentioned. If NO specific salary numbers are present in the JD text, return null/None for salary, salary_min, and salary_max. Do NOT invent, estimate, or guess salary values. Do NOT infer salary from job title, experience level, or industry. Don't include any spaces in the salary (eg: 2000-30000).
 
 key responsibilities: Extract the main duties, tasks, and responsibilities related to the role with respective experience level if provided from the provided short job description.
 
@@ -1553,6 +1554,25 @@ In Industry if no matching industry means you should return "others", and strict
                 # Leave empty if not extracted - frontend validation will catch it
                 result['industry_type'] = ''
                 safe_print(f"[TalentFlow] No industry_type extracted, leaving empty")
+
+            # === SALARY SANITIZATION ===
+            # Ensure salary values are None when the raw salary text doesn't contain actual numbers
+            # This prevents the AI from hallucinating salary values when none are mentioned in the JD
+            raw_salary = result.get('salary', '')
+            raw_salary_str = str(raw_salary).strip() if raw_salary else ''
+
+            # Check if the raw salary text contains any actual numbers
+            has_salary_numbers = bool(re.search(r'\d', raw_salary_str)) if raw_salary_str else False
+
+            if not has_salary_numbers:
+                # No numbers in salary text - clear all salary fields
+                if result.get('salary_min') is not None or result.get('salary_max') is not None:
+                    safe_print(f"[TalentFlow] SALARY SANITIZATION: No salary numbers in JD text (raw: '{raw_salary_str}'), clearing salary_min={result.get('salary_min')} and salary_max={result.get('salary_max')}")
+                result['salary_min'] = None
+                result['salary_max'] = None
+                result['salary'] = None
+            else:
+                safe_print(f"[TalentFlow] Salary extracted: raw='{raw_salary_str}', min={result.get('salary_min')}, max={result.get('salary_max')}")
 
             safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
