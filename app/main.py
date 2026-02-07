@@ -29,6 +29,7 @@ from app.routers import (
     rbac,
     master_data,
     audits,
+    audit_enforcement,
     subscription,
     support_tickets,
     internal_tickets,
@@ -423,6 +424,7 @@ app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
 app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
 app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
 app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
+app.include_router(audit_enforcement.router, prefix="/api/v1", tags=["Audit Enforcement & Immutability"])
 app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])
 app.include_router(notifications.router, prefix="/api/v1", tags=["Notifications"])
 app.include_router(user_settings.router, prefix="/api/v1/user-settings", tags=["User Settings"])
