@@ -187,6 +187,10 @@ async def list_resumes(
     resume_service = ResumeService(db)
     skills_list = skills.split(",") if skills else None
 
+    # Debug: Log education filter
+    if education:
+        print(f"[EDUCATION-FILTER] Received education filter: '{education}'")
+
     items, total = await resume_service.list_resumes(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data

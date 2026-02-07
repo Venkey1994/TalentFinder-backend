@@ -31,9 +31,43 @@ from app.services.notification import NotificationService
 from app.services.websocket_manager import ws_manager
 from app.config import settings
 from app.models.pending_registration import PendingRegistration
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+async def log_signup_audit(
+    db: AsyncSession,
+    action: AuditAction,
+    email: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    details: Optional[dict] = None,
+    ip_address: Optional[str] = None,
+    user_agent: Optional[str] = None,
+):
+    """
+    Log audit event for signup operations.
+    Uses landlord database since tenant may not exist yet.
+    """
+    try:
+        # For signup operations, we log to landlord DB (public.audit_logs)
+        # tenant_id may be None during early signup stages
+        await log_audit(
+            db=db,
+            tenant_id=tenant_id,
+            user_id=None,  # No user yet during signup
+            action=action,
+            entity_type="signup",
+            details=details or {},
+            ip_address=ip_address,
+            user_agent=user_agent,
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.error(f"[SIGNUP-AUDIT] Failed to log audit: {audit_err}")
+        print(f"[SIGNUP-AUDIT] Audit log failed (non-fatal): {audit_err}")
 
 # DEPRECATED: In-memory storage - now using database (pending_registrations table)
 # pending_registrations: dict[str, dict] = {}
@@ -974,6 +1008,18 @@ async def process_signup_payment(
         try:
             tenant_uuid = PyUUID(tenant_id)
         except ValueError:
+            # Log audit for invalid tenant ID
+            await log_signup_audit(
+                db=db,
+                action=AuditAction.PAYMENT_FAILED,
+                tenant_id=None,
+                details={
+                    "error_code": "INVALID_TENANT_ID",
+                    "error_message": "Invalid tenant ID format",
+                    "tenant_id_provided": tenant_id,
+                    "plan_id": plan_id,
+                },
+            )
             raise HTTPException(status_code=400, detail="Invalid tenant ID")
 
         result = await db.execute(
@@ -983,6 +1029,18 @@ async def process_signup_payment(
         tenant_row = result.fetchone()
 
         if not tenant_row:
+            # Log audit for tenant not found
+            await log_signup_audit(
+                db=db,
+                action=AuditAction.PAYMENT_FAILED,
+                tenant_id=tenant_id,
+                details={
+                    "error_code": "TENANT_NOT_FOUND",
+                    "error_message": "Tenant not found",
+                    "tenant_id": tenant_id,
+                    "plan_id": plan_id,
+                },
+            )
             raise HTTPException(status_code=404, detail="Tenant not found")
 
         database_name = tenant_row[0]
@@ -1034,6 +1092,18 @@ async def process_signup_payment(
             logger.error(f"Error fetching plans from Admin API: {plan_fetch_err}")
 
         if not plan_data:
+            # Log audit for plan not found
+            await log_signup_audit(
+                db=db,
+                action=AuditAction.PLAN_SELECTION_FAILED,
+                tenant_id=tenant_id,
+                details={
+                    "error_code": "PLAN_NOT_FOUND",
+                    "error_message": f"Plan with ID {plan_id} not found",
+                    "plan_id": plan_id,
+                    "billing_interval": billing_interval,
+                },
+            )
             raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found. Please select a valid plan.")
 
         now = datetime.utcnow()
@@ -1089,6 +1159,21 @@ async def process_signup_payment(
                     logger.error(f"Admin API error: status={sync_response.status_code}, detail={error_detail}")
                     print(f"[SIGNUP-PAYMENT] Admin API error: {error_detail}")
 
+                    # Log audit for Admin API failure
+                    await log_signup_audit(
+                        db=db,
+                        action=AuditAction.SUBSCRIPTION_ACTIVATION_FAILED,
+                        tenant_id=tenant_id,
+                        details={
+                            "error_code": "ADMIN_API_ERROR",
+                            "error_message": str(error_detail),
+                            "http_status": sync_response.status_code,
+                            "plan_id": plan_id,
+                            "billing_interval": billing_interval,
+                            "payment_amount": total_amount,
+                        },
+                    )
+
                     # Rollback tenant status to pending since Admin API failed
                     await db.execute(
                         text("""
@@ -1113,6 +1198,20 @@ async def process_signup_payment(
             # Network error, timeout, connection refused, etc.
             logger.error(f"Admin API connection error: {req_err}")
             print(f"[SIGNUP-PAYMENT] Admin API connection error: {req_err}")
+
+            # Log audit for Admin API connection error
+            await log_signup_audit(
+                db=db,
+                action=AuditAction.SUBSCRIPTION_ACTIVATION_FAILED,
+                tenant_id=tenant_id,
+                details={
+                    "error_code": "ADMIN_API_CONNECTION_ERROR",
+                    "error_message": str(req_err),
+                    "plan_id": plan_id,
+                    "billing_interval": billing_interval,
+                    "payment_amount": total_amount,
+                },
+            )
 
             # Rollback tenant status to pending since Admin API failed
             await db.execute(
@@ -1270,6 +1369,23 @@ async def process_signup_payment(
         logger.error(f"Payment processing error: {e}")
         print(f"[SIGNUP-PAYMENT] Error: {e}")
         print(f"[SIGNUP-PAYMENT] Traceback: {traceback.format_exc()}")
+
+        # Log audit for unexpected payment error
+        try:
+            await log_signup_audit(
+                db=db,
+                action=AuditAction.PAYMENT_PROCESSING_ERROR,
+                tenant_id=tenant_id if 'tenant_id' in locals() else None,
+                details={
+                    "error_code": "UNEXPECTED_ERROR",
+                    "error_message": str(e),
+                    "plan_id": plan_id if 'plan_id' in locals() else None,
+                    "billing_interval": billing_interval if 'billing_interval' in locals() else None,
+                },
+            )
+        except Exception as audit_err:
+            logger.error(f"Failed to log audit: {audit_err}")
+
         raise HTTPException(
             status_code=500,
             detail=f"Payment processing failed: {str(e)}"

@@ -26,7 +26,13 @@ class AuditAction(str, enum.Enum):
 
     # Tenant Signup & Plan Selection (PS01)
     TENANT_SIGNUP = "tenant_signup"
+    TENANT_SIGNUP_FAILED = "tenant_signup_failed"
+    SIGNUP_EMAIL_VERIFICATION = "signup_email_verification"
+    SIGNUP_EMAIL_VERIFICATION_FAILED = "signup_email_verification_failed"
+    SIGNUP_REGISTRATION_COMPLETED = "signup_registration_completed"
+    SIGNUP_REGISTRATION_FAILED = "signup_registration_failed"
     PLAN_SELECTION = "plan_selection"
+    PLAN_SELECTION_FAILED = "plan_selection_failed"
     BILLING_CYCLE_SELECTION = "billing_cycle_selection"
 
     # User Management
@@ -118,9 +124,12 @@ class AuditAction(str, enum.Enum):
 
     # Subscription Activation & Resource Provisioning (PS02)
     SUBSCRIPTION_ACTIVATION = "subscription_activation"
+    SUBSCRIPTION_ACTIVATION_FAILED = "subscription_activation_failed"
     RESOURCE_PROVISIONING = "resource_provisioning"
+    RESOURCE_PROVISIONING_FAILED = "resource_provisioning_failed"
     PAYMENT_CONFIRMED = "payment_confirmed"
     PAYMENT_FAILED = "payment_failed"
+    PAYMENT_PROCESSING_ERROR = "payment_processing_error"
     ACTIVATION_FAILED = "activation_failed"
     ACTIVATION_ALERT_SENT = "activation_alert_sent"
 

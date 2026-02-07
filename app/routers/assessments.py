@@ -3005,15 +3005,21 @@ async def get_result_details(
     }
 
     # Count violations from ProctoringEvent table for more detailed stats
-    # Event types from frontend: tab_switch, window_blur, copy_attempt, paste_attempt,
-    # voice_detected, multiple_voices, camera_disabled, microphone_disabled,
-    # camera_obstructed, screenshot_attempt, screen_recording_attempt
+    # Event types from frontend:
+    # - tab_switch: User switched to another tab within browser
+    # - window_blur: User clicked outside browser window (to another app)
+    # - copy_attempt, paste_attempt: Clipboard usage
+    # - camera_disabled, camera_obstructed, microphone_disabled: Video/audio violations
+    # - voice_detected, multiple_voices: Voice detection violations
+    # - screenshot_attempt, screen_recording_attempt: Screen capture attempts
+
     # Define all known event types for proper categorization
     known_event_types = [
         'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
         'camera_disabled', 'camera_obstructed', 'microphone_disabled',
         'voice_detected', 'multiple_voices',
-        'fullscreen_exit', 'screenshot_attempt', 'screen_recording_attempt'
+        'screenshot_attempt', 'screen_recording_attempt'
+        # NOTE: fullscreen_exit removed - fullscreen mode is no longer required
     ]
 
     try:
@@ -3027,8 +3033,9 @@ async def get_result_details(
                 func.count().filter(ProctoringEvent.event_type.in_(['camera_disabled', 'camera_obstructed', 'microphone_disabled'])).label('video_violations'),
                 # Voice violations: voice_detected, multiple_voices
                 func.count().filter(ProctoringEvent.event_type.in_(['voice_detected', 'multiple_voices'])).label('voice_violations'),
-                # Fullscreen/screenshot attempts
-                func.count().filter(ProctoringEvent.event_type.in_(['fullscreen_exit', 'screenshot_attempt', 'screen_recording_attempt'])).label('fullscreen_exits'),
+                # Screen capture attempts (screenshot, screen recording)
+                # NOTE: fullscreen_exit removed from this count
+                func.count().filter(ProctoringEvent.event_type.in_(['screenshot_attempt', 'screen_recording_attempt'])).label('screen_capture_attempts'),
                 # Other uncategorized events (helps debug missing event types)
                 func.count().filter(~ProctoringEvent.event_type.in_(known_event_types)).label('other_violations'),
                 func.count().label('total'),
@@ -3043,9 +3050,11 @@ async def get_result_details(
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
         proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
-        proctoring_stats["fullscreen_exit_count"] = v_counts.fullscreen_exits or 0
+        proctoring_stats["fullscreen_exit_count"] = 0  # Disabled - fullscreen no longer required
+        proctoring_stats["screen_capture_count"] = v_counts.screen_capture_attempts or 0
         proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
-        # Calculate total as sum of all violations (including other/unknown types)
+
+        # Calculate total violations (excluding fullscreen_exit)
         proctoring_stats["total_violations"] = (
             proctoring_stats["tab_switch_count"] +
             proctoring_stats["copy_count"] +
@@ -3053,13 +3062,26 @@ async def get_result_details(
             proctoring_stats["window_blur_count"] +
             proctoring_stats["video_violation_count"] +
             proctoring_stats["voice_violation_count"] +
-            proctoring_stats["fullscreen_exit_count"] +
+            proctoring_stats["screen_capture_count"] +
             proctoring_stats["other_violation_count"]
         )
 
-        # Get integrity status and proctoring score from result if available
+        # DYNAMIC INTEGRITY STATUS - Calculate based on violation count
+        # Instead of just reading from database, determine status dynamically
+        total_violations = proctoring_stats["total_violations"]
+
+        if total_violations == 0:
+            calculated_integrity = "clean"
+        elif total_violations <= 5:
+            calculated_integrity = "flagged"  # Minor violations (1-5)
+        else:
+            calculated_integrity = "suspicious"  # Significant violations (6+)
+
+        # Use calculated status (more accurate than static database value)
+        proctoring_stats["integrity_status"] = calculated_integrity
+
+        # Get proctoring score from result if available
         if assessment_result:
-            proctoring_stats["integrity_status"] = assessment_result.integrity_status or "clean"
             proctoring_stats["proctoring_score"] = float(assessment_result.proctoring_score) if assessment_result.proctoring_score else None
 
     except Exception as e:

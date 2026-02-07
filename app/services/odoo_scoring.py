@@ -116,27 +116,52 @@ class OdooScoringService:
         else:
             print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
 
-        # Job Hopping - skip for entry-level candidates (0-1 year experience)
-        # DevRMS rule: "If a Candidate's resume is an Intern or minimal year of experience, do not return Anything"
+        # Job Hopping - skip for entry-level candidates (0-2 years experience)
+        # Business Rule: Job hopping not relevant for entry-level positions (0-2 years)
+        # Only evaluate for mid-level+ positions (3+ years experience)
+        print(f"[JOB-HOPPING-DEBUG] ===== CHECKING JOB HOPPING LOGIC =====")
+        print(f"[JOB-HOPPING-DEBUG] experience_level string: '{experience_level}'")
         skip_job_hopping = False
         exp_lower = experience_level.lower() if experience_level else ""
-        if "entry" in exp_lower or "0-1" in exp_lower or "0-0" in exp_lower or "junior" in exp_lower:
-            skip_job_hopping = True
-        # Also check if experience_min/max indicates entry level (extract from string like "Junior Level (0-2 years)")
+
+        # Extract experience_min and exp_max from string like "Junior Level (0-2 years)" or "Mid Level (3-5 years)"
+        # Use ONLY the numeric extraction to determine if job hopping should be skipped
         if experience_level:
             import re
             match = re.search(r'\((\d+)-(\d+)', experience_level)
             if match:
                 exp_min = int(match.group(1))
-                if exp_min <= 1:
-                    skip_job_hopping = True
+                exp_max = int(match.group(2))
+                print(f"[JOB-HOPPING-DEBUG] Regex extracted: exp_min={exp_min}, exp_max={exp_max}")
+                print(f"[JOB-HOPPING-DEBUG] max(exp_min, exp_max) = {max(exp_min, exp_max)}")
 
+                # Skip job hopping for 0-2 years (entry-level)
+                if max(exp_min, exp_max) <= 2:
+                    skip_job_hopping = True
+                    print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry-level ({exp_min}-{exp_max} years <= 2)")
+                    print(f"[ODOO-SCORING] Job hopping skipped: entry-level ({exp_min}-{exp_max} years <= 2 years)")
+                else:
+                    skip_job_hopping = False
+                    print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - Experience level ({exp_min}-{exp_max} years > 2)")
+            # Fallback: check for "entry" or "junior" keywords only if regex didn't match
+            elif "entry" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry keyword found (no numeric range)")
+            elif "junior" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Junior keyword found (no numeric range)")
+            else:
+                # No numeric range and no entry/junior keywords - assume mid-level+
+                skip_job_hopping = False
+                print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - No entry/junior keywords")
+
+        print(f"[JOB-HOPPING-DEBUG] Final decision: skip_job_hopping = {skip_job_hopping}")
         if not skip_job_hopping:
             tasks.append(self.evaluate_job_hopping(resume_text))
             criterion_names.append("job_hopping")
-            print(f"[ODOO-SCORING] Including: job_hopping")
+            print(f"[ODOO-SCORING] ✅✅✅ Including: job_hopping ✅✅✅")
         else:
-            print(f"[ODOO-SCORING] SKIPPING: job_hopping (entry-level candidate, experience: {experience_level})")
+            print(f"[ODOO-SCORING] ❌❌❌ SKIPPING: job_hopping (entry-level candidate, experience: {experience_level}) ❌❌❌")
 
         # Nice to Have Skills - only evaluate if provided
         if nice_to_have_skills and len(nice_to_have_skills) > 0:
