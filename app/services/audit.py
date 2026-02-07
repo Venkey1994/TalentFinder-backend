@@ -550,8 +550,15 @@ class AuditService:
         params["limit"] = page_size
         params["offset"] = offset
 
-        # Try to join with unit_consumption_logs for additional data, fall back if table doesn't exist
-        try:
+        # Check if unit_consumption_logs table exists before attempting JOIN
+        # (avoids transaction abort from failed query)
+        ucl_check = await self.db.execute(text(
+            "SELECT EXISTS (SELECT FROM information_schema.tables "
+            "WHERE table_name = 'unit_consumption_logs')"
+        ))
+        has_ucl_table = ucl_check.scalar()
+
+        if has_ucl_table:
             # Join with unit_consumption_logs to get balance_before, balance_after, status
             query_sql = f"""
                 SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
@@ -563,31 +570,23 @@ class AuditService:
                 ORDER BY a.created_at DESC
                 LIMIT :limit OFFSET :offset
             """
-
             result = await self.db.execute(text(query_sql), params)
             audit_logs = result.fetchall()
             print(f"[AUDIT-QUERY] Fetched {len(audit_logs)} rows (with unit consumption data)")
-        except Exception as e:
-            # If unit_consumption_logs doesn't exist, run simpler query without join
-            error_str = str(e).lower()
-            if "unit_consumption_logs" in error_str and ("does not exist" in error_str or "relation" in error_str):
-                print(f"[AUDIT-QUERY] unit_consumption_logs table not found, running query without join")
-                # Query without the join - will return None for consumption fields
-                query_sql_simple = f"""
-                    SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
-                           a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
-                           NULL::text as consumption_status, NULL::numeric as balance_before, NULL::numeric as balance_after
-                    FROM audit_logs a
-                    WHERE {where_clause}
-                    ORDER BY a.created_at DESC
-                    LIMIT :limit OFFSET :offset
-                """
-                result = await self.db.execute(text(query_sql_simple), params)
-                audit_logs = result.fetchall()
-                print(f"[AUDIT-QUERY] Fetched {len(audit_logs)} rows (without unit consumption data)")
-            else:
-                # Re-raise if it's a different error
-                raise
+        else:
+            # Query without the join - will return None for consumption fields
+            query_sql_simple = f"""
+                SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
+                       a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
+                       NULL::text as consumption_status, NULL::numeric as balance_before, NULL::numeric as balance_after
+                FROM audit_logs a
+                WHERE {where_clause}
+                ORDER BY a.created_at DESC
+                LIMIT :limit OFFSET :offset
+            """
+            result = await self.db.execute(text(query_sql_simple), params)
+            audit_logs = result.fetchall()
+            print(f"[AUDIT-QUERY] Fetched {len(audit_logs)} rows (without unit consumption data)")
 
         # Fetch user information for the logs
         user_ids = [log.user_id for log in audit_logs if log.user_id]
