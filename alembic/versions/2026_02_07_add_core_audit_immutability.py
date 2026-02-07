@@ -1,6 +1,6 @@
 """Add immutability triggers to core audit tables
 
-Revision ID: 2026_02_07_core_audit_immutability
+Revision ID: core_audit_imm_feb26
 Revises: [previous_revision]
 Create Date: 2026-02-07 15:30:00.000000
 
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision = '2026_02_07_core_audit_immutability'
+revision = 'core_audit_imm_feb26'
 down_revision = None  # Set to previous migration
 branch_labels = None
 depends_on = None

@@ -203,35 +203,61 @@ class ResumeService:
             query = query.where(Resume.location.ilike(f"%{location}%"))
 
         if education:
-            # Normalize education filter to handle variations (Bachelor's/Bachelor/Bachelors, etc.)
-            # Remove apostrophes and special characters, then search for variations
-            education_normalized = education.replace("'", "").replace("'", "")
+            print(f"[EDUCATION-FILTER-SERVICE] Processing education filter: '{education}'")
 
-            # Build OR conditions for common variations
+            # Map master data codes to search patterns
+            # Codes: diploma, associate, bachelors, masters, doctorate, none, others
+            education_code = education.strip().lower()
             education_conditions = []
 
-            # Add original search term
-            education_conditions.append(
-                func.cast(Resume.education, String).ilike(f"%{education}%")
-            )
+            if education_code == "bachelors":
+                # Match: "Bachelor", "Bachelors", "B.Tech", "BCA", "B.E", "B.A", "B.Sc", etc.
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Bachelor's degrees")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%bachelor%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%bachelors%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.tech%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.e%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%bca%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.a%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.sc%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.com%"))
 
-            # If searching for "Bachelor", also match "Bachelors"
-            if "bachelor" in education_normalized.lower():
-                education_conditions.append(
-                    func.cast(Resume.education, String).ilike(f"%bachelor%")
-                )
-                education_conditions.append(
-                    func.cast(Resume.education, String).ilike(f"%bachelors%")
-                )
+            elif education_code == "masters":
+                # Match: "Master", "Masters", "M.Tech", "MCA", "M.E", "M.A", "M.Sc", "MBA", etc.
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Master's degrees")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%master%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%masters%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.tech%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.e%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%mca%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.a%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.sc%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%mba%"))
 
-            # If searching for "Master", also match "Masters"
-            if "master" in education_normalized.lower():
-                education_conditions.append(
-                    func.cast(Resume.education, String).ilike(f"%master%")
-                )
-                education_conditions.append(
-                    func.cast(Resume.education, String).ilike(f"%masters%")
-                )
+            elif education_code == "doctorate":
+                # Match: "PhD", "Ph.D", "Doctorate", "Doctor of Philosophy"
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Doctorate/PhD")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%phd%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%ph.d%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%doctorate%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%doctor of%"))
+
+            elif education_code == "diploma":
+                # Match: "Diploma"
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Diploma")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%diploma%"))
+
+            elif education_code == "associate":
+                # Match: "Associate Degree", "Associate"
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Associate Degree")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%associate%"))
+
+            else:
+                # For other codes or free text search, use the original value
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for: '{education}'")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%{education}%"))
+
+            print(f"[EDUCATION-FILTER-SERVICE] Total conditions: {len(education_conditions)}")
 
             # Apply OR condition
             query = query.where(or_(*education_conditions))

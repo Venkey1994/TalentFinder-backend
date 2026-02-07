@@ -255,7 +255,6 @@ Return ONLY a JSON object with this exact structure:
     }}
 }}
 """
-
         try:
             response = await self.client.chat.completions.create(
                 model="gpt-4o-mini",
@@ -717,12 +716,34 @@ Return JSON:
             }
 
     async def evaluate_job_hopping(self, jd: JobDescription, resume: Resume) -> Dict:
-        """Criterion 8: Career Stability / Job Hopping"""
+        """
+        Criterion 8: Career Stability / Job Hopping
+
+        IMPORTANT: Job hopping is NOT evaluated for entry-level positions (0-2 years experience).
+        Only evaluated for positions requiring 3+ years of experience.
+        """
         # Handle missing experience requirements gracefully
         exp_min = jd.experience_min if jd.experience_min is not None else 0
         exp_max = jd.experience_max if jd.experience_max is not None else 0
 
-        # Build experience requirement string
+        # ⭐ SKIP JOB HOPPING FOR 0-2 YEARS EXPERIENCE (ENTRY-LEVEL)
+        # Job hopping is not relevant for entry-level positions
+        max_experience = max(exp_min, exp_max)
+
+        if max_experience <= 2:
+            # Entry-level position (0-2 years) - Skip job hopping evaluation
+            return {
+                "name": "Career Stability",
+                "type": "preferred",
+                "score": 7.0,  # Neutral score - not evaluated
+                "reasoning": "Job hopping evaluation not applicable for entry-level positions (0-2 years experience requirement). Career stability is not a key criterion at this experience level.",
+                "evidence": {
+                    "experience_requirement": f"0-{max_experience} years",
+                    "evaluation_status": "Not applicable - Entry level"
+                }
+            }
+
+        # Build experience requirement string for 3+ years positions
         if exp_min > 0 or exp_max > 0:
             if exp_min == exp_max:
                 exp_requirement = f"{exp_min} years"

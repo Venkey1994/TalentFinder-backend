@@ -116,27 +116,52 @@ class OdooScoringService:
         else:
             print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
 
-        # Job Hopping - skip for entry-level candidates (0-1 year experience)
-        # DevRMS rule: "If a Candidate's resume is an Intern or minimal year of experience, do not return Anything"
+        # Job Hopping - skip for entry-level candidates (0-2 years experience)
+        # Business Rule: Job hopping not relevant for entry-level positions (0-2 years)
+        # Only evaluate for mid-level+ positions (3+ years experience)
+        print(f"[JOB-HOPPING-DEBUG] ===== CHECKING JOB HOPPING LOGIC =====")
+        print(f"[JOB-HOPPING-DEBUG] experience_level string: '{experience_level}'")
         skip_job_hopping = False
         exp_lower = experience_level.lower() if experience_level else ""
-        if "entry" in exp_lower or "0-1" in exp_lower or "0-0" in exp_lower or "junior" in exp_lower:
-            skip_job_hopping = True
-        # Also check if experience_min/max indicates entry level (extract from string like "Junior Level (0-2 years)")
+
+        # Extract experience_min and exp_max from string like "Junior Level (0-2 years)" or "Mid Level (3-5 years)"
+        # Use ONLY the numeric extraction to determine if job hopping should be skipped
         if experience_level:
             import re
             match = re.search(r'\((\d+)-(\d+)', experience_level)
             if match:
                 exp_min = int(match.group(1))
-                if exp_min <= 1:
-                    skip_job_hopping = True
+                exp_max = int(match.group(2))
+                print(f"[JOB-HOPPING-DEBUG] Regex extracted: exp_min={exp_min}, exp_max={exp_max}")
+                print(f"[JOB-HOPPING-DEBUG] max(exp_min, exp_max) = {max(exp_min, exp_max)}")
 
+                # Skip job hopping for 0-2 years (entry-level)
+                if max(exp_min, exp_max) <= 2:
+                    skip_job_hopping = True
+                    print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry-level ({exp_min}-{exp_max} years <= 2)")
+                    print(f"[ODOO-SCORING] Job hopping skipped: entry-level ({exp_min}-{exp_max} years <= 2 years)")
+                else:
+                    skip_job_hopping = False
+                    print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - Experience level ({exp_min}-{exp_max} years > 2)")
+            # Fallback: check for "entry" or "junior" keywords only if regex didn't match
+            elif "entry" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry keyword found (no numeric range)")
+            elif "junior" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Junior keyword found (no numeric range)")
+            else:
+                # No numeric range and no entry/junior keywords - assume mid-level+
+                skip_job_hopping = False
+                print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - No entry/junior keywords")
+
+        print(f"[JOB-HOPPING-DEBUG] Final decision: skip_job_hopping = {skip_job_hopping}")
         if not skip_job_hopping:
             tasks.append(self.evaluate_job_hopping(resume_text))
             criterion_names.append("job_hopping")
-            print(f"[ODOO-SCORING] Including: job_hopping")
+            print(f"[ODOO-SCORING] ✅✅✅ Including: job_hopping ✅✅✅")
         else:
-            print(f"[ODOO-SCORING] SKIPPING: job_hopping (entry-level candidate, experience: {experience_level})")
+            print(f"[ODOO-SCORING] ❌❌❌ SKIPPING: job_hopping (entry-level candidate, experience: {experience_level}) ❌❌❌")
 
         # Nice to Have Skills - only evaluate if provided
         if nice_to_have_skills and len(nice_to_have_skills) > 0:
@@ -621,42 +646,15 @@ STEP 4: Write reasoning that explains:
             match_status = matching.lower().replace(" ", "_")
 
             # ============================================================
-            # CRITICAL: Override AI decision based on must_have_skills
-            # must_have_skills is a HARD REQUIREMENT - if it fails, NO MATCH
+            # LIKE DEVRMS: Trust AI decision completely
+            # AI analyzes all criteria holistically and makes nuanced decisions
+            # AI can determine "partial match" even if some scores are < 7
+            # AI considers potential, transferable skills, and overall fit
             # ============================================================
 
-            # Check must_have_skills first - it's a hard requirement
-            must_have_skills_data = criteria_scores.get("must_have_skills", {})
-            must_have_skills_score = must_have_skills_data.get("score", 0) if isinstance(must_have_skills_data, dict) else 0
-
-            # If must_have_skills fails, ALWAYS force "no_match" regardless of AI decision
-            if must_have_skills_score < 7:
-                match_status = "no_match"
-                reasoning = f"Must Have Skills failed (score: {must_have_skills_score}/10). This is a hard requirement - candidate does not have the essential skills for this role. " + reasoning
-                print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills failed ({must_have_skills_score}/10) - forcing No Match")
-            else:
-                # must_have_skills passed, check other essential criteria
-                essential_all_passed = True
-                failed_essential_names = []
-
-                for key in essential_criteria:
-                    data = criteria_scores.get(key, {})
-                    score = data.get("score", 0) if isinstance(data, dict) else 0
-                    if score < 7:
-                        essential_all_passed = False
-                        failed_essential_names.append(key.replace("_", " ").title())
-
-                # If all essential criteria passed, it's exact_match
-                if essential_all_passed and len(essential_criteria) > 0:
-                    match_status = "exact_match"
-                    print(f"[ODOO-SCORING] All essential criteria passed - Exact Match")
-                # If must_have_skills passed but others failed, it's partial_match
-                elif failed_essential_names:
-                    match_status = "partial_match"
-                    reasoning = f"Must Have Skills passed, but other criteria failed: {', '.join(failed_essential_names)}. " + reasoning
-                    print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills passed but other essential criteria failed - Partial Match")
-
-            print(f"[ODOO-SCORING] Final Match Status: {match_status}")
+            print(f"[ODOO-SCORING] AI Match Decision: {match_status}")
+            print(f"[ODOO-SCORING] AI Reasoning: {reasoning[:200]}...")
+            print(f"[ODOO-SCORING] Final Match Status: {match_status} (AI decision trusted, no override)")
             return (match_status, reasoning)
 
         except Exception as e:
