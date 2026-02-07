@@ -409,6 +409,54 @@ class AssessmentService:
                     import traceback
                     traceback.print_exc()
 
+                # Create Version 1 in version history (in same transaction)
+                # This ensures version history is always created atomically with the assessment
+                try:
+                    from app.models.assessment import AssessmentVersionHistory
+                    import uuid
+                    from datetime import datetime
+
+                    # Set appropriate change summary based on status
+                    change_summary = "Initial assessment created as draft"
+                    if assessment.status == AssessmentStatus.PUBLISHED or assessment.status == "published":
+                        change_summary = "Initial assessment created and published"
+
+                    # Get user name for version history
+                    from app.models.user import User
+                    user_result = await self.db.execute(
+                        select(User.full_name).where(User.id == user_id)
+                    )
+                    user_name = user_result.scalar() or "Unknown"
+
+                    version_history = AssessmentVersionHistory(
+                        id=uuid.uuid4(),
+                        assessment_id=assessment.id,
+                        version=1,
+                        title=assessment.title,
+                        description=assessment.description,
+                        hr_enabled=assessment.hr_enabled,
+                        hr_percentage=assessment.hr_percentage,
+                        hr_topics=assessment.hr_topics,
+                        technical_enabled=assessment.technical_enabled,
+                        technical_percentage=assessment.technical_percentage,
+                        technical_topics=assessment.technical_topics,
+                        coding_enabled=assessment.coding_enabled,
+                        coding_percentage=assessment.coding_percentage,
+                        coding_topics=assessment.coding_topics,
+                        coding_languages=assessment.coding_languages,
+                        changed_by=user_id,
+                        changed_by_name=user_name,
+                        change_summary=change_summary,
+                        created_at=assessment.created_at or datetime.utcnow(),
+                    )
+                    self.db.add(version_history)
+                    print(f"[VERSION_HISTORY] Created Version 1 for assessment {assessment.id}")
+                except Exception as e:
+                    print(f"[VERSION_HISTORY] Failed to create version history: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    # Don't fail the entire request if version history fails
+
                 await self.db.commit()
                 return assessment
 

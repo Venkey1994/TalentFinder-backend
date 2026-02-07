@@ -1107,43 +1107,8 @@ async def create_assessment(
         jd_number=jd_number,
     )
 
-    # Create Version 1 in version history
-    try:
-        from app.models.assessment import AssessmentVersionHistory, AssessmentStatus
-        import uuid
-
-        # Set appropriate change summary based on status
-        change_summary = "Initial assessment created as draft"
-        if assessment.status == AssessmentStatus.PUBLISHED or assessment.status == "published":
-            change_summary = "Initial assessment created and published"
-
-        version_history = AssessmentVersionHistory(
-            id=uuid.uuid4(),
-            assessment_id=assessment.id,
-            version=1,
-            title=assessment.title,
-            description=assessment.description,
-            hr_enabled=assessment.hr_enabled,
-            hr_percentage=assessment.hr_percentage,
-            hr_topics=assessment.hr_topics,
-            technical_enabled=assessment.technical_enabled,
-            technical_percentage=assessment.technical_percentage,
-            technical_topics=assessment.technical_topics,
-            coding_enabled=assessment.coding_enabled,
-            coding_percentage=assessment.coding_percentage,
-            coding_topics=assessment.coding_topics,
-            coding_languages=assessment.coding_languages,
-            changed_by=current_user.id,
-            changed_by_name=current_user.name,
-            change_summary=change_summary,
-            created_at=assessment.created_at,
-        )
-        db.add(version_history)
-        await db.commit()
-        print(f"[VERSION_HISTORY] Created Version 1 for assessment {assessment.id}")
-    except Exception as e:
-        print(f"[VERSION_HISTORY] Failed to create version history: {e}")
-        # Don't fail the request if version history fails
+    # NOTE: Version 1 history is now created automatically in the service layer
+    # during assessment creation (same transaction) to avoid foreign key issues
 
     # 💰 DEDUCT AS UNIT: Assessment created successfully, deduct 1 AS unit
     # COMMENTED OUT: No units deducted on assessment creation
