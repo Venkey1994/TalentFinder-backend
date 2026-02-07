@@ -28,6 +28,7 @@ from app.models.job_description import JobDescription
 from app.tenant_db import TenantDatabaseManager
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_email, mask_candidate_name
 
 # Import agents
 from app.agents.question_generator import (
@@ -1955,6 +1956,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 invitation.started_at = datetime.utcnow()
 
                 # AS-27: Log audit trail for assessment start (before commit)
+                # GDPR/DPDP Compliance: Mask candidate PII in audit logs
                 await log_audit(
                     db=db,
                     tenant_id=invitation.tenant_id,
@@ -1965,8 +1967,8 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     details={
                         "assessment_id": str(invitation.assessment_id),
                         "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-                        "candidate_email": invitation.candidate_email,
-                        "candidate_name": invitation.candidate_name,
+                        "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                        "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                         "total_questions": attempt.total_questions or 0,
                     },
                     ip_address=request.client.host if request.client else None,
@@ -3925,6 +3927,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             )
 
             # AS-27: Log audit trail for assessment completion
+            # GDPR/DPDP Compliance: Mask candidate PII in audit logs
             await log_audit(
                 db=db,
                 tenant_id=invitation.tenant_id,
@@ -3935,8 +3938,8 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 details={
                     "assessment_id": str(invitation.assessment_id),
                     "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-                    "candidate_email": invitation.candidate_email,
-                    "candidate_name": invitation.candidate_name,
+                    "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                    "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                     "time_spent_seconds": attempt.time_spent_seconds,
                     "questions_answered": attempt.current_question_index or 0,
                 },
