@@ -545,25 +545,28 @@ class ReportService:
         from app.services.pdf_templates import AssessmentPDFTemplate
         from app.models.tenant import Tenant
         from app.models.user import User as UserModel
-        from app.models.assessment import (
-            AssessmentQuestion, AssessmentAttemptQuestion,
-            AssessmentSection
-        )
+        from app.models.assessment import AssessmentQuizAns
 
         # Fetch assessment with relationships
-        assessment_query = await self.db.execute(
-            select(Assessment)
-            .options(
-                joinedload(Assessment.jd),
+        try:
+            print(f"[PDF GENERATION] Fetching assessment {assessment_id}...")
+            assessment_query = await self.db.execute(
+                select(Assessment)
+                .options(
+                    joinedload(Assessment.job_description),
+                )
+                .where(
+                    Assessment.id == assessment_id,
+                    Assessment.tenant_id == tenant_id
+                )
             )
-            .where(
-                Assessment.id == assessment_id,
-                Assessment.tenant_id == tenant_id
-            )
-        )
-        assessment = assessment_query.scalar_one_or_none()
-        if not assessment:
-            raise ValueError("Assessment not found")
+            assessment = assessment_query.scalar_one_or_none()
+            if not assessment:
+                raise ValueError(f"Assessment {assessment_id} not found in tenant {tenant_id}")
+            print(f"[PDF GENERATION] ✓ Assessment found: {assessment.title}")
+        except Exception as e:
+            print(f"[PDF GENERATION] ❌ Failed to fetch assessment: {e}")
+            raise
 
         # Fetch tenant info
         tenant_query = await self.db.execute(
@@ -607,67 +610,78 @@ class ReportService:
             minutes = (delta.seconds % 3600) // 60
             time_taken = f"{hours}h {minutes}m" if hours > 0 else f"{minutes}m"
 
-        # Fetch detailed section results and questions
+        # Fetch detailed section results and questions using AssessmentQuizAns
         detailed_sections = []
-        sections_query = await self.db.execute(
-            select(AssessmentSection)
-            .where(AssessmentSection.assessment_id == assessment_id)
-            .order_by(AssessmentSection.sequence_number)
+
+        # Fetch all quiz answers for this attempt
+        quiz_query = await self.db.execute(
+            select(AssessmentQuizAns)
+            .where(AssessmentQuizAns.attempt_id == primary_result.attempt_id)
+            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
         )
-        sections = sections_query.scalars().all()
+        quiz_answers = quiz_query.scalars().all()
 
-        for section in sections:
-            # Fetch questions for this section
-            questions_query = await self.db.execute(
-                select(AssessmentQuestion)
-                .where(AssessmentQuestion.section_id == section.id)
-                .order_by(AssessmentQuestion.sequence_number)
-            )
-            questions = questions_query.scalars().all()
+        # Group by round_type (hr, technical, coding)
+        rounds_data = {}
+        for quiz in quiz_answers:
+            round_type = quiz.round_type.lower() if quiz.round_type else 'unknown'
 
-            section_questions = []
-            for question in questions:
-                # Fetch candidate's answer for this question
-                answer_query = await self.db.execute(
-                    select(AssessmentAttemptQuestion)
-                    .where(
-                        AssessmentAttemptQuestion.attempt_id == primary_result.attempt_id,
-                        AssessmentAttemptQuestion.question_id == question.id
-                    )
-                )
-                answer = answer_query.scalar_one_or_none()
+            if round_type not in rounds_data:
+                rounds_data[round_type] = {
+                    'questions': [],
+                    'section_name': round_type.upper(),
+                    'section_type': round_type,
+                }
 
-                section_questions.append({
-                    'question_text': question.question_text,
-                    'question_type': question.question_type,
-                    'candidate_answer': answer.candidate_answer if answer else 'Not answered',
-                    'correct_answer': question.correct_answer,
-                    'is_correct': answer.is_correct if answer else False,
-                    'score': answer.score if answer else 0,
-                    'ai_feedback': answer.ai_feedback if answer else None,
-                })
+            # Get candidate answer based on question type
+            candidate_answer = 'Not answered'
+            if quiz.candidate_answer_text:
+                candidate_answer = quiz.candidate_answer_text
+            elif quiz.candidate_selected_options:
+                candidate_answer = ', '.join(quiz.candidate_selected_options)
+            elif quiz.candidate_code_submission:
+                candidate_answer = f"[Code submitted in {quiz.candidate_code_language or 'unknown'}]"
 
-            # Get section score from result
+            # Get correct answer
+            correct_answer = 'N/A'
+            if quiz.correct_answer:
+                if isinstance(quiz.correct_answer, list):
+                    correct_answer = ', '.join(str(x) for x in quiz.correct_answer)
+                else:
+                    correct_answer = str(quiz.correct_answer)
+
+            rounds_data[round_type]['questions'].append({
+                'question_text': quiz.question_text or 'Question not available',
+                'question_type': quiz.question_type or 'unknown',
+                'candidate_answer': candidate_answer,
+                'correct_answer': correct_answer,
+                'is_correct': quiz.is_correct if quiz.is_correct is not None else False,
+                'score': float(quiz.score) if quiz.score else 0,
+                'ai_feedback': quiz.feedback,
+            })
+
+        # Convert to sections list and add scores
+        for round_type, data in rounds_data.items():
             section_score = 0
-            if section.section_type == 'hr':
+            if round_type == 'hr':
                 section_score = primary_result.hr_score or 0
-            elif section.section_type == 'technical':
+            elif round_type == 'technical':
                 section_score = primary_result.technical_score or 0
-            elif section.section_type == 'coding':
+            elif round_type == 'coding':
                 section_score = primary_result.coding_score or 0
 
             detailed_sections.append({
-                'section_name': section.section_name,
-                'section_type': section.section_type,
-                'score': section_score,
-                'questions': section_questions,
+                'section_name': data['section_name'],
+                'section_type': data['section_type'],
+                'score': float(section_score),
+                'questions': data['questions'],
             })
 
         # Build comprehensive data structure for PDF
         assessment_data = {
             # Header
             'assessment_title': assessment.title,
-            'jd_title': assessment.jd.title if assessment.jd else 'N/A',
+            'jd_title': assessment.job_description.title if assessment.job_description else 'N/A',
 
             # Metadata
             'tenant_name': tenant.name if tenant else 'Unknown Organization',
@@ -688,11 +702,11 @@ class ReportService:
 
             # Job Description Summary
             'jd': {
-                'title': assessment.jd.title if assessment.jd else 'N/A',
-                'department': assessment.jd.department if assessment.jd else 'N/A',
-                'location': assessment.jd.location if assessment.jd else 'N/A',
-                'experience': assessment.jd.required_experience if assessment.jd else 'N/A',
-                'employment_type': assessment.jd.employment_type if assessment.jd else 'N/A',
+                'title': assessment.job_description.title if assessment.job_description else 'N/A',
+                'department': assessment.job_description.department if assessment.job_description else 'N/A',
+                'location': assessment.job_description.location if assessment.job_description else 'N/A',
+                'experience': assessment.job_description.required_experience if assessment.job_description else 'N/A',
+                'employment_type': assessment.job_description.employment_type if assessment.job_description else 'N/A',
             },
 
             # Assessment Overview
@@ -756,7 +770,7 @@ class ReportService:
 
         # Generate enhanced filename: {Candidate}_{JD}_{Timestamp}.pdf
         candidate_name = invitation.candidate_name.replace(' ', '_').replace('/', '_')
-        jd_title = (assessment.jd.title if assessment.jd else 'Assessment').replace(' ', '_').replace('/', '_')
+        jd_title = (assessment.job_description.title if assessment.job_description else 'Assessment').replace(' ', '_').replace('/', '_')
         timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
         filename = f"{candidate_name}_{jd_title}_{timestamp}.pdf"
 
@@ -768,7 +782,7 @@ class ReportService:
             'pdf_bytes': pdf_bytes,
             'filename': filename,
             'candidate_name': invitation.candidate_name,
-            'jd_title': assessment.jd.title if assessment.jd else 'N/A',
+            'jd_title': assessment.job_description.title if assessment.job_description else 'N/A',
         }
 
     async def export_assessment_reports_bulk(
@@ -808,6 +822,15 @@ class ReportService:
                     error_details = traceback.format_exc()
                     print(f"[REPORTS] ❌ Failed to generate PDF for assessment {assessment_id}:")
                     print(error_details)
+
+                    # CRITICAL: Rollback the transaction to clear the failed state
+                    # This allows subsequent assessments to be processed
+                    try:
+                        await self.db.rollback()
+                        print(f"[REPORTS] Transaction rolled back for assessment {assessment_id}")
+                    except Exception as rollback_err:
+                        print(f"[REPORTS] Warning: Rollback failed: {rollback_err}")
+
                     # IMPORTANT: Still add the error as a TXT file so user knows what failed
                     # But we should fix the underlying issue
                     zip_file.writestr(

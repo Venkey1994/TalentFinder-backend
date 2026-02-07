@@ -1635,24 +1635,35 @@ async def get_user(
         current_path = path_result.scalar()
         print(f"[GET USER] Current search_path: {current_path}")
 
+        # IMPORTANT: For editing, return ONLY custom user permissions (not role defaults)
+        # This allows users to customize/remove permissions that come from role defaults
+        # If we merge role permissions here, removed permissions will appear to "come back"
         perm_result = await db.execute(
             text("""
-                SELECT DISTINCT permission_id FROM (
-                    -- Direct user permissions
-                    SELECT permission_id FROM user_permissions
-                    WHERE user_id = :user_id
-                    UNION
-                    -- Role-based permissions
-                    SELECT rp.permission_id
-                    FROM user_roles ur
-                    JOIN role_permissions rp ON ur.role_id = rp.role_id
-                    WHERE ur.user_id = :user_id AND ur.is_active = true
-                ) AS combined_permissions
+                SELECT DISTINCT permission_id
+                FROM user_permissions
+                WHERE user_id = :user_id
             """),
             {"user_id": str(user_id)}
         )
         permission_ids = [row[0] for row in perm_result.fetchall()]
-        print(f"[GET USER] ✓ Found {len(permission_ids)} permission IDs (direct + role-based): {permission_ids}")
+        print(f"[GET USER] ✓ Found {len(permission_ids)} custom permission IDs (user_permissions only): {permission_ids}")
+
+        # Also log role permissions separately for debugging
+        try:
+            role_perms_result = await db.execute(
+                text("""
+                    SELECT DISTINCT rp.permission_id
+                    FROM user_roles ur
+                    JOIN role_permissions rp ON ur.role_id = rp.role_id
+                    WHERE ur.user_id = :user_id AND ur.is_active = true
+                """),
+                {"user_id": str(user_id)}
+            )
+            role_perm_ids = [row[0] for row in role_perms_result.fetchall()]
+            print(f"[GET USER] Role provides {len(role_perm_ids)} default permissions (not included in edit response)")
+        except:
+            pass
     except Exception as e:
         print(f"[GET USER] ❌ Error fetching user permission IDs: {e}")
         import traceback
