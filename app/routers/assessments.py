@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_email, mask_candidate_name
 from app.services.activity_logging import log_assessment_created, log_assessment_invite_sent
 from app.schemas.assessment import (
     AssessmentCreate,
@@ -1054,11 +1055,19 @@ async def create_assessment(
     print(f"[ASSESSMENT-CREATE] Creating assessment (no unit check/deduction on creation)")
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    assessment = await assessment_service.create_assessment(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        data=request,
-    )
+
+    try:
+        assessment = await assessment_service.create_assessment(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            data=request,
+        )
+    except ValueError as e:
+        # Catch JD validation errors (not found, not published, duplicate assessment)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
 
     # Fetch JD title and job_id for response
     from app.models.job_description import JobDescription
@@ -1952,6 +1961,7 @@ async def invite_candidate(
         )
 
     # AS-27: Log audit trail for invitation
+    # GDPR/DPDP Compliance: Mask candidate PII in audit logs
     try:
         await log_audit(
             db=db,
@@ -1963,8 +1973,8 @@ async def invite_candidate(
             details={
                 "assessment_id": str(assessment_id),
                 "assessment_title": assessment.title,
-                "candidate_email": invitation.candidate_email,
-                "candidate_name": invitation.candidate_name,
+                "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                 "invitation_status": invitation.status.value if invitation.status else "pending",
             },
             ip_address=http_request.client.host if http_request.client else None,

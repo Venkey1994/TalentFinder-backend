@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.unit_pool import UnitPoolService
 from app.models.unit_pool import UnitType
+from app.utils.privacy import mask_email
 
 
 class UnitValidationError(HTTPException):
@@ -679,6 +680,7 @@ async def consume_assessment_units(
 
     try:
         # UN04 AC5: Atomic deduction & persistence
+        # GDPR/DPDP Compliance: Mask candidate email in unit consumption logs
         success, remaining, error_msg = await service.consume_units(
             tenant_id=tenant_id,
             unit_type="AS",
@@ -686,7 +688,7 @@ async def consume_assessment_units(
             user_id=user_id,
             entity_type="assessment_attempt",
             entity_id=attempt_id,
-            entity_name=f"Assessment attempt by {candidate_email}",
+            entity_name=f"Assessment attempt by {mask_email(candidate_email)}",  # ✅ GDPR: Masked
             candidate_id=candidate_id,
         )
 
@@ -774,7 +776,7 @@ async def log_assessment_attempt(
                 "user_id": user_id,
                 "candidate_id": candidate_id,
                 "entity_id": attempt_id,
-                "entity_name": f"Assessment {assessment_id} - {candidate_email} ({completion_percentage}% complete)",
+                "entity_name": f"Assessment {assessment_id} - {mask_email(candidate_email)} ({completion_percentage}% complete)",  # ✅ GDPR: Masked
                 "failure_reason": error_message,
                 "created_at": datetime.utcnow(),
             }

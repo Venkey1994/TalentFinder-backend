@@ -194,10 +194,23 @@ Your task is to assess how closely the candidate's job titles align with the job
 **Resume Information**:
 {resume.extracted_text[:2000]}
 
+**Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
+- Mention candidate's current/recent job titles explicitly
+- Compare responsibilities between JD and candidate's roles
+- Explain why there is or isn't a match (be specific)
+- Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
+- If overqualified, clearly state this is NOT a penalty
+
+**Example Good Reasoning**:
+"The candidate's current role as Senior Python Developer (3 years at ABC Corp) closely aligns with the Python Developer position requirements. Their responsibilities include leading development projects, code reviews, and mentoring juniors, which directly match the JD requirements. The senior-level experience demonstrates advanced proficiency in the required skills. This overqualification is an advantage, not a penalty, as the candidate brings additional expertise to the role. Overall, strong title alignment with enhanced capabilities."
+
+**Example Bad Reasoning (TOO SHORT)**:
+"Close match with similar responsibilities"
+
 Return ONLY a JSON object with this exact structure:
 {{
     "score": 8.5,
-    "reasoning": "Candidate's current role as Senior Python Developer closely aligns with the Python Developer position. The core responsibilities match, and senior level is an advantage, not a penalty.",
+    "reasoning": "[DETAILED 3-5 sentence analysis explaining the title match/mismatch]",
     "evidence": {{
         "current_title": "Senior Python Developer",
         "years_in_role": "3 years",
@@ -215,7 +228,7 @@ Return ONLY a JSON object with this exact structure:
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.1,
-                max_tokens=500
+                max_tokens=700  # Increased from 500 for detailed reasoning
             )
 
             result = json.loads(response.choices[0].message.content)
@@ -261,10 +274,24 @@ Evaluate the candidate's experience level against the job requirements.
 
 **IMPORTANT**: More experience is NEVER penalized. 15 years for a 5-8 year role scores 10/10.
 
+**Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
+- State the candidate's total years of experience explicitly
+- Mention which companies/roles contributed to this experience
+- Compare against the required experience range (e.g., "7 years vs 5-8 required")
+- Explain career progression (Junior → Mid → Senior)
+- Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
+- If overqualified, clearly state this is an advantage, not a penalty
+
+**Example Good Reasoning**:
+"The candidate has 7 years of total professional experience in software development. This includes 3 years at ABC Corp as Senior Developer, 2 years at XYZ Tech as Mid-level Developer, and 2 years at StartupCo as Junior Developer. Their experience of 7 years falls perfectly within the required 5-8 year range specified in the JD. The progression from Junior to Senior roles demonstrates continuous growth and increasing responsibilities. The relevant domain experience across multiple companies adds valuable perspective to the role."
+
+**Example Bad Reasoning (TOO SHORT)**:
+"Experience meets requirement"
+
 Return JSON:
 {{
     "score": 8.0,
-    "reasoning": "Candidate has 7 years of relevant experience, which falls within the 5-8 year requirement and demonstrates strong progression.",
+    "reasoning": "[DETAILED 3-5 sentence analysis explaining experience match with specific companies and progression]",
     "evidence": {{
         "total_years": 7,
         "relevant_years": 7,
@@ -282,7 +309,7 @@ Return JSON:
                 ],
                 response_format={"type": "json_object"},
                 temperature=0.1,
-                max_tokens=500
+                max_tokens=700  # Increased from 500 for detailed reasoning
             )
 
             result = json.loads(response.choices[0].message.content)
@@ -326,13 +353,30 @@ Evaluate industry alignment between candidate and job.
 **Candidate Resume**:
 {resume.extracted_text[:1500]}
 
-Score 0-10 based on industry relevance.
+**Scoring (0-10)**:
+- 10: Exact industry match (same industry experience)
+- 7-9: Related industry (transferable experience)
+- 4-6: Different but some overlap
+- 0-3: Completely different industry
+
+**Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
+- List the candidate's previous industries/sectors explicitly
+- Compare against the JD's industry requirement
+- Explain if experience is transferable across industries
+- Mention specific companies and their industries
+- Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
+
+**Example Good Reasoning**:
+"The candidate has worked in the Technology and FinTech industries throughout their career. At ABC Bank (2020-2023), they gained direct experience in financial services technology. Prior role at XYZ Tech (2018-2020) was in general software development for enterprise clients. The JD requires hospitality industry experience, which represents a significant shift. However, customer-facing software skills may be transferable. The industry mismatch is a notable gap."
+
+**Example Bad Reasoning (TOO SHORT)**:
+"Candidate has experience in related industry"
 
 Return JSON:
 {{
     "score": 7.0,
-    "reasoning": "Candidate has experience in related industry",
-    "evidence": {{"industries": ["tech", "fintech"]}}
+    "reasoning": "[DETAILED 3-5 sentence analysis of industry alignment with specific companies and sectors]",
+    "evidence": {{"industries": ["tech", "fintech"], "companies": ["ABC Bank", "XYZ Tech"]}}
 }}
 """
 
@@ -342,7 +386,7 @@ Return JSON:
                 messages=[{"role": "user", "content": prompt}],
                 response_format={"type": "json_object"},
                 temperature=0.1,
-                max_tokens=300
+                max_tokens=700  # Increased from 300 for detailed reasoning
             )
 
             result = json.loads(response.choices[0].message.content)
@@ -366,7 +410,7 @@ Return JSON:
     async def evaluate_must_have_skills(self, jd: JobDescription, resume: Resume) -> Dict:
         """
         Criterion 5: Must-Have Skills (CRITICAL)
-        Uses DevRMS detailed skill evaluation prompt
+        Uses DevRMS detailed skill evaluation prompt with STRUCTURED data
         """
         must_have_skills = jd.must_have_skills or []
 
@@ -379,6 +423,12 @@ Return JSON:
                 "skill_breakdown": {}
             }
 
+        # Extract structured skills data (more reliable than raw text)
+        candidate_skills = resume.skills or []
+        candidate_technical_skills = resume.technical_skills or []
+        candidate_soft_skills = resume.soft_skills or []
+        all_candidate_skills = list(set(candidate_skills + candidate_technical_skills + candidate_soft_skills))
+
         prompt = f"""
 **Must-Have Skills Evaluation**
 
@@ -388,28 +438,45 @@ Evaluate how closely the candidate's skills align with the must-have skills list
 
 **JD Description**: {jd.description[:500]}
 
-**Candidate Resume**:
-{resume.extracted_text[:2000]}
+**Candidate's STRUCTURED Skills** (PARSED FROM RESUME):
+- All Skills: {', '.join(all_candidate_skills) if all_candidate_skills else 'No skills parsed'}
+- Technical Skills: {', '.join(candidate_technical_skills) if candidate_technical_skills else 'None'}
+- General Skills: {', '.join(candidate_skills) if candidate_skills else 'None'}
+
+**Candidate Resume Text** (for additional context):
+{resume.extracted_text[:1500]}
 
 **Evaluation Guidelines**:
 1. Assess Technical Skills: Compare required skills to candidate's demonstrated skills
 2. Check Proficiency Level: Look for evidence of experience (years, projects, certifications)
 3. Consider Equivalent Skills: (e.g., Java experience for C# roles)
+4. IMPORTANT: Give partial credit - if candidate has SOME required skills, acknowledge them in reasoning
 
-**Scoring (0-10)**:
+**Scoring (0-10) - GIVE PARTIAL CREDIT**:
 - 10: All must-have skills present with advanced proficiency
-- 7-9: Most must-have skills present with intermediate+ proficiency
-- 4-6: Some must-have skills missing or basic proficiency
-- 0-3: Most/all must-have skills missing
+- 7-9: Most must-have skills present (75%+) with intermediate+ proficiency
+- 4-6: Some must-have skills present (50%+), partial match
+- 2-3: Few must-have skills present (25-50%), significant gaps
+- 0-1: None or almost no must-have skills present (<25%)
+
+**Reasoning Guidelines**:
+- ALWAYS mention which skills ARE present (if any)
+- Clearly state which skills are MISSING
+- Calculate skill match percentage (e.g., "2 out of 3 skills present = 67%")
+- Be specific and avoid contradictions
+
+Example reasoning:
+- Good: "Candidate has Java (1/3 required skills, 33% match) but is missing Python and OOP concepts, which are critical for this role."
+- Bad: "Candidate does not meet required skills... only has Java... score 0" (contradictory!)
 
 Return JSON with skill-by-skill breakdown:
 {{
-    "score": 9.0,
-    "reasoning": "Candidate demonstrates strong proficiency in most required skills",
+    "score": 3.0,
+    "reasoning": "Candidate demonstrates Java proficiency (1 out of 3 required skills, 33% match) but lacks Python and Object-Oriented Programming (OOP) fundamentals. Partial credit given for Java experience.",
     "skill_breakdown": {{
-        "Python": {{"score": 9, "evidence": "5 years experience, multiple projects"}},
-        "SQL": {{"score": 8, "evidence": "Used extensively in current role"}},
-        "AWS": {{"score": 7, "evidence": "2 years experience, certified"}}
+        "Java": {{"score": 8, "evidence": "3 years experience as Java Developer, Spring Boot"}},
+        "Python": {{"score": 0, "evidence": "No Python experience mentioned"}},
+        "OOP": {{"score": 0, "evidence": "No explicit OOP concepts demonstrated"}}
     }}
 }}
 """
@@ -447,14 +514,83 @@ Return JSON with skill-by-skill breakdown:
 
     async def evaluate_must_have_comments(self, jd: JobDescription, resume: Resume) -> Dict:
         """Criterion 6: Must-Have Requirements (certifications, domain knowledge, etc.)"""
-        # Simplified - can be enhanced based on JD structure
-        return {
-            "name": "Must Have Requirements",
-            "type": "essential",
-            "score": 7.0,
-            "reasoning": "General requirements evaluation",
-            "evidence": {}
-        }
+
+        must_have_comments = jd.must_have_comments or ""
+
+        if not must_have_comments or must_have_comments.strip() == "":
+            return {
+                "name": "Must Have Requirements",
+                "type": "essential",
+                "score": 7.0,
+                "reasoning": "No specific must-have requirements mentioned in JD",
+                "evidence": {}
+            }
+
+        prompt = f"""
+Evaluate candidate's alignment with specific must-have requirements mentioned in JD.
+
+**Must-Have Requirements from JD**:
+{must_have_comments}
+
+**Job Description Context**:
+{jd.description[:500]}
+
+**Candidate Resume**:
+{resume.extracted_text[:1500]}
+
+**Scoring (0-10)**:
+- 10: Meets all must-have requirements completely
+- 7-9: Meets most requirements (70%+)
+- 4-6: Meets some requirements (40-70%)
+- 0-3: Meets few or no requirements (<40%)
+
+**Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
+- List each must-have requirement explicitly
+- State whether candidate meets each requirement (YES/NO)
+- Provide evidence from resume for each requirement
+- Calculate percentage match (e.g., "3 out of 5 requirements met = 60%")
+- Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
+
+**Example Good Reasoning**:
+"The JD specifies 5 must-have requirements: culinary certification, fine dining experience, menu development, team management, and food safety certification. The candidate meets 2 out of 5 requirements (40% match). They have culinary certification from Le Cordon Bleu and 3 years of team management experience leading kitchen staff of 15 people. However, they lack fine dining experience (only casual dining background), no evidence of menu development, and missing food safety certification. The partial match indicates significant gaps in essential requirements."
+
+**Example Bad Reasoning (TOO SHORT)**:
+"General requirements evaluation"
+
+Return JSON:
+{{
+    "score": 4.0,
+    "reasoning": "[DETAILED 3-5 sentence analysis listing each requirement and whether it's met]",
+    "evidence": {{"met": ["certification", "team_mgmt"], "missing": ["fine_dining", "menu_dev", "food_safety"]}}
+}}
+"""
+
+        try:
+            response = await self.client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+                temperature=0.1,
+                max_tokens=700
+            )
+
+            result = json.loads(response.choices[0].message.content)
+
+            return {
+                "name": "Must Have Requirements",
+                "type": "essential",
+                "score": safe_float(result.get("score"), 5.0),
+                "reasoning": result.get("reasoning", ""),
+                "evidence": result.get("evidence", {})
+            }
+        except Exception as e:
+            return {
+                "name": "Must Have Requirements",
+                "type": "essential",
+                "score": 5.0,
+                "reasoning": "Error evaluating must-have requirements",
+                "evidence": {}
+            }
 
     async def evaluate_education(self, jd: JobDescription, resume: Resume) -> Dict:
         """Criterion 7: Education Match"""
@@ -469,13 +605,32 @@ Evaluate candidate's education against requirements.
 **Candidate Resume**:
 {resume.extracted_text[:1500]}
 
-Score 0-10. Higher education than required is NOT penalized.
+**Scoring (0-10)**:
+- 10: Exceeds requirement (Master's for Bachelor's, PhD for Master's)
+- 7-9: Meets requirement exactly
+- 4-6: Slightly below requirement but relevant
+- 0-3: Does not meet education requirement
+
+**IMPORTANT**: Higher education than required is NOT penalized. Master's for Bachelor's role = 10/10.
+
+**Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
+- State the candidate's highest degree, major, and institution
+- Compare against required education explicitly
+- Mention if degree is relevant to the field/role
+- If overqualified, clearly state this is an advantage
+- Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
+
+**Example Good Reasoning**:
+"The candidate holds a Master's degree in Computer Science from Stanford University, which significantly exceeds the Bachelor's degree requirement specified in the JD. Their educational background in CS is directly relevant to the Software Developer position. The advanced degree demonstrates strong theoretical foundation and research capabilities. Additional coursework in Data Structures, Algorithms, and Machine Learning aligns well with the technical requirements. The higher qualification is an asset, not a penalty."
+
+**Example Bad Reasoning (TOO SHORT)**:
+"Master's degree exceeds Bachelor's requirement"
 
 Return JSON:
 {{
     "score": 9.0,
-    "reasoning": "Master's degree exceeds Bachelor's requirement",
-    "evidence": {{"degree": "Master's in Computer Science", "institution": "MIT"}}
+    "reasoning": "[DETAILED 3-5 sentence analysis of education match with degree, major, institution]",
+    "evidence": {{"degree": "Master's in Computer Science", "institution": "MIT", "relevance": "Directly relevant"}}
 }}
 """
 
@@ -485,7 +640,7 @@ Return JSON:
                 messages=[{"role": "user", "content": prompt}],
                 response_format={"type": "json_object"},
                 temperature=0.1,
-                max_tokens=400
+                max_tokens=700  # Increased from 400 for detailed reasoning
             )
 
             result = json.loads(response.choices[0].message.content)
@@ -509,28 +664,44 @@ Return JSON:
     async def evaluate_job_hopping(self, jd: JobDescription, resume: Resume) -> Dict:
         """Criterion 8: Career Stability / Job Hopping"""
         prompt = f"""
-Analyze candidate's career stability and job tenure patterns.
+Analyze candidate's career stability and job tenure patterns in detail.
 
 **Candidate Resume**:
 {resume.extracted_text[:2000]}
 
-Evaluate:
-- Average tenure at each company
-- Frequency of job changes
-- Career progression patterns
+**Your Task**:
+Evaluate the candidate's job hopping pattern and career stability by analyzing:
+1. **List each job/company** with approximate tenure (mention company names and durations)
+2. **Calculate average tenure** across all positions
+3. **Identify patterns**: Are moves for growth? Layoffs? Short stints?
+4. **Industry context**: Is this normal for the industry/role?
 
 **Scoring (0-10)**:
-- 9-10: Stable (3-5+ years average tenure)
-- 5-7: Moderate (1-2 years average)
-- 0-4: High job hopping (< 1 year average)
+- 9-10: Stable career (3-5+ years average tenure, clear growth trajectory)
+- 7-8: Good stability (2-3 years average, reasonable progression)
+- 5-6: Moderate stability (1-2 years average, some concerns)
+- 3-4: Concerning pattern (6 months-1 year average, frequent changes)
+- 0-2: High job hopping (<6 months average, red flag pattern)
 
-Consider: Industry norms, career growth, layoffs vs voluntary changes
+**Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
+- ALWAYS list specific companies and tenure durations (e.g., "Company A: 3 years, Company B: 2 years")
+- Calculate and mention average tenure explicitly (e.g., "Average tenure: 2.5 years across 4 positions")
+- Explain the PATTERN: Are changes for career growth? Promotions? Layoffs?
+- Mention total number of job changes in recent years
+- Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
+- Be specific about dates/years if available in resume
+
+**Example Good Reasoning**:
+"The candidate has held 4 positions over the past 8 years. At ABC Corp (2019-2023, 4 years) as Senior Chef, they demonstrated strong stability. Prior role at XYZ Restaurant (2017-2019, 2 years) shows reasonable tenure. Earlier position at DEF Cafe (2016-2017, 1 year) appears to be an early career move. Average tenure is approximately 2.3 years across all positions, which is acceptable for the hospitality industry. The progression shows growth from Junior to Senior roles, indicating career advancement rather than instability."
+
+**Example Bad Reasoning (TOO SHORT - DON'T DO THIS)**:
+"Stable career with over 3 years in current role"
 
 Return JSON:
 {{
-    "score": 8.0,
-    "reasoning": "Average tenure of 3 years indicates stability with growth-oriented moves",
-    "evidence": {{"average_tenure": "3 years", "total_jobs": 3, "pattern": "stable"}}
+    "score": 8.5,
+    "reasoning": "[DETAILED 3-5 sentence analysis mentioning specific companies, tenure, and patterns]",
+    "evidence": {{"average_tenure": "2.3 years", "total_jobs": 4, "pattern": "stable growth", "longest_tenure": "4 years"}}
 }}
 """
 
@@ -540,7 +711,7 @@ Return JSON:
                 messages=[{"role": "user", "content": prompt}],
                 response_format={"type": "json_object"},
                 temperature=0.1,
-                max_tokens=400
+                max_tokens=600  # Increased from 400 to allow more detailed reasoning
             )
 
             result = json.loads(response.choices[0].message.content)
@@ -580,15 +751,34 @@ Evaluate candidate's nice-to-have/preferred skills.
 **Preferred Skills**: {', '.join(nice_to_have)}
 **Candidate Resume**: {resume.extracted_text[:1500]}
 
-Score 0-10. Missing skills don't disqualify, present skills add bonus points.
+**Scoring (0-10)**:
+- 10: Has all preferred skills with strong proficiency
+- 7-9: Has most preferred skills (70%+)
+- 4-6: Has some preferred skills (30-70%)
+- 0-3: Has few or no preferred skills (<30%)
+
+**IMPORTANT**: Missing nice-to-have skills don't disqualify. Present skills add bonus points.
+
+**Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
+- List which preferred skills the candidate HAS (if any)
+- List which preferred skills are MISSING
+- Calculate percentage match (e.g., "2 out of 4 skills = 50%")
+- Mention proficiency level for skills present
+- Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
+
+**Example Good Reasoning**:
+"The candidate possesses 2 out of 4 preferred skills (50% match). They have Docker experience with 2 years of containerization work at ABC Corp, demonstrating intermediate proficiency. Kubernetes knowledge is evident from recent projects involving orchestration. However, they are missing React (frontend framework) and GraphQL (API technology). While these gaps exist, the presence of 50% of preferred skills adds value. The DevOps-related skills (Docker, K8s) show strong alignment with infrastructure requirements."
+
+**Example Bad Reasoning (TOO SHORT)**:
+"Has some but not all preferred skills"
 
 Return JSON with skill breakdown:
 {{
     "score": 6.5,
-    "reasoning": "Has some but not all preferred skills",
+    "reasoning": "[DETAILED 3-5 sentence analysis listing skills present/missing with percentages]",
     "skill_breakdown": {{
-        "Docker": {{"score": 7, "evidence": "1 year experience"}},
-        "React": {{"score": 5, "evidence": "Basic knowledge"}}
+        "Docker": {{"score": 7, "evidence": "2 years containerization experience"}},
+        "React": {{"score": 0, "evidence": "Not found in resume"}}
     }}
 }}
 """
@@ -599,7 +789,7 @@ Return JSON with skill breakdown:
                 messages=[{"role": "user", "content": prompt}],
                 response_format={"type": "json_object"},
                 temperature=0.1,
-                max_tokens=500
+                max_tokens=700  # Increased from 500 for detailed reasoning
             )
 
             result = json.loads(response.choices[0].message.content)
