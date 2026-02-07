@@ -533,11 +533,15 @@ class ReportService:
         return b""
 
     async def export_assessment_report(
-        self, tenant_id: UUID, assessment_id: UUID, user_id: UUID, format: str = "pdf"
+        self, tenant_id: UUID, assessment_id: UUID, user_id: UUID, format: str = "pdf", result_id: Optional[UUID] = None
     ) -> Dict[str, Any]:
         """
         Export comprehensive assessment report with all results.
         AS-25: Complete implementation with all required content.
+
+        Args:
+            result_id: Optional specific result ID. If provided, generates PDF for that candidate only.
+                      If None, generates PDF for the top-scoring candidate.
 
         Returns:
             Dict with pdf_bytes, filename, candidate_name, jd_title
@@ -547,14 +551,12 @@ class ReportService:
         from app.models.user import User as UserModel
         from app.models.assessment import AssessmentQuizAns
 
-        # Fetch assessment with relationships
+        # Fetch assessment WITHOUT job_description to avoid embedding column issues
         try:
             print(f"[PDF GENERATION] Fetching assessment {assessment_id}...")
+
             assessment_query = await self.db.execute(
                 select(Assessment)
-                .options(
-                    joinedload(Assessment.job_description),
-                )
                 .where(
                     Assessment.id == assessment_id,
                     Assessment.tenant_id == tenant_id
@@ -564,21 +566,49 @@ class ReportService:
             if not assessment:
                 raise ValueError(f"Assessment {assessment_id} not found in tenant {tenant_id}")
             print(f"[PDF GENERATION] ✓ Assessment found: {assessment.title}")
+
+            # Fetch job description separately (avoid embedding column)
+            jd_title = "N/A"
+            jd_data = None
+            if assessment.jd_id:
+                print(f"[PDF GENERATION] Fetching job description {assessment.jd_id}...")
+                from sqlalchemy import text
+                jd_query = await self.db.execute(
+                    text("""
+                        SELECT id, title, description, department, location,
+                               must_have_skills, nice_to_have_skills,
+                               experience_min, experience_max, job_level
+                        FROM job_descriptions
+                        WHERE id = :jd_id
+                    """),
+                    {"jd_id": assessment.jd_id}
+                )
+                jd_row = jd_query.fetchone()
+                if jd_row:
+                    jd_title = jd_row.title
+                    jd_data = {
+                        'id': jd_row.id,
+                        'title': jd_row.title,
+                        'description': jd_row.description,
+                        'department': jd_row.department,
+                        'location': jd_row.location,
+                        'must_have_skills': jd_row.must_have_skills,
+                        'nice_to_have_skills': jd_row.nice_to_have_skills,
+                        'experience_min': jd_row.experience_min,
+                        'experience_max': jd_row.experience_max,
+                        'job_level': jd_row.job_level,
+                    }
+                    print(f"[PDF GENERATION] ✓ Job description loaded: {jd_row.title}")
+
         except Exception as e:
             print(f"[PDF GENERATION] ❌ Failed to fetch assessment: {e}")
             raise
 
-        # Fetch tenant info
-        tenant_query = await self.db.execute(
-            select(Tenant).where(Tenant.id == tenant_id)
-        )
-        tenant = tenant_query.scalar_one_or_none()
-
-        # Fetch user info (who is generating the report)
-        user_query = await self.db.execute(
-            select(UserModel).where(UserModel.id == user_id)
-        )
-        user = user_query.scalar_one_or_none()
+        # Skip tenant/user queries - they're in landlord DB, not tenant schema
+        # Use default values instead
+        tenant = None  # Will use "Unknown Organization" as fallback
+        user = None    # Will use "System" as fallback
+        print(f"[PDF GENERATION] Using default tenant/user values (tenant/user tables not in tenant schema)")
 
         # Fetch assessment results
         results_query = await self.db.execute(
@@ -598,8 +628,16 @@ class ReportService:
             print(f"[REPORTS] No results found for assessment {assessment_id}")
             raise ValueError(f"No assessment results found for assessment {assessment_id}. The assessment may not have been completed by any candidates yet.")
 
-        # Get first result as primary (or specific candidate if filtering)
-        primary_result = results[0]
+        # Get specific result if result_id provided, otherwise use first (highest scoring)
+        if result_id:
+            primary_result = next((r for r in results if r.id == result_id), None)
+            if not primary_result:
+                raise ValueError(f"Result {result_id} not found for assessment {assessment_id}")
+            print(f"[PDF GENERATION] Using specific result: {result_id}")
+        else:
+            primary_result = results[0]
+            print(f"[PDF GENERATION] Using top-scoring result: {results[0].id}")
+
         invitation = primary_result.attempt.invitation
 
         # Calculate time taken
@@ -681,7 +719,7 @@ class ReportService:
         assessment_data = {
             # Header
             'assessment_title': assessment.title,
-            'jd_title': assessment.job_description.title if assessment.job_description else 'N/A',
+            'jd_title': jd_title,
 
             # Metadata
             'tenant_name': tenant.name if tenant else 'Unknown Organization',
@@ -702,20 +740,20 @@ class ReportService:
 
             # Job Description Summary
             'jd': {
-                'title': assessment.job_description.title if assessment.job_description else 'N/A',
-                'department': assessment.job_description.department if assessment.job_description else 'N/A',
-                'location': assessment.job_description.location if assessment.job_description else 'N/A',
-                'experience': assessment.job_description.required_experience if assessment.job_description else 'N/A',
-                'employment_type': assessment.job_description.employment_type if assessment.job_description else 'N/A',
+                'title': jd_data['title'] if jd_data else 'N/A',
+                'department': jd_data['department'] if jd_data else 'N/A',
+                'location': jd_data['location'] if jd_data else 'N/A',
+                'experience': f"{jd_data.get('experience_min', 0)}-{jd_data.get('experience_max', 0)} years" if jd_data else 'N/A',
+                'employment_type': 'N/A',  # Not in jd_data, keep as N/A
             },
 
             # Assessment Overview
             'assessment_overview': {
                 'type': 'AI-Powered Assessment',
-                'total_sections': len(sections),
+                'total_sections': len(detailed_sections),
                 'total_questions': sum(len(s['questions']) for s in detailed_sections),
                 'total_duration': f"{assessment.duration_minutes} minutes" if assessment.duration_minutes else 'N/A',
-                'passing_threshold': assessment.passing_threshold or 70,
+                'passing_threshold': 70,  # Default passing threshold
                 'proctoring_enabled': assessment.proctoring_enabled,
             },
 
@@ -725,7 +763,7 @@ class ReportService:
                 'hr_score': primary_result.hr_score or 0,
                 'technical_score': primary_result.technical_score or 0,
                 'coding_score': primary_result.coding_score or 0,
-                'passed': primary_result.passed,
+                'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
             },
 
             # Detailed Section Results
@@ -741,12 +779,12 @@ class ReportService:
 
             # Final Outcome
             'final_outcome': {
-                'passed': primary_result.passed,
+                'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
                 'overall_score': primary_result.overall_score or 0,
-                'threshold': assessment.passing_threshold or 70,
+                'threshold': primary_result.passing_threshold or 70,
                 'recommendation': primary_result.hiring_recommendation if hasattr(primary_result, 'hiring_recommendation') else 'N/A',
-                'reasoning': primary_result.pass_fail_reasoning if hasattr(primary_result, 'pass_fail_reasoning') else 'Score-based evaluation',
-                'next_steps': 'Contact HR for next steps' if primary_result.passed else 'Thank you for your interest',
+                'reasoning': primary_result.recommendation_reason if hasattr(primary_result, 'recommendation_reason') and primary_result.recommendation_reason else 'Score-based evaluation',
+                'next_steps': 'Contact HR for next steps' if (primary_result.pass_status == 'passed' if primary_result.pass_status else False) else 'Thank you for your interest',
             },
         }
 
@@ -769,10 +807,17 @@ class ReportService:
         print(f"[PDF GENERATION] ✓ PDF generated successfully ({len(pdf_bytes):,} bytes)")
 
         # Generate enhanced filename: {Candidate}_{JD}_{Timestamp}.pdf
+        # Include result ID suffix when generating per-candidate PDFs for uniqueness
         candidate_name = invitation.candidate_name.replace(' ', '_').replace('/', '_')
-        jd_title = (assessment.job_description.title if assessment.job_description else 'Assessment').replace(' ', '_').replace('/', '_')
+        jd_title_safe = (jd_title if jd_title != 'N/A' else 'Assessment').replace(' ', '_').replace('/', '_')
         timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
-        filename = f"{candidate_name}_{jd_title}_{timestamp}.pdf"
+
+        # Add result ID suffix for bulk exports to ensure unique filenames
+        if result_id:
+            result_suffix = f"_{str(primary_result.id)[:8]}"
+            filename = f"{candidate_name}_{jd_title_safe}_{timestamp}{result_suffix}.pdf"
+        else:
+            filename = f"{candidate_name}_{jd_title_safe}_{timestamp}.pdf"
 
         # Sanitize filename
         import re
@@ -782,7 +827,7 @@ class ReportService:
             'pdf_bytes': pdf_bytes,
             'filename': filename,
             'candidate_name': invitation.candidate_name,
-            'jd_title': assessment.job_description.title if assessment.job_description else 'N/A',
+            'jd_title': jd_title,
         }
 
     async def export_assessment_reports_bulk(

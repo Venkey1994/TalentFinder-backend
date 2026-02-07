@@ -59,7 +59,7 @@ from app.schemas.assessment import (
 )
 from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, require_assessment_access
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, require_assessment_access
 from app.models.user import User
 from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns
 
@@ -1007,7 +1007,7 @@ async def get_assessment(
 async def create_assessment(
     request: AssessmentCreate,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1197,7 +1197,7 @@ async def create_assessment(
 async def update_assessment(
     assessment_id: UUID,
     request: AssessmentUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1353,7 +1353,7 @@ async def update_assessment(
 @router.post("/{assessment_id}/publish", response_model=AssessmentResponse)
 async def publish_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1455,7 +1455,7 @@ async def publish_assessment(
 @router.post("/{assessment_id}/close", response_model=AssessmentResponse)
 async def close_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1552,7 +1552,7 @@ async def close_assessment(
 @router.post("/{assessment_id}/archive", response_model=AssessmentResponse)
 async def archive_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1647,7 +1647,7 @@ async def archive_assessment(
 @router.post("/{assessment_id}/unarchive", response_model=AssessmentResponse)
 async def unarchive_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1742,7 +1742,7 @@ async def unarchive_assessment(
 @router.post("/{assessment_id}/move-to-draft", response_model=AssessmentResponse)
 async def move_to_draft(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1837,7 +1837,7 @@ async def move_to_draft(
 @router.delete("/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1896,7 +1896,7 @@ async def invite_candidate(
     assessment_id: UUID,
     request: InvitationCreate,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2022,7 +2022,7 @@ async def invite_candidate(
 async def bulk_invite_candidates(
     assessment_id: UUID,
     request: BulkInvitationCreate,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -3139,7 +3139,7 @@ async def get_result_details(
 async def delete_assessment_result(
     assessment_id: UUID,
     result_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -3250,7 +3250,7 @@ async def delete_assessment_result(
 async def rescore_assessment_result(
     assessment_id: UUID,
     result_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -3443,7 +3443,7 @@ async def generate_candidate_insights(
 async def clone_assessment(
     assessment_id: UUID,
     request: AssessmentCloneRequest = None,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """

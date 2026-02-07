@@ -40,6 +40,7 @@ from app.utils.file_validation import (
 from app.dependencies import (
     get_current_user,
     require_permission,
+    require_rbac_permission,
     require_any_permission,
     get_tenant_db,
     CurrentUser,
@@ -377,7 +378,7 @@ async def list_resumes(
 
 @router.post("/embeddings/regenerate")
 async def regenerate_all_embeddings(
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -656,7 +657,7 @@ async def upload_single_resume(
     request: Request,
     file: UploadFile = File(...),
     folder_id: Optional[UUID] = Form(None),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
@@ -991,7 +992,7 @@ async def upload_bulk_resumes(
     request: Request,
     files: List[UploadFile] = File(...),
     folder_id: Optional[UUID] = Form(None),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("bulk_resume_upload", "create")),  # RBAC05
@@ -1399,7 +1400,7 @@ async def delete_completed_batches(
 @router.post("/upload/resolve-duplicate")
 async def resolve_duplicate(
     request: DuplicateResolutionRequest,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1428,7 +1429,7 @@ async def resolve_duplicate_and_upload(
     existing_resume_id: UUID = Form(...),
     action: str = Form(...),  # 'discard', 'overwrite', 'version'
     folder_id: Optional[UUID] = Form(None),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -1574,7 +1575,7 @@ async def resolve_duplicate_and_upload(
 async def move_resume_to_folder(
     resume_id: UUID,
     folder_id: Optional[UUID] = Body(None, embed=True),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_move", "update")),  # RBAC05
 ):
@@ -1625,7 +1626,7 @@ async def move_resume_to_folder(
 async def archive_resume(
     resume_id: UUID,
     is_archived: bool = Body(..., embed=True),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_archive", "update")),  # RBAC05
 ):
@@ -1658,7 +1659,7 @@ async def archive_resume(
 async def delete_resume(
     resume_id: UUID,
     request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_delete", "delete")),  # RBAC05
@@ -2089,7 +2090,7 @@ async def get_resume_stats(
 @router.post("/{resume_id}/reprocess", response_model=ResumeResponse)
 async def reprocess_resume(
     resume_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2146,7 +2147,7 @@ async def semantic_search_resumes(
 @router.post("/knowledge-base/reload")
 async def reload_knowledge_base(
     recreate: bool = Query(False, description="Recreate vector tables (drops existing data)"),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
 ):
     """
     Reload all resumes into the knowledge base.

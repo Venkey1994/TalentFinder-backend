@@ -1090,6 +1090,7 @@ async def log_permission_denied_audit(
 def require_permission(permission: str) -> Callable:
     """
     Dependency factory to require a specific permission.
+    ✅ UPDATED: Now checks GRANULAR columns from DATABASE, not cached JWT!
     """
     async def permission_checker(
         request: Request,
@@ -1105,7 +1106,34 @@ def require_permission(permission: str) -> Callable:
         if permission == "can_create_assessments" and role == "recruiter":
             return current_user
 
-        if not getattr(current_user, permission, False):
+        # ✅ NEW: Query DATABASE for latest permission value (not JWT)
+        # This ensures we check the GRANULAR column that was synced by RBAC
+        permission_value = False
+        if current_user.database_name:
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    current_user.database_name,
+                    current_user.database_host,
+                    current_user.database_port
+                ) as tenant_db:
+                    # Query the users table for the CURRENT permission value
+                    result = await tenant_db.execute(
+                        text(f"SELECT {permission} FROM users WHERE id = :user_id"),
+                        {"user_id": current_user.id}
+                    )
+                    row = result.fetchone()
+                    if row:
+                        permission_value = row[0] or False
+                        print(f"[PERMISSION CHECK] {permission} = {permission_value} (from DATABASE)")
+            except Exception as e:
+                print(f"[PERMISSION CHECK] Error querying database, falling back to JWT: {e}")
+                # Fall back to JWT if database query fails
+                permission_value = getattr(current_user, permission, False)
+        else:
+            # No database name, use JWT value
+            permission_value = getattr(current_user, permission, False)
+
+        if not permission_value:
             await log_permission_denied_audit(
                 db=db,
                 tenant_id=current_user.tenant_id,
@@ -1611,6 +1639,30 @@ def require_rbac_permission(permission_code: str) -> Callable:
                     )
 
                     if has_permission:
+                        # ✅ NEW: Check permission dependencies
+                        from app.services.permission_dependencies import (
+                            get_missing_dependencies,
+                            get_friendly_error_message
+                        )
+
+                        # Get user's all permissions for dependency check
+                        user_permissions = await RBACService.get_user_permissions(
+                            tenant_db, current_user.id
+                        )
+
+                        missing_deps = get_missing_dependencies(permission_code, user_permissions)
+                        if missing_deps:
+                            error_msg = get_friendly_error_message(permission_code, missing_deps)
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail={
+                                    "error": "MISSING_DEPENDENCIES",
+                                    "message": error_msg,
+                                    "permission": permission_code,
+                                    "missing_dependencies": missing_deps,
+                                }
+                            )
+
                         return current_user
 
                     # Get user's roles to check if they have any RBAC roles assigned

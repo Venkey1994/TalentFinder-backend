@@ -1,7 +1,4 @@
-INFO:     Will watch for changes in these directories: ['/root/staging/talentflow-data-plane-backend']
-INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
-INFO:     Started reloader process [2489464] using WatchFiles
-INFO:     Started server process [2489478]
+INFO:     Started server process [4077528]
 INFO:     Waiting for application startup.
 [CONFIG] Looking for .env at: /root/staging/talentflow-data-plane-backend/.env
 [CONFIG] .env exists: True
@@ -14,243 +11,260 @@ INFO:     Waiting for application startup.
 [OCR-CONFIG] OCR fully configured and enabled
 [INFO] Knowledge base disabled (ENABLE_KNOWLEDGE_BASE=false)
 [STARTUP] Applying CORS middleware with allow_origins=['*']
-2026-01-26 12:47:18,547 INFO sqlalchemy.engine.Engine select pg_catalog.version()
-2026-01-26 12:47:18,547 INFO sqlalchemy.engine.Engine [raw sql] ()
-2026-01-26 12:47:18,549 INFO sqlalchemy.engine.Engine select current_schema()
-2026-01-26 12:47:18,550 INFO sqlalchemy.engine.Engine [raw sql] ()
-2026-01-26 12:47:18,551 INFO sqlalchemy.engine.Engine show standard_conforming_strings
-2026-01-26 12:47:18,551 INFO sqlalchemy.engine.Engine [raw sql] ()
-2026-01-26 12:47:18,553 INFO sqlalchemy.engine.Engine BEGIN (implicit)
-2026-01-26 12:47:18,558 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+[STARTUP] Step 1: Initializing database...
+2026-02-07 22:34:52,602 INFO sqlalchemy.engine.Engine select pg_catalog.version()
+2026-02-07 22:34:52,602 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-02-07 22:34:52,604 INFO sqlalchemy.engine.Engine select current_schema()
+2026-02-07 22:34:52,605 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-02-07 22:34:52,607 INFO sqlalchemy.engine.Engine show standard_conforming_strings
+2026-02-07 22:34:52,607 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-02-07 22:34:52,608 INFO sqlalchemy.engine.Engine BEGIN (implicit)
+2026-02-07 22:34:52,614 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,558 INFO sqlalchemy.engine.Engine [generated in 0.00029s] ('tenants', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,562 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,614 INFO sqlalchemy.engine.Engine [generated in 0.00028s] ('tenants', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,617 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,562 INFO sqlalchemy.engine.Engine [cached since 0.004159s ago] ('plans', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,564 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,618 INFO sqlalchemy.engine.Engine [cached since 0.003763s ago] ('plans', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,619 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,564 INFO sqlalchemy.engine.Engine [cached since 0.005801s ago] ('subscriptions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,565 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,620 INFO sqlalchemy.engine.Engine [cached since 0.005685s ago] ('subscriptions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,621 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,565 INFO sqlalchemy.engine.Engine [cached since 0.007321s ago] ('users', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,567 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,621 INFO sqlalchemy.engine.Engine [cached since 0.007651s ago] ('users', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,623 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,567 INFO sqlalchemy.engine.Engine [cached since 0.008976s ago] ('user_sessions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,569 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,623 INFO sqlalchemy.engine.Engine [cached since 0.009315s ago] ('user_sessions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,625 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,569 INFO sqlalchemy.engine.Engine [cached since 0.01063s ago] ('job_descriptions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,570 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,625 INFO sqlalchemy.engine.Engine [cached since 0.01093s ago] ('job_descriptions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,626 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,570 INFO sqlalchemy.engine.Engine [cached since 0.01221s ago] ('jd_locations', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,572 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,627 INFO sqlalchemy.engine.Engine [cached since 0.01273s ago] ('jd_locations', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,628 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,572 INFO sqlalchemy.engine.Engine [cached since 0.01401s ago] ('jd_versions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,573 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,628 INFO sqlalchemy.engine.Engine [cached since 0.01421s ago] ('jd_versions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,629 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,574 INFO sqlalchemy.engine.Engine [cached since 0.01553s ago] ('folders', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,575 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,630 INFO sqlalchemy.engine.Engine [cached since 0.01574s ago] ('folders', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,631 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,575 INFO sqlalchemy.engine.Engine [cached since 0.01705s ago] ('resumes', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,577 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,631 INFO sqlalchemy.engine.Engine [cached since 0.01723s ago] ('resumes', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,632 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,577 INFO sqlalchemy.engine.Engine [cached since 0.01864s ago] ('resume_upload_batches', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,578 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,633 INFO sqlalchemy.engine.Engine [cached since 0.01869s ago] ('resume_upload_batches', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,634 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,578 INFO sqlalchemy.engine.Engine [cached since 0.02008s ago] ('resume_upload_items', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,579 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,634 INFO sqlalchemy.engine.Engine [cached since 0.02019s ago] ('resume_upload_items', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,635 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,580 INFO sqlalchemy.engine.Engine [cached since 0.02156s ago] ('resume_upload_attempts', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,581 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,635 INFO sqlalchemy.engine.Engine [cached since 0.02161s ago] ('resume_upload_attempts', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,637 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,581 INFO sqlalchemy.engine.Engine [cached since 0.023s ago] ('ai_talent_match_sessions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,582 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,637 INFO sqlalchemy.engine.Engine [cached since 0.02318s ago] ('ai_talent_match_sessions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,638 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,583 INFO sqlalchemy.engine.Engine [cached since 0.02448s ago] ('ai_talent_match_results', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,584 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,639 INFO sqlalchemy.engine.Engine [cached since 0.02472s ago] ('ai_talent_match_results', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,640 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,584 INFO sqlalchemy.engine.Engine [cached since 0.02586s ago] ('resume_scores', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,585 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,640 INFO sqlalchemy.engine.Engine [cached since 0.02622s ago] ('resume_scores', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,642 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,585 INFO sqlalchemy.engine.Engine [cached since 0.02723s ago] ('bulk_scoring_jobs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,586 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,642 INFO sqlalchemy.engine.Engine [cached since 0.02801s ago] ('bulk_scoring_jobs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,643 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,587 INFO sqlalchemy.engine.Engine [cached since 0.02853s ago] ('bulk_scoring_items', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,588 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,643 INFO sqlalchemy.engine.Engine [cached since 0.02937s ago] ('bulk_scoring_items', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,645 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,588 INFO sqlalchemy.engine.Engine [cached since 0.02988s ago] ('resume_score_details', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,589 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,645 INFO sqlalchemy.engine.Engine [cached since 0.03079s ago] ('resume_score_details', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,646 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,589 INFO sqlalchemy.engine.Engine [cached since 0.03123s ago] ('proctoring_settings', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,591 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,646 INFO sqlalchemy.engine.Engine [cached since 0.03212s ago] ('proctoring_settings', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,647 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,591 INFO sqlalchemy.engine.Engine [cached since 0.0326s ago] ('proctoring_events', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,592 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,647 INFO sqlalchemy.engine.Engine [cached since 0.03352s ago] ('proctoring_events', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,649 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,592 INFO sqlalchemy.engine.Engine [cached since 0.03433s ago] ('assessments', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,594 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,649 INFO sqlalchemy.engine.Engine [cached since 0.03503s ago] ('assessments', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,650 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,594 INFO sqlalchemy.engine.Engine [cached since 0.03567s ago] ('assessment_invitations', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,595 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,650 INFO sqlalchemy.engine.Engine [cached since 0.03635s ago] ('assessment_version_history', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,651 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,595 INFO sqlalchemy.engine.Engine [cached since 0.03717s ago] ('assessment_attempts', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,597 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,652 INFO sqlalchemy.engine.Engine [cached since 0.03773s ago] ('assessment_invitations', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,653 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,597 INFO sqlalchemy.engine.Engine [cached since 0.03879s ago] ('assessment_quiz_ans', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,598 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,653 INFO sqlalchemy.engine.Engine [cached since 0.03911s ago] ('assessment_attempts', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,654 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,598 INFO sqlalchemy.engine.Engine [cached since 0.04033s ago] ('assessment_results', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,600 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,654 INFO sqlalchemy.engine.Engine [cached since 0.04059s ago] ('assessment_quiz_ans', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,656 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,600 INFO sqlalchemy.engine.Engine [cached since 0.04184s ago] ('audit_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,601 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,656 INFO sqlalchemy.engine.Engine [cached since 0.04202s ago] ('assessment_results', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,657 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,601 INFO sqlalchemy.engine.Engine [cached since 0.04318s ago] ('audit_modification_attempts', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,602 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,657 INFO sqlalchemy.engine.Engine [cached since 0.04343s ago] ('audit_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,659 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,603 INFO sqlalchemy.engine.Engine [cached since 0.04449s ago] ('audit_corrections', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,604 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,659 INFO sqlalchemy.engine.Engine [cached since 0.04493s ago] ('audit_modification_attempts', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,660 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,604 INFO sqlalchemy.engine.Engine [cached since 0.04583s ago] ('compliance_metadata', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,605 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,660 INFO sqlalchemy.engine.Engine [cached since 0.04628s ago] ('audit_corrections', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,661 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,605 INFO sqlalchemy.engine.Engine [cached since 0.04709s ago] ('email_verifications', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,606 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,662 INFO sqlalchemy.engine.Engine [cached since 0.04775s ago] ('compliance_metadata', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,663 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,606 INFO sqlalchemy.engine.Engine [cached since 0.04845s ago] ('pending_registrations', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,608 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,663 INFO sqlalchemy.engine.Engine [cached since 0.04932s ago] ('email_verifications', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,665 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,608 INFO sqlalchemy.engine.Engine [cached since 0.04984s ago] ('tenant_unit_pools', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,609 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,665 INFO sqlalchemy.engine.Engine [cached since 0.05097s ago] ('pending_registrations', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,666 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,609 INFO sqlalchemy.engine.Engine [cached since 0.05115s ago] ('unit_consumption_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,610 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,666 INFO sqlalchemy.engine.Engine [cached since 0.05231s ago] ('tenant_unit_pools', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,668 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,610 INFO sqlalchemy.engine.Engine [cached since 0.05245s ago] ('unit_adjustment_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,612 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,668 INFO sqlalchemy.engine.Engine [cached since 0.05385s ago] ('unit_consumption_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,669 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,612 INFO sqlalchemy.engine.Engine [cached since 0.05406s ago] ('unit_pool_summaries', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,613 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,669 INFO sqlalchemy.engine.Engine [cached since 0.05523s ago] ('unit_adjustment_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,670 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,613 INFO sqlalchemy.engine.Engine [cached since 0.05537s ago] ('manual_refund_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,615 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,670 INFO sqlalchemy.engine.Engine [cached since 0.05662s ago] ('unit_pool_summaries', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,672 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,615 INFO sqlalchemy.engine.Engine [cached since 0.05669s ago] ('unit_addons', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,616 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,672 INFO sqlalchemy.engine.Engine [cached since 0.05802s ago] ('manual_refund_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,673 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,616 INFO sqlalchemy.engine.Engine [cached since 0.05832s ago] ('team_members', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,618 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,673 INFO sqlalchemy.engine.Engine [cached since 0.05939s ago] ('unit_addons', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,675 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,618 INFO sqlalchemy.engine.Engine [cached since 0.05967s ago] ('team_membership_history', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,619 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,675 INFO sqlalchemy.engine.Engine [cached since 0.0608s ago] ('team_members', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,676 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,619 INFO sqlalchemy.engine.Engine [cached since 0.06103s ago] ('teams', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,620 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,676 INFO sqlalchemy.engine.Engine [cached since 0.06218s ago] ('team_membership_history', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,677 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,620 INFO sqlalchemy.engine.Engine [cached since 0.06236s ago] ('password_reset_rate_limits', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,622 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,677 INFO sqlalchemy.engine.Engine [cached since 0.06365s ago] ('teams', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,679 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,622 INFO sqlalchemy.engine.Engine [cached since 0.06376s ago] ('permissions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,623 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,679 INFO sqlalchemy.engine.Engine [cached since 0.06505s ago] ('internal_support_tickets', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,680 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,623 INFO sqlalchemy.engine.Engine [cached since 0.06503s ago] ('roles', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,624 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,680 INFO sqlalchemy.engine.Engine [cached since 0.06653s ago] ('internal_ticket_responses', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,682 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,624 INFO sqlalchemy.engine.Engine [cached since 0.06642s ago] ('role_permissions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,626 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,682 INFO sqlalchemy.engine.Engine [cached since 0.06804s ago] ('password_reset_rate_limits', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,683 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,626 INFO sqlalchemy.engine.Engine [cached since 0.06778s ago] ('user_roles', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,627 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,683 INFO sqlalchemy.engine.Engine [cached since 0.06949s ago] ('permissions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,685 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,627 INFO sqlalchemy.engine.Engine [cached since 0.06907s ago] ('master_experience_levels', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,628 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,685 INFO sqlalchemy.engine.Engine [cached since 0.07113s ago] ('roles', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,686 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,629 INFO sqlalchemy.engine.Engine [cached since 0.07051s ago] ('master_education_levels', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,630 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,686 INFO sqlalchemy.engine.Engine [cached since 0.07256s ago] ('role_permissions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,688 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,630 INFO sqlalchemy.engine.Engine [cached since 0.07186s ago] ('master_industry_types', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,631 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,688 INFO sqlalchemy.engine.Engine [cached since 0.07394s ago] ('user_roles', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,689 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,631 INFO sqlalchemy.engine.Engine [cached since 0.07322s ago] ('support_tickets', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,632 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,689 INFO sqlalchemy.engine.Engine [cached since 0.07541s ago] ('master_experience_levels', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,691 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,633 INFO sqlalchemy.engine.Engine [cached since 0.07447s ago] ('ticket_responses', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,634 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,691 INFO sqlalchemy.engine.Engine [cached since 0.07707s ago] ('master_education_levels', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,692 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,634 INFO sqlalchemy.engine.Engine [cached since 0.07587s ago] ('ticket_attachments', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,635 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,692 INFO sqlalchemy.engine.Engine [cached since 0.07853s ago] ('master_industry_types', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,694 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,635 INFO sqlalchemy.engine.Engine [cached since 0.07715s ago] ('candidate_consent_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,636 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,694 INFO sqlalchemy.engine.Engine [cached since 0.07989s ago] ('support_tickets', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,695 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,636 INFO sqlalchemy.engine.Engine [cached since 0.07845s ago] ('consent_audit_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,638 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,695 INFO sqlalchemy.engine.Engine [cached since 0.08135s ago] ('ticket_responses', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,697 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,638 INFO sqlalchemy.engine.Engine [cached since 0.07983s ago] ('tenant_agreement_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,639 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,697 INFO sqlalchemy.engine.Engine [cached since 0.08279s ago] ('ticket_attachments', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,698 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,639 INFO sqlalchemy.engine.Engine [cached since 0.08107s ago] ('agreement_audit_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
-2026-01-26 12:47:18,640 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+2026-02-07 22:34:52,698 INFO sqlalchemy.engine.Engine [cached since 0.08432s ago] ('candidate_consent_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,700 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
 FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
 WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
-2026-01-26 12:47:18,640 INFO sqlalchemy.engine.Engine [cached since 0.08243s ago] ('agreement_versions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,700 INFO sqlalchemy.engine.Engine [cached since 0.08583s ago] ('consent_audit_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,701 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
+WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
+2026-02-07 22:34:52,701 INFO sqlalchemy.engine.Engine [cached since 0.08738s ago] ('tenant_agreement_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,703 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
+WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
+2026-02-07 22:34:52,703 INFO sqlalchemy.engine.Engine [cached since 0.0888s ago] ('agreement_audit_logs', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,704 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
+WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
+2026-02-07 22:34:52,704 INFO sqlalchemy.engine.Engine [cached since 0.09031s ago] ('agreement_versions', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
+2026-02-07 22:34:52,706 INFO sqlalchemy.engine.Engine SELECT pg_catalog.pg_class.relname 
+FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace 
+WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind = ANY (ARRAY[$2::VARCHAR, $3::VARCHAR, $4::VARCHAR, $5::VARCHAR, $6::VARCHAR]) AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != $7::VARCHAR
+2026-02-07 22:34:52,706 INFO sqlalchemy.engine.Engine [cached since 0.09183s ago] ('user_column_preferences', 'r', 'p', 'f', 'v', 'm', 'pg_catalog')
 [MIGRATION] Created/verified all database tables
-2026-01-26 12:47:18,643 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,709 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- Check if column is ENUM type and convert to VARCHAR
@@ -263,9 +277,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,643 INFO sqlalchemy.engine.Engine [generated in 0.00016s] ()
+2026-02-07 22:34:52,709 INFO sqlalchemy.engine.Engine [generated in 0.00017s] ()
 [MIGRATION] Checked/fixed tenants.status column type
-2026-01-26 12:47:18,656 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,730 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- PS03: Tenant Lifecycle columns
@@ -301,9 +315,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,656 INFO sqlalchemy.engine.Engine [generated in 0.00017s] ()
+2026-02-07 22:34:52,730 INFO sqlalchemy.engine.Engine [generated in 0.00030s] ()
 [MIGRATION] Ensured all tenant lifecycle columns exist
-2026-01-26 12:47:18,691 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,769 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- Add user_id column for audit logs
@@ -332,9 +346,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,691 INFO sqlalchemy.engine.Engine [generated in 0.00025s] ()
+2026-02-07 22:34:52,769 INFO sqlalchemy.engine.Engine [generated in 0.00031s] ()
 [MIGRATION] Ensured all audit_logs columns exist
-2026-01-26 12:47:18,707 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,786 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- Add is_latest_version column for resume versioning
@@ -345,9 +359,25 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,707 INFO sqlalchemy.engine.Engine [generated in 0.00023s] ()
+2026-02-07 22:34:52,786 INFO sqlalchemy.engine.Engine [generated in 0.00031s] ()
 [MIGRATION] Ensured resumes.is_latest_version column exists
-2026-01-26 12:47:18,710 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,790 INFO sqlalchemy.engine.Engine 
+                DO $$
+                BEGIN
+                    -- Add is_archived column for resume archiving
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='resumes' AND column_name='is_archived') THEN
+                        ALTER TABLE resumes ADD COLUMN is_archived BOOLEAN DEFAULT FALSE;
+                        UPDATE resumes SET is_archived = FALSE WHERE is_archived IS NULL;
+                    END IF;
+                    -- Add archived_at column for tracking when resume was archived
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='resumes' AND column_name='archived_at') THEN
+                        ALTER TABLE resumes ADD COLUMN archived_at TIMESTAMP;
+                    END IF;
+                END $$;
+            
+2026-02-07 22:34:52,790 INFO sqlalchemy.engine.Engine [generated in 0.00017s] ()
+[MIGRATION] Ensured resumes.is_archived and archived_at columns exist
+2026-02-07 22:34:52,797 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- Check if job_descriptions table exists first
@@ -361,9 +391,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,711 INFO sqlalchemy.engine.Engine [generated in 0.00016s] ()
+2026-02-07 22:34:52,797 INFO sqlalchemy.engine.Engine [generated in 0.00020s] ()
 [MIGRATION] Ensured job_descriptions.current_version column exists
-2026-01-26 12:47:18,715 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,802 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- Check if assessments table exists first
@@ -377,9 +407,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,715 INFO sqlalchemy.engine.Engine [generated in 0.00017s] ()
+2026-02-07 22:34:52,802 INFO sqlalchemy.engine.Engine [generated in 0.00017s] ()
 [MIGRATION] Ensured assessments.jd_version column exists
-2026-01-26 12:47:18,720 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,807 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- jd_version: Tracks which JD version was used when assessment was created
@@ -418,9 +448,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,720 INFO sqlalchemy.engine.Engine [generated in 0.00016s] ()
+2026-02-07 22:34:52,807 INFO sqlalchemy.engine.Engine [generated in 0.00020s] ()
 [MIGRATION] Ensured all assessments JD snapshot columns exist
-2026-01-26 12:47:18,739 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,827 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- candidate_phone: Optional phone number for candidate
@@ -434,9 +464,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,739 INFO sqlalchemy.engine.Engine [generated in 0.00019s] ()
+2026-02-07 22:34:52,827 INFO sqlalchemy.engine.Engine [generated in 0.00025s] ()
 [MIGRATION] Ensured assessment_invitations.candidate_phone and invite_source columns exist
-2026-01-26 12:47:18,745 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,835 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- units_consumed_amount: Actual units consumed (0, 0.5, or 1) based on time percentage
@@ -445,9 +475,9 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,745 INFO sqlalchemy.engine.Engine [generated in 0.00025s] ()
+2026-02-07 22:34:52,835 INFO sqlalchemy.engine.Engine [generated in 0.00018s] ()
 [MIGRATION] Ensured assessment_invitations.units_consumed_amount column exists
-2026-01-26 12:47:18,749 INFO sqlalchemy.engine.Engine 
+2026-02-07 22:34:52,839 INFO sqlalchemy.engine.Engine 
                 DO $$
                 BEGIN
                     -- is_locked: True = answer submitted (not editable), False = draft (editable)
@@ -456,12 +486,134 @@ WHERE pg_catalog.pg_class.relname = $1::VARCHAR AND pg_catalog.pg_class.relkind 
                     END IF;
                 END $$;
             
-2026-01-26 12:47:18,749 INFO sqlalchemy.engine.Engine [generated in 0.00025s] ()
+2026-02-07 22:34:52,839 INFO sqlalchemy.engine.Engine [generated in 0.00021s] ()
 [MIGRATION] Ensured assessment_quiz_ans.is_locked column exists
-2026-01-26 12:47:18,753 INFO sqlalchemy.engine.Engine COMMIT
-[MIGRATION] Found 22 tenant schemas to migrate
-[MIGRATION] Tenant schema migrations complete: 22 succeeded, 0 failed
+2026-02-07 22:34:52,843 INFO sqlalchemy.engine.Engine 
+                DO $$
+                BEGIN
+                    -- Add team_id column for team-based unit tracking
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='team_id') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN team_id UUID;
+                    END IF;
+
+                    -- Add team_name column for team-based unit tracking
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='team_name') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN team_name VARCHAR(255);
+                    END IF;
+
+                    -- Add overall_score column for assessment scoring
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='overall_score') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN overall_score NUMERIC(5, 2);
+                    END IF;
+
+                    -- Add audit_log_id column for linking to audit logs
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='unit_consumption_logs' AND column_name='audit_log_id') THEN
+                        ALTER TABLE unit_consumption_logs ADD COLUMN audit_log_id UUID;
+                    END IF;
+                END $$;
+            
+2026-02-07 22:34:52,843 INFO sqlalchemy.engine.Engine [generated in 0.00018s] ()
+[MIGRATION] Ensured unit_consumption_logs columns: team_id, team_name, overall_score, audit_log_id
+2026-02-07 22:34:52,854 INFO sqlalchemy.engine.Engine COMMIT
+[MIGRATION] ========================================
+[MIGRATION] Starting tenant migration for ALL isolation types
+[MIGRATION] ========================================
+[MIGRATION] PART 1: Migrating SCHEMA-based tenants...
+[MIGRATION] Found 28 tenant schemas to migrate in talentflow_trail
+[MIGRATION] Processing schema 1/28: tenant_fe85de90_c39c_458d_9bfc_ceb1fd357263...
+[MIGRATION] Added RBAC columns to user_roles in tenant_fe85de90_c39c_458d_9bfc_ceb1fd357263
+[MIGRATION] ✓ Successfully migrated schema 1/28: tenant_fe85de90_c39c_458d_9bfc_ceb1fd357263
+[MIGRATION] Processing schema 2/28: tenant_fae2e5b6_febd_4fb6_a50c_e8504503aa4f...
+[MIGRATION] Added RBAC columns to user_roles in tenant_fae2e5b6_febd_4fb6_a50c_e8504503aa4f
+[MIGRATION] ✓ Successfully migrated schema 2/28: tenant_fae2e5b6_febd_4fb6_a50c_e8504503aa4f
+[MIGRATION] Processing schema 3/28: tenant_655ec65b_d946_4d17_87a6_a871b7dd357c...
+[MIGRATION] Added RBAC columns to user_roles in tenant_655ec65b_d946_4d17_87a6_a871b7dd357c
+[MIGRATION] ✓ Successfully migrated schema 3/28: tenant_655ec65b_d946_4d17_87a6_a871b7dd357c
+[MIGRATION] Processing schema 4/28: tenant_ad193788_f40b_478f_9add_424d90c1aaff...
+[MIGRATION] Added RBAC columns to user_roles in tenant_ad193788_f40b_478f_9add_424d90c1aaff
+[MIGRATION] ✓ Successfully migrated schema 4/28: tenant_ad193788_f40b_478f_9add_424d90c1aaff
+[MIGRATION] Processing schema 5/28: tenant_9be9612b_24ec_4715_9b8f_f5f34ac40ad0...
+[MIGRATION] Added RBAC columns to user_roles in tenant_9be9612b_24ec_4715_9b8f_f5f34ac40ad0
+[MIGRATION] ✓ Successfully migrated schema 5/28: tenant_9be9612b_24ec_4715_9b8f_f5f34ac40ad0
+[MIGRATION] Processing schema 6/28: tenant_c993fe4d_5c38_495e_9c95_8818a9862491...
+[MIGRATION] Added RBAC columns to user_roles in tenant_c993fe4d_5c38_495e_9c95_8818a9862491
+[MIGRATION] ✓ Successfully migrated schema 6/28: tenant_c993fe4d_5c38_495e_9c95_8818a9862491
+[MIGRATION] Processing schema 7/28: tenant_13970a6f_ba02_416e_a586_7c6133f3a6ae...
+[MIGRATION] Added RBAC columns to user_roles in tenant_13970a6f_ba02_416e_a586_7c6133f3a6ae
+[MIGRATION] ✓ Successfully migrated schema 7/28: tenant_13970a6f_ba02_416e_a586_7c6133f3a6ae
+[MIGRATION] Processing schema 8/28: tenant_9944b076_1ecf_4af0_bd3f_a8fe6f3358a5...
+[MIGRATION] Added RBAC columns to user_roles in tenant_9944b076_1ecf_4af0_bd3f_a8fe6f3358a5
+[MIGRATION] ✓ Successfully migrated schema 8/28: tenant_9944b076_1ecf_4af0_bd3f_a8fe6f3358a5
+[MIGRATION] Processing schema 9/28: tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de...
+[MIGRATION] Added RBAC columns to user_roles in tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de
+[MIGRATION] ✓ Successfully migrated schema 9/28: tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de
+[MIGRATION] Processing schema 10/28: tenant_8a116560_e99f_421f_aaea_d2761d0df262...
+[MIGRATION] ✓ Successfully migrated schema 10/28: tenant_8a116560_e99f_421f_aaea_d2761d0df262
+[MIGRATION] Processing schema 11/28: tenant_44aa1dc6_9e14_4dfa_853a_64e38406c8d0...
+[MIGRATION] Added RBAC columns to user_roles in tenant_44aa1dc6_9e14_4dfa_853a_64e38406c8d0
+[MIGRATION] ✓ Successfully migrated schema 11/28: tenant_44aa1dc6_9e14_4dfa_853a_64e38406c8d0
+[MIGRATION] Processing schema 12/28: tenant_e2f5fbd1_e02d_4a72_bb0f_4e3d839c9da5...
+[MIGRATION] Added RBAC columns to user_roles in tenant_e2f5fbd1_e02d_4a72_bb0f_4e3d839c9da5
+[MIGRATION] ✓ Successfully migrated schema 12/28: tenant_e2f5fbd1_e02d_4a72_bb0f_4e3d839c9da5
+[MIGRATION] Processing schema 13/28: tenant_d8f37ed3_0211_4c60_ab10_1b98999a597f...
+[MIGRATION] Added RBAC columns to user_roles in tenant_d8f37ed3_0211_4c60_ab10_1b98999a597f
+[MIGRATION] ✓ Successfully migrated schema 13/28: tenant_d8f37ed3_0211_4c60_ab10_1b98999a597f
+[MIGRATION] Processing schema 14/28: tenant_a559b235_03e2_4ae1_9a9c_fc7c16821067...
+[MIGRATION] Added RBAC columns to user_roles in tenant_a559b235_03e2_4ae1_9a9c_fc7c16821067
+[MIGRATION] ✓ Successfully migrated schema 14/28: tenant_a559b235_03e2_4ae1_9a9c_fc7c16821067
+[MIGRATION] Processing schema 15/28: tenant_d50dbe58_1e96_46f5_9f2e_7db579217ea2...
+[MIGRATION] Added RBAC columns to user_roles in tenant_d50dbe58_1e96_46f5_9f2e_7db579217ea2
+[MIGRATION] ✓ Successfully migrated schema 15/28: tenant_d50dbe58_1e96_46f5_9f2e_7db579217ea2
+[MIGRATION] Processing schema 16/28: tenant_c0c2079c_560a_4985_9490_1b1e4e7a26a4...
+[MIGRATION] Added RBAC columns to user_roles in tenant_c0c2079c_560a_4985_9490_1b1e4e7a26a4
+[MIGRATION] ✓ Successfully migrated schema 16/28: tenant_c0c2079c_560a_4985_9490_1b1e4e7a26a4
+[MIGRATION] Processing schema 17/28: tenant_c3a76fb9_2b03_4c83_a8b9_9680655ea26b...
+[MIGRATION] Added RBAC columns to user_roles in tenant_c3a76fb9_2b03_4c83_a8b9_9680655ea26b
+[MIGRATION] ✓ Successfully migrated schema 17/28: tenant_c3a76fb9_2b03_4c83_a8b9_9680655ea26b
+[MIGRATION] Processing schema 18/28: tenant_945b1d23_e377_487d_986e_29850c2220da...
+[MIGRATION] Added RBAC columns to user_roles in tenant_945b1d23_e377_487d_986e_29850c2220da
+[MIGRATION] ✓ Successfully migrated schema 18/28: tenant_945b1d23_e377_487d_986e_29850c2220da
+[MIGRATION] Processing schema 19/28: tenant_34a067f9_0654_4a80_93f5_dc6ccaec3f7d...
+[MIGRATION] Added RBAC columns to user_roles in tenant_34a067f9_0654_4a80_93f5_dc6ccaec3f7d
+[MIGRATION] ✓ Successfully migrated schema 19/28: tenant_34a067f9_0654_4a80_93f5_dc6ccaec3f7d
+[MIGRATION] Processing schema 20/28: tenant_82c1e244_2931_45be_9760_853ee6a2a508...
+[MIGRATION] Added RBAC columns to user_roles in tenant_82c1e244_2931_45be_9760_853ee6a2a508
+[MIGRATION] ✓ Successfully migrated schema 20/28: tenant_82c1e244_2931_45be_9760_853ee6a2a508
+[MIGRATION] Processing schema 21/28: tenant_3228e5ea_77cb_4301_b295_3ad736463cba...
+[MIGRATION] Added RBAC columns to user_roles in tenant_3228e5ea_77cb_4301_b295_3ad736463cba
+[MIGRATION] ✓ Successfully migrated schema 21/28: tenant_3228e5ea_77cb_4301_b295_3ad736463cba
+[MIGRATION] Processing schema 22/28: tenant_120916e6_cdb1_493c_9666_0ab21f5833f9...
+[MIGRATION] Added RBAC columns to user_roles in tenant_120916e6_cdb1_493c_9666_0ab21f5833f9
+[MIGRATION] ✓ Successfully migrated schema 22/28: tenant_120916e6_cdb1_493c_9666_0ab21f5833f9
+[MIGRATION] Processing schema 23/28: tenant_53aca62e_306a_4845_9dd0_503fe24a2203...
+[MIGRATION] Added RBAC columns to user_roles in tenant_53aca62e_306a_4845_9dd0_503fe24a2203
+[MIGRATION] ✓ Successfully migrated schema 23/28: tenant_53aca62e_306a_4845_9dd0_503fe24a2203
+[MIGRATION] Processing schema 24/28: tenant_e80251c0_8806_41c1_88b0_133559be24e3...
+[MIGRATION] Added RBAC columns to user_roles in tenant_e80251c0_8806_41c1_88b0_133559be24e3
+[MIGRATION] ✓ Successfully migrated schema 24/28: tenant_e80251c0_8806_41c1_88b0_133559be24e3
+[MIGRATION] Processing schema 25/28: tenant_f3dae818_0bda_4b3a_804d_0ffef0e1355d...
+[MIGRATION] Added RBAC columns to user_roles in tenant_f3dae818_0bda_4b3a_804d_0ffef0e1355d
+[MIGRATION] ✓ Successfully migrated schema 25/28: tenant_f3dae818_0bda_4b3a_804d_0ffef0e1355d
+[MIGRATION] Processing schema 26/28: tenant_0ba5d482_e13d_4df2_a15e_45b657acd47b...
+[MIGRATION] Added RBAC columns to user_roles in tenant_0ba5d482_e13d_4df2_a15e_45b657acd47b
+[MIGRATION] ✓ Successfully migrated schema 26/28: tenant_0ba5d482_e13d_4df2_a15e_45b657acd47b
+[MIGRATION] Processing schema 27/28: tenant_32b7f0ab_a879_4b29_8612_9a8e1be979ad...
+[MIGRATION] Added RBAC columns to user_roles in tenant_32b7f0ab_a879_4b29_8612_9a8e1be979ad
+[MIGRATION] ✓ Successfully migrated schema 27/28: tenant_32b7f0ab_a879_4b29_8612_9a8e1be979ad
+[MIGRATION] Processing schema 28/28: tenant_1831087d_1b20_4911_a5f2_596b1ebb5d6f...
+[MIGRATION] Added RBAC columns to user_roles in tenant_1831087d_1b20_4911_a5f2_596b1ebb5d6f
+[MIGRATION] ✓ Successfully migrated schema 28/28: tenant_1831087d_1b20_4911_a5f2_596b1ebb5d6f
+[MIGRATION] Tenant schema migrations complete in talentflow_trail: 28 succeeded, 0 failed
+[MIGRATION] PART 2: Migrating DATABASE-based tenants...
+[MIGRATION] No dedicated database tenants found
+[MIGRATION] ========================================
+[MIGRATION] All tenant migrations complete
+[MIGRATION] ========================================
+[STARTUP] Step 1 complete: Database initialized
+[STARTUP] Step 2: Creating upload directory...
 [STARTUP] Upload directory ready: ./uploads
+[STARTUP] Step 2 complete
+[STARTUP] Step 3: Running Alembic migrations...
 [STARTUP] Running Alembic migrations on landlord database...
 [ALEMBIC] Running migrations on landlord database...
 INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
@@ -470,19 +622,23 @@ INFO  [sqlalchemy.engine.Engine] BEGIN (implicit)
 INFO  [sqlalchemy.engine.Engine] SELECT tenants.id, tenants.name, tenants.subdomain, tenants.status, tenants.isolation_type, tenants.database_name, tenants.schema_name, tenants.database_host, tenants.database_port, tenants.s3_bucket_name, tenants.admin_email, tenants.admin_name, tenants.password, tenants.company_size, tenants.ai_interviews_enabled, tenants.bulk_import_enabled, tenants.api_access_enabled, tenants.trial_type, tenants.trial_start_date, tenants.trial_end_date, tenants.trial_credits_ru, tenants.trial_credits_rs, tenants.trial_credits_as, tenants.trial_credits_aiu, tenants.converted_from_trial, tenants.seats_included, tenants.seats_additional, tenants.additional_seat_price_usd, tenants.api_key, tenants.plan_id, tenants.display_name, tenants.mrr_amount, tenants.custom_domain, tenants.phone_number, tenants.tenant_type, tenants.sso_enabled, tenants.user_limit, tenants.storage_limit_gb, tenants.activated_at, tenants.onboarding_data, tenants.suspended_at, tenants.suspended_by, tenants.suspension_reason, tenants.suspension_notes, tenants.unsuspended_at, tenants.unsuspended_by, tenants.expired_at, tenants.expiry_notification_sent, tenants.expiry_warning_sent_at, tenants.reactivated_at, tenants.reactivated_by, tenants.created_at, tenants.updated_at 
 FROM tenants 
 WHERE tenants.status = $1::VARCHAR
-INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
+INFO  [sqlalchemy.engine.Engine] [generated in 0.00045s] ('ACTIVE',)
 [ALEMBIC] Running migrations with sync driver (psycopg2)
 [ALEMBIC] Using version table: alembic_version_dataplane
 [ALEMBIC] Landlord migrations complete
 [STARTUP] Landlord Alembic migrations complete
+[STARTUP] Step 3 complete
+[STARTUP] Step 4: Running tenant migrations...
 
 ================================================================================
 [STARTUP] 🔄 COMPREHENSIVE AUTO-MIGRATION FOR ALL TENANTS
 ================================================================================
-[STARTUP] Found 12 active tenants to migrate
+[STARTUP] Found 19 active tenants to migrate
 
-[STARTUP] 📊 Migrating: test1111 (bion_tenant_92f09791_817d_4fec_b318_f3836f2571c4.public)
+[STARTUP] 📊 Migrating: scopex (talentflow_shared_stg.tenant_4fd4846d_4abf_4afc_833d_bb8a3d4466e8)
+[MIGRATION] Created schema: tenant_4fd4846d_4abf_4afc_833d_bb8a3d4466e8
 [MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_4fd4846d_4abf_4afc_833d_bb8a3d4466e8, public
 [MIGRATION] Created table: users
 [MIGRATION] Created table: job_descriptions
 [MIGRATION] Created table: jd_locations
@@ -531,92 +687,16 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [MIGRATION] Created table: teams
 [MIGRATION] Created table: team_members
 [MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
 [MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
+[MIGRATION] Created 135 indexes
 [AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for bion_tenant_92f09791_817d_4fec_b318_f3836f2571c4.public in 0.35s
-[STARTUP]    ✓ 4 tables verified/created
-[RBAC] Seeding permissions...
-[RBAC] ✓ Permissions seeded successfully
-[RBAC] Seeding role 1/4...
-[RBAC] ✓ Role 1 seeded
-[RBAC] Seeding role 2/4...
-[RBAC] ✓ Role 2 seeded
-[RBAC] Seeding role 3/4...
-[RBAC] ✓ Role 3 seeded
-[RBAC] Seeding role 4/4...
-[RBAC] ✓ Role 4 seeded
-[RBAC] Assigning permissions to role 1...
-[RBAC] ✓ Permissions assigned to role 1
-[RBAC] Assigning permissions to role 2...
-[RBAC] ✓ Permissions assigned to role 2
-[RBAC] Assigning permissions to role 3...
-[RBAC] ✓ Permissions assigned to role 3
-[RBAC] Assigning permissions to role 4...
-[RBAC] ✓ Permissions assigned to role 4
-[STARTUP]    ✓ RBAC data: 3 components
-[STARTUP]    ✓ Master data: 0 records
-[STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for test1111
-
-[STARTUP] 📊 Migrating: xmedia2 (talentflow_shared_stg.tenant_601e4f55_76a8_454c_8819_abeefba8b688)
-[MIGRATION] Created schema: tenant_601e4f55_76a8_454c_8819_abeefba8b688
-[MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_601e4f55_76a8_454c_8819_abeefba8b688, public
-[MIGRATION] Created table: users
-[MIGRATION] Created table: job_descriptions
-[MIGRATION] Created table: jd_locations
-[MIGRATION] Created table: folders
-[MIGRATION] Created table: audit_logs
-[MIGRATION] Created table: resumes
-[MIGRATION] Created table: ai_talent_match_sessions
-[MIGRATION] Created table: ai_talent_match_results
-[MIGRATION] Created table: assessments
-[MIGRATION] Created table: assessment_submissions
-[MIGRATION] Created table: assessment_invitations
-[MIGRATION] Created table: assessment_attempts
-[MIGRATION] Created table: assessment_quiz_ans
-[MIGRATION] Created table: assessment_results
-[MIGRATION] Created table: proctoring_events
-[MIGRATION] Created table: resume_scores
-[MIGRATION] Created table: resume_score_details
-[MIGRATION] Created table: ai_matches
-[MIGRATION] Created table: interviews
-[MIGRATION] Created table: activity_logs
-[MIGRATION] Created table: settings
-[MIGRATION] Created table: email_templates
-[MIGRATION] Created table: permissions
-[MIGRATION] Created table: roles
-[MIGRATION] Created table: role_permissions
-[MIGRATION] Created table: user_roles
-[MIGRATION] Created table: user_permissions
-[MIGRATION] Created table: rbac_audit_log
-[MIGRATION] Created table: company_settings
-[MIGRATION] Created table: master_experience_levels
-[MIGRATION] Created table: master_education_levels
-[MIGRATION] Created table: master_industry_types
-[MIGRATION] Created table: usage_records
-[MIGRATION] Created table: billing_transactions
-[MIGRATION] Created table: resume_upload_batches
-[MIGRATION] Created table: resume_upload_items
-[MIGRATION] Created table: email_verifications
-[MIGRATION] Created table: password_reset_rate_limits
-[MIGRATION] Created table: scoring_batches
-[MIGRATION] Created table: scoring_batch_items
-[MIGRATION] Created table: audit_modification_attempts
-[MIGRATION] Created table: audit_corrections
-[MIGRATION] Created table: compliance_metadata
-[MIGRATION] Created table: candidate_consent_logs
-[MIGRATION] Created table: consent_audit_logs
-[MIGRATION] Created table: teams
-[MIGRATION] Created table: team_members
-[MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
-[MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
-[AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_601e4f55_76a8_454c_8819_abeefba8b688 in 0.38s
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_4fd4846d_4abf_4afc_833d_bb8a3d4466e8 in 1.69s
 [STARTUP]    ✓ 5 tables verified/created
 [RBAC] Seeding permissions...
 [RBAC] ✓ Permissions seeded successfully
@@ -639,12 +719,12 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [STARTUP]    ✓ RBAC data: 3 components
 [STARTUP]    ✓ Master data: 0 records
 [STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for xmedia2
+[STARTUP]    ✅ Migration complete for scopex
 
-[STARTUP] 📊 Migrating: sss (talentflow_shared_stg.tenant_b4cf0a36_4885_48f0_8cfe_eee00be03008)
-[MIGRATION] Created schema: tenant_b4cf0a36_4885_48f0_8cfe_eee00be03008
+[STARTUP] 📊 Migrating: abihan (talentflow_shared_stg.tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de)
+[MIGRATION] Created schema: tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de
 [MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_b4cf0a36_4885_48f0_8cfe_eee00be03008, public
+[MIGRATION] Set search_path to: tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de, public
 [MIGRATION] Created table: users
 [MIGRATION] Created table: job_descriptions
 [MIGRATION] Created table: jd_locations
@@ -693,533 +773,16 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [MIGRATION] Created table: teams
 [MIGRATION] Created table: team_members
 [MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
 [MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
+[MIGRATION] Created 135 indexes
 [AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_b4cf0a36_4885_48f0_8cfe_eee00be03008 in 0.36s
-[STARTUP]    ✓ 5 tables verified/created
-[RBAC] Seeding permissions...
-[RBAC] ✓ Permissions seeded successfully
-[RBAC] Seeding role 1/4...
-[RBAC] ✓ Role 1 seeded
-[RBAC] Seeding role 2/4...
-[RBAC] ✓ Role 2 seeded
-[RBAC] Seeding role 3/4...
-[RBAC] ✓ Role 3 seeded
-[RBAC] Seeding role 4/4...
-[RBAC] ✓ Role 4 seeded
-[RBAC] Assigning permissions to role 1...
-[RBAC] ✓ Permissions assigned to role 1
-[RBAC] Assigning permissions to role 2...
-[RBAC] ✓ Permissions assigned to role 2
-[RBAC] Assigning permissions to role 3...
-[RBAC] ✓ Permissions assigned to role 3
-[RBAC] Assigning permissions to role 4...
-[RBAC] ✓ Permissions assigned to role 4
-[STARTUP]    ✓ RBAC data: 3 components
-[STARTUP]    ✓ Master data: 0 records
-[STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for sss
-
-[STARTUP] 📊 Migrating: testpradeepan (talentflow_trail_stg.tenant_20bdd6ab_07bb_4247_8044_6059e2e2df1d)
-[MIGRATION] Created schema: tenant_20bdd6ab_07bb_4247_8044_6059e2e2df1d
-[MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_20bdd6ab_07bb_4247_8044_6059e2e2df1d, public
-[MIGRATION] Created table: users
-[MIGRATION] Created table: job_descriptions
-[MIGRATION] Created table: jd_locations
-[MIGRATION] Created table: folders
-[MIGRATION] Created table: audit_logs
-[MIGRATION] Created table: resumes
-[MIGRATION] Created table: ai_talent_match_sessions
-[MIGRATION] Created table: ai_talent_match_results
-[MIGRATION] Created table: assessments
-[MIGRATION] Created table: assessment_submissions
-[MIGRATION] Created table: assessment_invitations
-[MIGRATION] Created table: assessment_attempts
-[MIGRATION] Created table: assessment_quiz_ans
-[MIGRATION] Created table: assessment_results
-[MIGRATION] Created table: proctoring_events
-[MIGRATION] Created table: resume_scores
-[MIGRATION] Created table: resume_score_details
-[MIGRATION] Created table: ai_matches
-[MIGRATION] Created table: interviews
-[MIGRATION] Created table: activity_logs
-[MIGRATION] Created table: settings
-[MIGRATION] Created table: email_templates
-[MIGRATION] Created table: permissions
-[MIGRATION] Created table: roles
-[MIGRATION] Created table: role_permissions
-[MIGRATION] Created table: user_roles
-[MIGRATION] Created table: user_permissions
-[MIGRATION] Created table: rbac_audit_log
-[MIGRATION] Created table: company_settings
-[MIGRATION] Created table: master_experience_levels
-[MIGRATION] Created table: master_education_levels
-[MIGRATION] Created table: master_industry_types
-[MIGRATION] Created table: usage_records
-[MIGRATION] Created table: billing_transactions
-[MIGRATION] Created table: resume_upload_batches
-[MIGRATION] Created table: resume_upload_items
-[MIGRATION] Created table: email_verifications
-[MIGRATION] Created table: password_reset_rate_limits
-[MIGRATION] Created table: scoring_batches
-[MIGRATION] Created table: scoring_batch_items
-[MIGRATION] Created table: audit_modification_attempts
-[MIGRATION] Created table: audit_corrections
-[MIGRATION] Created table: compliance_metadata
-[MIGRATION] Created table: candidate_consent_logs
-[MIGRATION] Created table: consent_audit_logs
-[MIGRATION] Created table: teams
-[MIGRATION] Created table: team_members
-[MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
-[MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
-[AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_trail_stg.tenant_20bdd6ab_07bb_4247_8044_6059e2e2df1d in 0.41s
-[STARTUP]    ✓ 5 tables verified/created
-[RBAC] Seeding permissions...
-[RBAC] ✓ Permissions seeded successfully
-[RBAC] Seeding role 1/4...
-[RBAC] ✓ Role 1 seeded
-[RBAC] Seeding role 2/4...
-[RBAC] ✓ Role 2 seeded
-[RBAC] Seeding role 3/4...
-[RBAC] ✓ Role 3 seeded
-[RBAC] Seeding role 4/4...
-[RBAC] ✓ Role 4 seeded
-[RBAC] Assigning permissions to role 1...
-[RBAC] ✗ Error assigning permissions to role 1: (sqlalchemy.dialects.postgresql.asyncpg.ProgrammingError) <class 'asyncpg.exceptions.InvalidColumnReferenceError'>: there is no unique or exclusion constraint matching the ON CONFLICT specification
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/f405)
-[RBAC] Assigning permissions to role 2...
-[RBAC] ✗ Error assigning permissions to role 2: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
-[RBAC] Assigning permissions to role 3...
-[RBAC] ✗ Error assigning permissions to role 3: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
-[RBAC] Assigning permissions to role 4...
-[RBAC] ✗ Error assigning permissions to role 4: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
-[STARTUP]    ✓ RBAC data: 2 components
-[STARTUP]    ✓ Master data: 0 records
-[STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for testpradeepan
-
-[STARTUP] 📊 Migrating: deejan (bion_tenant_ecaaec49_0188_40c9_80de_a3be172a8761.public)
-[MIGRATION] PostgreSQL extensions created
-[MIGRATION] Created table: users
-[MIGRATION] Created table: job_descriptions
-[MIGRATION] Created table: jd_locations
-[MIGRATION] Created table: folders
-[MIGRATION] Created table: audit_logs
-[MIGRATION] Created table: resumes
-[MIGRATION] Created table: ai_talent_match_sessions
-[MIGRATION] Created table: ai_talent_match_results
-[MIGRATION] Created table: assessments
-[MIGRATION] Created table: assessment_submissions
-[MIGRATION] Created table: assessment_invitations
-[MIGRATION] Created table: assessment_attempts
-[MIGRATION] Created table: assessment_quiz_ans
-[MIGRATION] Created table: assessment_results
-[MIGRATION] Created table: proctoring_events
-[MIGRATION] Created table: resume_scores
-[MIGRATION] Created table: resume_score_details
-[MIGRATION] Created table: ai_matches
-[MIGRATION] Created table: interviews
-[MIGRATION] Created table: activity_logs
-[MIGRATION] Created table: settings
-[MIGRATION] Created table: email_templates
-[MIGRATION] Created table: permissions
-[MIGRATION] Created table: roles
-[MIGRATION] Created table: role_permissions
-[MIGRATION] Created table: user_roles
-[MIGRATION] Created table: user_permissions
-[MIGRATION] Created table: rbac_audit_log
-[MIGRATION] Created table: company_settings
-[MIGRATION] Created table: master_experience_levels
-[MIGRATION] Created table: master_education_levels
-[MIGRATION] Created table: master_industry_types
-[MIGRATION] Created table: usage_records
-[MIGRATION] Created table: billing_transactions
-[MIGRATION] Created table: resume_upload_batches
-[MIGRATION] Created table: resume_upload_items
-[MIGRATION] Created table: email_verifications
-[MIGRATION] Created table: password_reset_rate_limits
-[MIGRATION] Created table: scoring_batches
-[MIGRATION] Created table: scoring_batch_items
-[MIGRATION] Created table: audit_modification_attempts
-[MIGRATION] Created table: audit_corrections
-[MIGRATION] Created table: compliance_metadata
-[MIGRATION] Created table: candidate_consent_logs
-[MIGRATION] Created table: consent_audit_logs
-[MIGRATION] Created table: teams
-[MIGRATION] Created table: team_members
-[MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
-[MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
-[AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for bion_tenant_ecaaec49_0188_40c9_80de_a3be172a8761.public in 0.34s
-[STARTUP]    ✓ 4 tables verified/created
-[RBAC] Seeding permissions...
-[RBAC] ✓ Permissions seeded successfully
-[RBAC] Seeding role 1/4...
-[RBAC] ✓ Role 1 seeded
-[RBAC] Seeding role 2/4...
-[RBAC] ✓ Role 2 seeded
-[RBAC] Seeding role 3/4...
-[RBAC] ✓ Role 3 seeded
-[RBAC] Seeding role 4/4...
-[RBAC] ✓ Role 4 seeded
-[RBAC] Assigning permissions to role 1...
-[RBAC] ✓ Permissions assigned to role 1
-[RBAC] Assigning permissions to role 2...
-[RBAC] ✓ Permissions assigned to role 2
-[RBAC] Assigning permissions to role 3...
-[RBAC] ✓ Permissions assigned to role 3
-[RBAC] Assigning permissions to role 4...
-[RBAC] ✓ Permissions assigned to role 4
-[STARTUP]    ✓ RBAC data: 3 components
-[STARTUP]    ✓ Master data: 0 records
-[STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for deejan
-
-[STARTUP] 📊 Migrating: cogizanttech (talentflow_shared_stg.tenant_e062a008_3f63_456a_a73c_c7c0056b0ecf)
-[MIGRATION] Created schema: tenant_e062a008_3f63_456a_a73c_c7c0056b0ecf
-[MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_e062a008_3f63_456a_a73c_c7c0056b0ecf, public
-[MIGRATION] Created table: users
-[MIGRATION] Created table: job_descriptions
-[MIGRATION] Created table: jd_locations
-[MIGRATION] Created table: folders
-[MIGRATION] Created table: audit_logs
-[MIGRATION] Created table: resumes
-[MIGRATION] Created table: ai_talent_match_sessions
-[MIGRATION] Created table: ai_talent_match_results
-[MIGRATION] Created table: assessments
-[MIGRATION] Created table: assessment_submissions
-[MIGRATION] Created table: assessment_invitations
-[MIGRATION] Created table: assessment_attempts
-[MIGRATION] Created table: assessment_quiz_ans
-[MIGRATION] Created table: assessment_results
-[MIGRATION] Created table: proctoring_events
-[MIGRATION] Created table: resume_scores
-[MIGRATION] Created table: resume_score_details
-[MIGRATION] Created table: ai_matches
-[MIGRATION] Created table: interviews
-[MIGRATION] Created table: activity_logs
-[MIGRATION] Created table: settings
-[MIGRATION] Created table: email_templates
-[MIGRATION] Created table: permissions
-[MIGRATION] Created table: roles
-[MIGRATION] Created table: role_permissions
-[MIGRATION] Created table: user_roles
-[MIGRATION] Created table: user_permissions
-[MIGRATION] Created table: rbac_audit_log
-[MIGRATION] Created table: company_settings
-[MIGRATION] Created table: master_experience_levels
-[MIGRATION] Created table: master_education_levels
-[MIGRATION] Created table: master_industry_types
-[MIGRATION] Created table: usage_records
-[MIGRATION] Created table: billing_transactions
-[MIGRATION] Created table: resume_upload_batches
-[MIGRATION] Created table: resume_upload_items
-[MIGRATION] Created table: email_verifications
-[MIGRATION] Created table: password_reset_rate_limits
-[MIGRATION] Created table: scoring_batches
-[MIGRATION] Created table: scoring_batch_items
-[MIGRATION] Created table: audit_modification_attempts
-[MIGRATION] Created table: audit_corrections
-[MIGRATION] Created table: compliance_metadata
-[MIGRATION] Created table: candidate_consent_logs
-[MIGRATION] Created table: consent_audit_logs
-[MIGRATION] Created table: teams
-[MIGRATION] Created table: team_members
-[MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
-[MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
-[AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_e062a008_3f63_456a_a73c_c7c0056b0ecf in 0.37s
-[STARTUP]    ✓ 5 tables verified/created
-[RBAC] Seeding permissions...
-[RBAC] ✓ Permissions seeded successfully
-[RBAC] Seeding role 1/4...
-[RBAC] ✓ Role 1 seeded
-[RBAC] Seeding role 2/4...
-[RBAC] ✓ Role 2 seeded
-[RBAC] Seeding role 3/4...
-[RBAC] ✓ Role 3 seeded
-[RBAC] Seeding role 4/4...
-[RBAC] ✓ Role 4 seeded
-[RBAC] Assigning permissions to role 1...
-[RBAC] ✓ Permissions assigned to role 1
-[RBAC] Assigning permissions to role 2...
-[RBAC] ✓ Permissions assigned to role 2
-[RBAC] Assigning permissions to role 3...
-[RBAC] ✓ Permissions assigned to role 3
-[RBAC] Assigning permissions to role 4...
-[RBAC] ✓ Permissions assigned to role 4
-[STARTUP]    ✓ RBAC data: 3 components
-[STARTUP]    ✓ Master data: 0 records
-[STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for cogizanttech
-
-[STARTUP] 📊 Migrating: zonescorporation (talentflow_shared_stg.tenant_6521c259_4c20_466d_9ce3_98fabb63a7c6)
-[MIGRATION] Created schema: tenant_6521c259_4c20_466d_9ce3_98fabb63a7c6
-[MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_6521c259_4c20_466d_9ce3_98fabb63a7c6, public
-[MIGRATION] Created table: users
-[MIGRATION] Created table: job_descriptions
-[MIGRATION] Created table: jd_locations
-[MIGRATION] Created table: folders
-[MIGRATION] Created table: audit_logs
-[MIGRATION] Created table: resumes
-[MIGRATION] Created table: ai_talent_match_sessions
-[MIGRATION] Created table: ai_talent_match_results
-[MIGRATION] Created table: assessments
-[MIGRATION] Created table: assessment_submissions
-[MIGRATION] Created table: assessment_invitations
-[MIGRATION] Created table: assessment_attempts
-[MIGRATION] Created table: assessment_quiz_ans
-[MIGRATION] Created table: assessment_results
-[MIGRATION] Created table: proctoring_events
-[MIGRATION] Created table: resume_scores
-[MIGRATION] Created table: resume_score_details
-[MIGRATION] Created table: ai_matches
-[MIGRATION] Created table: interviews
-[MIGRATION] Created table: activity_logs
-[MIGRATION] Created table: settings
-[MIGRATION] Created table: email_templates
-[MIGRATION] Created table: permissions
-[MIGRATION] Created table: roles
-[MIGRATION] Created table: role_permissions
-[MIGRATION] Created table: user_roles
-[MIGRATION] Created table: user_permissions
-[MIGRATION] Created table: rbac_audit_log
-[MIGRATION] Created table: company_settings
-[MIGRATION] Created table: master_experience_levels
-[MIGRATION] Created table: master_education_levels
-[MIGRATION] Created table: master_industry_types
-[MIGRATION] Created table: usage_records
-[MIGRATION] Created table: billing_transactions
-[MIGRATION] Created table: resume_upload_batches
-[MIGRATION] Created table: resume_upload_items
-[MIGRATION] Created table: email_verifications
-[MIGRATION] Created table: password_reset_rate_limits
-[MIGRATION] Created table: scoring_batches
-[MIGRATION] Created table: scoring_batch_items
-[MIGRATION] Created table: audit_modification_attempts
-[MIGRATION] Created table: audit_corrections
-[MIGRATION] Created table: compliance_metadata
-[MIGRATION] Created table: candidate_consent_logs
-[MIGRATION] Created table: consent_audit_logs
-[MIGRATION] Created table: teams
-[MIGRATION] Created table: team_members
-[MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
-[MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
-[AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_6521c259_4c20_466d_9ce3_98fabb63a7c6 in 0.40s
-[STARTUP]    ✓ 5 tables verified/created
-[RBAC] Seeding permissions...
-[RBAC] ✓ Permissions seeded successfully
-[RBAC] Seeding role 1/4...
-[RBAC] ✓ Role 1 seeded
-[RBAC] Seeding role 2/4...
-[RBAC] ✓ Role 2 seeded
-[RBAC] Seeding role 3/4...
-[RBAC] ✓ Role 3 seeded
-[RBAC] Seeding role 4/4...
-[RBAC] ✓ Role 4 seeded
-[RBAC] Assigning permissions to role 1...
-[RBAC] ✓ Permissions assigned to role 1
-[RBAC] Assigning permissions to role 2...
-[RBAC] ✓ Permissions assigned to role 2
-[RBAC] Assigning permissions to role 3...
-[RBAC] ✓ Permissions assigned to role 3
-[RBAC] Assigning permissions to role 4...
-[RBAC] ✓ Permissions assigned to role 4
-[STARTUP]    ✓ RBAC data: 3 components
-[STARTUP]    ✓ Master data: 0 records
-[STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for zonescorporation
-
-[STARTUP] 📊 Migrating: testragul (talentflow_trail_stg.tenant_b6e57bdb_9242_4007_a238_734aa3774174)
-[MIGRATION] Created schema: tenant_b6e57bdb_9242_4007_a238_734aa3774174
-[MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_b6e57bdb_9242_4007_a238_734aa3774174, public
-[MIGRATION] Created table: users
-[MIGRATION] Created table: job_descriptions
-[MIGRATION] Created table: jd_locations
-[MIGRATION] Created table: folders
-[MIGRATION] Created table: audit_logs
-[MIGRATION] Created table: resumes
-[MIGRATION] Created table: ai_talent_match_sessions
-[MIGRATION] Created table: ai_talent_match_results
-[MIGRATION] Created table: assessments
-[MIGRATION] Created table: assessment_submissions
-[MIGRATION] Created table: assessment_invitations
-[MIGRATION] Created table: assessment_attempts
-[MIGRATION] Created table: assessment_quiz_ans
-[MIGRATION] Created table: assessment_results
-[MIGRATION] Created table: proctoring_events
-[MIGRATION] Created table: resume_scores
-[MIGRATION] Created table: resume_score_details
-[MIGRATION] Created table: ai_matches
-[MIGRATION] Created table: interviews
-[MIGRATION] Created table: activity_logs
-[MIGRATION] Created table: settings
-[MIGRATION] Created table: email_templates
-[MIGRATION] Created table: permissions
-[MIGRATION] Created table: roles
-[MIGRATION] Created table: role_permissions
-[MIGRATION] Created table: user_roles
-[MIGRATION] Created table: user_permissions
-[MIGRATION] Created table: rbac_audit_log
-[MIGRATION] Created table: company_settings
-[MIGRATION] Created table: master_experience_levels
-[MIGRATION] Created table: master_education_levels
-[MIGRATION] Created table: master_industry_types
-[MIGRATION] Created table: usage_records
-[MIGRATION] Created table: billing_transactions
-[MIGRATION] Created table: resume_upload_batches
-[MIGRATION] Created table: resume_upload_items
-[MIGRATION] Created table: email_verifications
-[MIGRATION] Created table: password_reset_rate_limits
-[MIGRATION] Created table: scoring_batches
-[MIGRATION] Created table: scoring_batch_items
-[MIGRATION] Created table: audit_modification_attempts
-[MIGRATION] Created table: audit_corrections
-[MIGRATION] Created table: compliance_metadata
-[MIGRATION] Created table: candidate_consent_logs
-[MIGRATION] Created table: consent_audit_logs
-[MIGRATION] Created table: teams
-[MIGRATION] Created table: team_members
-[MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
-[MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
-[AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_trail_stg.tenant_b6e57bdb_9242_4007_a238_734aa3774174 in 0.39s
-[STARTUP]    ✓ 5 tables verified/created
-[RBAC] Seeding permissions...
-[RBAC] ✓ Permissions seeded successfully
-[RBAC] Seeding role 1/4...
-[RBAC] ✓ Role 1 seeded
-[RBAC] Seeding role 2/4...
-[RBAC] ✓ Role 2 seeded
-[RBAC] Seeding role 3/4...
-[RBAC] ✓ Role 3 seeded
-[RBAC] Seeding role 4/4...
-[RBAC] ✓ Role 4 seeded
-[RBAC] Assigning permissions to role 1...
-[RBAC] ✗ Error assigning permissions to role 1: (sqlalchemy.dialects.postgresql.asyncpg.ProgrammingError) <class 'asyncpg.exceptions.InvalidColumnReferenceError'>: there is no unique or exclusion constraint matching the ON CONFLICT specification
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/f405)
-[RBAC] Assigning permissions to role 2...
-[RBAC] ✗ Error assigning permissions to role 2: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
-[RBAC] Assigning permissions to role 3...
-[RBAC] ✗ Error assigning permissions to role 3: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
-[RBAC] Assigning permissions to role 4...
-[RBAC] ✗ Error assigning permissions to role 4: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
-[STARTUP]    ✓ RBAC data: 2 components
-[STARTUP]    ✓ Master data: 0 records
-[STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for testragul
-
-[STARTUP] 📊 Migrating: abihan (talentflow_trail_stg.tenant_3d8db5ac_c935_4deb_9f70_9cafe9199e84)
-[MIGRATION] Created schema: tenant_3d8db5ac_c935_4deb_9f70_9cafe9199e84
-[MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_3d8db5ac_c935_4deb_9f70_9cafe9199e84, public
-[MIGRATION] Created table: users
-[MIGRATION] Created table: job_descriptions
-[MIGRATION] Created table: jd_locations
-[MIGRATION] Created table: folders
-[MIGRATION] Created table: audit_logs
-[MIGRATION] Created table: resumes
-[MIGRATION] Created table: ai_talent_match_sessions
-[MIGRATION] Created table: ai_talent_match_results
-[MIGRATION] Created table: assessments
-[MIGRATION] Created table: assessment_submissions
-[MIGRATION] Created table: assessment_invitations
-[MIGRATION] Created table: assessment_attempts
-[MIGRATION] Created table: assessment_quiz_ans
-[MIGRATION] Created table: assessment_results
-[MIGRATION] Created table: proctoring_events
-[MIGRATION] Created table: resume_scores
-[MIGRATION] Created table: resume_score_details
-[MIGRATION] Created table: ai_matches
-[MIGRATION] Created table: interviews
-[MIGRATION] Created table: activity_logs
-[MIGRATION] Created table: settings
-[MIGRATION] Created table: email_templates
-[MIGRATION] Created table: permissions
-[MIGRATION] Created table: roles
-[MIGRATION] Created table: role_permissions
-[MIGRATION] Created table: user_roles
-[MIGRATION] Created table: user_permissions
-[MIGRATION] Created table: rbac_audit_log
-[MIGRATION] Created table: company_settings
-[MIGRATION] Created table: master_experience_levels
-[MIGRATION] Created table: master_education_levels
-[MIGRATION] Created table: master_industry_types
-[MIGRATION] Created table: usage_records
-[MIGRATION] Created table: billing_transactions
-[MIGRATION] Created table: resume_upload_batches
-[MIGRATION] Created table: resume_upload_items
-[MIGRATION] Created table: email_verifications
-[MIGRATION] Created table: password_reset_rate_limits
-[MIGRATION] Created table: scoring_batches
-[MIGRATION] Created table: scoring_batch_items
-[MIGRATION] Created table: audit_modification_attempts
-[MIGRATION] Created table: audit_corrections
-[MIGRATION] Created table: compliance_metadata
-[MIGRATION] Created table: candidate_consent_logs
-[MIGRATION] Created table: consent_audit_logs
-[MIGRATION] Created table: teams
-[MIGRATION] Created table: team_members
-[MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
-[MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
-[AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_trail_stg.tenant_3d8db5ac_c935_4deb_9f70_9cafe9199e84 in 0.58s
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de in 1.16s
 [STARTUP]    ✓ 5 tables verified/created
 [RBAC] Seeding permissions...
 [RBAC] ✓ Permissions seeded successfully
@@ -1244,10 +807,8 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [STARTUP]    ✓ Column migration skipped (already completed)
 [STARTUP]    ✅ Migration complete for abihan
 
-[STARTUP] 📊 Migrating: peopleintegra (talentflow_trail_stg.tenant_07a6c21f_36b5_44ef_a1ed_133ddcb4a7ee)
-[MIGRATION] Created schema: tenant_07a6c21f_36b5_44ef_a1ed_133ddcb4a7ee
+[STARTUP] 📊 Migrating: han (bion_tenant_bff31ab1_7a0b_4e85_bf83_2fe914791a28.public)
 [MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_07a6c21f_36b5_44ef_a1ed_133ddcb4a7ee, public
 [MIGRATION] Created table: users
 [MIGRATION] Created table: job_descriptions
 [MIGRATION] Created table: jd_locations
@@ -1296,12 +857,17 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [MIGRATION] Created table: teams
 [MIGRATION] Created table: team_members
 [MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
 [MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
+[MIGRATION] Created 135 indexes
 [AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_trail_stg.tenant_07a6c21f_36b5_44ef_a1ed_133ddcb4a7ee in 0.36s
-[STARTUP]    ✓ 5 tables verified/created
+[MIGRATION] Completed migrations for bion_tenant_bff31ab1_7a0b_4e85_bf83_2fe914791a28.public in 1.13s
+[STARTUP]    ✓ 4 tables verified/created
 [RBAC] Seeding permissions...
 [RBAC] ✓ Permissions seeded successfully
 [RBAC] Seeding role 1/4...
@@ -1313,41 +879,22 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [RBAC] Seeding role 4/4...
 [RBAC] ✓ Role 4 seeded
 [RBAC] Assigning permissions to role 1...
-[RBAC] ✗ Error assigning permissions to role 1: (sqlalchemy.dialects.postgresql.asyncpg.ProgrammingError) <class 'asyncpg.exceptions.InvalidColumnReferenceError'>: there is no unique or exclusion constraint matching the ON CONFLICT specification
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/f405)
+[RBAC] ✓ Permissions assigned to role 1
 [RBAC] Assigning permissions to role 2...
-[RBAC] ✗ Error assigning permissions to role 2: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
+[RBAC] ✓ Permissions assigned to role 2
 [RBAC] Assigning permissions to role 3...
-[RBAC] ✗ Error assigning permissions to role 3: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
+[RBAC] ✓ Permissions assigned to role 3
 [RBAC] Assigning permissions to role 4...
-[RBAC] ✗ Error assigning permissions to role 4: (sqlalchemy.dialects.postgresql.asyncpg.Error) <class 'asyncpg.exceptions.InFailedSQLTransactionError'>: current transaction is aborted, commands ignored until end of transaction block
-[SQL: INSERT INTO role_permissions (role_id, permission_id)
-       SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
-       ON CONFLICT (role_id, permission_id) DO NOTHING]
-(Background on this error at: https://sqlalche.me/e/20/dbapi)
-[STARTUP]    ✓ RBAC data: 2 components
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
 [STARTUP]    ✓ Master data: 0 records
 [STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for peopleintegra
+[STARTUP]    ✅ Migration complete for han
 
-[STARTUP] 📊 Migrating: xmediacorpu (talentflow_trail_stg.tenant_8524186d_3c86_4d6a_9208_a1dedb8ebc09)
-[MIGRATION] Created schema: tenant_8524186d_3c86_4d6a_9208_a1dedb8ebc09
+[STARTUP] 📊 Migrating: testpradeep (talentflow_shared_stg.tenant_ad193788_f40b_478f_9add_424d90c1aaff)
+[MIGRATION] Created schema: tenant_ad193788_f40b_478f_9add_424d90c1aaff
 [MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_8524186d_3c86_4d6a_9208_a1dedb8ebc09, public
+[MIGRATION] Set search_path to: tenant_ad193788_f40b_478f_9add_424d90c1aaff, public
 [MIGRATION] Created table: users
 [MIGRATION] Created table: job_descriptions
 [MIGRATION] Created table: jd_locations
@@ -1396,11 +943,16 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [MIGRATION] Created table: teams
 [MIGRATION] Created table: team_members
 [MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
 [MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
+[MIGRATION] Created 135 indexes
 [AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_trail_stg.tenant_8524186d_3c86_4d6a_9208_a1dedb8ebc09 in 0.36s
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_ad193788_f40b_478f_9add_424d90c1aaff in 1.07s
 [STARTUP]    ✓ 5 tables verified/created
 [RBAC] Seeding permissions...
 [RBAC] ✓ Permissions seeded successfully
@@ -1423,12 +975,10 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [STARTUP]    ✓ RBAC data: 3 components
 [STARTUP]    ✓ Master data: 0 records
 [STARTUP]    ✓ Column migration skipped (already completed)
-[STARTUP]    ✅ Migration complete for xmediacorpu
+[STARTUP]    ✅ Migration complete for testpradeep
 
-[STARTUP] 📊 Migrating: xmedia (talentflow_shared_stg.tenant_f4cff224_49f9_4472_ada2_61f63e21a1de)
-[MIGRATION] Created schema: tenant_f4cff224_49f9_4472_ada2_61f63e21a1de
+[STARTUP] 📊 Migrating: xmedia (talentflow_trail_stg.public)
 [MIGRATION] PostgreSQL extensions created
-[MIGRATION] Set search_path to: tenant_f4cff224_49f9_4472_ada2_61f63e21a1de, public
 [MIGRATION] Created table: users
 [MIGRATION] Created table: job_descriptions
 [MIGRATION] Created table: jd_locations
@@ -1477,12 +1027,17 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [MIGRATION] Created table: teams
 [MIGRATION] Created table: team_members
 [MIGRATION] Created table: team_membership_history
-[MIGRATION] Raw SQL tables: 48 created, 0 existed, 0 failed
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
 [MIGRATION] Column updates complete
-[MIGRATION] Created 118 indexes
+[MIGRATION] Created 135 indexes
 [AUTO-SYNC] No missing columns detected - schema is in sync
-[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_f4cff224_49f9_4472_ada2_61f63e21a1de in 0.34s
-[STARTUP]    ✓ 5 tables verified/created
+[MIGRATION] Completed migrations for talentflow_trail_stg.public in 1.71s
+[STARTUP]    ✓ 4 tables verified/created
 [RBAC] Seeding permissions...
 [RBAC] ✓ Permissions seeded successfully
 [RBAC] Seeding role 1/4...
@@ -1506,9 +1061,1093 @@ INFO  [sqlalchemy.engine.Engine] [generated in 0.00035s] ('ACTIVE',)
 [STARTUP]    ✓ Column migration skipped (already completed)
 [STARTUP]    ✅ Migration complete for xmedia
 
-================================================================================
-[STARTUP] ✅ COMPREHENSIVE MIGRATION COMPLETE
-[STARTUP]    Tenants: 12 succeeded, 0 failed
-[STARTUP]    Total tables verified/created: 58
-================================================================================
+[STARTUP] 📊 Migrating: deejaninfotech (talentflow_shared_stg.tenant_a559b235_03e2_4ae1_9a9c_fc7c16821067)
+[MIGRATION] Created schema: tenant_a559b235_03e2_4ae1_9a9c_fc7c16821067
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_a559b235_03e2_4ae1_9a9c_fc7c16821067, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_a559b235_03e2_4ae1_9a9c_fc7c16821067 in 1.16s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for deejaninfotech
+
+[STARTUP] 📊 Migrating: testdeepak (talentflow_shared_stg.tenant_e2f5fbd1_e02d_4a72_bb0f_4e3d839c9da5)
+[MIGRATION] Created schema: tenant_e2f5fbd1_e02d_4a72_bb0f_4e3d839c9da5
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_e2f5fbd1_e02d_4a72_bb0f_4e3d839c9da5, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_e2f5fbd1_e02d_4a72_bb0f_4e3d839c9da5 in 4.03s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for testdeepak
+
+[STARTUP] 📊 Migrating: test2 (talentflow_shared_stg.tenant_c993fe4d_5c38_495e_9c95_8818a9862491)
+[MIGRATION] Created schema: tenant_c993fe4d_5c38_495e_9c95_8818a9862491
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_c993fe4d_5c38_495e_9c95_8818a9862491, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_c993fe4d_5c38_495e_9c95_8818a9862491 in 0.42s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for test2
+
+[STARTUP] 📊 Migrating: testjagdish (talentflow_trail_stg.tenant_3228e5ea_77cb_4301_b295_3ad736463cba)
+[MIGRATION] Created schema: tenant_3228e5ea_77cb_4301_b295_3ad736463cba
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_3228e5ea_77cb_4301_b295_3ad736463cba, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_trail_stg.tenant_3228e5ea_77cb_4301_b295_3ad736463cba in 1.01s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for testjagdish
+
+[STARTUP] 📊 Migrating: testingmuthu (talentflow_shared_stg.tenant_1831087d_1b20_4911_a5f2_596b1ebb5d6f)
+[MIGRATION] Created schema: tenant_1831087d_1b20_4911_a5f2_596b1ebb5d6f
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_1831087d_1b20_4911_a5f2_596b1ebb5d6f, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_1831087d_1b20_4911_a5f2_596b1ebb5d6f in 0.49s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for testingmuthu
+
+[STARTUP] 📊 Migrating: zohotes (bion_tenant_82c1e244_2931_45be_9760_853ee6a2a508.public)
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for bion_tenant_82c1e244_2931_45be_9760_853ee6a2a508.public in 1.82s
+[STARTUP]    ✓ 4 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for zohotes
+
+[STARTUP] 📊 Migrating: testmuthu (talentflow_shared_stg.tenant_b4a2307c_ea3c_4c74_a68a_918c95a9839c)
+[MIGRATION] Created schema: tenant_b4a2307c_ea3c_4c74_a68a_918c95a9839c
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_b4a2307c_ea3c_4c74_a68a_918c95a9839c, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_b4a2307c_ea3c_4c74_a68a_918c95a9839c in 0.54s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for testmuthu
+
+[STARTUP] 📊 Migrating: naveencopr (bion_tenant_d8f37ed3_0211_4c60_ab10_1b98999a597f.public)
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for bion_tenant_d8f37ed3_0211_4c60_ab10_1b98999a597f.public in 0.56s
+[STARTUP]    ✓ 4 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for naveencopr
+
+[STARTUP] 📊 Migrating: sarathi (bion_tenant_9944b076_1ecf_4af0_bd3f_a8fe6f3358a5.public)
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for bion_tenant_9944b076_1ecf_4af0_bd3f_a8fe6f3358a5.public in 0.75s
+[STARTUP]    ✓ 4 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for sarathi
+
+[STARTUP] 📊 Migrating: xmediasolution (talentflow_shared_stg.tenant_fae2e5b6_febd_4fb6_a50c_e8504503aa4f)
+[MIGRATION] Created schema: tenant_fae2e5b6_febd_4fb6_a50c_e8504503aa4f
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_fae2e5b6_febd_4fb6_a50c_e8504503aa4f, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_shared_stg.tenant_fae2e5b6_febd_4fb6_a50c_e8504503aa4f in 0.59s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for xmediasolution
+
+[STARTUP] 📊 Migrating: dhayacorp (talentflow_trail_stg.tenant_d50dbe58_1e96_46f5_9f2e_7db579217ea2)
+[MIGRATION] Created schema: tenant_d50dbe58_1e96_46f5_9f2e_7db579217ea2
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_d50dbe58_1e96_46f5_9f2e_7db579217ea2, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for talentflow_trail_stg.tenant_d50dbe58_1e96_46f5_9f2e_7db579217ea2 in 0.53s
+[STARTUP]    ✓ 5 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for dhayacorp
+
+[STARTUP] 📊 Migrating: xyz (bion_tenant_6b631957_be75_48d6_9773_cdbdc9ad6829.public)
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactions
+[MIGRATION] Created table: resume_upload_batches
+[MIGRATION] Created table: resume_upload_items
+[MIGRATION] Created table: email_verifications
+[MIGRATION] Created table: password_reset_rate_limits
+[MIGRATION] Created table: scoring_batches
+[MIGRATION] Created table: scoring_batch_items
+[MIGRATION] Created table: audit_modification_attempts
+[MIGRATION] Created table: audit_corrections
+[MIGRATION] Created table: compliance_metadata
+[MIGRATION] Created table: candidate_consent_logs
+[MIGRATION] Created table: consent_audit_logs
+[MIGRATION] Created table: teams
+[MIGRATION] Created table: team_members
+[MIGRATION] Created table: team_membership_history
+[MIGRATION] Created table: chat_channels
+[MIGRATION] Created table: chat_channel_members
+[MIGRATION] Created table: chat_messages
+[MIGRATION] Created table: chat_message_reactions
+[MIGRATION] Created table: notifications
+[MIGRATION] Raw SQL tables: 53 created, 0 existed, 0 failed
+[MIGRATION] Column updates complete
+[MIGRATION] Created 135 indexes
+[AUTO-SYNC] No missing columns detected - schema is in sync
+[MIGRATION] Completed migrations for bion_tenant_6b631957_be75_48d6_9773_cdbdc9ad6829.public in 0.69s
+[STARTUP]    ✓ 4 tables verified/created
+[RBAC] Seeding permissions...
+[RBAC] ✓ Permissions seeded successfully
+[RBAC] Seeding role 1/4...
+[RBAC] ✓ Role 1 seeded
+[RBAC] Seeding role 2/4...
+[RBAC] ✓ Role 2 seeded
+[RBAC] Seeding role 3/4...
+[RBAC] ✓ Role 3 seeded
+[RBAC] Seeding role 4/4...
+[RBAC] ✓ Role 4 seeded
+[RBAC] Assigning permissions to role 1...
+[RBAC] ✓ Permissions assigned to role 1
+[RBAC] Assigning permissions to role 2...
+[RBAC] ✓ Permissions assigned to role 2
+[RBAC] Assigning permissions to role 3...
+[RBAC] ✓ Permissions assigned to role 3
+[RBAC] Assigning permissions to role 4...
+[RBAC] ✓ Permissions assigned to role 4
+[STARTUP]    ✓ RBAC data: 3 components
+[STARTUP]    ✓ Master data: 0 records
+[STARTUP]    ✓ Column migration skipped (already completed)
+[STARTUP]    ✅ Migration complete for xyz
+
+[STARTUP] 📊 Migrating: peopleintegra (talentflow_shared_stg.tenant_120916e6_cdb1_493c_9666_0ab21f5833f9)
+[MIGRATION] Created schema: tenant_120916e6_cdb1_493c_9666_0ab21f5833f9
+[MIGRATION] PostgreSQL extensions created
+[MIGRATION] Set search_path to: tenant_120916e6_cdb1_493c_9666_0ab21f5833f9, public
+[MIGRATION] Created table: users
+[MIGRATION] Created table: job_descriptions
+[MIGRATION] Created table: jd_locations
+[MIGRATION] Created table: folders
+[MIGRATION] Created table: audit_logs
+[MIGRATION] Created table: resumes
+[MIGRATION] Created table: ai_talent_match_sessions
+[MIGRATION] Created table: ai_talent_match_results
+[MIGRATION] Created table: assessments
+[MIGRATION] Created table: assessment_submissions
+[MIGRATION] Created table: assessment_invitations
+[MIGRATION] Created table: assessment_attempts
+[MIGRATION] Created table: assessment_quiz_ans
+[MIGRATION] Created table: assessment_results
+[MIGRATION] Created table: proctoring_events
+[MIGRATION] Created table: resume_scores
+[MIGRATION] Created table: resume_score_details
+[MIGRATION] Created table: ai_matches
+[MIGRATION] Created table: interviews
+[MIGRATION] Created table: activity_logs
+[MIGRATION] Created table: settings
+[MIGRATION] Created table: email_templates
+[MIGRATION] Created table: permissions
+[MIGRATION] Created table: roles
+[MIGRATION] Created table: role_permissions
+[MIGRATION] Created table: user_roles
+[MIGRATION] Created table: user_permissions
+[MIGRATION] Created table: rbac_audit_log
+[MIGRATION] Created table: company_settings
+[MIGRATION] Created table: master_experience_levels
+[MIGRATION] Created table: master_education_levels
+[MIGRATION] Created table: master_industry_types
+[MIGRATION] Created table: usage_records
+[MIGRATION] Created table: billing_transactionsINFO  [sqlalchemy.engine.Engine] ROLLBACK
+INFO  [sqlalchemy.engine.Engine] BEGIN (implicit)
+INFO  [sqlalchemy.engine.Engine] SELECT tenants.id, tenants.name, tenants.subdomain, tenants.status, tenants.isolation_type, tenants.database_name, tenants.schema_name, tenants.database_host, tenants.database_port, tenants.s3_bucket_name, tenants.admin_email, tenants.admin_name, tenants.password, tenants.company_size, tenants.ai_interviews_enabled, tenants.bulk_import_enabled, tenants.api_access_enabled, tenants.trial_type, tenants.trial_start_date, tenants.trial_end_date, tenants.trial_credits_ru, tenants.trial_credits_rs, tenants.trial_credits_as, tenants.trial_credits_aiu, tenants.converted_from_trial, tenants.seats_included, tenants.seats_additional, tenants.additional_seat_price_usd, tenants.api_key, tenants.plan_id, tenants.display_name, tenants.mrr_amount, tenants.custom_domain, tenants.phone_number, tenants.tenant_type, tenants.sso_enabled, tenants.user_limit, tenants.storage_limit_gb, tenants.activated_at, tenants.onboarding_data, tenants.suspended_at, tenants.suspended_by, tenants.suspension_reason, tenants.suspension_notes, tenants.unsuspended_at, tenants.unsuspended_by, tenants.expired_at, tenants.expiry_notification_sent, tenants.expiry_warning_sent_at, tenants.reactivated_at, tenants.reactivated_by, tenants.created_at, tenants.updated_at 
+FROM tenants 
+WHERE tenants.id = $1::UUID
+INFO  [sqlalchemy.engine.Engine] [generated in 0.00025s] (UUID('5159ef6b-61b5-4aec-ab9d-eb1e0549b8de'),)
+INFO  [sqlalchemy.engine.Engine] 
+                    SELECT COUNT(*) FROM tenants
+                    WHERE database_name = $1
+                      AND schema_name = $2
+                      AND id != $3
+                      AND status != 'DELETED'
+                
+INFO  [sqlalchemy.engine.Engine] [generated in 0.00026s] ('talentflow_shared_stg', 'tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de', UUID('5159ef6b-61b5-4aec-ab9d-eb1e0549b8de'))
+INFO  [sqlalchemy.engine.Engine] ROLLBACK
+INFO  [sqlalchemy.engine.Engine] BEGIN (implicit)
+INFO  [sqlalchemy.engine.Engine] SELECT tenants.id, tenants.name, tenants.subdomain, tenants.status, tenants.isolation_type, tenants.database_name, tenants.schema_name, tenants.database_host, tenants.database_port, tenants.s3_bucket_name, tenants.admin_email, tenants.admin_name, tenants.password, tenants.company_size, tenants.ai_interviews_enabled, tenants.bulk_import_enabled, tenants.api_access_enabled, tenants.trial_type, tenants.trial_start_date, tenants.trial_end_date, tenants.trial_credits_ru, tenants.trial_credits_rs, tenants.trial_credits_as, tenants.trial_credits_aiu, tenants.converted_from_trial, tenants.seats_included, tenants.seats_additional, tenants.additional_seat_price_usd, tenants.api_key, tenants.plan_id, tenants.display_name, tenants.mrr_amount, tenants.custom_domain, tenants.phone_number, tenants.tenant_type, tenants.sso_enabled, tenants.user_limit, tenants.storage_limit_gb, tenants.activated_at, tenants.onboarding_data, tenants.suspended_at, tenants.suspended_by, tenants.suspension_reason, tenants.suspension_notes, tenants.unsuspended_at, tenants.unsuspended_by, tenants.expired_at, tenants.expiry_notification_sent, tenants.expiry_warning_sent_at, tenants.reactivated_at, tenants.reactivated_by, tenants.created_at, tenants.updated_at 
+FROM tenants 
+WHERE tenants.id = $1::UUID
+INFO  [sqlalchemy.engine.Engine] [cached since 1.339s ago] (UUID('5159ef6b-61b5-4aec-ab9d-eb1e0549b8de'),)
+INFO  [sqlalchemy.engine.Engine] 
+                    SELECT COUNT(*) FROM tenants
+                    WHERE database_name = $1
+                      AND schema_name = $2
+                      AND id != $3
+                      AND status != 'DELETED'
+                
+INFO  [sqlalchemy.engine.Engine] [cached since 1.337s ago] ('talentflow_shared_stg', 'tenant_5159ef6b_61b5_4aec_ab9d_eb1e0549b8de', UUID('5159ef6b-61b5-4aec-ab9d-eb1e0549b8de'))
 INFO  [sqlalchemy.engine.Engine] ROLLBACK

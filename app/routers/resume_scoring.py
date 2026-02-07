@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel
 import asyncio
 
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
 from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
@@ -191,7 +191,7 @@ async def check_existing_scores(
 async def score_resume(
     request: ScoringRequest,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -781,7 +781,7 @@ async def score_resume(
 @router.post("/bulk")
 async def bulk_score_resumes(
     request: BulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -1415,7 +1415,7 @@ async def export_scored_resumes_excel(
     search: Optional[str] = None,
     min_score: Optional[float] = None,
     max_score: Optional[float] = None,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1546,7 +1546,7 @@ async def export_scorecards_pdf(
 @router.post("/score-enhanced")
 async def score_resume_enhanced(
     request: ScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -2102,7 +2102,7 @@ class AsyncBulkScoringRequest(BaseModel):
 @router.post("/bulk-async")
 async def start_bulk_scoring_async(
     request: AsyncBulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):

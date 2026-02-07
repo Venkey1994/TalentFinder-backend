@@ -232,38 +232,56 @@ async def sync_role_tags_for_all_tenants():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
-    # Startup
-    await init_db()
-
-    # Create upload directory if it doesn't exist
-    import os
     try:
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-        print(f"[STARTUP] Upload directory ready: {settings.UPLOAD_DIR}")
+        # Startup
+        print("[STARTUP] Step 1: Initializing database...")
+        await init_db()
+        print("[STARTUP] Step 1 complete: Database initialized")
+
+        # Create upload directory if it doesn't exist
+        print("[STARTUP] Step 2: Creating upload directory...")
+        import os
+        try:
+            os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+            print(f"[STARTUP] Upload directory ready: {settings.UPLOAD_DIR}")
+        except Exception as e:
+            print(f"[STARTUP] Warning: Could not create upload directory: {e}")
+        print("[STARTUP] Step 2 complete")
+
+        # Run Alembic migrations on landlord database first
+        print("[STARTUP] Step 3: Running Alembic migrations...")
+        try:
+            from app.alembic_runner import run_landlord_migrations
+            import asyncio
+            print("[STARTUP] Running Alembic migrations on landlord database...")
+            await asyncio.get_event_loop().run_in_executor(None, run_landlord_migrations)
+            print("[STARTUP] Landlord Alembic migrations complete")
+        except Exception as e:
+            print(f"[STARTUP] Alembic landlord migration warning: {e}")
+        print("[STARTUP] Step 3 complete")
+
+        # Run auto-migrations for all tenants BEFORE serving requests
+        # This prevents deadlocks from concurrent migrations with user requests
+        print("[STARTUP] Step 4: Running tenant migrations...")
+        await run_auto_migrations_for_all_tenants()
+        print("[STARTUP] Step 4 complete: Tenant migrations finished")
+
+        # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
+        # This ensures all users have correct role tags without manual intervention
+        # TEMP DISABLED: await sync_role_tags_for_all_tenants()
+
+        print("[STARTUP] Step 5: About to yield (start serving requests)...")
+        print("[STARTUP] ✅ APPLICATION STARTUP COMPLETE - Server is ready!")
+        yield
+        print("[STARTUP] Shutdown: Application shutting down...")
     except Exception as e:
-        print(f"[STARTUP] Warning: Could not create upload directory: {e}")
-
-    # Run Alembic migrations on landlord database first
-    try:
-        from app.alembic_runner import run_landlord_migrations
-        import asyncio
-        print("[STARTUP] Running Alembic migrations on landlord database...")
-        await asyncio.get_event_loop().run_in_executor(None, run_landlord_migrations)
-        print("[STARTUP] Landlord Alembic migrations complete")
-    except Exception as e:
-        print(f"[STARTUP] Alembic landlord migration warning: {e}")
-
-    # Run auto-migrations for all tenants BEFORE serving requests
-    # This prevents deadlocks from concurrent migrations with user requests
-    await run_auto_migrations_for_all_tenants()
-
-    # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
-    # This ensures all users have correct role tags without manual intervention
-    # TEMP DISABLED: await sync_role_tags_for_all_tenants()
-
-    yield
-    # Shutdown logic (if needed)
-    pass
+        print(f"[STARTUP] ❌ FATAL ERROR during startup: {e}")
+        import traceback
+        traceback.print_exc()
+        raise
+    finally:
+        # Shutdown logic (if needed)
+        pass
 
 
 app = FastAPI(
@@ -333,6 +351,35 @@ async def cors_error_middleware(request: Request, call_next):
             content={"detail": "Internal server error. Please contact support."}
         )
         return add_cors_headers_to_response(error_response)
+
+
+@app.middleware("http")
+async def permission_version_middleware(request: Request, call_next):
+    """
+    ✅ NEW: Add permission version header to responses for frontend cache invalidation.
+    This allows the frontend to detect when user permissions have changed.
+    """
+    response = await call_next(request)
+
+    # Only add version header for authenticated requests
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        try:
+            from jose import jwt
+            from app.config import settings
+
+            token = auth_header.split(" ")[1]
+            payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+
+            # Extract permission version from JWT
+            permission_version = payload.get("permission_version")
+            if permission_version:
+                response.headers["X-Permission-Version"] = str(permission_version)
+        except Exception:
+            # Silently fail - don't break the request
+            pass
+
+    return response
 
 
 # ---------------------------

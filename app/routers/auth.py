@@ -1031,6 +1031,41 @@ async def get_current_user_info(
     )
 
 
+@router.get("/permission-version")
+async def get_permission_version(
+    current_user: CurrentUser = Depends(get_current_user),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    ✅ NEW: Get current user's permission version
+    Used by frontend to detect if permissions have changed and need to refresh token
+    Returns a version number that increments when user's permissions are modified
+    """
+    from sqlalchemy import text
+
+    try:
+        # Get the latest update timestamp from user_roles table
+        # This will change whenever permissions are assigned/revoked
+        result = await tenant_db.execute(
+            text("""
+                SELECT EXTRACT(EPOCH FROM MAX(assigned_at))::INTEGER as version
+                FROM user_roles
+                WHERE user_id = CAST(:user_id AS UUID) AND is_active = true
+            """),
+            {"user_id": str(current_user.id)}
+        )
+        row = result.fetchone()
+
+        # Use epoch timestamp as version number (changes when permissions change)
+        version = row[0] if row and row[0] else 0
+
+        return {"permission_version": version}
+    except Exception as e:
+        print(f"[AUTH] Error getting permission version: {e}")
+        # Return 0 as fallback - will not trigger refresh
+        return {"permission_version": 0}
+
+
 @router.post("/change-password")
 async def change_password(
     request: ChangePasswordRequest,

@@ -6329,8 +6329,11 @@ async def run_alembic_migrations_for_tenant(
         if schema_name:
             env["TENANT_SCHEMA"] = schema_name
 
-        # Change to project root
-        project_root = "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend"
+        # Change to project root (dynamically determine from this file's location)
+        import pathlib
+        project_root = str(pathlib.Path(__file__).resolve().parent.parent.parent)
+
+        print(f"[ALEMBIC] Running migrations from: {project_root}")
 
         # Run Alembic upgrade head
         result = subprocess.run(
