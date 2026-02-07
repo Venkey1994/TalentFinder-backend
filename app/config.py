@@ -73,6 +73,7 @@ class Settings(BaseSettings):
     # Admin/Upstream API
     ADMIN_API_URL: str = ""  # Required: Set in .env
     ADMIN_API_KEY: str = ""  # Optional: API key for control plane authentication
+    DATA_PLANE_API_KEY: str = ""  # Optional: API key for receiving webhooks from Control Plane
 
     # File Storage
     UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")

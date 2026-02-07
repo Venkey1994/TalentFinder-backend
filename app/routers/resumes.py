@@ -176,8 +176,9 @@ async def list_resumes(
     **Actions from Search Results**: Set `include_actions=true` to get action metadata for each resume.
     """
     # Permission check for internal-db access
+    # Check both legacy (can_access_internal_db) and granular (can_view_internal_db) permissions
     if source == "internal-db":
-        if not current_user.can_access_internal_db:
+        if not (current_user.can_access_internal_db or current_user.can_view_internal_db):
             raise HTTPException(
                 status_code=403,
                 detail="Access denied. You do not have permission to access the internal resume database."
@@ -459,14 +460,15 @@ async def get_resume_actions(
 
     Returns action metadata with resume_id already substituted in endpoint URLs.
 
-    Users with can_access_internal_db can view actions for any tenant resume.
-    Users without can_access_internal_db can only view actions for resumes they uploaded.
+    Users with can_access_internal_db OR can_view_internal_db can view actions for any tenant resume.
+    Users without either permission can only view actions for resumes they uploaded.
     """
     # Verify resume exists and user has access
     resume_service = ResumeService(db)
 
     # Permission-based access control
-    user_filter = None if current_user.can_access_internal_db else current_user.id
+    # Check both legacy and granular permissions
+    user_filter = None if (current_user.can_access_internal_db or current_user.can_view_internal_db) else current_user.id
 
     resume = await resume_service.get_resume(
         resume_id=resume_id,
@@ -496,8 +498,8 @@ async def get_resume(
     """
     Get a specific resume by ID.
 
-    Users with can_access_internal_db can view any tenant resume.
-    Users without can_access_internal_db can only view resumes they uploaded.
+    Users with can_access_internal_db OR can_view_internal_db can view any tenant resume.
+    Users without either permission can only view resumes they uploaded.
     """
     from sqlalchemy import select, func as sql_func
     from app.models.tenant_user import TenantUser
@@ -507,7 +509,8 @@ async def get_resume(
 
     # Permission-based access control
     # Users without internal_db access can only view their own resumes
-    user_filter = None if current_user.can_access_internal_db else current_user.id
+    # Check both legacy and granular permissions
+    user_filter = None if (current_user.can_access_internal_db or current_user.can_view_internal_db) else current_user.id
 
     resume = await resume_service.get_resume(
         resume_id=resume_id,
@@ -567,7 +570,7 @@ async def get_resume(
             entity_id=resume_id,
             details={
                 "candidate_name": resume_dict.get("candidate_name", "Unknown"),
-                "source": "internal-db" if current_user.can_access_internal_db else "my-resumes",
+                "source": "internal-db" if (current_user.can_access_internal_db or current_user.can_view_internal_db) else "my-resumes",
             },
         )
     except Exception as e:
@@ -2062,8 +2065,9 @@ async def get_resume_stats(
     Get resume statistics (total, by status).
     """
     # Permission check for internal-db access
+    # Check both legacy (can_access_internal_db) and granular (can_view_internal_db) permissions
     if source == "internal-db":
-        if not current_user.can_access_internal_db:
+        if not (current_user.can_access_internal_db or current_user.can_view_internal_db):
             raise HTTPException(
                 status_code=403,
                 detail="Access denied. You do not have permission to access the internal resume database."

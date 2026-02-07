@@ -203,10 +203,38 @@ class ResumeService:
             query = query.where(Resume.location.ilike(f"%{location}%"))
 
         if education:
-            # Search in education JSON array - look for degree field
-            query = query.where(
+            # Normalize education filter to handle variations (Bachelor's/Bachelor/Bachelors, etc.)
+            # Remove apostrophes and special characters, then search for variations
+            education_normalized = education.replace("'", "").replace("'", "")
+
+            # Build OR conditions for common variations
+            education_conditions = []
+
+            # Add original search term
+            education_conditions.append(
                 func.cast(Resume.education, String).ilike(f"%{education}%")
             )
+
+            # If searching for "Bachelor", also match "Bachelors"
+            if "bachelor" in education_normalized.lower():
+                education_conditions.append(
+                    func.cast(Resume.education, String).ilike(f"%bachelor%")
+                )
+                education_conditions.append(
+                    func.cast(Resume.education, String).ilike(f"%bachelors%")
+                )
+
+            # If searching for "Master", also match "Masters"
+            if "master" in education_normalized.lower():
+                education_conditions.append(
+                    func.cast(Resume.education, String).ilike(f"%master%")
+                )
+                education_conditions.append(
+                    func.cast(Resume.education, String).ilike(f"%masters%")
+                )
+
+            # Apply OR condition
+            query = query.where(or_(*education_conditions))
 
         if current_company:
             query = query.where(Resume.current_company.ilike(f"%{current_company}%"))

@@ -68,6 +68,14 @@ class EnhancedScoringService:
         # Run 10 parallel evaluations (like DevRMS)
         evaluation_results = await self._run_parallel_evaluations(jd, resume)
 
+        # DEBUG: Log evaluation results count and structure
+        print(f"[DEBUG-EVAL] Got {len(evaluation_results)} evaluation results")
+        for idx, result in enumerate(evaluation_results):
+            if result:
+                print(f"[DEBUG-EVAL] Index {idx}: {result.get('name', 'NO NAME')} - Score: {result.get('score', 'NO SCORE')}")
+            else:
+                print(f"[DEBUG-EVAL] Index {idx}: NULL or EMPTY result!")
+
         # Calculate aggregate scores
         essential_score, non_essential_score, overall_score = self._calculate_scores(evaluation_results)
 
@@ -122,7 +130,9 @@ class EnhancedScoringService:
         criteria_dict = {}
         for idx, criterion in enumerate(evaluation_results):
             if idx < len(criteria_keys):
-                criteria_dict[criteria_keys[idx]] = criterion
+                key = criteria_keys[idx]
+                criteria_dict[key] = criterion
+                print(f"[DEBUG-DICT] Mapping index {idx} → key '{key}': {type(criterion)}")
 
         score.scoring_details = {
             **criteria_dict,  # Flatten criteria into top level
@@ -132,8 +142,10 @@ class EnhancedScoringService:
 
         # DEBUG: Log what keys are being stored
         print(f"[DEBUG] Scoring details keys: {list(criteria_dict.keys())}")
+        print(f"[DEBUG] Total keys in criteria_dict: {len(criteria_dict)}")
         print(f"[DEBUG] job_hopping present: {'job_hopping' in criteria_dict}")
         print(f"[DEBUG] location present: {'location' in criteria_dict}")
+        print(f"[DEBUG] Full scoring_details keys: {list(score.scoring_details.keys())}")
 
         # Extract strengths and weaknesses
         score.strengths = evaluation_results[9].get("strengths", [])
@@ -279,13 +291,30 @@ Return ONLY a JSON object with this exact structure:
         """
         Criterion 2: Experience Level Match
         """
+        # Handle missing experience requirements gracefully
+        exp_min = jd.experience_min if jd.experience_min is not None else 0
+        exp_max = jd.experience_max if jd.experience_max is not None else 0
+
+        # Build experience requirement string
+        if exp_min > 0 or exp_max > 0:
+            if exp_min == exp_max:
+                exp_requirement = f"{exp_min} years"
+            elif exp_min > 0 and exp_max > 0:
+                exp_requirement = f"{exp_min}-{exp_max} years"
+            elif exp_min > 0:
+                exp_requirement = f"{exp_min}+ years"
+            else:
+                exp_requirement = f"up to {exp_max} years"
+        else:
+            exp_requirement = "Not specified"
+
         prompt = f"""
 **Experience Level Evaluation**
 
 Evaluate the candidate's experience level against the job requirements.
 
 **Job Requirements**:
-- Required Experience: {jd.experience_min}-{jd.experience_max} years
+- Required Experience: {exp_requirement}
 - Job Description: {jd.description[:500]}
 
 **Candidate Resume**:
@@ -296,6 +325,7 @@ Evaluate the candidate's experience level against the job requirements.
 - 7-9: Experience meets requirement with strong relevant background
 - 4-6: Experience partially meets requirement, some gaps
 - 0-3: Experience significantly below requirement
+- If experience requirement is "Not specified", score based on relevance and quality of experience
 
 **IMPORTANT**: More experience is NEVER penalized. 15 years for a 5-8 year role scores 10/10.
 
@@ -688,11 +718,28 @@ Return JSON:
 
     async def evaluate_job_hopping(self, jd: JobDescription, resume: Resume) -> Dict:
         """Criterion 8: Career Stability / Job Hopping"""
+        # Handle missing experience requirements gracefully
+        exp_min = jd.experience_min if jd.experience_min is not None else 0
+        exp_max = jd.experience_max if jd.experience_max is not None else 0
+
+        # Build experience requirement string
+        if exp_min > 0 or exp_max > 0:
+            if exp_min == exp_max:
+                exp_requirement = f"{exp_min} years"
+            elif exp_min > 0 and exp_max > 0:
+                exp_requirement = f"{exp_min}-{exp_max} years"
+            elif exp_min > 0:
+                exp_requirement = f"{exp_min}+ years"
+            else:
+                exp_requirement = f"up to {exp_max} years"
+        else:
+            exp_requirement = "Not specified"
+
         prompt = f"""
 Analyze candidate's career stability and job tenure patterns in detail.
 
 **Job Requirements**:
-- Required Experience: {jd.experience_min}-{jd.experience_max} years
+- Required Experience: {exp_requirement}
 - Job Title: {jd.title}
 - Industry: {jd.industry_type or 'Not specified'}
 
@@ -705,7 +752,7 @@ Evaluate the candidate's job hopping pattern and career stability by analyzing:
 2. **Calculate average tenure** across all positions
 3. **Identify patterns**: Are moves for growth? Layoffs? Short stints?
 4. **Industry context**: Is this normal for the industry/role?
-5. **Compare against JD requirement**: The JD requires {jd.experience_min}-{jd.experience_max} years - evaluate if candidate's tenure patterns align with this expectation
+5. **Compare against JD requirement**: The JD requires {exp_requirement} - evaluate if candidate's tenure patterns align with this expectation
 
 **Scoring (0-10)**:
 - 9-10: Stable career (3-5+ years average tenure, clear growth trajectory)
@@ -717,7 +764,7 @@ Evaluate the candidate's job hopping pattern and career stability by analyzing:
 **Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
 - ALWAYS list specific companies and tenure durations (e.g., "Company A: 3 years, Company B: 2 years")
 - Calculate and mention average tenure explicitly (e.g., "Average tenure: 2.5 years across 4 positions")
-- **Compare against JD requirement**: Mention how tenure patterns align with the {jd.experience_min}-{jd.experience_max} year requirement
+- **Compare against JD requirement**: Mention how tenure patterns align with the {exp_requirement} requirement
 - Explain the PATTERN: Are changes for career growth? Promotions? Layoffs?
 - Mention total number of job changes in recent years
 - Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
