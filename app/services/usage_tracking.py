@@ -217,6 +217,7 @@ class UsageTrackingService:
         resource_id: Optional[str] = None,
         user_id: Optional[UUID] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        consumption_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Record usage for a tenant. Deducts from their quota.
@@ -246,6 +247,7 @@ class UsageTrackingService:
                             resource_id VARCHAR(255),
                             user_id UUID,
                             metadata JSONB,
+                            control_plane_consumption_id VARCHAR(255),
                             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                         )
                     """))
@@ -262,8 +264,8 @@ class UsageTrackingService:
             await self.db.execute(
                 text("""
                     INSERT INTO usage_records
-                    (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, created_at)
-                    VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :created_at)
+                    (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, control_plane_consumption_id, created_at)
+                    VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :consumption_id, :created_at)
                 """),
                 {
                     "tenant_id": tenant_id,
@@ -273,6 +275,7 @@ class UsageTrackingService:
                     "resource_id": resource_id,
                     "user_id": user_id,
                     "metadata": metadata_json,
+                    "consumption_id": consumption_id,
                     "created_at": datetime.utcnow()
                 }
             )
@@ -411,18 +414,8 @@ async def track_resume_upload(
     if file_size_kb:
         metadata["file_size_kb"] = file_size_kb
 
-    # Record locally
-    local_result = await service.record_usage(
-        tenant_id=tenant_id,
-        quota_type=QuotaType.RESUME_UPLOAD,
-        amount=1,
-        operation_type="resume_upload",
-        resource_id=resume_id,
-        user_id=user_id,
-        metadata=metadata if metadata else None,
-    )
-
-    # Also record to external admin API (this is the source of truth for quota)
+    # Call external API first to get consumption_id
+    consumption_id = None
     try:
         external_result = await track_usage_external(
             api_key=str(tenant_id),
@@ -434,8 +427,21 @@ async def track_resume_upload(
             metadata=metadata if metadata else None,
         )
         print(f"[USAGE] Resume upload tracked externally: {external_result}")
+        consumption_id = external_result.get("consumption_id")
     except Exception as e:
         print(f"[USAGE] Failed to track resume upload externally: {e}")
+
+    # Record locally with consumption_id from CP
+    local_result = await service.record_usage(
+        tenant_id=tenant_id,
+        quota_type=QuotaType.RESUME_UPLOAD,
+        amount=1,
+        operation_type="resume_upload",
+        resource_id=resume_id,
+        user_id=user_id,
+        metadata=metadata if metadata else None,
+        consumption_id=consumption_id,
+    )
 
     return local_result
 

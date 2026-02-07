@@ -154,6 +154,40 @@ async def record_usage(
         )
 
         if external_result.get("status") == "success":
+            # Persist consumption_id from CP to local usage_records
+            cp_consumption_id = external_result.get("consumption_id")
+            if cp_consumption_id and local_success:
+                try:
+                    async with TenantDatabaseManager.get_tenant_session(
+                        current_user.database_name,
+                        current_user.database_host,
+                        current_user.database_port,
+                    ) as tenant_db:
+                        from sqlalchemy import text
+                        await tenant_db.execute(
+                            text("""
+                                UPDATE usage_records
+                                SET control_plane_consumption_id = :cp_id
+                                WHERE id = (
+                                    SELECT id FROM usage_records
+                                    WHERE tenant_id = :tenant_id
+                                    AND resource_id = :resource_id
+                                    AND control_plane_consumption_id IS NULL
+                                    ORDER BY created_at DESC
+                                    LIMIT 1
+                                )
+                            """),
+                            {
+                                "cp_id": cp_consumption_id,
+                                "tenant_id": str(current_user.tenant_id),
+                                "resource_id": request.resource_id,
+                            }
+                        )
+                        await tenant_db.commit()
+                        print(f"[USAGE] Saved consumption_id {cp_consumption_id} to local record")
+                except Exception as cp_err:
+                    print(f"[USAGE] Failed to save consumption_id locally (non-fatal): {cp_err}")
+
             # Log audit for usage recording
             try:
                 await log_audit(
@@ -168,6 +202,7 @@ async def record_usage(
                         "operation_type": request.operation_type,
                         "resource_id": request.resource_id,
                         "source": "external",
+                        "consumption_id": cp_consumption_id,
                     },
                     units_consumed=request.amount or 1,
                     unit_type=request.quota_type,

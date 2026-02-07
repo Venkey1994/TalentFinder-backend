@@ -284,11 +284,36 @@ class DisputeService:
 
         print(f"[DISPUTE-WEBHOOK] Updated: {control_plane_dispute_id} -> {status}")
 
+        # Restore units to tenant pool if dispute was APPROVED
+        if status == "APPROVED" and units_restored > 0:
+            try:
+                from app.services.unit_pool import UnitPoolService
+                unit_pool_service = UnitPoolService(self.db)
+                tenant_id = dispute[1]  # tenant_id from SELECT
+                unit_type = dispute[4]  # unit_type from SELECT
+                dispute_id = dispute[0]  # id from SELECT
+
+                new_balance = await unit_pool_service.refund_units(
+                    tenant_id=tenant_id,
+                    unit_type=unit_type,
+                    units=units_restored,
+                    user_id=tenant_id,  # System-initiated refund, use tenant_id as actor
+                    reason=f"Dispute approved: {resolution_notes}",
+                    entity_type="dispute",
+                    entity_id=dispute_id,
+                )
+                print(f"[DISPUTE-WEBHOOK] Restored {units_restored} {unit_type} units. New balance: {new_balance}")
+            except Exception as refund_err:
+                print(f"[DISPUTE-WEBHOOK] WARNING: Failed to restore units: {refund_err}")
+                # Don't fail the webhook - the dispute is already updated
+                # Units can be manually restored by admin if needed
+
         return {
             "status": "success",
             "dispute_id": str(dispute[0]),
             "tenant_id": str(dispute[1]),
-            "resolution_status": status
+            "resolution_status": status,
+            "units_restored": units_restored if status == "APPROVED" else 0
         }
 
     async def get_dispute(self, dispute_id: UUID) -> Optional[Dict[str, Any]]:
