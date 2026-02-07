@@ -646,42 +646,15 @@ STEP 4: Write reasoning that explains:
             match_status = matching.lower().replace(" ", "_")
 
             # ============================================================
-            # CRITICAL: Override AI decision based on must_have_skills
-            # must_have_skills is a HARD REQUIREMENT - if it fails, NO MATCH
+            # LIKE DEVRMS: Trust AI decision completely
+            # AI analyzes all criteria holistically and makes nuanced decisions
+            # AI can determine "partial match" even if some scores are < 7
+            # AI considers potential, transferable skills, and overall fit
             # ============================================================
 
-            # Check must_have_skills first - it's a hard requirement
-            must_have_skills_data = criteria_scores.get("must_have_skills", {})
-            must_have_skills_score = must_have_skills_data.get("score", 0) if isinstance(must_have_skills_data, dict) else 0
-
-            # If must_have_skills fails, ALWAYS force "no_match" regardless of AI decision
-            if must_have_skills_score < 7:
-                match_status = "no_match"
-                reasoning = f"Must Have Skills failed (score: {must_have_skills_score}/10). This is a hard requirement - candidate does not have the essential skills for this role. " + reasoning
-                print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills failed ({must_have_skills_score}/10) - forcing No Match")
-            else:
-                # must_have_skills passed, check other essential criteria
-                essential_all_passed = True
-                failed_essential_names = []
-
-                for key in essential_criteria:
-                    data = criteria_scores.get(key, {})
-                    score = data.get("score", 0) if isinstance(data, dict) else 0
-                    if score < 7:
-                        essential_all_passed = False
-                        failed_essential_names.append(key.replace("_", " ").title())
-
-                # If all essential criteria passed, it's exact_match
-                if essential_all_passed and len(essential_criteria) > 0:
-                    match_status = "exact_match"
-                    print(f"[ODOO-SCORING] All essential criteria passed - Exact Match")
-                # If must_have_skills passed but others failed, it's partial_match
-                elif failed_essential_names:
-                    match_status = "partial_match"
-                    reasoning = f"Must Have Skills passed, but other criteria failed: {', '.join(failed_essential_names)}. " + reasoning
-                    print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills passed but other essential criteria failed - Partial Match")
-
-            print(f"[ODOO-SCORING] Final Match Status: {match_status}")
+            print(f"[ODOO-SCORING] AI Match Decision: {match_status}")
+            print(f"[ODOO-SCORING] AI Reasoning: {reasoning[:200]}...")
+            print(f"[ODOO-SCORING] Final Match Status: {match_status} (AI decision trusted, no override)")
             return (match_status, reasoning)
 
         except Exception as e:
