@@ -352,14 +352,17 @@ class ResumeService:
 
         # If this is a new version, mark ALL previous versions as not latest
         if is_new_version and candidate_email:
+            # Use case-insensitive comparison and commit immediately to avoid race conditions
             await self.db.execute(
                 update(Resume).where(
                     Resume.tenant_id == tenant_id,
-                    Resume.candidate_email == candidate_email,
+                    func.lower(Resume.candidate_email) == candidate_email.lower(),  # Case-insensitive
                     Resume.id != resume.id,
                     Resume.is_active == True,
                 ).values(is_latest_version=False)
             )
+            # Flush to ensure the update is persisted before continuing
+            await self.db.flush()
 
         # Store the resume ID immediately after flush (before any commit expires the object)
         stored_resume_id = resume.id
@@ -543,10 +546,12 @@ class ResumeService:
             await self.db.execute(
                 update(Resume).where(
                     Resume.tenant_id == tenant_id,
-                    Resume.candidate_email == parent.candidate_email,
+                    func.lower(Resume.candidate_email) == parent.candidate_email.lower(),  # Case-insensitive
                     Resume.is_active == True
                 ).values(is_latest_version=False)
             )
+            # Flush to ensure the update is persisted
+            await self.db.flush()
 
         # Create resume record with version info
         resume = Resume(

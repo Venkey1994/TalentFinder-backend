@@ -106,10 +106,13 @@ class AuditAction(str, enum.Enum):
 
     # Addon & Usage
     ADDON_PURCHASE = "addon_purchase"
+    ADDON_PURCHASE_FAILED = "addon_purchase_failed"
     ADDON_APPROVE = "addon_approve"
     ADDON_REJECT = "addon_reject"
     SEATS_PURCHASE = "seats_purchase"
+    SEATS_PURCHASE_FAILED = "seats_purchase_failed"
     USAGE_RECORDED = "usage_recorded"
+    USAGE_RECORDING_FAILED = "usage_recording_failed"
     UNIT_CONSUME = "unit_consume"
     INVOICE_GENERATED = "invoice_generated"
 

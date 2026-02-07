@@ -103,9 +103,29 @@ class EnhancedScoringService:
         score.education_score = evaluation_results[6]["score"] * 10  # Education
         score.cultural_fit_score = evaluation_results[8]["score"] * 10  # Nice to Have
 
-        # Store detailed breakdown
+        # Store detailed breakdown - convert array to keyed dictionary
+        # Map criteria names to their keys for API compatibility
+        criteria_keys = [
+            "job_title",           # 0
+            "experience",          # 1
+            "location",            # 2
+            "industry",            # 3
+            "must_have_skills",    # 4
+            "must_have_comments",  # 5
+            "education",           # 6
+            "job_hopping",         # 7
+            "nice_to_have_skills", # 8
+            "strengths_weaknesses" # 9
+        ]
+
+        # Build dictionary with criterion keys
+        criteria_dict = {}
+        for idx, criterion in enumerate(evaluation_results):
+            if idx < len(criteria_keys):
+                criteria_dict[criteria_keys[idx]] = criterion
+
         score.scoring_details = {
-            "criteria": evaluation_results,
+            **criteria_dict,  # Flatten criteria into top level
             "essential_score": essential_score,
             "non_essential_score": non_essential_score
         }
@@ -666,6 +686,11 @@ Return JSON:
         prompt = f"""
 Analyze candidate's career stability and job tenure patterns in detail.
 
+**Job Requirements**:
+- Required Experience: {jd.experience_min}-{jd.experience_max} years
+- Job Title: {jd.title}
+- Industry: {jd.industry_type or 'Not specified'}
+
 **Candidate Resume**:
 {resume.extracted_text[:2000]}
 
@@ -675,6 +700,7 @@ Evaluate the candidate's job hopping pattern and career stability by analyzing:
 2. **Calculate average tenure** across all positions
 3. **Identify patterns**: Are moves for growth? Layoffs? Short stints?
 4. **Industry context**: Is this normal for the industry/role?
+5. **Compare against JD requirement**: The JD requires {jd.experience_min}-{jd.experience_max} years - evaluate if candidate's tenure patterns align with this expectation
 
 **Scoring (0-10)**:
 - 9-10: Stable career (3-5+ years average tenure, clear growth trajectory)
@@ -686,13 +712,14 @@ Evaluate the candidate's job hopping pattern and career stability by analyzing:
 **Reasoning Guidelines - PROVIDE DETAILED ANALYSIS**:
 - ALWAYS list specific companies and tenure durations (e.g., "Company A: 3 years, Company B: 2 years")
 - Calculate and mention average tenure explicitly (e.g., "Average tenure: 2.5 years across 4 positions")
+- **Compare against JD requirement**: Mention how tenure patterns align with the {jd.experience_min}-{jd.experience_max} year requirement
 - Explain the PATTERN: Are changes for career growth? Promotions? Layoffs?
 - Mention total number of job changes in recent years
 - Provide 3-5 sentences of detailed reasoning (NOT just 1 line)
 - Be specific about dates/years if available in resume
 
 **Example Good Reasoning**:
-"The candidate has held 4 positions over the past 8 years. At ABC Corp (2019-2023, 4 years) as Senior Chef, they demonstrated strong stability. Prior role at XYZ Restaurant (2017-2019, 2 years) shows reasonable tenure. Earlier position at DEF Cafe (2016-2017, 1 year) appears to be an early career move. Average tenure is approximately 2.3 years across all positions, which is acceptable for the hospitality industry. The progression shows growth from Junior to Senior roles, indicating career advancement rather than instability."
+"The candidate has held 4 positions over the past 8 years. At ABC Corp (2019-2023, 4 years) as Senior Chef, they demonstrated strong stability. Prior role at XYZ Restaurant (2017-2019, 2 years) shows reasonable tenure. Earlier position at DEF Cafe (2016-2017, 1 year) appears to be an early career move. Average tenure is approximately 2.3 years across all positions, which is acceptable for the hospitality industry. Given the JD requires 3-5 years of experience, the candidate's 4-year tenure at current role aligns well with stability expectations. The progression shows growth from Junior to Senior roles, indicating career advancement rather than instability."
 
 **Example Bad Reasoning (TOO SHORT - DON'T DO THIS)**:
 "Stable career with over 3 years in current role"

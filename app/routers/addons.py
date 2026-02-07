@@ -241,6 +241,26 @@ async def purchase_addon(
         raise HTTPException(status_code=503, detail=f"Failed to fetch addon details: {str(e)}")
 
     if not addon:
+        # Log audit for addon not found
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ADDON_PURCHASE_FAILED,
+                entity_type="addon",
+                details={
+                    "addon_id": request.addon_id,
+                    "quantity": request.quantity,
+                    "error_code": "ADDON_NOT_FOUND",
+                    "error_message": f"Addon {request.addon_id} not found",
+                    "http_status": 404,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
         raise HTTPException(status_code=404, detail=f"Addon {request.addon_id} not found")
 
     # Calculate total credits
@@ -331,6 +351,29 @@ async def purchase_addon(
             elif response.status_code == 403:
                 # Trial users cannot purchase addons
                 print(f"[ADDON-PURCHASE] 403 Forbidden - likely trial user")
+
+                # Log audit for failed purchase attempt
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.ADDON_PURCHASE_FAILED,
+                        entity_type="addon",
+                        details={
+                            "addon_id": request.addon_id,
+                            "addon_name": addon.get("name") if addon else "Unknown",
+                            "quantity": request.quantity,
+                            "credit_type": addon.get("credit_type") if addon else None,
+                            "error_code": "TRIAL_USER_RESTRICTION",
+                            "error_message": "Addon purchases are only available for paid plans",
+                            "http_status": 403,
+                        },
+                        auto_commit=True,
+                    )
+                except Exception as audit_err:
+                    print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
                 raise HTTPException(
                     status_code=403,
                     detail="Addon purchases are only available for paid plans. Please upgrade from your free trial to purchase additional credits."
@@ -343,6 +386,29 @@ async def purchase_addon(
                 except:
                     pass
                 print(f"[ADDON-PURCHASE] Admin API error {response.status_code}: {error_detail}")
+
+                # Log audit for failed purchase attempt
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.ADDON_PURCHASE_FAILED,
+                        entity_type="addon",
+                        details={
+                            "addon_id": request.addon_id,
+                            "addon_name": addon.get("name") if addon else "Unknown",
+                            "quantity": request.quantity,
+                            "credit_type": addon.get("credit_type") if addon else None,
+                            "error_code": "PURCHASE_FAILED",
+                            "error_message": str(error_detail),
+                            "http_status": response.status_code,
+                        },
+                        auto_commit=True,
+                    )
+                except Exception as audit_err:
+                    print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
                 raise HTTPException(
                     status_code=response.status_code,
                     detail=error_detail
@@ -350,11 +416,53 @@ async def purchase_addon(
 
     except httpx.RequestError as e:
         print(f"[ADDON-PURCHASE] Admin API request error: {e}")
+
+        # Log audit for connection failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ADDON_PURCHASE_FAILED,
+                entity_type="addon",
+                details={
+                    "addon_id": request.addon_id,
+                    "quantity": request.quantity,
+                    "error_code": "API_CONNECTION_ERROR",
+                    "error_message": str(e),
+                    "http_status": 503,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
         raise HTTPException(status_code=503, detail=f"Admin API unavailable: {str(e)}")
     except HTTPException:
         raise
     except Exception as e:
         print(f"[ADDON-PURCHASE] Unexpected error: {e}")
+
+        # Log audit for unexpected error
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ADDON_PURCHASE_FAILED,
+                entity_type="addon",
+                details={
+                    "addon_id": request.addon_id,
+                    "quantity": request.quantity,
+                    "error_code": "UNEXPECTED_ERROR",
+                    "error_message": str(e),
+                    "http_status": 500,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -538,6 +646,28 @@ async def purchase_seats(
             elif response.status_code == 403:
                 # Trial users cannot purchase addons
                 print(f"[SEAT-PURCHASE] 403 Forbidden - likely trial user")
+
+                # Log audit for failed purchase attempt
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.SEATS_PURCHASE_FAILED,
+                        entity_type="addon",
+                        details={
+                            "addon_name": "User Seats",
+                            "quantity": request.quantity,
+                            "credit_type": "max_seats",
+                            "error_code": "TRIAL_USER_RESTRICTION",
+                            "error_message": "Seat purchases are only available for paid plans",
+                            "http_status": 403,
+                        },
+                        auto_commit=True,
+                    )
+                except Exception as audit_err:
+                    print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
                 raise HTTPException(
                     status_code=403,
                     detail={
@@ -553,6 +683,28 @@ async def purchase_seats(
                 except:
                     pass
                 print(f"[SEAT-PURCHASE] Admin API error {response.status_code}: {error_detail}")
+
+                # Log audit for failed purchase attempt
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.SEATS_PURCHASE_FAILED,
+                        entity_type="addon",
+                        details={
+                            "addon_name": "User Seats",
+                            "quantity": request.quantity,
+                            "credit_type": "max_seats",
+                            "error_code": "PURCHASE_FAILED",
+                            "error_message": str(error_detail),
+                            "http_status": response.status_code,
+                        },
+                        auto_commit=True,
+                    )
+                except Exception as audit_err:
+                    print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
                 raise HTTPException(
                     status_code=response.status_code,
                     detail=error_detail
@@ -560,9 +712,53 @@ async def purchase_seats(
 
     except httpx.RequestError as e:
         print(f"[SEAT-PURCHASE] Admin API request error: {e}")
+
+        # Log audit for connection failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SEATS_PURCHASE_FAILED,
+                entity_type="addon",
+                details={
+                    "addon_name": "User Seats",
+                    "quantity": request.quantity,
+                    "credit_type": "max_seats",
+                    "error_code": "API_CONNECTION_ERROR",
+                    "error_message": str(e),
+                    "http_status": 503,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
         raise HTTPException(status_code=503, detail=f"Admin API unavailable: {str(e)}")
     except HTTPException:
         raise
     except Exception as e:
         print(f"[SEAT-PURCHASE] Unexpected error: {e}")
+
+        # Log audit for unexpected error
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SEATS_PURCHASE_FAILED,
+                entity_type="addon",
+                details={
+                    "addon_name": "User Seats",
+                    "quantity": request.quantity,
+                    "credit_type": "max_seats",
+                    "error_code": "UNEXPECTED_ERROR",
+                    "error_message": str(e),
+                    "http_status": 500,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
         raise HTTPException(status_code=500, detail=str(e))

@@ -107,7 +107,11 @@ PYTHON_TO_PG_ACTION_MAP = {
     "billing_permission_granted": "BILLING_PERMISSION_GRANTED",
     # Addon & Usage
     "addon_purchase": "ADDON_PURCHASE",
+    "addon_purchase_failed": "ADDON_PURCHASE_FAILED",
+    "seats_purchase": "SEATS_PURCHASE",
+    "seats_purchase_failed": "SEATS_PURCHASE_FAILED",
     "usage_recorded": "USAGE_RECORDED",
+    "usage_recording_failed": "USAGE_RECORDING_FAILED",
     # Viewer role
     "viewer_role_assigned": "VIEWER_ROLE_ASSIGNED",
     "viewer_role_revoked": "VIEWER_ROLE_REVOKED",
@@ -241,7 +245,11 @@ ACTION_CATEGORY_MAP = {
     "downgrade_notification_sent": "compliance",
     # Addon & Usage
     "addon_purchase": "compliance",
+    "addon_purchase_failed": "compliance",
+    "seats_purchase": "compliance",
+    "seats_purchase_failed": "compliance",
     "usage_recorded": "data_access",
+    "usage_recording_failed": "data_access",
     # User Limit Enforcement (RBAC01)
     "user_limit_exceeded": "authorization",
     "user_limit_approaching": "authorization",

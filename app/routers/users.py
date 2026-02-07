@@ -598,6 +598,9 @@ async def check_user_limit(
         except Exception as e:
             print(f"[DEBUG] Failed to send user limit notification: {e}")
 
+        # Calculate how many users need to be deactivated
+        users_to_deactivate = current_count - max_users
+
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -606,7 +609,8 @@ async def check_user_limit(
                 "current_users": current_count,
                 "max_users": max_users,
                 "plan_name": limits["plan_name"],
-                "action_required": "Deactivate existing users or upgrade your plan to add more team members.",
+                "action_required": f"Deactivate {users_to_deactivate} user(s) or upgrade your plan to add more team members.",
+                "users_to_deactivate": users_to_deactivate,
             }
         )
 
