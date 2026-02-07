@@ -1033,12 +1033,68 @@ async def get_tenant_db(
         )
 
 
+async def log_permission_denied_audit(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    permission: str,
+    request_path: str = None,
+    ip_address: str = None,
+    user_agent: str = None,
+):
+    """
+    Log permission denied (403) attempt to audit log.
+    Ensures all RBAC bypass attempts are recorded for security auditing.
+    """
+    try:
+        import json
+        import uuid as uuid_module
+
+        details = {
+            "permission_required": permission,
+            "request_path": request_path,
+            "denied_at": datetime.utcnow().isoformat(),
+            "reason": f"User lacks required permission: {permission}",
+        }
+
+        await db.execute(
+            text("""
+                INSERT INTO public.audit_logs
+                (id, tenant_id, user_id, action, category, entity_type, entity_id, details, ip_address, user_agent, created_at)
+                VALUES (:id, :tenant_id, :user_id, :action, :category, :entity_type, :entity_id, CAST(:details AS jsonb), :ip_address, :user_agent, :created_at)
+            """),
+            {
+                "id": uuid_module.uuid4(),
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "action": "permission_denied",
+                "category": "security",
+                "entity_type": "user",
+                "entity_id": user_id,
+                "details": json.dumps(details),
+                "ip_address": ip_address,
+                "user_agent": user_agent,
+                "created_at": datetime.utcnow(),
+            }
+        )
+        await db.commit()
+        print(f"[RBAC] Permission denied logged: tenant={tenant_id}, user={user_id}, permission={permission}")
+    except Exception as e:
+        print(f"[RBAC] Failed to log permission denied audit: {e}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
 def require_permission(permission: str) -> Callable:
     """
     Dependency factory to require a specific permission.
     """
     async def permission_checker(
+        request: Request,
         current_user: CurrentUser = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
     ) -> CurrentUser:
         # Tenant admin has all permissions
         if current_user.is_tenant_admin:
@@ -1050,6 +1106,15 @@ def require_permission(permission: str) -> Callable:
             return current_user
 
         if not getattr(current_user, permission, False):
+            await log_permission_denied_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                permission=permission,
+                request_path=str(request.url.path),
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Permission denied: {permission.replace('can_', '').replace('_', ' ')}",
@@ -1069,7 +1134,9 @@ def require_any_permission(permissions: list) -> Callable:
         This allows users with EITHER can_view_users OR can_manage_users
     """
     async def permission_checker(
+        request: Request,
         current_user: CurrentUser = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
     ) -> CurrentUser:
         # Tenant admin has all permissions
         if current_user.is_tenant_admin:
@@ -1082,6 +1149,15 @@ def require_any_permission(permissions: list) -> Callable:
 
         # None of the permissions matched
         permission_names = [p.replace('can_', '').replace('_', ' ') for p in permissions]
+        await log_permission_denied_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            permission=f"any_of:[{', '.join(permissions)}]",
+            request_path=str(request.url.path),
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Permission denied: requires one of [{', '.join(permission_names)}]",
@@ -1090,13 +1166,24 @@ def require_any_permission(permissions: list) -> Callable:
     return permission_checker
 
 
-def require_tenant_admin(
+async def require_tenant_admin(
+    request: Request,
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
     """
     Dependency to require tenant admin role.
     """
     if current_user.role != "tenant_admin" and not current_user.is_tenant_admin:
+        await log_permission_denied_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            permission="tenant_admin_role",
+            request_path=str(request.url.path),
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tenant admin access required",

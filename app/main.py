@@ -328,7 +328,7 @@ async def cors_error_middleware(request: Request, call_next):
         traceback.print_exc()
         error_response = JSONResponse(
             status_code=500,
-            content={"detail": str(exc), "type": type(exc).__name__}
+            content={"detail": "Internal server error. Please contact support."}
         )
         return add_cors_headers_to_response(error_response)
 
@@ -358,7 +358,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
     return JSONResponse(
         status_code=500,
-        content={"detail": str(exc)},
+        content={"detail": "Internal server error. Please contact support."},
         headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
