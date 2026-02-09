@@ -443,6 +443,13 @@ class AuditService:
             print(f"[AUDIT-ERROR] Failed to insert audit log: {type(e).__name__}: {e}")
             import traceback
             print(f"[AUDIT-ERROR] Traceback: {traceback.format_exc()}")
+            # Rollback to recover the transaction from aborted state
+            # Without this, all subsequent DB operations in the same request would fail
+            try:
+                await self.db.rollback()
+                print(f"[AUDIT-ERROR] Transaction rolled back to recover session")
+            except Exception as rb_err:
+                print(f"[AUDIT-ERROR] Rollback also failed: {rb_err}")
             # Don't raise - let the main operation succeed even if audit fails
             return None
 
