@@ -675,7 +675,7 @@ async def get_current_user(
                 }
             )
 
-    print(f"[AUTH] Tenant {tenant_id}: db_name={db_name}, schema_name={schema_name}, isolation_type={isolation_type}")
+    # print(f"[AUTH] Tenant {tenant_id}: db_name={db_name}, schema_name={schema_name}, isolation_type={isolation_type}")
 
     # If user_id == tenant_id, this is a tenant admin login
     if user_id == tenant_id:
@@ -776,7 +776,7 @@ async def get_current_user(
             isolation_type=isolation_type or "DATABASE"  # Fixed: was "SCHEMA" causing data leakage
         ) as tenant_db:
             try:
-                print(f"[AUTH] Looking up user {user_id} in {db_name}.{schema_name or 'public'}")
+                # print(f"[AUTH] Looking up user {user_id} in {db_name}.{schema_name or 'public'}")
                 # Use raw SQL to ensure we get ALL columns including granular permissions
                 # IMPORTANT: Use schema-qualified table name for SCHEMA isolation
                 table_name = f'"{schema_name}".users' if schema_name else "users"
@@ -784,7 +784,7 @@ async def get_current_user(
                     SELECT * FROM {table_name}
                     WHERE id = :user_id AND is_active = true
                 """
-                print(f"[AUTH] Executing query: {query}")
+                # print(f"[AUTH] Executing query: {query}")
                 result = await tenant_db.execute(
                     text(query),
                     {"user_id": user_id}
@@ -811,10 +811,10 @@ async def get_current_user(
                             else:
                                 raise
 
-                    # Debug: Show which permission columns were loaded
-                    perm_columns = [k for k in row._mapping.keys() if k.startswith('can_')]
-                    print(f"[AUTH] Found user: {tenant_user.email} with {len(row._mapping.keys())} total columns")
-                    print(f"[AUTH] Loaded {len(perm_columns)} permission columns: {', '.join(perm_columns[:10])}...")
+                    # Debug: Show which permission columns were loaded (disabled for performance)
+                    # perm_columns = [k for k in row._mapping.keys() if k.startswith('can_')]
+                    # print(f"[AUTH] Found user: {tenant_user.email} with {len(row._mapping.keys())} total columns")
+                    # print(f"[AUTH] Loaded {len(perm_columns)} permission columns: {', '.join(perm_columns[:10])}...")
                 else:
                     tenant_user = None
                     print(f"[AUTH] User {user_id} NOT found or inactive in users table")
@@ -838,19 +838,19 @@ async def get_current_user(
         if role_str not in ["tenant_admin", "admin", "recruiter", "viewer", "billing_manager"]:
             role_str = "recruiter"
 
-        # DEBUG: Log what we're reading from database
-        print(f"\n{'='*80}")
-        print(f"[DEBUG AUTH] User: {tenant_user.email}, Role: {role_str}")
-        print(f"[DEBUG AUTH] Reading granular permissions from DB columns:")
-        can_view_jd_val = getattr(tenant_user, 'can_view_jd', None)
-        can_update_jd_val = getattr(tenant_user, 'can_update_jd', None)
-        can_delete_jd_val = getattr(tenant_user, 'can_delete_jd', None)
-        can_create_jd_val = getattr(tenant_user, 'can_create_jd', None)
-        print(f"[DEBUG AUTH]   can_view_jd = {can_view_jd_val} (type: {type(can_view_jd_val)})")
-        print(f"[DEBUG AUTH]   can_update_jd = {can_update_jd_val} (type: {type(can_update_jd_val)})")
-        print(f"[DEBUG AUTH]   can_delete_jd = {can_delete_jd_val} (type: {type(can_delete_jd_val)})")
-        print(f"[DEBUG AUTH]   can_create_jd = {can_create_jd_val} (type: {type(can_create_jd_val)})")
-        print(f"{'='*80}\n")
+        # DEBUG: Log what we're reading from database (disabled for performance)
+        # print(f"\n{'='*80}")
+        # print(f"[DEBUG AUTH] User: {tenant_user.email}, Role: {role_str}")
+        # print(f"[DEBUG AUTH] Reading granular permissions from DB columns:")
+        # can_view_jd_val = getattr(tenant_user, 'can_view_jd', None)
+        # can_update_jd_val = getattr(tenant_user, 'can_update_jd', None)
+        # can_delete_jd_val = getattr(tenant_user, 'can_delete_jd', None)
+        # can_create_jd_val = getattr(tenant_user, 'can_create_jd', None)
+        # print(f"[DEBUG AUTH]   can_view_jd = {can_view_jd_val} (type: {type(can_view_jd_val)})")
+        # print(f"[DEBUG AUTH]   can_update_jd = {can_update_jd_val} (type: {type(can_update_jd_val)})")
+        # print(f"[DEBUG AUTH]   can_delete_jd = {can_delete_jd_val} (type: {type(can_delete_jd_val)})")
+        # print(f"[DEBUG AUTH]   can_create_jd = {can_create_jd_val} (type: {type(can_create_jd_val)})")
+        # print(f"{'='*80}\n")
 
         # Determine if user is tenant_admin (gets full access)
         is_tenant_admin = (role_str == "tenant_admin")
@@ -1033,12 +1033,69 @@ async def get_tenant_db(
         )
 
 
+async def log_permission_denied_audit(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    permission: str,
+    request_path: str = None,
+    ip_address: str = None,
+    user_agent: str = None,
+):
+    """
+    Log permission denied (403) attempt to audit log.
+    Ensures all RBAC bypass attempts are recorded for security auditing.
+    """
+    try:
+        import json
+        import uuid as uuid_module
+
+        details = {
+            "permission_required": permission,
+            "request_path": request_path,
+            "denied_at": datetime.utcnow().isoformat(),
+            "reason": f"User lacks required permission: {permission}",
+        }
+
+        await db.execute(
+            text("""
+                INSERT INTO public.audit_logs
+                (id, tenant_id, user_id, action, category, entity_type, entity_id, details, ip_address, user_agent, created_at)
+                VALUES (:id, :tenant_id, :user_id, :action, :category, :entity_type, :entity_id, CAST(:details AS jsonb), :ip_address, :user_agent, :created_at)
+            """),
+            {
+                "id": uuid_module.uuid4(),
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "action": "permission_denied",
+                "category": "security",
+                "entity_type": "user",
+                "entity_id": user_id,
+                "details": json.dumps(details),
+                "ip_address": ip_address,
+                "user_agent": user_agent,
+                "created_at": datetime.utcnow(),
+            }
+        )
+        await db.commit()
+        print(f"[RBAC] Permission denied logged: tenant={tenant_id}, user={user_id}, permission={permission}")
+    except Exception as e:
+        print(f"[RBAC] Failed to log permission denied audit: {e}")
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
 def require_permission(permission: str) -> Callable:
     """
     Dependency factory to require a specific permission.
+    ✅ UPDATED: Now checks GRANULAR columns from DATABASE, not cached JWT!
     """
     async def permission_checker(
+        request: Request,
         current_user: CurrentUser = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
     ) -> CurrentUser:
         # Tenant admin has all permissions
         if current_user.is_tenant_admin:
@@ -1049,7 +1106,43 @@ def require_permission(permission: str) -> Callable:
         if permission == "can_create_assessments" and role == "recruiter":
             return current_user
 
-        if not getattr(current_user, permission, False):
+        # ✅ NEW: Query DATABASE for latest permission value (not JWT)
+        # This ensures we check the GRANULAR column that was synced by RBAC
+        permission_value = False
+        if current_user.database_name:
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    current_user.database_name,
+                    current_user.database_host,
+                    current_user.database_port
+                ) as tenant_db:
+                    # Query the users table for the CURRENT permission value
+                    result = await tenant_db.execute(
+                        text(f"SELECT {permission} FROM users WHERE id = :user_id"),
+                        {"user_id": current_user.id}
+                    )
+                    row = result.fetchone()
+                    if row:
+                        permission_value = row[0] or False
+                        print(f"[PERMISSION CHECK] {permission} = {permission_value} (from DATABASE)")
+            except Exception as e:
+                print(f"[PERMISSION CHECK] Error querying database, falling back to JWT: {e}")
+                # Fall back to JWT if database query fails
+                permission_value = getattr(current_user, permission, False)
+        else:
+            # No database name, use JWT value
+            permission_value = getattr(current_user, permission, False)
+
+        if not permission_value:
+            await log_permission_denied_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                permission=permission,
+                request_path=str(request.url.path),
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Permission denied: {permission.replace('can_', '').replace('_', ' ')}",
@@ -1069,7 +1162,9 @@ def require_any_permission(permissions: list) -> Callable:
         This allows users with EITHER can_view_users OR can_manage_users
     """
     async def permission_checker(
+        request: Request,
         current_user: CurrentUser = Depends(get_current_user),
+        db: AsyncSession = Depends(get_db),
     ) -> CurrentUser:
         # Tenant admin has all permissions
         if current_user.is_tenant_admin:
@@ -1082,6 +1177,15 @@ def require_any_permission(permissions: list) -> Callable:
 
         # None of the permissions matched
         permission_names = [p.replace('can_', '').replace('_', ' ') for p in permissions]
+        await log_permission_denied_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            permission=f"any_of:[{', '.join(permissions)}]",
+            request_path=str(request.url.path),
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Permission denied: requires one of [{', '.join(permission_names)}]",
@@ -1090,13 +1194,24 @@ def require_any_permission(permissions: list) -> Callable:
     return permission_checker
 
 
-def require_tenant_admin(
+async def require_tenant_admin(
+    request: Request,
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> CurrentUser:
     """
     Dependency to require tenant admin role.
     """
     if current_user.role != "tenant_admin" and not current_user.is_tenant_admin:
+        await log_permission_denied_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            permission="tenant_admin_role",
+            request_path=str(request.url.path),
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tenant admin access required",
@@ -1524,6 +1639,30 @@ def require_rbac_permission(permission_code: str) -> Callable:
                     )
 
                     if has_permission:
+                        # ✅ NEW: Check permission dependencies
+                        from app.services.permission_dependencies import (
+                            get_missing_dependencies,
+                            get_friendly_error_message
+                        )
+
+                        # Get user's all permissions for dependency check
+                        user_permissions = await RBACService.get_user_permissions(
+                            tenant_db, current_user.id
+                        )
+
+                        missing_deps = get_missing_dependencies(permission_code, user_permissions)
+                        if missing_deps:
+                            error_msg = get_friendly_error_message(permission_code, missing_deps)
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail={
+                                    "error": "MISSING_DEPENDENCIES",
+                                    "message": error_msg,
+                                    "permission": permission_code,
+                                    "missing_dependencies": missing_deps,
+                                }
+                            )
+
                         return current_user
 
                     # Get user's roles to check if they have any RBAC roles assigned
@@ -1540,32 +1679,47 @@ def require_rbac_permission(permission_code: str) -> Callable:
 
             # Fall back to legacy permission check if no RBAC roles or no tenant database
             # ✅ IMPORTANT: Query database for latest permission value, don't use JWT token
-            legacy_permission = _map_rbac_to_legacy_permission(permission_code)
+            # ✅ UPDATED: Check ALL possible permissions (granular + legacy)
+            permission_list = _map_rbac_to_legacy_permission(permission_code)
+            permission_value = False
 
-            if legacy_permission and current_user.database_name:
+            if permission_list and current_user.database_name:
                 # Query database for current permission value (not cached in JWT)
+                # Check ALL permissions in the list (granular first, then legacy)
                 async with TenantDatabaseManager.get_tenant_session(
                     current_user.database_name,
                     current_user.database_host,
                     current_user.database_port
                 ) as tenant_db:
                     from sqlalchemy import text
-                    result = await tenant_db.execute(
-                        text(f"SELECT {legacy_permission} FROM users WHERE id = :user_id"),
-                        {"user_id": current_user.id}
-                    )
-                    row = result.fetchone()
-                    permission_value = row[0] if row else False
-            else:
+                    for perm in permission_list:
+                        try:
+                            result = await tenant_db.execute(
+                                text(f"SELECT {perm} FROM users WHERE id = :user_id"),
+                                {"user_id": current_user.id}
+                            )
+                            row = result.fetchone()
+                            if row and row[0]:  # If ANY permission is True, grant access
+                                permission_value = True
+                                break
+                        except Exception:
+                            # Column might not exist, try next permission
+                            continue
+            elif permission_list:
                 # Fallback to JWT token value if no database connection
-                permission_value = getattr(current_user, legacy_permission, False) if legacy_permission else False
+                # Check ALL permissions in the list
+                for perm in permission_list:
+                    if getattr(current_user, perm, False):
+                        permission_value = True
+                        break
 
-            print(f"\n[DEBUG PERMISSION CHECK]")
-            print(f"  Permission code: {permission_code}")
-            print(f"  Mapped to: {legacy_permission}")
-            print(f"  User: {current_user.email}")
-            print(f"  Value from database: {permission_value}")
-            print(f"  Has permission: {bool(permission_value)}\n")
+            # DEBUG: Disabled for performance
+            # print(f"\n[DEBUG PERMISSION CHECK]")
+            # print(f"  Permission code: {permission_code}")
+            # print(f"  Mapped to: {legacy_permission}")
+            # print(f"  User: {current_user.email}")
+            # print(f"  Value from database: {permission_value}")
+            # print(f"  Has permission: {bool(permission_value)}\n")
 
             if legacy_permission and permission_value:
                 return current_user
@@ -1589,58 +1743,61 @@ def require_rbac_permission(permission_code: str) -> Callable:
     return permission_checker
 
 
-def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[str]:
-    """Map RBAC permission code to granular boolean permission field"""
+def _map_rbac_to_legacy_permission(permission_code: str) -> Optional[list]:
+    """
+    Map RBAC permission code to list of possible permission fields (granular + legacy).
+    Returns a list to check multiple alternatives (granular first, then legacy fallback).
+    """
     mapping = {
-        # Job Descriptions - map to GRANULAR permissions
-        "jd:create": "can_create_jd",
-        "jd:read": "can_view_jd",  # Changed from can_manage_jd to can_view_jd
-        "jd:update": "can_update_jd",  # Changed from can_manage_jd to can_update_jd
-        "jd:delete": "can_delete_jd",  # Changed from can_manage_jd to can_delete_jd
-        # Resumes - map to GRANULAR permissions
-        "resumes:create": "can_create_resumes",  # Changed from can_upload_resumes
-        "resumes:read": "can_view_resumes_granular",  # Changed to granular version
-        "resumes:update": "can_update_resumes",  # Changed from can_upload_resumes
-        "resumes:delete": "can_delete_resumes",  # Changed from can_upload_resumes
-        # Internal Database - map to GRANULAR permissions
-        "internal_db:create": "can_create_internal_db",
-        "internal_db:read": "can_view_internal_db",  # Changed from can_access_internal_db
-        "internal_db:update": "can_update_internal_db",
-        "internal_db:delete": "can_delete_internal_db",
-        # Assessments - map to GRANULAR permissions
-        "assessments:create": "can_create_assessments",
-        "assessments:read": "can_view_assessments",  # Changed from can_create_assessments
-        "assessments:update": "can_update_assessments",  # Changed from can_create_assessments
-        "assessments:delete": "can_delete_assessments",  # Changed from can_create_assessments
-        # Analytics - map to GRANULAR permissions
-        "analytics:read": "can_view_analytics_granular",  # Changed to granular version
-        "analytics:export": "can_export_analytics",
-        # Settings - map to GRANULAR permissions
-        "settings:read": "can_view_settings",  # Changed from can_manage_settings
-        "settings:update": "can_update_settings",  # Changed from can_manage_settings
-        "settings:delete": "can_delete_settings",
-        # Users - map to GRANULAR permissions
-        "users:create": "can_create_users",  # Changed from can_manage_users
-        "users:read": "can_view_users",  # Changed from can_manage_users
-        "users:update": "can_update_users",  # Changed from can_manage_users
-        "users:delete": "can_delete_users",  # Changed from can_manage_users
-        # Roles - map to GRANULAR permissions
-        "roles:create": "can_create_roles",  # Changed from can_manage_users
-        "roles:read": "can_view_roles",  # Changed from can_manage_users
-        "roles:update": "can_update_roles",  # Changed from can_manage_users
-        "roles:delete": "can_delete_roles",  # Changed from can_manage_users
-        # Billing - GRANULAR permissions
-        "billing:read": "can_view_billing_granular",
-        "billing:update": "can_update_billing",
-        "billing:manage": "can_manage_billing",
-        # Invoices - GRANULAR permissions
-        "invoices:create": "can_create_invoices",
-        "invoices:read": "can_view_invoices_granular",
-        "invoices:update": "can_update_invoices",
-        "invoices:delete": "can_delete_invoices",
-        # Usage - GRANULAR permissions
-        "usage:read": "can_view_usage_granular",
-        "usage:manage": "can_manage_usage",
+        # Job Descriptions - Check granular first, then legacy
+        "jd:create": ["can_create_jd", "can_manage_jd"],
+        "jd:read": ["can_view_jd", "can_manage_jd"],
+        "jd:update": ["can_update_jd", "can_manage_jd"],
+        "jd:delete": ["can_delete_jd", "can_manage_jd"],
+        # Resumes - Check granular first, then legacy
+        "resumes:create": ["can_create_resumes", "can_upload_resumes"],
+        "resumes:read": ["can_view_resumes_granular", "can_view_resumes"],
+        "resumes:update": ["can_update_resumes", "can_upload_resumes"],
+        "resumes:delete": ["can_delete_resumes", "can_upload_resumes"],
+        # Internal Database - Check granular first, then legacy
+        "internal_db:create": ["can_create_internal_db", "can_access_internal_db"],
+        "internal_db:read": ["can_view_internal_db", "can_access_internal_db"],
+        "internal_db:update": ["can_update_internal_db", "can_access_internal_db"],
+        "internal_db:delete": ["can_delete_internal_db", "can_access_internal_db"],
+        # Assessments - Check granular first, then legacy
+        "assessments:create": ["can_create_assessments"],
+        "assessments:read": ["can_view_assessments", "can_create_assessments"],
+        "assessments:update": ["can_update_assessments", "can_create_assessments"],
+        "assessments:delete": ["can_delete_assessments", "can_create_assessments"],
+        # Analytics - Check granular first, then legacy
+        "analytics:read": ["can_view_analytics_granular", "can_view_analytics"],
+        "analytics:export": ["can_export_analytics", "can_view_analytics"],
+        # Settings - Check granular first, then legacy
+        "settings:read": ["can_view_settings", "can_manage_settings"],
+        "settings:update": ["can_update_settings", "can_manage_settings"],
+        "settings:delete": ["can_delete_settings", "can_manage_settings"],
+        # Users - Check granular first, then legacy
+        "users:create": ["can_create_users", "can_manage_users"],
+        "users:read": ["can_view_users", "can_manage_users"],
+        "users:update": ["can_update_users", "can_manage_users"],
+        "users:delete": ["can_delete_users", "can_manage_users"],
+        # Roles - Check granular first, then legacy
+        "roles:create": ["can_create_roles", "can_manage_users"],
+        "roles:read": ["can_view_roles", "can_manage_users"],
+        "roles:update": ["can_update_roles", "can_manage_users"],
+        "roles:delete": ["can_delete_roles", "can_manage_users"],
+        # Billing - Check granular first, then legacy
+        "billing:read": ["can_view_billing_granular", "can_view_billing"],
+        "billing:update": ["can_update_billing", "can_view_billing"],
+        "billing:manage": ["can_manage_billing", "can_view_billing"],
+        # Invoices - Check granular first, then legacy
+        "invoices:create": ["can_create_invoices", "can_view_invoices"],
+        "invoices:read": ["can_view_invoices_granular", "can_view_invoices"],
+        "invoices:update": ["can_update_invoices", "can_view_invoices"],
+        "invoices:delete": ["can_delete_invoices", "can_view_invoices"],
+        # Usage - Check granular first, then legacy
+        "usage:read": ["can_view_usage_granular", "can_view_usage"],
+        "usage:manage": ["can_manage_usage", "can_view_usage"],
     }
     return mapping.get(permission_code)
 

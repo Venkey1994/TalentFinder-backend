@@ -316,6 +316,7 @@ class AssessmentAttempt(Base):
 
     # Timing
     started_at = Column(DateTime)
+    exited_at = Column(DateTime)  # When candidate exited/abandoned (before completion)
     completed_at = Column(DateTime)
     time_spent_seconds = Column(Integer)
 

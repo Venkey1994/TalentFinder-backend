@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel
 import asyncio
 
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
 from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
@@ -191,7 +191,7 @@ async def check_existing_scores(
 async def score_resume(
     request: ScoringRequest,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -433,6 +433,7 @@ async def score_resume(
 
     # Track usage to external admin API (quota decrease) - for new scoring only
     # Always call external API when a NEW score is created (not for existing/idempotent scores)
+    external_tracking_warning = None
     if unit_consumed or not existing_score:
         try:
             from app.services.usage_tracking import track_usage_external
@@ -453,9 +454,15 @@ async def score_resume(
                 tenant_id=str(current_user.tenant_id),
             )
             print(f"[SCORING] External API response: {result}")
+
+            # Check if external tracking succeeded
+            if result.get("status") == "error" or not result.get("recorded", False):
+                external_tracking_warning = f"Warning: External API tracking failed - {result.get('error', 'Unknown error')}"
+                print(f"[SCORING] WARNING: {external_tracking_warning}")
         except Exception as e:
             # Log error but don't fail the scoring operation
-            print(f"[SCORING] Failed to record usage to external API: {e}")
+            external_tracking_warning = f"Warning: External API unreachable - {str(e)}"
+            print(f"[SCORING] ERROR: {external_tracking_warning}")
 
     # Log to local audit trail
     try:
@@ -763,6 +770,7 @@ async def score_resume(
         # UN03: Unit consumption tracking
         "unit_consumed": unit_consumed,
         "remaining_units": remaining_units if unit_consumed else available_units,
+        "external_tracking_warning": external_tracking_warning,
         "created_at": score.created_at.isoformat() if score.created_at else None,
         # Scorecard PDF download URL - available immediately after scoring
         "scorecard_download_url": scorecard_download_url,
@@ -773,7 +781,7 @@ async def score_resume(
 @router.post("/bulk")
 async def bulk_score_resumes(
     request: BulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -1043,6 +1051,25 @@ async def list_all_scored_resumes(
         for user_row in user_result.all():
             user_names[str(user_row.id)] = user_row.full_name
 
+    # Get current/latest version for each candidate email
+    # This shows the current version of the resume, not the version that was scored
+    current_versions = {}
+    candidate_emails = list(set(row.candidate_email for row in rows if row.candidate_email))
+    if candidate_emails:
+        try:
+            from sqlalchemy import func as sql_func
+            version_query = select(
+                Resume.candidate_email,
+                sql_func.max(Resume.version).label("max_version")
+            ).where(
+                Resume.candidate_email.in_(candidate_emails),
+                Resume.is_active == True
+            ).group_by(Resume.candidate_email)
+            version_result = await db.execute(version_query)
+            current_versions = {row[0]: row[1] for row in version_result.fetchall()}
+        except Exception as e:
+            print(f"[SCORING] Error fetching current versions: {e}")
+
     # Format response
     items = []
     for row in rows:
@@ -1125,7 +1152,7 @@ async def list_all_scored_resumes(
             "essential_capped": essential_capped,
             "non_essential_capped": non_essential_capped,
             "match_status": computed_match_status,
-            "resume_version": row.resume_version or 1,
+            "resume_version": current_versions.get(row.candidate_email, row.resume_version) or 1,
             "ai_summary": score.ai_summary,
             "strengths": score.strengths or [],
             "gaps": score.weaknesses or [],
@@ -1388,7 +1415,7 @@ async def export_scored_resumes_excel(
     search: Optional[str] = None,
     min_score: Optional[float] = None,
     max_score: Optional[float] = None,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1519,7 +1546,7 @@ async def export_scorecards_pdf(
 @router.post("/score-enhanced")
 async def score_resume_enhanced(
     request: ScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -2041,7 +2068,8 @@ async def download_scorecard_pdf(
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
         candidate_name=resume.candidate_name or "Unknown Candidate",
         job_title=jd.title,
-        job_id=str(jd.id)[:8].upper(),
+        job_id=jd.job_id or str(jd.id),  # Use human-readable job_id (e.g., JD-001) or fallback to UUID
+        jd_version=jd.current_version or 1,  # Pass JD version number
         overall_score=float(score.overall_score or 0),
         criteria_scores=criteria_scores,
         score_breakdown=breakdown,
@@ -2074,7 +2102,7 @@ class AsyncBulkScoringRequest(BaseModel):
 @router.post("/bulk-async")
 async def start_bulk_scoring_async(
     request: AsyncBulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):

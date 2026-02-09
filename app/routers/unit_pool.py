@@ -2417,7 +2417,8 @@ async def get_team_members_usage(
     - Tenant Admin: Can view any team's member usage
     - Standard User: Cannot view individual member usage (privacy)
 
-    Returns usage data for each team member with individual breakdowns.
+    Returns usage data for ALL team members, including those with zero consumption.
+    This provides complete visibility of active and inactive members in the team.
     """
     tenant_id = str(current_user.tenant_id)
     if not tenant_id:
@@ -2458,23 +2459,35 @@ async def get_team_members_usage(
 
     from sqlalchemy import text
 
-    # Query to get aggregated usage by user within the team
+    # Query to get ALL team members with their usage (including zero-usage users)
+    # LEFT JOIN ensures all team members appear, even those without consumption logs
     query = text("""
+        WITH team_member_info AS (
+            SELECT DISTINCT
+                tm.user_id,
+                u.email as user_email,
+                u.full_name as user_name
+            FROM team_members tm
+            JOIN users u ON tm.user_id = u.id
+            WHERE tm.team_id = :team_id
+        )
         SELECT
-            user_id,
-            user_email,
-            user_name,
-            unit_type,
-            COUNT(*) as consumption_count,
-            COALESCE(SUM(CAST(units_consumed AS NUMERIC)), 0) as total_consumed,
-            MAX(created_at) as last_activity
-        FROM unit_consumption_logs
-        WHERE tenant_id = :tenant_id
-          AND team_id = :team_id
-          AND status = 'SUCCESS'
-          AND created_at >= :start_date
-          AND created_at <= :end_date
-        GROUP BY user_id, user_email, user_name, unit_type
+            tmi.user_id,
+            tmi.user_email,
+            tmi.user_name,
+            ucl.unit_type,
+            COUNT(ucl.id) as consumption_count,
+            COALESCE(SUM(CAST(ucl.units_consumed AS NUMERIC)), 0) as total_consumed,
+            MAX(ucl.created_at) as last_activity
+        FROM team_member_info tmi
+        LEFT JOIN unit_consumption_logs ucl ON
+            tmi.user_id = ucl.user_id
+            AND ucl.tenant_id = :tenant_id
+            AND ucl.team_id = :team_id
+            AND ucl.status = 'SUCCESS'
+            AND ucl.created_at >= :start_date
+            AND ucl.created_at <= :end_date
+        GROUP BY tmi.user_id, tmi.user_email, tmi.user_name, ucl.unit_type
         ORDER BY total_consumed DESC
     """)
 
@@ -2486,7 +2499,7 @@ async def get_team_members_usage(
     })
     rows = result.fetchall()
 
-    # Aggregate by user
+    # Aggregate by user (includes zero-usage users from LEFT JOIN)
     members_usage = {}
     for row in rows:
         user_id = str(row[0])
@@ -2506,18 +2519,20 @@ async def get_team_members_usage(
         total_consumed = float(row[5])
         last_activity = row[6]
 
-        members_usage[user_id]["by_type"][unit_type] = {
-            "consumption_count": consumption_count,
-            "total_consumed": total_consumed,
-        }
-        members_usage[user_id]["total_consumed"] += total_consumed
-        members_usage[user_id]["total_actions"] += consumption_count
+        # Only add unit_type data if unit_type is not NULL (NULL means no consumption for this user)
+        if unit_type:
+            members_usage[user_id]["by_type"][unit_type] = {
+                "consumption_count": consumption_count,
+                "total_consumed": total_consumed,
+            }
+            members_usage[user_id]["total_consumed"] += total_consumed
+            members_usage[user_id]["total_actions"] += consumption_count
 
-        if last_activity and (
-            members_usage[user_id]["last_activity"] is None or
-            last_activity > members_usage[user_id]["last_activity"]
-        ):
-            members_usage[user_id]["last_activity"] = last_activity
+            if last_activity and (
+                members_usage[user_id]["last_activity"] is None or
+                last_activity > members_usage[user_id]["last_activity"]
+            ):
+                members_usage[user_id]["last_activity"] = last_activity
 
     # Convert last_activity to ISO format
     for member in members_usage.values():

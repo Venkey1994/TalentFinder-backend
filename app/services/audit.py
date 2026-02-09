@@ -90,6 +90,23 @@ PYTHON_TO_PG_ACTION_MAP = {
     "team_members_added": "TEAM_UPDATED",
     "team_member_removed": "TEAM_UPDATED",
     "team_creation_blocked_plan": "TEAM_CREATION_BLOCKED_PLAN",
+    # Tenant & Signup
+    "tenant_signup": "TENANT_SIGNUP",
+    "tenant_signup_failed": "TENANT_SIGNUP_FAILED",
+    "signup_email_verification": "SIGNUP_EMAIL_VERIFICATION",
+    "signup_email_verification_failed": "SIGNUP_EMAIL_VERIFICATION_FAILED",
+    "signup_registration_completed": "SIGNUP_REGISTRATION_COMPLETED",
+    "signup_registration_failed": "SIGNUP_REGISTRATION_FAILED",
+    "plan_selection": "PLAN_SELECTION",
+    "plan_selection_failed": "PLAN_SELECTION_FAILED",
+    "subscription_activation": "SUBSCRIPTION_ACTIVATION",
+    "subscription_activation_failed": "SUBSCRIPTION_ACTIVATION_FAILED",
+    "resource_provisioning": "RESOURCE_PROVISIONING",
+    "resource_provisioning_failed": "RESOURCE_PROVISIONING_FAILED",
+    "payment_confirmed": "PAYMENT_CONFIRMED",
+    "payment_failed": "PAYMENT_FAILED",
+    "payment_processing_error": "PAYMENT_PROCESSING_ERROR",
+    "activation_failed": "ACTIVATION_FAILED",
     # Tenant admin
     "tenant_admin_assigned": "TENANT_ADMIN_ASSIGNED",
     "tenant_admin_revoked": "TENANT_ADMIN_REVOKED",
@@ -107,7 +124,11 @@ PYTHON_TO_PG_ACTION_MAP = {
     "billing_permission_granted": "BILLING_PERMISSION_GRANTED",
     # Addon & Usage
     "addon_purchase": "ADDON_PURCHASE",
+    "addon_purchase_failed": "ADDON_PURCHASE_FAILED",
+    "seats_purchase": "SEATS_PURCHASE",
+    "seats_purchase_failed": "SEATS_PURCHASE_FAILED",
     "usage_recorded": "USAGE_RECORDED",
+    "usage_recording_failed": "USAGE_RECORDING_FAILED",
     # Viewer role
     "viewer_role_assigned": "VIEWER_ROLE_ASSIGNED",
     "viewer_role_revoked": "VIEWER_ROLE_REVOKED",
@@ -233,15 +254,33 @@ ACTION_CATEGORY_MAP = {
     "permission_update": "authorization",
     # Tenant & subscription
     "tenant_signup": "compliance",
+    "tenant_signup_failed": "compliance",
+    "signup_email_verification": "authentication",
+    "signup_email_verification_failed": "authentication",
+    "signup_registration_completed": "compliance",
+    "signup_registration_failed": "compliance",
     "plan_selection": "compliance",
+    "plan_selection_failed": "compliance",
     "billing_cycle_selection": "compliance",
     "subscription_upgrade": "compliance",
     "subscription_downgrade": "compliance",
     "subscription_cancel": "compliance",
+    "subscription_activation": "compliance",
+    "subscription_activation_failed": "compliance",
+    "resource_provisioning": "compliance",
+    "resource_provisioning_failed": "compliance",
+    "payment_confirmed": "compliance",
+    "payment_failed": "compliance",
+    "payment_processing_error": "compliance",
+    "activation_failed": "compliance",
     "downgrade_notification_sent": "compliance",
     # Addon & Usage
     "addon_purchase": "compliance",
+    "addon_purchase_failed": "compliance",
+    "seats_purchase": "compliance",
+    "seats_purchase_failed": "compliance",
     "usage_recorded": "data_access",
+    "usage_recording_failed": "data_access",
     # User Limit Enforcement (RBAC01)
     "user_limit_exceeded": "authorization",
     "user_limit_approaching": "authorization",
@@ -456,47 +495,50 @@ class AuditService:
         from sqlalchemy import text
 
         # Build WHERE conditions - use explicit UUID cast for proper type matching
-        conditions = ["(tenant_id = CAST(:tenant_id AS uuid) OR tenant_id IS NULL)"]
+        # Use 'a.' prefix for table alias in joined query
+        conditions = ["(a.tenant_id = CAST(:tenant_id AS uuid) OR a.tenant_id IS NULL)"]
         params = {"tenant_id": str(tenant_id)}
 
         if action:
-            conditions.append("action = :action")
+            conditions.append("a.action = :action")
             params["action"] = action.value
 
         if entity_type:
-            conditions.append("entity_type = :entity_type")
+            conditions.append("a.entity_type = :entity_type")
             params["entity_type"] = entity_type
 
         if entity_id:
-            conditions.append("entity_id = :entity_id")
+            conditions.append("a.entity_id = :entity_id")
             params["entity_id"] = str(entity_id)
 
         if user_id:
-            conditions.append("user_id = :user_id")
+            conditions.append("a.user_id = :user_id")
             params["user_id"] = str(user_id)
 
         if start_date:
             # Cast created_at to timestamp without timezone for comparison with naive datetime
-            conditions.append("created_at::timestamp >= :start_date")
+            conditions.append("a.created_at::timestamp >= :start_date")
             # Strip timezone from input date for consistent comparison
             start_date_naive = start_date.replace(tzinfo=None) if start_date.tzinfo else start_date
             params["start_date"] = start_date_naive
 
         if end_date:
             # Cast created_at to timestamp without timezone for comparison with naive datetime
-            conditions.append("created_at::timestamp <= :end_date")
+            conditions.append("a.created_at::timestamp <= :end_date")
             # Strip timezone from input date for consistent comparison
             end_date_naive = end_date.replace(tzinfo=None) if end_date.tzinfo else end_date
             params["end_date"] = end_date_naive
 
         if ip_address:
-            conditions.append("ip_address = :ip_address")
+            conditions.append("a.ip_address = :ip_address")
             params["ip_address"] = ip_address
 
         where_clause = " AND ".join(conditions)
+        # Create a version without table alias for count query
+        where_clause_no_alias = where_clause.replace('a.', '')
 
         # Count total
-        count_sql = f"SELECT COUNT(*) FROM audit_logs WHERE {where_clause}"
+        count_sql = f"SELECT COUNT(*) FROM audit_logs WHERE {where_clause_no_alias}"
         print(f"[AUDIT-QUERY] Count SQL: {count_sql}")
         print(f"[AUDIT-QUERY] Params: {params}")
         count_result = await self.db.execute(text(count_sql), params)
@@ -508,18 +550,43 @@ class AuditService:
         params["limit"] = page_size
         params["offset"] = offset
 
-        query_sql = f"""
-            SELECT id, tenant_id, user_id, action, entity_type, entity_id,
-                   details, ip_address, user_agent, units_consumed, unit_type, created_at
-            FROM audit_logs
-            WHERE {where_clause}
-            ORDER BY created_at DESC
-            LIMIT :limit OFFSET :offset
-        """
+        # Check if unit_consumption_logs table exists before attempting JOIN
+        # (avoids transaction abort from failed query)
+        ucl_check = await self.db.execute(text(
+            "SELECT EXISTS (SELECT FROM information_schema.tables "
+            "WHERE table_name = 'unit_consumption_logs')"
+        ))
+        has_ucl_table = ucl_check.scalar()
 
-        result = await self.db.execute(text(query_sql), params)
-        audit_logs = result.fetchall()
-        print(f"[AUDIT-QUERY] Fetched {len(audit_logs)} rows")
+        if has_ucl_table:
+            # Join with unit_consumption_logs to get balance_before, balance_after, status
+            query_sql = f"""
+                SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
+                       a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
+                       c.status as consumption_status, c.balance_before, c.balance_after
+                FROM audit_logs a
+                LEFT JOIN unit_consumption_logs c ON c.audit_log_id = a.id
+                WHERE {where_clause}
+                ORDER BY a.created_at DESC
+                LIMIT :limit OFFSET :offset
+            """
+            result = await self.db.execute(text(query_sql), params)
+            audit_logs = result.fetchall()
+            print(f"[AUDIT-QUERY] Fetched {len(audit_logs)} rows (with unit consumption data)")
+        else:
+            # Query without the join - will return None for consumption fields
+            query_sql_simple = f"""
+                SELECT a.id, a.tenant_id, a.user_id, a.action, a.entity_type, a.entity_id,
+                       a.details, a.ip_address, a.user_agent, a.units_consumed, a.unit_type, a.created_at,
+                       NULL::text as consumption_status, NULL::numeric as balance_before, NULL::numeric as balance_after
+                FROM audit_logs a
+                WHERE {where_clause}
+                ORDER BY a.created_at DESC
+                LIMIT :limit OFFSET :offset
+            """
+            result = await self.db.execute(text(query_sql_simple), params)
+            audit_logs = result.fetchall()
+            print(f"[AUDIT-QUERY] Fetched {len(audit_logs)} rows (without unit consumption data)")
 
         # Fetch user information for the logs
         user_ids = [log.user_id for log in audit_logs if log.user_id]
@@ -565,6 +632,10 @@ class AuditService:
                 "user_agent": log.user_agent,
                 "units_consumed": log.units_consumed,
                 "unit_type": log.unit_type,
+                # Unit consumption tracking fields from joined unit_consumption_logs
+                "consumption_status": log.consumption_status if hasattr(log, 'consumption_status') else None,
+                "balance_before": float(log.balance_before) if hasattr(log, 'balance_before') and log.balance_before is not None else None,
+                "balance_after": float(log.balance_after) if hasattr(log, 'balance_after') and log.balance_after is not None else None,
                 "created_at": log.created_at.isoformat() if log.created_at else None,
             })
 

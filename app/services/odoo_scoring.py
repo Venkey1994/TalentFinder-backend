@@ -116,27 +116,52 @@ class OdooScoringService:
         else:
             print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
 
-        # Job Hopping - skip for entry-level candidates (0-1 year experience)
-        # DevRMS rule: "If a Candidate's resume is an Intern or minimal year of experience, do not return Anything"
+        # Job Hopping - skip for entry-level candidates (0-2 years experience)
+        # Business Rule: Job hopping not relevant for entry-level positions (0-2 years)
+        # Only evaluate for mid-level+ positions (3+ years experience)
+        print(f"[JOB-HOPPING-DEBUG] ===== CHECKING JOB HOPPING LOGIC =====")
+        print(f"[JOB-HOPPING-DEBUG] experience_level string: '{experience_level}'")
         skip_job_hopping = False
         exp_lower = experience_level.lower() if experience_level else ""
-        if "entry" in exp_lower or "0-1" in exp_lower or "0-0" in exp_lower or "junior" in exp_lower:
-            skip_job_hopping = True
-        # Also check if experience_min/max indicates entry level (extract from string like "Junior Level (0-2 years)")
+
+        # Extract experience_min and exp_max from string like "Junior Level (0-2 years)" or "Mid Level (3-5 years)"
+        # Use ONLY the numeric extraction to determine if job hopping should be skipped
         if experience_level:
             import re
             match = re.search(r'\((\d+)-(\d+)', experience_level)
             if match:
                 exp_min = int(match.group(1))
-                if exp_min <= 1:
-                    skip_job_hopping = True
+                exp_max = int(match.group(2))
+                print(f"[JOB-HOPPING-DEBUG] Regex extracted: exp_min={exp_min}, exp_max={exp_max}")
+                print(f"[JOB-HOPPING-DEBUG] max(exp_min, exp_max) = {max(exp_min, exp_max)}")
 
+                # Skip job hopping for 0-2 years (entry-level)
+                if max(exp_min, exp_max) <= 2:
+                    skip_job_hopping = True
+                    print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry-level ({exp_min}-{exp_max} years <= 2)")
+                    print(f"[ODOO-SCORING] Job hopping skipped: entry-level ({exp_min}-{exp_max} years <= 2 years)")
+                else:
+                    skip_job_hopping = False
+                    print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - Experience level ({exp_min}-{exp_max} years > 2)")
+            # Fallback: check for "entry" or "junior" keywords only if regex didn't match
+            elif "entry" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry keyword found (no numeric range)")
+            elif "junior" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Junior keyword found (no numeric range)")
+            else:
+                # No numeric range and no entry/junior keywords - assume mid-level+
+                skip_job_hopping = False
+                print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - No entry/junior keywords")
+
+        print(f"[JOB-HOPPING-DEBUG] Final decision: skip_job_hopping = {skip_job_hopping}")
         if not skip_job_hopping:
             tasks.append(self.evaluate_job_hopping(resume_text))
             criterion_names.append("job_hopping")
-            print(f"[ODOO-SCORING] Including: job_hopping")
+            print(f"[ODOO-SCORING] ✅✅✅ Including: job_hopping ✅✅✅")
         else:
-            print(f"[ODOO-SCORING] SKIPPING: job_hopping (entry-level candidate, experience: {experience_level})")
+            print(f"[ODOO-SCORING] ❌❌❌ SKIPPING: job_hopping (entry-level candidate, experience: {experience_level}) ❌❌❌")
 
         # Nice to Have Skills - only evaluate if provided
         if nice_to_have_skills and len(nice_to_have_skills) > 0:
@@ -278,7 +303,6 @@ class OdooScoringService:
                 reasoning = "Invalid result format"
 
             is_essential = criterion_key in essential_criteria
-            eligible = score_val >= 7  # Pass threshold
 
             # Sum raw scores (for display/debugging)
             if is_essential:
@@ -286,20 +310,20 @@ class OdooScoringService:
             else:
                 non_essential_raw_total += score_val
 
-            # PASS/FAIL weighted scoring (for final score calculation)
-            # Score >= 7 = PASS = gets full percentage allocation
-            # Score < 7 = FAIL = gets 0%
-            if eligible:  # PASS
-                if is_essential:
-                    essential_result += percentage_for_one_essential
-                    earned_pct = percentage_for_one_essential
-                else:
-                    non_essential_result += percentage_for_one_non_essential
-                    earned_pct = percentage_for_one_non_essential
-            else:  # FAIL
-                earned_pct = 0.0
+            # PROPORTIONAL SCORING - No threshold, use actual score percentage
+            # Calculate earned percentage based on actual score (0-10 scale)
+            # If score is 6/10 and max percentage is 30%, earned = (6/10) * 30 = 18%
+            if is_essential:
+                max_pct = percentage_for_one_essential
+                earned_pct = (score_val / 10.0) * max_pct
+                essential_result += earned_pct
+            else:
+                max_pct = percentage_for_one_non_essential
+                earned_pct = (score_val / 10.0) * max_pct
+                non_essential_result += earned_pct
 
-            jd_score = "Eligible" if eligible else "Not Eligible"
+            # Display score value directly without pass/fail threshold
+            jd_score = f"{score_val:.1f}/10"
 
             # Calculate percentage string for display (earned/max)
             if is_essential:
@@ -309,7 +333,7 @@ class OdooScoringService:
 
             criteria_scores[criterion_key] = {
                 "score": score_val,
-                "eligible": eligible,
+                "eligible": True,  # Always true now (no threshold)
                 "reasoning": reasoning,
                 "is_essential": is_essential,
                 "jd_score": jd_score,
@@ -349,27 +373,28 @@ class OdooScoringService:
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # Final score: Only add non-essential if essential >= 60%
-        # This matches DevRMS behavior where failing essential criteria means
-        # non-essential scores don't contribute
-        if essential_result >= 60.0:
-            overall_score = round(essential_result + non_essential_result, 2)
+        # Final score: Always add essential + non-essential (no threshold requirement)
+        overall_score = round(essential_result + non_essential_result, 2)
+
+        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, proportional weighted={essential_result:.2f}/60")
+        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, proportional weighted={non_essential_result:.2f}/40")
+        print(f"[ODOO-SCORING] Overall Score: {essential_result:.2f} + {non_essential_result:.2f} = {overall_score}%")
+
+        # ============================================================
+        # Determine match status based on overall score (proportional scoring)
+        # ============================================================
+        # Use overall_score (0-100%) to determine match status
+        if overall_score >= 70:
+            match_status = "exact_match"
+            match_reasoning = f"Strong match with {overall_score:.0f}% overall score. Candidate meets requirements well."
+        elif overall_score >= 50:
+            match_status = "partial_match"
+            match_reasoning = f"Partial match with {overall_score:.0f}% overall score. Candidate shows potential with some gaps."
         else:
-            overall_score = round(essential_result, 2)
+            match_status = "no_match"
+            match_reasoning = f"Limited match with {overall_score:.0f}% overall score. Significant gaps in key requirements."
 
-        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, pass/fail weighted={essential_result}/60")
-        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, pass/fail weighted={non_essential_result}/40")
-        print(f"[ODOO-SCORING] Overall Score: {essential_result} + {non_essential_result if essential_result >= 60 else 0} = {overall_score}%")
-        print(f"[ODOO-SCORING] (Non-essential {'added' if essential_result >= 60 else 'NOT added - essential < 60%'})")
-
-        # ============================================================
-        # Use AI to determine match status (like DevRMS find_relavant_irrelavant)
-        # ============================================================
-        match_status, match_reasoning = await self.determine_match_status_with_ai(
-            criteria_scores=criteria_scores,
-            essential_criteria=essential_criteria,
-            jd_description=jd_description if 'jd_description' in dir() else ""
-        )
+        print(f"[ODOO-SCORING] Match Status: {match_status} (based on {overall_score:.0f}% score)")
 
         # Build detailed breakdown for UI display - ONLY INCLUDE EVALUATED CRITERIA
         required_breakdown = []
@@ -621,42 +646,15 @@ STEP 4: Write reasoning that explains:
             match_status = matching.lower().replace(" ", "_")
 
             # ============================================================
-            # CRITICAL: Override AI decision based on must_have_skills
-            # must_have_skills is a HARD REQUIREMENT - if it fails, NO MATCH
+            # LIKE DEVRMS: Trust AI decision completely
+            # AI analyzes all criteria holistically and makes nuanced decisions
+            # AI can determine "partial match" even if some scores are < 7
+            # AI considers potential, transferable skills, and overall fit
             # ============================================================
 
-            # Check must_have_skills first - it's a hard requirement
-            must_have_skills_data = criteria_scores.get("must_have_skills", {})
-            must_have_skills_score = must_have_skills_data.get("score", 0) if isinstance(must_have_skills_data, dict) else 0
-
-            # If must_have_skills fails, ALWAYS force "no_match" regardless of AI decision
-            if must_have_skills_score < 7:
-                match_status = "no_match"
-                reasoning = f"Must Have Skills failed (score: {must_have_skills_score}/10). This is a hard requirement - candidate does not have the essential skills for this role. " + reasoning
-                print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills failed ({must_have_skills_score}/10) - forcing No Match")
-            else:
-                # must_have_skills passed, check other essential criteria
-                essential_all_passed = True
-                failed_essential_names = []
-
-                for key in essential_criteria:
-                    data = criteria_scores.get(key, {})
-                    score = data.get("score", 0) if isinstance(data, dict) else 0
-                    if score < 7:
-                        essential_all_passed = False
-                        failed_essential_names.append(key.replace("_", " ").title())
-
-                # If all essential criteria passed, it's exact_match
-                if essential_all_passed and len(essential_criteria) > 0:
-                    match_status = "exact_match"
-                    print(f"[ODOO-SCORING] All essential criteria passed - Exact Match")
-                # If must_have_skills passed but others failed, it's partial_match
-                elif failed_essential_names:
-                    match_status = "partial_match"
-                    reasoning = f"Must Have Skills passed, but other criteria failed: {', '.join(failed_essential_names)}. " + reasoning
-                    print(f"[ODOO-SCORING] OVERRIDE: Must Have Skills passed but other essential criteria failed - Partial Match")
-
-            print(f"[ODOO-SCORING] Final Match Status: {match_status}")
+            print(f"[ODOO-SCORING] AI Match Decision: {match_status}")
+            print(f"[ODOO-SCORING] AI Reasoning: {reasoning[:200]}...")
+            print(f"[ODOO-SCORING] Final Match Status: {match_status} (AI decision trusted, no override)")
             return (match_status, reasoning)
 
         except Exception as e:
@@ -844,8 +842,13 @@ Resume:
 
     async def evaluate_must_have_skills(self, resume_text: str, must_have_skills: List[str], job_title: str, jd_description: str) -> Tuple[str, float, str]:
         """Evaluate must-have skills alignment - EXACT ODOO PROMPT (Full Version)"""
-        skills_str = ", ".join(must_have_skills) if must_have_skills else "False"
-        if skills_str == "False":
+        # Check if must_have_skills is empty or None before processing
+        if not must_have_skills or len(must_have_skills) == 0:
+            return None
+
+        skills_str = ", ".join(must_have_skills)
+        # Additional check for empty string after join
+        if not skills_str or skills_str.strip() == "":
             return None
 
         system_prompt = """
@@ -932,8 +935,13 @@ Resume:
 
     async def evaluate_must_have_comments(self, resume_text: str, must_have_comments: List[str]) -> Tuple[str, float, str]:
         """Evaluate must-have comments/requirements - EXACT ODOO PROMPT"""
-        comments_str = ", ".join(must_have_comments) if must_have_comments else "False"
-        if comments_str == "False":
+        # Check if must_have_comments is empty or None before processing
+        if not must_have_comments or len(must_have_comments) == 0:
+            return None
+
+        comments_str = ", ".join(must_have_comments)
+        # Additional check for empty string after join
+        if not comments_str or comments_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1116,8 +1124,13 @@ Candidate Resume: {resume_text if resume_text else "False"}
 
     async def evaluate_nice_to_have_skills(self, resume_text: str, nice_to_have_skills: List[str]) -> Tuple[str, float, str]:
         """Evaluate nice-to-have skills - EXACT ODOO PROMPT (Full Version)"""
-        skills_str = ", ".join(nice_to_have_skills) if nice_to_have_skills else "False"
-        if skills_str == "False":
+        # Check if nice_to_have_skills is empty or None before processing
+        if not nice_to_have_skills or len(nice_to_have_skills) == 0:
+            return None
+
+        skills_str = ", ".join(nice_to_have_skills)
+        # Additional check for empty string after join
+        if not skills_str or skills_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1181,8 +1194,13 @@ Resume:
 
     async def evaluate_nice_to_have_comments(self, resume_text: str, nice_to_have_comments: List[str]) -> Tuple[str, float, str]:
         """Evaluate nice-to-have comments/preferences - EXACT ODOO PROMPT"""
-        comments_str = ", ".join(nice_to_have_comments) if nice_to_have_comments else "False"
-        if comments_str == "False":
+        # Check if nice_to_have_comments is empty or None before processing
+        if not nice_to_have_comments or len(nice_to_have_comments) == 0:
+            return None
+
+        comments_str = ", ".join(nice_to_have_comments)
+        # Additional check for empty string after join
+        if not comments_str or comments_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1334,10 +1352,13 @@ Resume:
     async def _call_openai(self, system_prompt: str, user_prompt: str, criterion_name: str) -> Optional[Tuple[str, float, str]]:
         """Make OpenAI API call and parse response"""
         try:
+            # Append consistent reasoning length instruction to all criterion prompts
+            enhanced_system_prompt = system_prompt + "\n\nIMPORTANT: The explanation/reasoning MUST be exactly 2-3 sentences. Not too short (no single phrases) and not too long (no paragraphs). Provide specific details about what matched or didn't match."
+
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": enhanced_system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.1,

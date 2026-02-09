@@ -260,6 +260,29 @@ class TenantUserService:
         print("[DEBUG] Using default password column: password")
         return 'password'  # Default to 'password'
 
+    async def _get_table_columns(self, table_name: str) -> set:
+        """Get all column names that exist in a table"""
+        current_schema = await self._get_current_schema()
+
+        try:
+            result = await self.db.execute(text("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = :schema
+                AND table_name = :table_name
+            """), {"schema": current_schema, "table_name": table_name})
+            columns = {row[0] for row in result.fetchall()}
+            print(f"[DEBUG] Found {len(columns)} columns in {table_name} table")
+            return columns
+        except Exception as e:
+            print(f"[DEBUG] Error getting table columns: {e}")
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
+            # Return empty set on error - no columns will be updated
+            return set()
+
     async def get_user_by_id(self, user_id: UUID) -> Optional[Dict[str, Any]]:
         """Get user by ID"""
         try:
@@ -1220,24 +1243,54 @@ class TenantUserService:
             set_clauses.append("role = :role")
             params["role"] = self._map_role(update_data["role"])
 
-        # Handle permissions
+        # Handle permissions - Include BOTH legacy AND granular permissions
         permission_keys = [
+            # Legacy permissions
             'can_create_jd', 'can_manage_jd', 'can_upload_resumes',
             'can_view_resumes', 'can_access_internal_db', 'can_create_assessments',
             'can_view_analytics', 'can_manage_settings', 'can_manage_users',
-            # RBAC03: Billing permissions
-            'can_view_billing', 'can_view_invoices', 'can_view_usage'
+            'can_view_billing', 'can_view_invoices', 'can_view_usage', 'can_manage_roles',
+            # Granular permissions for Job Descriptions
+            'can_view_jd', 'can_update_jd', 'can_delete_jd',
+            # Granular permissions for Resumes
+            'can_create_resumes', 'can_view_resumes_granular', 'can_update_resumes', 'can_delete_resumes',
+            # Granular permissions for Internal Database
+            'can_view_internal_db', 'can_create_internal_db', 'can_update_internal_db', 'can_delete_internal_db',
+            # Granular permissions for Assessments
+            'can_view_assessments', 'can_update_assessments', 'can_delete_assessments',
+            # Granular permissions for Analytics
+            'can_view_analytics_granular', 'can_export_analytics',
+            # Granular permissions for Settings
+            'can_view_settings', 'can_update_settings', 'can_delete_settings',
+            # Granular permissions for Users
+            'can_view_users', 'can_create_users', 'can_update_users', 'can_delete_users',
+            # Granular permissions for Roles
+            'can_view_roles', 'can_create_roles', 'can_update_roles', 'can_delete_roles',
+            # Granular permissions for Billing
+            'can_view_billing_granular', 'can_update_billing', 'can_manage_billing',
+            # Granular permissions for Invoices
+            'can_create_invoices', 'can_view_invoices_granular', 'can_update_invoices', 'can_delete_invoices',
+            # Granular permissions for Usage
+            'can_view_usage_granular', 'can_manage_usage',
         ]
 
         current_perms = existing.get("permissions", {})
         perms_updated = False
+
+        # Get existing columns in users table to avoid errors with missing columns
+        existing_columns = await self._get_table_columns("users")
+
         for key in permission_keys:
             if key in update_data:
                 current_perms[key] = update_data[key]
                 perms_updated = True
                 # IMPORTANT: Also update individual boolean column to keep both in sync
-                set_clauses.append(f"{key} = :{key}")
-                params[key] = update_data[key]
+                # But only if the column exists in the table
+                if key in existing_columns:
+                    set_clauses.append(f"{key} = :{key}")
+                    params[key] = update_data[key]
+                else:
+                    print(f"[DEBUG] Column '{key}' does not exist in users table, skipping column update (but storing in permissions JSON)")
 
         if perms_updated:
             set_clauses.append("permissions = :permissions")

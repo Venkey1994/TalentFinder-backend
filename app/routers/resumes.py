@@ -40,6 +40,8 @@ from app.utils.file_validation import (
 from app.dependencies import (
     get_current_user,
     require_permission,
+    require_rbac_permission,
+    require_any_permission,
     get_tenant_db,
     CurrentUser,
     enforce_read_only_check,
@@ -80,6 +82,9 @@ except ImportError:
     search_resumes_sync = None
 
 router = APIRouter()
+
+# Resume version limit
+MAX_VERSIONS_PER_RESUME = 5
 
 
 @router.get("/actions/available")
@@ -172,19 +177,25 @@ async def list_resumes(
 
     **Actions from Search Results**: Set `include_actions=true` to get action metadata for each resume.
     """
-    # Check internal DB access
-    if source == "internal-db" and not current_user.can_access_internal_db:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You don't have access to the internal database",
-        )
+    # Permission check for internal-db access
+    # Check both legacy (can_access_internal_db) and granular (can_view_internal_db) permissions
+    if source == "internal-db":
+        if not (current_user.can_access_internal_db or current_user.can_view_internal_db):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied. You do not have permission to access the internal resume database."
+            )
 
     resume_service = ResumeService(db)
     skills_list = skills.split(",") if skills else None
 
+    # Debug: Log education filter
+    if education:
+        print(f"[EDUCATION-FILTER] Received education filter: '{education}'")
+
     items, total = await resume_service.list_resumes(
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,
+        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data
         folder_id=folder_id,
         search=search,
         skills=skills_list,
@@ -367,7 +378,7 @@ async def list_resumes(
 
 @router.post("/embeddings/regenerate")
 async def regenerate_all_embeddings(
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -454,13 +465,21 @@ async def get_resume_actions(
     **Role Enforcement**: Only returns actions for which user has required permissions.
 
     Returns action metadata with resume_id already substituted in endpoint URLs.
+
+    Users with can_access_internal_db OR can_view_internal_db can view actions for any tenant resume.
+    Users without either permission can only view actions for resumes they uploaded.
     """
     # Verify resume exists and user has access
     resume_service = ResumeService(db)
+
+    # Permission-based access control
+    # Check both legacy and granular permissions
+    user_filter = None if (current_user.can_access_internal_db or current_user.can_view_internal_db) else current_user.id
+
     resume = await resume_service.get_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if not current_user.can_access_internal_db else None,
+        user_id=user_filter,
     )
 
     if not resume:
@@ -484,16 +503,25 @@ async def get_resume(
 ):
     """
     Get a specific resume by ID.
+
+    Users with can_access_internal_db OR can_view_internal_db can view any tenant resume.
+    Users without either permission can only view resumes they uploaded.
     """
     from sqlalchemy import select, func as sql_func
     from app.models.tenant_user import TenantUser
     from app.models.resume import Resume as ResumeModel
 
     resume_service = ResumeService(db)
+
+    # Permission-based access control
+    # Users without internal_db access can only view their own resumes
+    # Check both legacy and granular permissions
+    user_filter = None if (current_user.can_access_internal_db or current_user.can_view_internal_db) else current_user.id
+
     resume = await resume_service.get_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if not current_user.can_access_internal_db else None,
+        user_id=user_filter,
     )
 
     if not resume:
@@ -548,7 +576,7 @@ async def get_resume(
             entity_id=resume_id,
             details={
                 "candidate_name": resume_dict.get("candidate_name", "Unknown"),
-                "source": "internal-db" if current_user.can_access_internal_db else "my-resumes",
+                "source": "internal-db" if (current_user.can_access_internal_db or current_user.can_view_internal_db) else "my-resumes",
             },
         )
     except Exception as e:
@@ -629,7 +657,7 @@ async def upload_single_resume(
     request: Request,
     file: UploadFile = File(...),
     folder_id: Optional[UUID] = Form(None),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
@@ -808,6 +836,18 @@ async def upload_single_resume(
                 except Exception as folder_err:
                     print(f"[DUPLICATE-CHECK] Folder lookup error (ignoring): {folder_err}")
 
+                # Get version count for this candidate
+                version_count = 1
+                try:
+                    versions = await resume_service.get_resume_versions(
+                        resume_id=existing.id,
+                        tenant_id=current_user.tenant_id,
+                    )
+                    version_count = len(versions) if versions else 1
+                    print(f"[DUPLICATE-CHECK] Version count for candidate: {version_count}")
+                except Exception as version_err:
+                    print(f"[DUPLICATE-CHECK] Version count error (using default): {version_err}")
+
                 # Return 409 with existing resume details for frontend popup
                 print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
                 raise HTTPException(
@@ -827,6 +867,7 @@ async def upload_single_resume(
                             "folder_path": folder_path,
                             "upload_date": existing.created_at.isoformat() if existing.created_at else None,
                             "version": existing.version or 1,
+                            "version_count": version_count,
                             "current_title": existing.current_title,
                             "skills": existing.skills or [],
                         },
@@ -951,7 +992,7 @@ async def upload_bulk_resumes(
     request: Request,
     files: List[UploadFile] = File(...),
     folder_id: Optional[UUID] = Form(None),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("bulk_resume_upload", "create")),  # RBAC05
@@ -1359,7 +1400,7 @@ async def delete_completed_batches(
 @router.post("/upload/resolve-duplicate")
 async def resolve_duplicate(
     request: DuplicateResolutionRequest,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1388,7 +1429,7 @@ async def resolve_duplicate_and_upload(
     existing_resume_id: UUID = Form(...),
     action: str = Form(...),  # 'discard', 'overwrite', 'version'
     folder_id: Optional[UUID] = Form(None),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -1467,6 +1508,25 @@ async def resolve_duplicate_and_upload(
         )
 
     elif action == 'version':
+        # Check version limit before uploading new version
+        existing_versions = await resume_service.get_resume_versions(
+            resume_id=existing_resume_id,
+            tenant_id=current_user.tenant_id,
+        )
+
+        version_count = len(existing_versions)
+        if version_count >= MAX_VERSIONS_PER_RESUME:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "VERSION_LIMIT_EXCEEDED",
+                    "message": f"Cannot upload more than {MAX_VERSIONS_PER_RESUME} versions per resume. Current version count: {version_count}",
+                    "current_version_count": version_count,
+                    "max_versions": MAX_VERSIONS_PER_RESUME,
+                    "candidate_name": existing.candidate_name,
+                }
+            )
+
         # Upload as new version (linked to existing resume)
         resume_data, resume_id = await resume_service.upload_resume_version(
             tenant_id=current_user.tenant_id,
@@ -1515,7 +1575,7 @@ async def resolve_duplicate_and_upload(
 async def move_resume_to_folder(
     resume_id: UUID,
     folder_id: Optional[UUID] = Body(None, embed=True),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_move", "update")),  # RBAC05
 ):
@@ -1566,7 +1626,7 @@ async def move_resume_to_folder(
 async def archive_resume(
     resume_id: UUID,
     is_archived: bool = Body(..., embed=True),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_archive", "update")),  # RBAC05
 ):
@@ -1599,7 +1659,7 @@ async def archive_resume(
 async def delete_resume(
     resume_id: UUID,
     request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_delete", "delete")),  # RBAC05
@@ -1622,7 +1682,7 @@ async def delete_resume(
     success = await resume_service.delete_resume(
         resume_id=resume_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
+        user_id=None,  # All roles can delete any tenant resume (same as tenant_admin)
     )
 
     if not success:
@@ -1734,6 +1794,24 @@ async def get_resume_versions(
     return response_versions
 
 
+@router.options("/{resume_id}/download")
+async def download_resume_options(resume_id: UUID):
+    """
+    Handle CORS preflight request for resume download.
+    This is required for cross-origin file downloads.
+    """
+    from fastapi.responses import Response
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            "Access-Control-Max-Age": "3600",  # Cache preflight for 1 hour
+        }
+    )
+
+
 @router.get("/{resume_id}/download")
 async def download_resume(
     resume_id: UUID,
@@ -1794,6 +1872,7 @@ async def download_resume(
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
 
     # Return file with attachment disposition to force download with original extension
+    # CORS FIX: Add CORS headers for cross-origin downloads
     return FileResponse(
         file_path,
         filename=filename,
@@ -1801,6 +1880,27 @@ async def download_resume(
         headers={
             "Content-Disposition": f"attachment; filename=\"{filename}\"",
             "Content-Type": content_type,
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+        }
+    )
+
+
+@router.options("/{resume_id}/preview")
+async def preview_resume_options(resume_id: UUID):
+    """
+    Handle CORS preflight request for resume preview.
+    This is required for cross-origin file previews.
+    """
+    from fastapi.responses import Response
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            "Access-Control-Max-Age": "3600",
         }
     )
 
@@ -1853,6 +1953,9 @@ async def preview_resume(
             headers={
                 "Content-Disposition": f"inline; filename=\"{filename}\"",
                 "Content-Type": "application/pdf",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization",
             }
         )
 
@@ -1876,6 +1979,9 @@ async def preview_resume(
                     headers={
                         "Content-Disposition": f"attachment; filename=\"{filename}\"",
                         "X-Preview-Fallback": "true",
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization",
                     }
                 )
 
@@ -1947,6 +2053,9 @@ async def preview_resume(
                     headers={
                         "Content-Disposition": f"inline; filename=\"{pdf_filename}\"",
                         "Content-Type": "application/pdf",
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization",
                     }
                 )
             else:
@@ -1961,6 +2070,9 @@ async def preview_resume(
                         "Content-Disposition": f"attachment; filename=\"{filename}\"",
                         "X-Preview-Fallback": "true",
                         "X-Conversion-Error": result.stderr.decode()[:200] if result.stderr else "Unknown error",
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization",
                     }
                 )
         except subprocess.TimeoutExpired:
@@ -1972,6 +2084,9 @@ async def preview_resume(
                 headers={
                     "Content-Disposition": f"attachment; filename=\"{filename}\"",
                     "X-Preview-Fallback": "true",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
                 }
             )
         except HTTPException:
@@ -1987,6 +2102,9 @@ async def preview_resume(
                 headers={
                     "Content-Disposition": f"attachment; filename=\"{filename}\"",
                     "X-Preview-Fallback": "true",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
                 }
             )
 
@@ -1997,6 +2115,9 @@ async def preview_resume(
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f"inline; filename=\"{filename}\"",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
         }
     )
 
@@ -2010,10 +2131,19 @@ async def get_resume_stats(
     """
     Get resume statistics (total, by status).
     """
+    # Permission check for internal-db access
+    # Check both legacy (can_access_internal_db) and granular (can_view_internal_db) permissions
+    if source == "internal-db":
+        if not (current_user.can_access_internal_db or current_user.can_view_internal_db):
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied. You do not have permission to access the internal resume database."
+            )
+
     resume_service = ResumeService(db)
     stats = await resume_service.get_resume_stats(
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,
+        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal stats, Internal DB = all tenant stats
     )
     return stats
 
@@ -2021,7 +2151,7 @@ async def get_resume_stats(
 @router.post("/{resume_id}/reprocess", response_model=ResumeResponse)
 async def reprocess_resume(
     resume_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -2078,7 +2208,7 @@ async def semantic_search_resumes(
 @router.post("/knowledge-base/reload")
 async def reload_knowledge_base(
     recreate: bool = Query(False, description="Recreate vector tables (drops existing data)"),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
 ):
     """
     Reload all resumes into the knowledge base.

@@ -155,26 +155,9 @@ def get_embedding_model(model_id: str = DEFAULT_MODEL) -> "SentenceTransformer":
 
 
 def normalize_score_1_to_10(score: float, min_score: float, max_score: float) -> float:
-    """
-    Normalize score to 1-10 scale using production formula.
 
-    Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
-
-    Rules:
-    - Best candidate → 10
-    - Worst candidate → 1
-    - If Smax == Smin → all candidates get 10
-
-    Args:
-        score: Raw score to normalize
-        min_score: Minimum score in the batch
-        max_score: Maximum score in the batch
-
-    Returns:
-        Normalized score (1.0 to 10.0)
-    """
-    if max_score == min_score:
-        return 10.0
+    # if max_score == min_score:
+    #     return 10.0
     normalized = 1 + 9 * (score - min_score) / (max_score - min_score)
     return round(normalized, 1)
 
@@ -231,7 +214,7 @@ class AITalentMatchService:
 
     def _get_embedding(self, text: str) -> List[float]:
         """
-        Generate embedding using centralized embedding service.
+        Generate embedding using centralized embedding service (bge-small-en-v1.5).
         IMPORTANT: Uses the SAME model as resume embeddings for consistent similarity matching.
         No OpenAI API cost!
         """
@@ -251,8 +234,8 @@ class AITalentMatchService:
             embedding = model.encode(text, convert_to_numpy=True)
             embedding_list = embedding.tolist()
 
-        log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id} (fallback)")
-        return embedding_list
+            log_match(f"Generated embedding with {len(embedding_list)} dimensions using {self.embedding_model_id} (fallback)")
+            return embedding_list
 
         except Exception as e:
             log_match(f"ERROR: Failed to generate embedding: {e}")

@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_email, mask_candidate_name
 from app.services.activity_logging import log_assessment_created, log_assessment_invite_sent
 from app.schemas.assessment import (
     AssessmentCreate,
@@ -58,7 +59,7 @@ from app.schemas.assessment import (
 )
 from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser, require_assessment_access
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, require_assessment_access
 from app.models.user import User
 from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns
 
@@ -1006,7 +1007,7 @@ async def get_assessment(
 async def create_assessment(
     request: AssessmentCreate,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1054,11 +1055,19 @@ async def create_assessment(
     print(f"[ASSESSMENT-CREATE] Creating assessment (no unit check/deduction on creation)")
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
-    assessment = await assessment_service.create_assessment(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id,
-        data=request,
-    )
+
+    try:
+        assessment = await assessment_service.create_assessment(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            data=request,
+        )
+    except ValueError as e:
+        # Catch JD validation errors (not found, not published, duplicate assessment)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e)
+        )
 
     # Fetch JD title and job_id for response
     from app.models.job_description import JobDescription
@@ -1107,43 +1116,8 @@ async def create_assessment(
         jd_number=jd_number,
     )
 
-    # Create Version 1 in version history
-    try:
-        from app.models.assessment import AssessmentVersionHistory, AssessmentStatus
-        import uuid
-
-        # Set appropriate change summary based on status
-        change_summary = "Initial assessment created as draft"
-        if assessment.status == AssessmentStatus.PUBLISHED or assessment.status == "published":
-            change_summary = "Initial assessment created and published"
-
-        version_history = AssessmentVersionHistory(
-            id=uuid.uuid4(),
-            assessment_id=assessment.id,
-            version=1,
-            title=assessment.title,
-            description=assessment.description,
-            hr_enabled=assessment.hr_enabled,
-            hr_percentage=assessment.hr_percentage,
-            hr_topics=assessment.hr_topics,
-            technical_enabled=assessment.technical_enabled,
-            technical_percentage=assessment.technical_percentage,
-            technical_topics=assessment.technical_topics,
-            coding_enabled=assessment.coding_enabled,
-            coding_percentage=assessment.coding_percentage,
-            coding_topics=assessment.coding_topics,
-            coding_languages=assessment.coding_languages,
-            changed_by=current_user.id,
-            changed_by_name=current_user.name,
-            change_summary=change_summary,
-            created_at=assessment.created_at,
-        )
-        db.add(version_history)
-        await db.commit()
-        print(f"[VERSION_HISTORY] Created Version 1 for assessment {assessment.id}")
-    except Exception as e:
-        print(f"[VERSION_HISTORY] Failed to create version history: {e}")
-        # Don't fail the request if version history fails
+    # NOTE: Version 1 history is now created automatically in the service layer
+    # during assessment creation (same transaction) to avoid foreign key issues
 
     # 💰 DEDUCT AS UNIT: Assessment created successfully, deduct 1 AS unit
     # COMMENTED OUT: No units deducted on assessment creation
@@ -1223,7 +1197,7 @@ async def create_assessment(
 async def update_assessment(
     assessment_id: UUID,
     request: AssessmentUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1379,7 +1353,7 @@ async def update_assessment(
 @router.post("/{assessment_id}/publish", response_model=AssessmentResponse)
 async def publish_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1481,7 +1455,7 @@ async def publish_assessment(
 @router.post("/{assessment_id}/close", response_model=AssessmentResponse)
 async def close_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1578,7 +1552,7 @@ async def close_assessment(
 @router.post("/{assessment_id}/archive", response_model=AssessmentResponse)
 async def archive_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1673,7 +1647,7 @@ async def archive_assessment(
 @router.post("/{assessment_id}/unarchive", response_model=AssessmentResponse)
 async def unarchive_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1768,7 +1742,7 @@ async def unarchive_assessment(
 @router.post("/{assessment_id}/move-to-draft", response_model=AssessmentResponse)
 async def move_to_draft(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1863,7 +1837,7 @@ async def move_to_draft(
 @router.delete("/{assessment_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_assessment(
     assessment_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1922,7 +1896,7 @@ async def invite_candidate(
     assessment_id: UUID,
     request: InvitationCreate,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -1987,6 +1961,7 @@ async def invite_candidate(
         )
 
     # AS-27: Log audit trail for invitation
+    # GDPR/DPDP Compliance: Mask candidate PII in audit logs
     try:
         await log_audit(
             db=db,
@@ -1998,8 +1973,8 @@ async def invite_candidate(
             details={
                 "assessment_id": str(assessment_id),
                 "assessment_title": assessment.title,
-                "candidate_email": invitation.candidate_email,
-                "candidate_name": invitation.candidate_name,
+                "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                 "invitation_status": invitation.status.value if invitation.status else "pending",
             },
             ip_address=http_request.client.host if http_request.client else None,
@@ -2047,7 +2022,7 @@ async def invite_candidate(
 async def bulk_invite_candidates(
     assessment_id: UUID,
     request: BulkInvitationCreate,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -3030,15 +3005,21 @@ async def get_result_details(
     }
 
     # Count violations from ProctoringEvent table for more detailed stats
-    # Event types from frontend: tab_switch, window_blur, copy_attempt, paste_attempt,
-    # voice_detected, multiple_voices, camera_disabled, microphone_disabled,
-    # camera_obstructed, screenshot_attempt, screen_recording_attempt
+    # Event types from frontend:
+    # - tab_switch: User switched to another tab within browser
+    # - window_blur: User clicked outside browser window (to another app)
+    # - copy_attempt, paste_attempt: Clipboard usage
+    # - camera_disabled, camera_obstructed, microphone_disabled: Video/audio violations
+    # - voice_detected, multiple_voices: Voice detection violations
+    # - screenshot_attempt, screen_recording_attempt: Screen capture attempts
+
     # Define all known event types for proper categorization
     known_event_types = [
         'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
         'camera_disabled', 'camera_obstructed', 'microphone_disabled',
         'voice_detected', 'multiple_voices',
-        'fullscreen_exit', 'screenshot_attempt', 'screen_recording_attempt'
+        'screenshot_attempt', 'screen_recording_attempt'
+        # NOTE: fullscreen_exit removed - fullscreen mode is no longer required
     ]
 
     try:
@@ -3052,8 +3033,9 @@ async def get_result_details(
                 func.count().filter(ProctoringEvent.event_type.in_(['camera_disabled', 'camera_obstructed', 'microphone_disabled'])).label('video_violations'),
                 # Voice violations: voice_detected, multiple_voices
                 func.count().filter(ProctoringEvent.event_type.in_(['voice_detected', 'multiple_voices'])).label('voice_violations'),
-                # Fullscreen/screenshot attempts
-                func.count().filter(ProctoringEvent.event_type.in_(['fullscreen_exit', 'screenshot_attempt', 'screen_recording_attempt'])).label('fullscreen_exits'),
+                # Screen capture attempts (screenshot, screen recording)
+                # NOTE: fullscreen_exit removed from this count
+                func.count().filter(ProctoringEvent.event_type.in_(['screenshot_attempt', 'screen_recording_attempt'])).label('screen_capture_attempts'),
                 # Other uncategorized events (helps debug missing event types)
                 func.count().filter(~ProctoringEvent.event_type.in_(known_event_types)).label('other_violations'),
                 func.count().label('total'),
@@ -3068,9 +3050,11 @@ async def get_result_details(
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
         proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
-        proctoring_stats["fullscreen_exit_count"] = v_counts.fullscreen_exits or 0
+        proctoring_stats["fullscreen_exit_count"] = 0  # Disabled - fullscreen no longer required
+        proctoring_stats["screen_capture_count"] = v_counts.screen_capture_attempts or 0
         proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
-        # Calculate total as sum of all violations (including other/unknown types)
+
+        # Calculate total violations (excluding fullscreen_exit)
         proctoring_stats["total_violations"] = (
             proctoring_stats["tab_switch_count"] +
             proctoring_stats["copy_count"] +
@@ -3078,13 +3062,26 @@ async def get_result_details(
             proctoring_stats["window_blur_count"] +
             proctoring_stats["video_violation_count"] +
             proctoring_stats["voice_violation_count"] +
-            proctoring_stats["fullscreen_exit_count"] +
+            proctoring_stats["screen_capture_count"] +
             proctoring_stats["other_violation_count"]
         )
 
-        # Get integrity status and proctoring score from result if available
+        # DYNAMIC INTEGRITY STATUS - Calculate based on violation count
+        # Instead of just reading from database, determine status dynamically
+        total_violations = proctoring_stats["total_violations"]
+
+        if total_violations == 0:
+            calculated_integrity = "clean"
+        elif total_violations <= 5:
+            calculated_integrity = "suspicious"  # Minor violations (1-5)
+        else:
+            calculated_integrity = "flagged"  # Significant violations (6+)
+
+        # Use calculated status (more accurate than static database value)
+        proctoring_stats["integrity_status"] = calculated_integrity
+
+        # Get proctoring score from result if available
         if assessment_result:
-            proctoring_stats["integrity_status"] = assessment_result.integrity_status or "clean"
             proctoring_stats["proctoring_score"] = float(assessment_result.proctoring_score) if assessment_result.proctoring_score else None
 
     except Exception as e:
@@ -3142,7 +3139,7 @@ async def get_result_details(
 async def delete_assessment_result(
     assessment_id: UUID,
     result_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -3253,7 +3250,7 @@ async def delete_assessment_result(
 async def rescore_assessment_result(
     assessment_id: UUID,
     result_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -3446,7 +3443,7 @@ async def generate_candidate_insights(
 async def clone_assessment(
     assessment_id: UUID,
     request: AssessmentCloneRequest = None,
-    current_user: CurrentUser = Depends(require_permission("can_create_assessments")),
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """

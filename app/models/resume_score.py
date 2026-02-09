@@ -88,21 +88,13 @@ class ResumeScore(Base):
 
     @property
     def match_status(self):
-        # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
+        # Try to get AI-determined match status from scoring_details first
         if self.scoring_details and isinstance(self.scoring_details, dict):
-            must_have_skills_data = self.scoring_details.get("must_have_skills", {})
-            if isinstance(must_have_skills_data, dict):
-                must_have_skills_score = float(must_have_skills_data.get("score", 0) or 0)
-                if must_have_skills_score < 7:
-                    # must_have_skills failed - ALWAYS no_match regardless of other criteria
-                    return "no_match"
-
-            # If must_have_skills passed, try to get AI-determined match status
             ai_status = self.scoring_details.get("_match_status")
             if ai_status:
                 return ai_status
 
-        # Fallback to threshold-based calculation if no AI status stored
+        # Fallback to score-based thresholds (aligned with odoo_scoring.py)
         if self.overall_score:
             score = float(self.overall_score)
             if score >= 70:

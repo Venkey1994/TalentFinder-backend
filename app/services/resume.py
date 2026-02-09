@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import os
 import aiofiles
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func, or_, String
+from sqlalchemy import select, update, delete, func, or_, and_, String
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
@@ -137,22 +137,100 @@ class ResumeService:
             query = query.where(Resume.status == status)
 
         if search:
-            search_filter = f"%{search}%"
-            query = query.where(
-                or_(
-                    Resume.candidate_name.ilike(search_filter),
-                    Resume.candidate_email.ilike(search_filter),
-                    Resume.file_name.ilike(search_filter),
-                    Resume.current_title.ilike(search_filter),
-                    Resume.current_company.ilike(search_filter),
-                    Resume.phone.ilike(search_filter),
-                )
-            )
+            # Split search query by spaces and commas for multi-keyword search
+            print(f"[MULTI-KEYWORD-SEARCH] Original search string: '{search}'")
+            search_terms = [term.strip() for term in search.replace(',', ' ').split() if term.strip()]
+            print(f"[MULTI-KEYWORD-SEARCH] Extracted search terms: {search_terms}")
+            print(f"[MULTI-KEYWORD-SEARCH] Number of terms: {len(search_terms)}")
+
+            if search_terms:
+                # Build OR conditions for each search term
+                search_conditions = []
+                for term in search_terms:
+                    search_filter = f"%{term}%"
+                    # Normalize phone search term (remove special chars)
+                    phone_search = ''.join(c for c in term if c.isdigit())
+
+                    term_conditions = []
+
+                    # Search in text fields (with NULL safety using COALESCE)
+                    term_conditions.append(func.coalesce(Resume.candidate_name, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.candidate_email, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.file_name, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.current_title, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.current_company, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.location, '').ilike(search_filter))
+
+                    # Add phone search (with NULL safety)
+                    term_conditions.append(func.coalesce(Resume.phone, '').ilike(search_filter))
+                    if phone_search and len(phone_search) >= 3:
+                        term_conditions.append(func.coalesce(Resume.phone, '').ilike(f'%{phone_search}%'))
+
+                    # Search in skills JSON array (case-insensitive partial match)
+                    # Only search if not NULL and not empty array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.skills, String), '').ilike(search_filter)
+                    )
+
+                    # Search in technical_skills JSON array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.technical_skills, String), '').ilike(search_filter)
+                    )
+
+                    # Search in soft_skills JSON array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.soft_skills, String), '').ilike(search_filter)
+                    )
+
+                    # Search in professional_summary (with NULL check using COALESCE)
+                    term_conditions.append(
+                        func.coalesce(Resume.professional_summary, '').ilike(search_filter)
+                    )
+
+                    # Search in extracted_text (with NULL check using COALESCE)
+                    term_conditions.append(
+                        func.coalesce(Resume.extracted_text, '').ilike(search_filter)
+                    )
+
+                    # Search in education JSON array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.education, String), '').ilike(search_filter)
+                    )
+
+                    # Search in experience JSON array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.experience, String), '').ilike(search_filter)
+                    )
+
+                    # Combine all conditions for this term with OR
+                    print(f"[MULTI-KEYWORD-SEARCH] Term '{term}': Built {len(term_conditions)} field conditions")
+                    search_conditions.append(or_(*term_conditions))
+
+                # Combine all term conditions with AND (match ALL keywords)
+                print(f"[MULTI-KEYWORD-SEARCH] Total search conditions built: {len(search_conditions)}")
+                print(f"[MULTI-KEYWORD-SEARCH] Applying AND logic - resume must have ALL {len(search_conditions)} keywords")
+
+                # Debug: Print SQL query structure
+                try:
+                    from sqlalchemy.dialects import postgresql
+                    compiled_query = query.statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+                    print(f"[MULTI-KEYWORD-SEARCH] SQL Query: {compiled_query}")
+                except Exception as e:
+                    print(f"[MULTI-KEYWORD-SEARCH] Could not compile query for debug: {e}")
+
+                query = query.where(and_(*search_conditions))
 
         if skills:
-            # Search in skills JSON array
+            # Search in skills JSON array (OR logic - match ANY skill)
+            skills_conditions = []
             for skill in skills:
-                query = query.where(Resume.skills.contains([skill]))
+                skill_filter = f"%{skill}%"
+                # Search in skills, technical_skills, and soft_skills arrays (partial match, case-insensitive)
+                skills_conditions.append(func.cast(Resume.skills, String).ilike(skill_filter))
+                skills_conditions.append(func.cast(Resume.technical_skills, String).ilike(skill_filter))
+
+            if skills_conditions:
+                query = query.where(or_(*skills_conditions))
 
         if experience_min is not None:
             query = query.where(Resume.experience_years >= experience_min)
@@ -164,10 +242,64 @@ class ResumeService:
             query = query.where(Resume.location.ilike(f"%{location}%"))
 
         if education:
-            # Search in education JSON array - look for degree field
-            query = query.where(
-                func.cast(Resume.education, String).ilike(f"%{education}%")
-            )
+            print(f"[EDUCATION-FILTER-SERVICE] Processing education filter: '{education}'")
+
+            # Map master data codes to search patterns
+            # Codes: diploma, associate, bachelors, masters, doctorate, none, others
+            education_code = education.strip().lower()
+            education_conditions = []
+
+            if education_code == "bachelors":
+                # Match: "Bachelor", "Bachelors", "B.Tech", "BCA", "B.E", "B.A", "B.Sc", etc.
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Bachelor's degrees")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%bachelor%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%bachelors%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.tech%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.e%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%bca%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.a%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.sc%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%b.com%"))
+
+            elif education_code == "masters":
+                # Match: "Master", "Masters", "M.Tech", "MCA", "M.E", "M.A", "M.Sc", "MBA", etc.
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Master's degrees")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%master%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%masters%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.tech%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.e%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%mca%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.a%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%m.sc%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%mba%"))
+
+            elif education_code == "doctorate":
+                # Match: "PhD", "Ph.D", "Doctorate", "Doctor of Philosophy"
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Doctorate/PhD")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%phd%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%ph.d%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%doctorate%"))
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%doctor of%"))
+
+            elif education_code == "diploma":
+                # Match: "Diploma"
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Diploma")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%diploma%"))
+
+            elif education_code == "associate":
+                # Match: "Associate Degree", "Associate"
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for Associate Degree")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%associate%"))
+
+            else:
+                # For other codes or free text search, use the original value
+                print(f"[EDUCATION-FILTER-SERVICE] Filtering for: '{education}'")
+                education_conditions.append(func.cast(Resume.education, String).ilike(f"%{education}%"))
+
+            print(f"[EDUCATION-FILTER-SERVICE] Total conditions: {len(education_conditions)}")
+
+            # Apply OR condition
+            query = query.where(or_(*education_conditions))
 
         if current_company:
             query = query.where(Resume.current_company.ilike(f"%{current_company}%"))
@@ -313,14 +445,17 @@ class ResumeService:
 
         # If this is a new version, mark ALL previous versions as not latest
         if is_new_version and candidate_email:
+            # Use case-insensitive comparison and commit immediately to avoid race conditions
             await self.db.execute(
                 update(Resume).where(
                     Resume.tenant_id == tenant_id,
-                    Resume.candidate_email == candidate_email,
+                    func.lower(Resume.candidate_email) == candidate_email.lower(),  # Case-insensitive
                     Resume.id != resume.id,
                     Resume.is_active == True,
                 ).values(is_latest_version=False)
             )
+            # Flush to ensure the update is persisted before continuing
+            await self.db.flush()
 
         # Store the resume ID immediately after flush (before any commit expires the object)
         stored_resume_id = resume.id
@@ -504,10 +639,12 @@ class ResumeService:
             await self.db.execute(
                 update(Resume).where(
                     Resume.tenant_id == tenant_id,
-                    Resume.candidate_email == parent.candidate_email,
+                    func.lower(Resume.candidate_email) == parent.candidate_email.lower(),  # Case-insensitive
                     Resume.is_active == True
                 ).values(is_latest_version=False)
             )
+            # Flush to ensure the update is persisted
+            await self.db.flush()
 
         # Create resume record with version info
         resume = Resume(

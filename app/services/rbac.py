@@ -236,6 +236,23 @@ class RBACService:
 
         changes = {}
 
+        # ✅ NEW: Validate mandatory permissions before updating
+        if role_data.permission_ids is not None:
+            from app.config.mandatory_permissions import validate_role_permissions
+            # Get permission codes from IDs
+            perm_codes = []
+            for perm_id in role_data.permission_ids:
+                perm_result = await db.execute(
+                    select(Permission.code).where(Permission.id == perm_id)
+                )
+                perm_code = perm_result.scalar_one_or_none()
+                if perm_code:
+                    perm_codes.append(perm_code)
+
+            is_valid, error = validate_role_permissions(role.code, perm_codes)
+            if not is_valid:
+                raise ValueError(error)
+
         # Update basic fields
         if role_data.name is not None:
             changes["name"] = {"from": role.name, "to": role_data.name}
@@ -272,6 +289,10 @@ class RBACService:
                 db.add(role_perm)
 
         role.updated_at = datetime.utcnow()
+
+        # ✅ NEW: Auto-sync permissions for all users with this role
+        if role_data.permission_ids is not None:
+            await RBACService._sync_permissions_for_role_users(db, role_id)
 
         # Store role info before commit (object becomes detached after commit)
         role_dict = {
@@ -361,6 +382,44 @@ class RBACService:
 
         await db.commit()
         print(f"[ROLE TAG SYNC] Updated role tags for {count} users with role: {role.code}")
+        return count
+
+    @staticmethod
+    async def _sync_permissions_for_role_users(db: AsyncSession, role_id: int) -> int:
+        """
+        Sync permissions to boolean columns for ALL users with this role.
+        Called automatically when role permissions are updated.
+
+        Args:
+            db: Database session
+            role_id: ID of the role that was updated
+
+        Returns:
+            Count of users whose permissions were synced
+        """
+        # Get all users with this role
+        result = await db.execute(
+            select(UserRole.user_id)
+            .where(and_(UserRole.role_id == role_id, UserRole.is_active == True))
+            .distinct()
+        )
+        user_ids = [row[0] for row in result.fetchall()]
+
+        if not user_ids:
+            return 0
+
+        print(f"[AUTO-SYNC] Syncing {len(user_ids)} users after role update...")
+
+        # Sync each user (with error handling)
+        count = 0
+        for user_id in user_ids:
+            try:
+                await RBACService.sync_user_permissions_to_columns(db, user_id)
+                count += 1
+            except Exception as e:
+                print(f"[AUTO-SYNC] Failed user {user_id}: {e}")
+
+        print(f"[AUTO-SYNC] ✅ Completed: {count}/{len(user_ids)} users")
         return count
 
     @staticmethod
@@ -545,62 +604,119 @@ class RBACService:
             await db.commit()
 
         # Get all effective permissions for the user
-        permissions = await RBACService.get_user_permissions(db, user_id)
+        # ✅ FIX: Check user_permissions table first (user-specific customizations)
+        # If user has custom permissions, use those instead of role defaults
+        user_perm_result = await db.execute(
+            text("""
+                SELECT p.code FROM user_permissions up
+                JOIN permissions p ON up.permission_id = p.id
+                WHERE up.user_id = :user_id
+            """),
+            {"user_id": user_id}
+        )
+        user_perm_rows = user_perm_result.fetchall()
+
+        if user_perm_rows:
+            # User has custom permissions - use ONLY those (not role defaults)
+            permissions = set(row[0] for row in user_perm_rows)
+            print(f"[SYNC PERMISSIONS] Using {len(permissions)} custom permissions from user_permissions table")
+        else:
+            # No custom permissions - fall back to role defaults
+            permissions = await RBACService.get_user_permissions(db, user_id)
+            print(f"[SYNC PERMISSIONS] Using {len(permissions)} default permissions from role")
+
+        # ✅ ALWAYS add baseline permissions (cannot be disabled)
+        from app.config.mandatory_permissions import get_mandatory_permissions, get_baseline_permissions
+        baseline = get_baseline_permissions()
+        permissions.update(baseline)
+        print(f"[SYNC PERMISSIONS] Added {len(baseline)} baseline permissions (ALWAYS enabled)")
+
+        # ✅ Add role-specific mandatory permissions
+        if user_roles and len(user_roles) > 0:
+            primary_role_code = user_roles[0].role.code
+            mandatory = get_mandatory_permissions(primary_role_code)
+            permissions.update(mandatory)  # Ensure mandatory perms included
+            print(f"[SYNC PERMISSIONS] Added {len(mandatory)} total mandatory permissions for role: {primary_role_code}")
 
         print(f"[SYNC PERMISSIONS] Syncing {len(permissions)} permissions to boolean columns for user {user_id}")
         print(f"[SYNC PERMISSIONS] Permission codes: {sorted(permissions)}")
 
-        # Map permission codes to boolean column names
+        # Map permission codes to GRANULAR boolean column names ONLY
+        # DO NOT map to legacy columns (can_view_resumes, can_view_analytics, etc.)
         permission_mapping = {
-            # Job Descriptions
+            # Job Descriptions - Granular CRUD
             "jd:create": "can_create_jd",
             "jd:read": "can_view_jd",
             "jd:update": "can_update_jd",
             "jd:delete": "can_delete_jd",
-            # Resumes
+
+            # Resumes - GRANULAR columns only (all resumes in system)
             "resumes:create": "can_create_resumes",
-            "resumes:read": "can_view_resumes_granular",
+            "resumes:read": "can_view_resumes_granular",  # ✅ Granular, not legacy
             "resumes:update": "can_update_resumes",
             "resumes:delete": "can_delete_resumes",
-            # Internal Database
+
+            # My Resumes - User's own uploaded resumes (personal)
+            # Note: Only map unique permissions to avoid duplicate column assignments
+            "my_resumes:read": "can_view_resumes",  # View own resumes (legacy column)
+            "my_resumes:upload": "can_upload_resumes",  # Upload own resumes
+            # my_resumes:update and my_resumes:delete not mapped (would conflict with resumes:*)
+
+            # Internal Database - Granular CRUD
             "internal_db:create": "can_create_internal_db",
             "internal_db:read": "can_view_internal_db",
             "internal_db:update": "can_update_internal_db",
             "internal_db:delete": "can_delete_internal_db",
-            # Assessments
+
+            # Assessments - Granular CRUD
             "assessments:create": "can_create_assessments",
             "assessments:read": "can_view_assessments",
             "assessments:update": "can_update_assessments",
             "assessments:delete": "can_delete_assessments",
-            # Analytics
-            "analytics:read": "can_view_analytics_granular",
+
+            # Analytics - GRANULAR column only
+            "analytics:read": "can_view_analytics_granular",  # ✅ Granular, not legacy
             "analytics:export": "can_export_analytics",
-            # Settings
+
+            # Settings - Granular CRUD
             "settings:read": "can_view_settings",
             "settings:update": "can_update_settings",
             "settings:delete": "can_delete_settings",
-            # Users
+
+            # Users - Granular CRUD
             "users:create": "can_create_users",
             "users:read": "can_view_users",
             "users:update": "can_update_users",
             "users:delete": "can_delete_users",
-            # Roles
+
+            # Roles - Granular CRUD
             "roles:create": "can_create_roles",
             "roles:read": "can_view_roles",
             "roles:update": "can_update_roles",
             "roles:delete": "can_delete_roles",
-            # Billing
-            "billing:read": "can_view_billing_granular",
+
+            # Billing - GRANULAR column only
+            "billing:read": "can_view_billing_granular",  # ✅ Granular, not legacy
             "billing:update": "can_update_billing",
             "billing:manage": "can_manage_billing",
-            # Invoices
+
+            # Invoices - GRANULAR column only
             "invoices:create": "can_create_invoices",
-            "invoices:read": "can_view_invoices_granular",
+            "invoices:read": "can_view_invoices_granular",  # ✅ Granular, not legacy
             "invoices:update": "can_update_invoices",
             "invoices:delete": "can_delete_invoices",
-            # Usage
-            "usage:read": "can_view_usage_granular",
+
+            # Usage - GRANULAR column only
+            "usage:read": "can_view_usage_granular",  # ✅ Granular, not legacy
             "usage:manage": "can_manage_usage",
+
+            # AI Features - Action-specific columns
+            "scoring:score": "can_run_scoring",
+            "ai_interviews:run": "can_run_ai_interviews",
+            "ai_match:run": "can_run_ai_match",
+
+            # Note: support:read is a mandatory baseline permission but doesn't need
+            # a boolean column - Support is accessible to all users by default
         }
 
         # Build SET clause to update all boolean columns
