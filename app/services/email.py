@@ -245,7 +245,7 @@ The TalentFlow Team
             <!-- Footer -->
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
                 <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
-                    &copy; 2025 TalentFlow. All rights reserved.
+                    &copy; 2026 TalentFlow. All rights reserved.
                 </p>
             </div>
         </div>
@@ -442,7 +442,7 @@ The TalentFlow Team
             <!-- Footer -->
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
                 <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
-                    &copy; 2025 TalentFlow. All rights reserved.
+                    &copy; 2026 TalentFlow. All rights reserved.
                 </p>
             </div>
         </div>
@@ -804,7 +804,7 @@ Best regards,
             <!-- Footer -->
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
                 <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
-                    &copy; 2025 {company_name}. All rights reserved.
+                    &copy; 2026 {company_name}. All rights reserved.
                 </p>
                 <p style="margin: 8px 0 0; color: #9CA3AF; font-size: 11px;">
                     If you did not expect this email, please ignore it.
@@ -1018,7 +1018,7 @@ The TalentFlow Team
             <!-- Footer -->
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
                 <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
-                    &copy; 2025 TalentFlow. All rights reserved.
+                    &copy; 2026 TalentFlow. All rights reserved.
                 </p>
             </div>
         </div>
@@ -1267,7 +1267,7 @@ The TalentFlow Team
                 <p style="color: #6B7280;">To resolve this issue, please contact us at <a href="mailto:{support_email}">{support_email}</a></p>
             </div>
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2026 TalentFlow</p>
             </div>
         </div>
     </div>
@@ -1559,7 +1559,7 @@ The TalentFlow Team
                 <p style="color: #9CA3AF; font-size: 13px;">Billing: {billing_interval}</p>
             </div>
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2026 TalentFlow</p>
             </div>
         </div>
     </div>
@@ -1764,7 +1764,7 @@ The TalentFlow Team
                 <p style="color: #6B7280;">Once you reduce your usage, full access will be automatically restored.</p>
             </div>
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2026 TalentFlow</p>
             </div>
         </div>
     </div>
@@ -1847,7 +1847,7 @@ The TalentFlow Team
                 <p style="color: #6B7280;">Thank you for bringing your usage into compliance.</p>
             </div>
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2026 TalentFlow</p>
             </div>
         </div>
     </div>
@@ -1949,7 +1949,7 @@ The TalentFlow Team
                 <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px;">Your data remains secure during this time.</p>
             </div>
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2026 TalentFlow</p>
             </div>
         </div>
     </div>
@@ -2137,7 +2137,7 @@ The TalentFlow Team
                 <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px; text-align: center;">Current Plan: {plan_name}</p>
             </div>
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2026 TalentFlow</p>
             </div>
         </div>
     </div>
@@ -2237,7 +2237,7 @@ The TalentFlow Team
                 <p style="color: #9CA3AF; font-size: 13px; margin-top: 24px; text-align: center;">Current Plan: {plan_name}</p>
             </div>
             <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
-                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2025 TalentFlow</p>
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">&copy; 2026 TalentFlow</p>
             </div>
         </div>
     </div>

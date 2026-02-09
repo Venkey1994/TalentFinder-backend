@@ -5,7 +5,7 @@ Revises: b26d72d1b065
 Create Date: 2026-01-13 17:07:58.098258
 
 This migration seeds RBAC (Role-Based Access Control) data:
-- 56 Permissions (JD, Resumes, Assessments, Analytics, Settings, Users, Roles, Internal DB, Billing, Invoices, Usage, Scoring, My Resumes, AI Match, Billing History, Permissions/Roles, API Management, Security Settings, Current Plan, Refund/Dispute History, General Settings, Branding, Support)
+- 60 Permissions (JD, Resumes, Assessments, Analytics, Settings, Users, Roles, Internal DB, Billing, Invoices, Usage, Scoring, My Resumes, AI Match, Billing History, Permissions/Roles, API Management, Security Settings, Current Plan, Refund/Dispute History, General Settings, Branding, Support)
 - 4 Default Roles (Admin, Recruiter, Billing Manager, Viewer)
 - Role-Permission Mappings
 
@@ -70,6 +70,10 @@ def upgrade() -> None:
         ('assessments:read', 'View Assessments', 'View assessment details', 'assessments', 'read', TRUE),
         ('assessments:update', 'Update Assessments', 'Edit assessments', 'assessments', 'update', TRUE),
         ('assessments:delete', 'Delete Assessments', 'Delete assessments', 'assessments', 'delete', TRUE),
+        ('assessments:archive', 'Archive Assessments', 'Archive assessments', 'assessments', 'archive', TRUE),
+        ('assessments:invite', 'Invite to Assessments', 'Send assessment invitations to candidates', 'assessments', 'invite', TRUE),
+        ('assessments:review', 'Review Assessments', 'Review assessment results and candidate submissions', 'assessments', 'review', TRUE),
+        ('assessments:export', 'Export Assessments', 'Export assessment data and results', 'assessments', 'export', TRUE),
         -- Analytics
         ('analytics:read', 'View Analytics', 'Access analytics dashboard', 'analytics', 'read', TRUE),
         -- Settings
@@ -142,7 +146,7 @@ def upgrade() -> None:
             action = EXCLUDED.action,
             is_system = EXCLUDED.is_system
     """))
-    print("[MIGRATION] ✓ Seeded 56 permissions (28 new permissions added)")
+    print("[MIGRATION] ✓ Seeded 60 permissions (32 new permissions added)")
 
     # 2. Seed Roles
     print("[MIGRATION] Seeding roles...")

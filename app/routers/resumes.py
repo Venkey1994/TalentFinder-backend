@@ -153,6 +153,7 @@ async def list_resumes(
     upload_date_from: Optional[str] = Query(None, description="Upload date from (YYYY-MM-DD)"),
     upload_date_to: Optional[str] = Query(None, description="Upload date to (YYYY-MM-DD)"),
     source_type: Optional[str] = Query(None, description="Source type filter"),
+    sort_by: Optional[str] = Query("date-desc", description="Sort order: date-desc, date-asc, name-asc, name-desc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
@@ -209,6 +210,7 @@ async def list_resumes(
         upload_date_from=upload_date_from,
         upload_date_to=upload_date_to,
         source_type=source_type,
+        sort_by=sort_by,
         page=page,
         page_size=page_size,
     )
@@ -564,6 +566,17 @@ async def get_resume(
     resume_dict["uploaded_by_name"] = uploaded_by_name
     resume_dict["version_count"] = version_count
 
+    # Coerce JSONB fields that should be lists but may have been stored as dicts ({})
+    list_fields = [
+        "skills", "technical_skills", "soft_skills", "education", "experience",
+        "certifications", "languages", "projects", "publications", "awards",
+        "hobbies", "references", "volunteer_experience", "achievements",
+    ]
+    for field in list_fields:
+        val = resume_dict.get(field)
+        if val is None or (isinstance(val, dict) and not val):
+            resume_dict[field] = []
+
     # Log resume view audit (RESUME_STORAGE_CONTROLS)
     from app.models.audit import AuditAction
     try:
@@ -710,6 +723,30 @@ async def upload_single_resume(
             tenant_status="ACTIVE",
             request=request,
         )
+
+        # Log validation failure to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "validation_failed",
+                    "file_name": validation_result.file_name,
+                    "error": validation_result.error.error_message if validation_result.error else "Validation failed",
+                    "validation_type": validation_result.error.error_type if validation_result.error else None,
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=False,
+            )
+        except Exception:
+            pass
+
         await db.commit()
 
         raise HTTPException(
@@ -732,6 +769,30 @@ async def upload_single_resume(
     )
 
     if not quota_check.get("allowed"):
+        # Log quota exhausted to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.QUOTA_EXHAUSTED,
+                entity_type="resume",
+                details={
+                    "reason": "quota_exhausted",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "file_name": file.filename,
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -932,6 +993,8 @@ async def upload_single_resume(
                     "file_size_kb": len(file_content) // 1024,
                 },
                 ip_address=request.client.host if request.client else None,
+                units_consumed=1,
+                unit_type="RU",
                 auto_commit=False,
             )
         except Exception as e:
@@ -959,6 +1022,27 @@ async def upload_single_resume(
 
     except ValueError as e:
         error_msg = str(e)
+        # Log upload failure to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "duplicate" if error_msg.startswith("DUPLICATE:") else "validation_error",
+                    "file_name": file.filename,
+                    "error": error_msg[:500],
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         # Check if it's a duplicate error from service
         if error_msg.startswith("DUPLICATE:"):
             parts = error_msg.split("|")
@@ -981,6 +1065,27 @@ async def upload_single_resume(
         print(f"[UPLOAD-ERROR] Resume upload failed: {e}")
         print(f"[UPLOAD-ERROR] Traceback: {error_details}")
         logger.error(f"Resume upload failed: {e}\n{error_details}")
+        # Log upload failure to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "system_error",
+                    "file_name": file.filename,
+                    "error": str(e)[:500],
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error": "UPLOAD_FAILED", "message": str(e)}

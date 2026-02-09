@@ -133,26 +133,6 @@ class CrossEncoderService:
         min_score: float,
         max_score: float
     ) -> float:
-        """
-        Normalize score to 1-10 scale.
-
-        Formula: Rating = 1 + 9 × (S - Smin) / (Smax - Smin)
-
-        Rules:
-        - Best candidate → 10
-        - Worst candidate → 1
-        - If Smax == Smin → all candidates get 10
-
-        Args:
-            score: Raw score to normalize
-            min_score: Minimum score in the batch
-            max_score: Maximum score in the batch
-
-        Returns:
-            Normalized score (1.0 to 10.0)
-        """
-        if max_score == min_score:
-            return 10.0
 
         normalized = 1 + 9 * (score - min_score) / (max_score - min_score)
         return round(normalized, 2)

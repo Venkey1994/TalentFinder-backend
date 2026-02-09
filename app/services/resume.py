@@ -118,6 +118,7 @@ class ResumeService:
         upload_date_to: Optional[str] = None,
         source_type: Optional[str] = None,
         status: Optional[str] = None,
+        sort_by: Optional[str] = "date-desc",
         page: int = 1,
         page_size: int = 20,
     ) -> tuple[List[Resume], int]:
@@ -335,8 +336,18 @@ class ResumeService:
         count_query = select(func.count()).select_from(query.subquery())
         total = (await self.db.execute(count_query)).scalar()
 
+        # Dynamic sort
+        if sort_by == "date-asc":
+            query = query.order_by(Resume.created_at.asc())
+        elif sort_by == "name-asc":
+            query = query.order_by(func.lower(func.coalesce(Resume.candidate_name, '')).asc())
+        elif sort_by == "name-desc":
+            query = query.order_by(func.lower(func.coalesce(Resume.candidate_name, '')).desc())
+        else:
+            # Default: date-desc
+            query = query.order_by(Resume.created_at.desc())
+
         # Paginate
-        query = query.order_by(Resume.created_at.desc())
         query = query.offset((page - 1) * page_size).limit(page_size)
 
         result = await self.db.execute(query)

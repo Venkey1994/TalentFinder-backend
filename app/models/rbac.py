@@ -175,6 +175,9 @@ class PermissionCodes:
     ASSESSMENTS_UPDATE = "assessments:update"
     ASSESSMENTS_DELETE = "assessments:delete"
     ASSESSMENTS_ARCHIVE = "assessments:archive"
+    ASSESSMENTS_INVITE = "assessments:invite"
+    ASSESSMENTS_REVIEW = "assessments:review"
+    ASSESSMENTS_EXPORT = "assessments:export"
 
     # Analytics
     ANALYTICS_READ = "analytics:read"

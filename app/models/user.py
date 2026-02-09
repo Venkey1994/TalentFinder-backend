@@ -130,6 +130,12 @@ class User(Base):
     can_export = Column(Boolean, default=False)
     can_api_access = Column(Boolean, default=False)
 
+    # ========================================================================
+    # DEFAULT PERMISSIONS - Dashboard and Support (always visible)
+    # ========================================================================
+    can_view_dashboard = Column(Boolean, default=True)  # Default enabled for all users
+    can_view_support = Column(Boolean, default=True)    # Default enabled for all users
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -218,6 +224,10 @@ class User(Base):
             'can_bulk_operations': self.can_bulk_operations,
             'can_export': self.can_export,
             'can_api_access': self.can_api_access,
+
+            # ========== Default Permissions ==========
+            'can_view_dashboard': self.can_view_dashboard,
+            'can_view_support': self.can_view_support,
         }
 
     # Relationships (removed back_populates to Tenant since it uses different DB)
@@ -313,6 +323,10 @@ class User(Base):
             self.can_export = True
             self.can_api_access = True
 
+            # Default Permissions - Always TRUE
+            self.can_view_dashboard = True
+            self.can_view_support = True
+
         else:
             # All other roles (recruiter, viewer, billing_manager, standard_user):
             # NO AUTOMATIC PERMISSIONS - must be explicitly assigned
@@ -404,6 +418,15 @@ class User(Base):
         self.can_bulk_operations = False
         self.can_export = False
         self.can_api_access = False
+
+        # ========== Default Permissions (always TRUE for all users) ==========
+        self.can_view_dashboard = True
+        self.can_view_support = True
+
+        # ✅ GRANULAR PERMISSIONS: Set 4 default minimum permissions for any role
+        self.can_view_jd = True          # View JD (minimum default)
+        self.can_view_resumes = True     # View resumes (minimum default) - set legacy field
+        self.can_view_resumes_granular = True  # View resumes (granular) - set granular field too
 
 
 class UserSession(Base):

@@ -60,6 +60,10 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 ('assessments:read', 'View Assessments', 'View assessment details', 'assessments', 'read', TRUE),
                 ('assessments:update', 'Update Assessments', 'Edit assessments', 'assessments', 'update', TRUE),
                 ('assessments:delete', 'Delete Assessments', 'Delete assessments', 'assessments', 'delete', TRUE),
+                ('assessments:archive', 'Archive Assessments', 'Archive assessments', 'assessments', 'archive', TRUE),
+                ('assessments:invite', 'Invite to Assessments', 'Send assessment invitations to candidates', 'assessments', 'invite', TRUE),
+                ('assessments:review', 'Review Assessments', 'Review assessment results and candidate submissions', 'assessments', 'review', TRUE),
+                ('assessments:export', 'Export Assessments', 'Export assessment data and results', 'assessments', 'export', TRUE),
                 -- Analytics
                 ('analytics:read', 'View Analytics', 'Access analytics dashboard', 'analytics', 'read', TRUE),
                 -- Settings
@@ -127,7 +131,7 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 ('support:read', 'Access Support', 'Access support and help resources', 'support', 'read', TRUE)
                 ON CONFLICT (code) DO NOTHING
             """))
-            print(f"  [RBAC-SEED] ✓ Seeded 56 permissions (28 new permissions added)")
+            print(f"  [RBAC-SEED] ✓ Seeded 60 permissions (32 new permissions added)")
 
             # Seed Default Roles
             await conn.execute(text("""

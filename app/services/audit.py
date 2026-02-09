@@ -72,6 +72,9 @@ PYTHON_TO_PG_ACTION_MAP = {
     "assessment_complete": "RESOURCE_UPDATED",
     "scoring_submit": "RESOURCE_CREATED",
     "scoring_complete": "RESOURCE_UPDATED",
+    "scoring_failed": "RESOURCE_UPDATED",
+    "resume_upload_failed": "RESOURCE_CREATED",
+    "quota_exhausted": "RESOURCE_VIEWED",
     "ai_match_run": "RESOURCE_CREATED",
     "master_create": "RESOURCE_CREATED",
     "master_update": "RESOURCE_UPDATED",
@@ -398,20 +401,15 @@ class AuditService:
             print(f"[AUDIT-DEBUG] Inserting audit log into tenant database using existing session")
 
             # Insert audit log using raw SQL for schema compatibility
-            # Get category for the action
-            category_python = get_category_for_action(action_str)
-            category_pg = get_pg_category(category_python)
-
             sql = text("""
                 INSERT INTO audit_logs (
-                    id, tenant_id, user_id, action, category, entity_type, entity_id,
+                    id, tenant_id, user_id, action, entity_type, entity_id,
                     details, ip_address, user_agent, units_consumed, unit_type, created_at
                 ) VALUES (
                     CAST(:audit_id AS uuid),
                     CAST(:tenant_id AS uuid),
                     CAST(:user_id AS uuid),
                     :action,
-                    :category,
                     :entity_type,
                     CAST(:entity_id AS uuid),
                     CAST(:details AS jsonb),
@@ -430,7 +428,6 @@ class AuditService:
                     "tenant_id": str(tenant_id) if tenant_id else None,
                     "user_id": str(user_id) if user_id else None,
                     "action": action_str,
-                    "category": category_pg,
                     "entity_type": entity_type,
                     "entity_id": str(entity_id) if entity_id else None,
                     "details": details_json,
@@ -449,6 +446,13 @@ class AuditService:
             print(f"[AUDIT-ERROR] Failed to insert audit log: {type(e).__name__}: {e}")
             import traceback
             print(f"[AUDIT-ERROR] Traceback: {traceback.format_exc()}")
+            # Rollback to recover the transaction from aborted state
+            # Without this, all subsequent DB operations in the same request would fail
+            try:
+                await self.db.rollback()
+                print(f"[AUDIT-ERROR] Transaction rolled back to recover session")
+            except Exception as rb_err:
+                print(f"[AUDIT-ERROR] Rollback also failed: {rb_err}")
             # Don't raise - let the main operation succeed even if audit fails
             return None
 
@@ -821,6 +825,9 @@ class AuditService:
             AuditAction.FOLDER_DELETE: "Folder deleted",
             AuditAction.SCORING_SUBMIT: "Scoring submitted",
             AuditAction.SCORING_COMPLETE: "Scoring completed",
+            AuditAction.SCORING_FAILED: "Scoring failed",
+            AuditAction.RESUME_UPLOAD_FAILED: "Resume upload failed",
+            AuditAction.QUOTA_EXHAUSTED: "Quota exhausted",
             AuditAction.AI_MATCH_RUN: "AI matching executed",
             AuditAction.ASSESSMENT_CREATE: "Assessment created",
             AuditAction.ASSESSMENT_UPDATE: "Assessment updated",
@@ -886,6 +893,9 @@ class AuditService:
             "folder_delete": "Folder deleted",
             "scoring_submit": "Scoring submitted",
             "scoring_complete": "Scoring completed",
+            "scoring_failed": "Scoring failed",
+            "resume_upload_failed": "Resume upload failed",
+            "quota_exhausted": "Quota exhausted",
             "ai_match_run": "AI matching executed",
             "assessment_create": "Assessment created",
             "assessment_update": "Assessment updated",

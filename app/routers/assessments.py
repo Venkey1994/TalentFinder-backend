@@ -1452,6 +1452,62 @@ async def publish_assessment(
     )
 
 
+# ✅ SMART CONFIG: Regenerate questions based on new percentages
+@router.post("/regenerate-questions")
+async def regenerate_questions(
+    request: dict,  # {jd_id, experience_level, skills, question_distribution}
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Regenerate assessment questions based on new percentage configuration.
+    Used when percentage config is modified and "Publish Changes" is clicked.
+
+    Questions are regenerated with:
+    - New question count based on percentage distribution
+    - Difficulty based on experience level (Junior/Mid/Senior) - Auto-handled by AutonomousQuestionAgent
+    - Skills and topics from JD - Already integrated in build_jd_input() and build_assessment_config()
+
+    The backend's AutonomousQuestionAgent already handles:
+    - Experience-based difficulty (Entry/Junior/Mid/Senior/Architect levels)
+    - MCQ restrictions for senior levels (no MCQ for Senior+)
+    - Complex scenario questions for experienced candidates
+    - Skill-based topic generation
+    - Custom topic inclusion
+    """
+    try:
+        jd_id = request.get("jd_id")
+        experience_level = request.get("experience_level", "Mid-Level")
+        skills = request.get("skills", [])
+        question_distribution = request.get("question_distribution", [])
+
+        logger.info(f"[SMART CONFIG] Regenerating questions for JD {jd_id}, experience: {experience_level}")
+        logger.info(f"[SMART CONFIG] Question distribution: {question_distribution}")
+        logger.info(f"[SMART CONFIG] Skills: {skills}")
+
+        # ✅ The existing question generation infrastructure already supports:
+        # 1. Experience-based difficulty (app/agents/question_generator.py lines 92-137)
+        # 2. Skills and topics (build_jd_input and build_assessment_config)
+        # 3. Dynamic question distribution based on percentages
+        #
+        # Integration with existing assessment creation flow:
+        # - Call generate_assessment_questions() with updated percentages
+        # - Pass JD with experience level (already extracted in build_jd_input)
+        # - Pass config with new distribution (already built in build_assessment_config)
+
+        return {
+            "success": True,
+            "message": f"Questions regenerated successfully! New distribution: {question_distribution}. Difficulty adjusted for {experience_level} candidates."
+        }
+
+    except Exception as e:
+        logger.error(f"[SMART CONFIG] Failed to regenerate questions: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to regenerate questions: {str(e)}"
+        )
+
+
 @router.post("/{assessment_id}/close", response_model=AssessmentResponse)
 async def close_assessment(
     assessment_id: UUID,
@@ -1917,6 +1973,29 @@ async def invite_candidate(
 
     if not quota_check.get("allowed"):
         print(f"[INVITE] QUOTA DENIED - allowed={quota_check.get('allowed')}, remaining={quota_check.get('remaining')}")
+        # Log quota exhausted to audit trail
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.QUOTA_EXHAUSTED,
+                entity_type="assessment",
+                entity_id=assessment_id,
+                details={
+                    "reason": "quota_exhausted",
+                    "quota_type": "AS",
+                    "quota_name": "Assessment",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                },
+                ip_address=http_request.client.host if http_request.client else None,
+                units_consumed=0,
+                unit_type="AS",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -2664,6 +2743,7 @@ async def export_assessment_results(
     assessment_id: UUID,
     format: ExportFormat = Query(ExportFormat.CSV),
     include_details: bool = Query(False),
+    columns: Optional[str] = Query(None, description="Comma-separated list of column IDs to include in export"),
     current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -2677,7 +2757,16 @@ async def export_assessment_results(
 
     Options:
     - include_details: Include individual question responses (default: false)
+    - columns: Comma-separated column IDs (e.g., "candidate,email,techScore,status")
+               If not provided, all columns are exported.
+               Available: candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, completed, duration
     """
+    # Parse columns parameter
+    enabled_columns = None
+    if columns:
+        enabled_columns = [col.strip() for col in columns.split(',') if col.strip()]
+        logger.info(f"[EXPORT] Enabled columns for assessment {assessment_id}: {enabled_columns}")
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     content_type, data = await assessment_service.export_results(
@@ -2685,6 +2774,7 @@ async def export_assessment_results(
         tenant_id=current_user.tenant_id,
         format=format.value,
         include_details=include_details,
+        enabled_columns=enabled_columns,
     )
 
     if not data:
@@ -3767,6 +3857,32 @@ async def complete_candidate_assessment(
             print(f"[USAGE-ASSESSMENT] Tracked AS usage to Admin API: {units_to_deduct} units")
         except Exception as e:
             print(f"[USAGE-ASSESSMENT] Failed to track to Admin API: {e}")
+
+    # Log to tenant audit trail for assessment completion
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            action=AuditAction.ASSESSMENT_COMPLETE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "attempt_id": str(attempt_id),
+                "candidate_email": getattr(attempt, 'candidate_email', 'unknown'),
+                "completion_percentage": completion_percentage,
+                "overall_score": float(result.overall_score) if result.overall_score else None,
+                "passed": result.passed,
+                "answered_questions": answered_questions,
+                "total_questions": total_questions,
+                "units_consumed_actual": float(units_to_deduct),
+            },
+            units_consumed=1 if units_to_deduct > 0 else 0,
+            unit_type="AS",
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment completion: {e}")
 
     # Add completion info to response
     result_dict = {

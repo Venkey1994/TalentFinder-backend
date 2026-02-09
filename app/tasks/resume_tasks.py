@@ -645,6 +645,30 @@ def process_resume_task(
 
         db.commit()
 
+        # Log to audit trail for each successfully processed resume
+        try:
+            log_audit_sync(
+                db=db,
+                tenant_id=tenant_id,
+                user_id=user_id,
+                action="resume_upload",
+                entity_type="resume",
+                entity_id=str(resume_id),
+                details={
+                    "candidate_name": resume.candidate_name,
+                    "file_name": file_name,
+                    "file_size_kb": len(file_content) // 1024,
+                    "upload_type": "bulk",
+                    "batch_id": batch_id,
+                    "is_new_version": is_new_version,
+                    "version": version_number,
+                },
+                units_consumed=1,
+                unit_type="RU",
+            )
+        except Exception as e:
+            print(f"[CELERY-AUDIT] Failed to log audit for {file_name}: {e}")
+
         # Update batch item status - use "versioned" for new versions
         item_status = "versioned" if is_new_version else "completed"
         update_batch_item(db, batch_item_id, item_status, resume_id,
@@ -782,3 +806,59 @@ def update_batch_counts(db: Session, batch_id: str):
         batch.completed_at = datetime.utcnow()
 
     db.commit()
+
+
+def log_audit_sync(
+    db: Session,
+    tenant_id: str,
+    user_id: str,
+    action: str,
+    entity_type: str,
+    entity_id: str,
+    details: dict = None,
+    units_consumed: int = 0,
+    unit_type: str = None,
+):
+    """
+    Synchronous audit log insert for Celery tasks.
+    Mirrors the async log_audit but uses sync SQLAlchemy session.
+    """
+    import json
+
+    audit_id = str(uuid4())
+    details_json = json.dumps(details or {})
+
+    db.execute(
+        text("""
+            INSERT INTO audit_logs (
+                id, tenant_id, user_id, action, entity_type, entity_id,
+                details, ip_address, user_agent, units_consumed, unit_type, created_at
+            ) VALUES (
+                CAST(:audit_id AS uuid),
+                CAST(:tenant_id AS uuid),
+                CAST(:user_id AS uuid),
+                :action,
+                :entity_type,
+                CAST(:entity_id AS uuid),
+                CAST(:details AS jsonb),
+                NULL,
+                NULL,
+                :units_consumed,
+                :unit_type,
+                CURRENT_TIMESTAMP
+            )
+        """),
+        {
+            "audit_id": audit_id,
+            "tenant_id": tenant_id,
+            "user_id": user_id,
+            "action": action,
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "details": details_json,
+            "units_consumed": units_consumed,
+            "unit_type": unit_type,
+        }
+    )
+    db.commit()
+    print(f"[CELERY-AUDIT] Audit log created: action={action}, entity_type={entity_type}, entity_id={entity_id}")
