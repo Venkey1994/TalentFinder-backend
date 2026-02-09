@@ -78,6 +78,9 @@ class UserCreate(BaseModel):
     can_create_internal_db: bool = False
     can_update_internal_db: bool = False
     can_delete_internal_db: bool = False
+    # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
+    can_view_dashboard: bool = True
+    can_view_support: bool = True
 
     @field_validator('email', mode='before')
     @classmethod
@@ -185,6 +188,9 @@ class UserUpdate(BaseModel):
     can_create_internal_db: Optional[bool] = None
     can_update_internal_db: Optional[bool] = None
     can_delete_internal_db: Optional[bool] = None
+    # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
+    can_view_dashboard: Optional[bool] = None
+    can_view_support: Optional[bool] = None
 
     @field_validator('role', mode='before')
     @classmethod

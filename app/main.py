@@ -323,7 +323,7 @@ def add_cors_headers_to_response(response: Response) -> Response:
     """Add CORS headers to any response."""
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-Session-Token, x-session-token"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-Session-Token, x-session-token, X-Invitation-Token, x-invitation-token"
     return response
 
 
@@ -394,7 +394,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token, X-Invitation-Token, x-invitation-token",
         }
     )
 
@@ -411,7 +411,7 @@ async def global_exception_handler(request: Request, exc: Exception):
         headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token, X-Invitation-Token, x-invitation-token",
         }
     )
 
