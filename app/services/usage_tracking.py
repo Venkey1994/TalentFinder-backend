@@ -260,25 +260,44 @@ class UsageTrackingService:
             # Serialize metadata to JSON string for JSONB column
             metadata_json = json.dumps(metadata) if metadata else None
 
-            # Insert usage record
-            await self.db.execute(
-                text("""
-                    INSERT INTO usage_records
-                    (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, control_plane_consumption_id, created_at)
-                    VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :consumption_id, :created_at)
-                """),
-                {
-                    "tenant_id": tenant_id,
-                    "quota_type": quota_code,
-                    "amount": amount,
-                    "operation_type": operation_type,
-                    "resource_id": resource_id,
-                    "user_id": user_id,
-                    "metadata": metadata_json,
-                    "consumption_id": consumption_id,
-                    "created_at": datetime.utcnow()
-                }
-            )
+            # Insert usage record - try with control_plane_consumption_id first,
+            # fall back without it if the column doesn't exist yet (migration not run)
+            base_params = {
+                "tenant_id": tenant_id,
+                "quota_type": quota_code,
+                "amount": amount,
+                "operation_type": operation_type,
+                "resource_id": resource_id,
+                "user_id": user_id,
+                "metadata": metadata_json,
+                "created_at": datetime.utcnow()
+            }
+
+            try:
+                await self.db.execute(
+                    text("""
+                        INSERT INTO usage_records
+                        (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, control_plane_consumption_id, created_at)
+                        VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :consumption_id, :created_at)
+                    """),
+                    {**base_params, "consumption_id": consumption_id}
+                )
+            except Exception as insert_err:
+                if "control_plane_consumption_id" in str(insert_err):
+                    # Column doesn't exist yet (migration not run) - rollback and retry without it
+                    print(f"[USAGE] control_plane_consumption_id column not found, inserting without it")
+                    await self.db.rollback()
+                    await self.db.execute(
+                        text("""
+                            INSERT INTO usage_records
+                            (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, created_at)
+                            VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :created_at)
+                        """),
+                        base_params
+                    )
+                else:
+                    raise
+
             await self.db.commit()
 
             print(f"[USAGE] Recorded: {quota_code} x{amount} for tenant {tenant_id}")
@@ -292,6 +311,11 @@ class UsageTrackingService:
 
         except Exception as e:
             print(f"[USAGE] Error recording usage: {e}")
+            try:
+                await self.db.rollback()
+                print(f"[USAGE] Transaction rolled back to recover session")
+            except Exception as rb_err:
+                print(f"[USAGE] Rollback also failed: {rb_err}")
             return {
                 "status": "error",
                 "message": str(e)

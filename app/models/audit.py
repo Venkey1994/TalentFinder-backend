@@ -80,6 +80,11 @@ class AuditAction(str, enum.Enum):
     # Scoring
     SCORING_SUBMIT = "scoring_submit"
     SCORING_COMPLETE = "scoring_complete"
+    SCORING_FAILED = "scoring_failed"
+
+    # Failed operations
+    RESUME_UPLOAD_FAILED = "resume_upload_failed"
+    QUOTA_EXHAUSTED = "quota_exhausted"
 
     # AI Match
     AI_MATCH_RUN = "ai_match_run"

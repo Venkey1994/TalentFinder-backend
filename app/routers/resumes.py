@@ -710,6 +710,30 @@ async def upload_single_resume(
             tenant_status="ACTIVE",
             request=request,
         )
+
+        # Log validation failure to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "validation_failed",
+                    "file_name": validation_result.file_name,
+                    "error": validation_result.error.error_message if validation_result.error else "Validation failed",
+                    "validation_type": validation_result.error.error_type if validation_result.error else None,
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=False,
+            )
+        except Exception:
+            pass
+
         await db.commit()
 
         raise HTTPException(
@@ -732,6 +756,30 @@ async def upload_single_resume(
     )
 
     if not quota_check.get("allowed"):
+        # Log quota exhausted to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.QUOTA_EXHAUSTED,
+                entity_type="resume",
+                details={
+                    "reason": "quota_exhausted",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "file_name": file.filename,
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -932,6 +980,8 @@ async def upload_single_resume(
                     "file_size_kb": len(file_content) // 1024,
                 },
                 ip_address=request.client.host if request.client else None,
+                units_consumed=1,
+                unit_type="RU",
                 auto_commit=False,
             )
         except Exception as e:
@@ -959,6 +1009,27 @@ async def upload_single_resume(
 
     except ValueError as e:
         error_msg = str(e)
+        # Log upload failure to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "duplicate" if error_msg.startswith("DUPLICATE:") else "validation_error",
+                    "file_name": file.filename,
+                    "error": error_msg[:500],
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         # Check if it's a duplicate error from service
         if error_msg.startswith("DUPLICATE:"):
             parts = error_msg.split("|")
@@ -981,6 +1052,27 @@ async def upload_single_resume(
         print(f"[UPLOAD-ERROR] Resume upload failed: {e}")
         print(f"[UPLOAD-ERROR] Traceback: {error_details}")
         logger.error(f"Resume upload failed: {e}\n{error_details}")
+        # Log upload failure to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "system_error",
+                    "file_name": file.filename,
+                    "error": str(e)[:500],
+                },
+                ip_address=request.client.host if request.client else None,
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={"error": "UPLOAD_FAILED", "message": str(e)}
