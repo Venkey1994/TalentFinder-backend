@@ -178,9 +178,6 @@ class ConsentService:
         )
         self.db.add(audit_log)
 
-        # Update consent_log with audit reference
-        consent_log.audit_log_id = audit_log.id
-
         await self.db.commit()
         await self.db.refresh(consent_log)
 
