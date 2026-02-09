@@ -1836,16 +1836,10 @@ async def bulk_download_scorecards(
                     "job_hopping": "Job Hopping",
                 }
 
-                # Build essential criteria based on JD's mandatory flags
+                # Use fixed essential criteria (same as API response - DevRMS standard)
                 essential_criteria_keys = {"must_have_skills", "must_have_comments"}
-                if getattr(jd, 'experience_mandatory', False):
-                    essential_criteria_keys.add("experience")
-                if getattr(jd, 'education_mandatory', False):
-                    essential_criteria_keys.add("education")
-                if getattr(jd, 'industry_mandatory', False):
-                    essential_criteria_keys.add("industry")
-                if getattr(jd, 'location_mandatory', False):
-                    essential_criteria_keys.add("location")
+                non_essential_criteria_keys = {"job_title", "experience", "education", "job_hopping",
+                                               "nice_to_have_skills", "nice_to_have_comments", "industry", "location"}
 
                 criteria_scores = score.scoring_details or {}
                 breakdown = []
@@ -1883,25 +1877,46 @@ async def bulk_download_scorecards(
                                   "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
                 breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
-                # Calculate actual required and preferred scores
-                essential_items = [item for item in breakdown if item["is_essential"]]
-                non_essential_items = [item for item in breakdown if not item["is_essential"]]
+                # Calculate scores using DevRMS formula (same as list API endpoint)
+                essential_raw_total = 0.0
+                non_essential_raw_total = 0.0
+                num_essential = 0
+                num_non_essential = 0
 
-                num_essential = len(essential_items)
-                num_non_essential = len(non_essential_items)
+                for key, data in criteria_scores.items():
+                    if key.startswith("_"):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    crit_score = float(data.get("score", 0) or 0)
 
-                essential_raw_total = sum(item["rating"] for item in essential_items)
-                non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
+                    if key in essential_criteria_keys:
+                        essential_raw_total += crit_score
+                        num_essential += 1
+                    elif key in non_essential_criteria_keys:
+                        non_essential_raw_total += crit_score
+                        num_non_essential += 1
 
-                required_percentage = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-                preferred_percentage = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+                # Normalize to percentage
+                essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+                non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+                # DevRMS weighted formula: Required contributes up to 60%, Preferred up to 40%
+                required_percentage = min(essential_score_pct * 0.6, 60.0)
+                preferred_percentage = min(non_essential_score_pct * 0.4, 40.0)
+
+                # Recalculate overall score using DevRMS formula (same as list API)
+                calculated_overall = round(required_percentage + preferred_percentage, 2)
+                if num_essential == 0 and num_non_essential == 0:
+                    calculated_overall = float(score.overall_score or 0)
 
                 # Generate PDF
                 pdf_bytes = pdf_scorecard_service.generate_scorecard(
                     candidate_name=resume.candidate_name or "Unknown Candidate",
                     job_title=jd.title,
-                    job_id=str(jd.id)[:8].upper(),
-                    overall_score=float(score.overall_score or 0),
+                    job_id=jd.job_id or str(jd.id),
+                    jd_version=jd.current_version or 1,
+                    overall_score=calculated_overall,
                     criteria_scores=criteria_scores,
                     score_breakdown=breakdown,
                     ai_summary=score.ai_summary or "No evaluation available",
@@ -2002,16 +2017,10 @@ async def download_scorecard_pdf(
         "job_hopping": "Job Hopping",
     }
 
-    # Build essential criteria based on JD's mandatory flags
+    # Use fixed essential criteria (same as API response - DevRMS standard)
     essential_criteria_keys = {"must_have_skills", "must_have_comments"}
-    if getattr(jd, 'experience_mandatory', False):
-        essential_criteria_keys.add("experience")
-    if getattr(jd, 'education_mandatory', False):
-        essential_criteria_keys.add("education")
-    if getattr(jd, 'industry_mandatory', False):
-        essential_criteria_keys.add("industry")
-    if getattr(jd, 'location_mandatory', False):
-        essential_criteria_keys.add("location")
+    non_essential_criteria_keys = {"job_title", "experience", "education", "job_hopping",
+                                   "nice_to_have_skills", "nice_to_have_comments", "industry", "location"}
 
     criteria_scores = score.scoring_details or {}
     breakdown = []
@@ -2049,20 +2058,39 @@ async def download_scorecard_pdf(
                       "nice_to_have_skills", "nice_to_have_comments", "industry", "location", "job_hopping"]
     breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
-    # Calculate actual required and preferred scores
-    essential_items = [item for item in breakdown if item["is_essential"]]
-    non_essential_items = [item for item in breakdown if not item["is_essential"]]
+    # Calculate scores using DevRMS formula (same as list API endpoint)
+    essential_raw_total = 0.0
+    non_essential_raw_total = 0.0
+    num_essential = 0
+    num_non_essential = 0
 
-    num_essential = len(essential_items)
-    num_non_essential = len(non_essential_items)
+    for key, data in criteria_scores.items():
+        if key.startswith("_"):
+            continue
+        if not isinstance(data, dict):
+            continue
+        crit_score = float(data.get("score", 0) or 0)
 
-    essential_raw_total = sum(item["rating"] for item in essential_items)
-    non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
+        if key in essential_criteria_keys:
+            essential_raw_total += crit_score
+            num_essential += 1
+        elif key in non_essential_criteria_keys:
+            non_essential_raw_total += crit_score
+            num_non_essential += 1
 
-    # Required % = sum / (num × 10) × 100
-    required_percentage = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-    # Preferred % = sum / (num × 10) × 100
-    preferred_percentage = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+    # Normalize to percentage
+    essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+    non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+    # DevRMS weighted formula: Required contributes up to 60%, Preferred up to 40%
+    required_percentage = min(essential_score_pct * 0.6, 60.0)
+    preferred_percentage = min(non_essential_score_pct * 0.4, 40.0)
+
+    # Recalculate overall score using DevRMS formula (same as list API)
+    calculated_overall = round(required_percentage + preferred_percentage, 2)
+    # Fallback to stored value if no criteria data
+    if num_essential == 0 and num_non_essential == 0:
+        calculated_overall = float(score.overall_score or 0)
 
     # Generate PDF
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
@@ -2070,7 +2098,7 @@ async def download_scorecard_pdf(
         job_title=jd.title,
         job_id=jd.job_id or str(jd.id),  # Use human-readable job_id (e.g., JD-001) or fallback to UUID
         jd_version=jd.current_version or 1,  # Pass JD version number
-        overall_score=float(score.overall_score or 0),
+        overall_score=calculated_overall,
         criteria_scores=criteria_scores,
         score_breakdown=breakdown,
         ai_summary=score.ai_summary or "No evaluation available",
