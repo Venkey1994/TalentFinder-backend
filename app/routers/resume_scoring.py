@@ -2205,10 +2205,13 @@ async def start_bulk_scoring_async(
     db.add(batch)
     await db.flush()
 
-    # Create batch items and queue Celery tasks
+    # Create batch items first, then commit, then dispatch Celery tasks
+    # IMPORTANT: Must commit before dispatching tasks to avoid race condition
+    # where Celery worker can't find batch items that haven't been committed yet
     database_name = current_user.database_name
     schema_name = current_user.schema_name if current_user.isolation_type == "SCHEMA" else None
 
+    batch_items = []
     for resume_id in request.resume_ids:
         resume = resumes.get(str(resume_id))
 
@@ -2220,22 +2223,28 @@ async def start_bulk_scoring_async(
             status="queued",
         )
         db.add(item)
-        await db.flush()
+        batch_items.append(item)
 
-        # Queue Celery task
+    await db.flush()
+    await db.commit()
+
+    # Now dispatch Celery tasks after commit (data is visible to workers)
+    for item in batch_items:
         task = score_resume_task.delay(
             batch_id=str(batch.id),
             batch_item_id=str(item.id),
-            resume_id=str(resume_id),
+            resume_id=str(item.resume_id),
             jd_id=str(request.jd_id),
             tenant_id=str(current_user.tenant_id),
             user_id=str(current_user.id),
             database_name=database_name,
             schema_name=schema_name,
         )
-        item.celery_task_id = task.id
-
-    await db.commit()
+        # Update celery_task_id (optional, for tracking)
+        try:
+            item.celery_task_id = task.id
+        except Exception:
+            pass  # Item may be detached after commit
 
     return {
         "batch_id": str(batch.id),
