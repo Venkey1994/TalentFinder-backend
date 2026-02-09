@@ -19,6 +19,7 @@ from app.services.activity_logging import log_resume_scored
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
+from app.config import settings
 
 router = APIRouter()
 
@@ -234,6 +235,27 @@ async def score_resume(
             unit_consumed=False,
             error_message=str(validation_error),
         )
+        # Log to tenant audit trail
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SCORING_FAILED,
+                entity_type="resume_score",
+                details={
+                    "reason": "blocked",
+                    "resume_id": str(request.resume_id),
+                    "jd_id": str(request.jd_id),
+                    "error": str(validation_error)[:500],
+                },
+                ip_address=http_request.client.host if http_request.client else None,
+                units_consumed=0,
+                unit_type="RS",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise
 
     from app.services.job_description import JDService
@@ -259,6 +281,20 @@ async def score_resume(
         print(f"[UN03] Returning existing score (idempotent) - no additional unit consumed")
         score = existing_score
 
+        # CRITICAL: Capture score attributes for existing score too
+        score_id = score.id
+        score_overall_score = float(score.overall_score) if score.overall_score else None
+        score_match_status = score.match_status
+        score_scoring_details = score.scoring_details
+        score_recommendation = score.recommendation
+        score_job_description_id = score.job_description_id
+        score_resume_id = score.resume_id
+        score_scored_by = score.scored_by
+        score_ai_summary = score.ai_summary
+        score_strengths = score.strengths
+        score_weaknesses = score.weaknesses
+        score_created_at = score.created_at
+
     else:
         # No existing score, proceed with new scoring
         print(f"[UN03] No existing score found - proceeding with new scoring")
@@ -279,6 +315,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message="Job description not found",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "jd_not_found",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": "Job description not found",
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Job description not found"
@@ -302,6 +359,21 @@ async def score_resume(
                 timeout=SCORING_TIMEOUT_SECONDS
             )
 
+            # CRITICAL: Capture score attributes immediately after creation, BEFORE any commits
+            # This prevents "detached instance" errors when the object is committed and detached
+            score_id = score.id
+            score_overall_score = float(score.overall_score) if score.overall_score else None
+            score_match_status = score.match_status
+            score_scoring_details = score.scoring_details
+            score_recommendation = score.recommendation
+            score_job_description_id = score.job_description_id
+            score_resume_id = score.resume_id
+            score_scored_by = score.scored_by
+            score_ai_summary = score.ai_summary
+            score_strengths = score.strengths
+            score_weaknesses = score.weaknesses
+            score_created_at = score.created_at
+
             # UN03 AC1 & AC4: Consume unit ONLY after successful scoring (atomic)
             unit_consumed, remaining_units = await consume_unit_on_success(
                 db=main_db,
@@ -311,12 +383,12 @@ async def score_resume(
                 user_email=current_user.email,
                 user_name=current_user.name,
                 entity_type="resume_score",
-                entity_id=score.id,
+                entity_id=score_id,
                 entity_name=f"Resume {request.resume_id}",
                 job_description_id=request.jd_id,
                 scoring_status="SUCCESS",
-                score_id=score.id,
-                overall_score=float(score.overall_score) if score.overall_score else None,
+                score_id=score_id,
+                overall_score=score_overall_score,
             )
 
             # UN03 AC6: Log successful scoring attempt with match_result
@@ -328,9 +400,9 @@ async def score_resume(
                 jd_id=request.jd_id,
                 scoring_status="SUCCESS",
                 unit_consumed=unit_consumed,
-                score_id=score.id,
-                overall_score=float(score.overall_score) if score.overall_score else None,
-                match_result=score.match_status,  # Add match result
+                score_id=score_id,
+                overall_score=score_overall_score,
+                match_result=score_match_status,  # Add match result
             )
 
         except asyncio.TimeoutError:
@@ -345,6 +417,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"AI scoring timeout: Processing took longer than {SCORING_TIMEOUT_SECONDS}s",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "timeout",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": f"AI scoring timeout ({SCORING_TIMEOUT_SECONDS}s)",
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
             raise create_timeout_error(SCORING_TIMEOUT_SECONDS, "AI resume scoring")
 
         except ValueError as e:
@@ -362,6 +455,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"Validation error: {str(e)}",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "validation_error",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": str(e)[:500],
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
 
             # Return user-friendly error
             error_str = str(e).lower()
@@ -394,6 +508,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"System error: {str(e)}",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "system_error",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": str(e)[:500],
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
 
             # Categorize and return user-friendly error
             raise categorize_exception(e)
@@ -422,6 +557,30 @@ async def score_resume(
     resume_result = await db.execute(resume_query)
     resume = resume_result.scalar_one_or_none()
 
+    # CRITICAL: Capture jd and resume attributes immediately after loading, BEFORE any commits
+    # This prevents "detached instance" errors when these objects are committed and detached
+    jd_title = jd.title if jd else None
+    jd_job_id = jd.job_id if jd else None
+    jd_employment_type = jd.employment_type if jd else None
+    jd_remote_type = jd.remote_type if jd else None
+    jd_must_have_comments = jd.must_have_comments if jd and jd.must_have_comments else []
+
+    resume_candidate_name = resume.candidate_name if resume else None
+    resume_candidate_email = resume.candidate_email if resume else None
+    resume_phone = resume.phone if resume else None
+    resume_current_title = resume.current_title if resume else None
+    resume_current_company = resume.current_company if resume else None
+    resume_location = resume.location if resume else None
+    resume_experience_years = float(resume.experience_years) if resume and resume.experience_years else None
+    resume_professional_summary = resume.professional_summary if resume else None
+    resume_skills = resume.skills if resume else []
+    resume_technical_skills = resume.technical_skills if resume else []
+    resume_soft_skills = resume.soft_skills if resume else []
+    resume_education = resume.education if resume else None
+    resume_experience = resume.experience if resume else []
+    resume_certifications = resume.certifications if resume else []
+    resume_languages = resume.languages if resume else []
+
     # Track usage in tenant database for Recent Activity display
     await track_resume_scoring(
         db=db,
@@ -430,6 +589,16 @@ async def score_resume(
         jd_id=str(request.jd_id),
         user_id=current_user.id,
     )
+
+    # Note: score_id and score_overall_score already captured immediately after score creation
+
+    # CRITICAL FIX: Commit database changes BEFORE external API call
+    # This isolates database session from HTTP operations to prevent greenlet corruption
+    try:
+        await db.commit()
+        print(f"[SCORING] Database committed before external API call (Score ID: {score_id})")
+    except Exception as commit_error:
+        print(f"[SCORING] Warning: Pre-commit failed: {commit_error}")
 
     # Track usage to external admin API (quota decrease) - for new scoring only
     # Always call external API when a NEW score is created (not for existing/idempotent scores)
@@ -444,12 +613,12 @@ async def score_resume(
                 quota_type="RS",
                 amount=1,
                 operation_type="resume_scoring",
-                resource_id=str(score.id),
+                resource_id=str(score_id),
                 metadata={
                     "resume_id": str(request.resume_id),
                     "jd_id": str(request.jd_id),
                     "user_id": str(current_user.id),
-                    "overall_score": float(score.overall_score) if score.overall_score else None,
+                    "overall_score": score_overall_score,
                 },
                 tenant_id=str(current_user.tenant_id),
             )
@@ -464,7 +633,8 @@ async def score_resume(
             external_tracking_warning = f"Warning: External API unreachable - {str(e)}"
             print(f"[SCORING] ERROR: {external_tracking_warning}")
 
-    # Log to local audit trail
+    # Log to local audit trail in separate transaction
+    # Database was already committed above, so audit log creates its own transaction
     try:
         await log_audit(
             db=db,
@@ -472,20 +642,25 @@ async def score_resume(
             user_id=current_user.id,
             action=AuditAction.SCORING_COMPLETE,
             entity_type="resume_score",
-            entity_id=score.id,
+            entity_id=score_id,
             details={
                 "resume_id": str(request.resume_id),
                 "jd_id": str(request.jd_id),
-                "overall_score": float(score.overall_score) if score.overall_score else 0,
-                "candidate_name": resume.candidate_name if resume else None,
-                "jd_title": jd.title if jd else None,
+                "overall_score": score_overall_score,
+                "candidate_name": resume_candidate_name,
+                "jd_title": jd_title,
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
-            auto_commit=True,
+            units_consumed=1 if unit_consumed else 0,
+            unit_type="RS",
+            auto_commit=True,  # Creates its own transaction
         )
+        print(f"[AUDIT] Successfully logged scoring for resume {request.resume_id}")
     except Exception as e:
-        print(f"[AUDIT] Failed to log scoring: {e}")
+        # Audit logging should not fail the request since scoring already succeeded
+        print(f"[AUDIT] Failed to log scoring audit: {type(e).__name__}: {str(e)[:200]}")
+        print(f"[AUDIT] Score was saved successfully (ID: {score_id}), only audit log failed")
 
     # Log activity to control plane (fire-and-forget)
     log_resume_scored(
@@ -494,15 +669,15 @@ async def score_resume(
         user_email=current_user.email,
         resume_id=str(request.resume_id),
         jd_id=str(request.jd_id),
-        score=float(score.overall_score) if score.overall_score else 0,
-        candidate_name=resume.candidate_name if resume else None,
-        jd_title=jd.title if jd else None,
-        jd_number=jd.job_id if jd else None,
+        score=score_overall_score,
+        candidate_name=resume_candidate_name,
+        jd_title=jd_title,
+        jd_number=jd_job_id,
     )
 
     # Convert ResumeScore model to response format
     # Build breakdown array with ALL 10 standard criteria
-    breakdown = build_criteria_breakdown(score.scoring_details)
+    breakdown = build_criteria_breakdown(score_scoring_details)
 
     # ============================================================
     # DEVRMS-STYLE SCORING (60/40 PASS/FAIL WEIGHTED)
@@ -511,8 +686,8 @@ async def score_resume(
     # - 40% weight for Non-Essential criteria (pass threshold: score >= 7)
     # - Match status determined by AI (not thresholds)
     # ============================================================
-    criteria_data = score.scoring_details or {}
-    overall = float(score.overall_score) if score.overall_score else 0
+    criteria_data = score_scoring_details or {}
+    overall = score_overall_score or 0
 
     # Try to get AI-determined match_status from the first criteria's parent data
     # The scoring_details should have been stored with match_status at scoring time
@@ -525,7 +700,7 @@ async def score_resume(
             pass  # DevRMS data exists
 
     # Get match_status from recommendation field (stored as "... | AI: reasoning")
-    recommendation = score.recommendation or ""
+    recommendation = score_recommendation or ""
     if "| AI:" in recommendation:
         stored_match_reasoning = recommendation.split("| AI:")[-1].strip()
 
@@ -627,51 +802,51 @@ async def score_resume(
     print(f"[SCORING-API] ========== RETURNING SCORE DATA ==========")
     print(f"[SCORING-API] Resume found: {resume is not None}")
     if resume:
-        print(f"[SCORING-API] candidate_name: {resume.candidate_name}")
-        print(f"[SCORING-API] candidate_email: {resume.candidate_email}")
-        print(f"[SCORING-API] phone: {resume.phone}")
-        print(f"[SCORING-API] current_title: {resume.current_title}")
-        print(f"[SCORING-API] current_company: {resume.current_company}")
-        print(f"[SCORING-API] location: {resume.location}")
-        print(f"[SCORING-API] experience_years: {resume.experience_years}")
-        print(f"[SCORING-API] education: {resume.education}")
-        print(f"[SCORING-API] skills: {resume.skills}")
+        print(f"[SCORING-API] candidate_name: {resume_candidate_name}")
+        print(f"[SCORING-API] candidate_email: {resume_candidate_email}")
+        print(f"[SCORING-API] phone: {resume_phone}")
+        print(f"[SCORING-API] current_title: {resume_current_title}")
+        print(f"[SCORING-API] current_company: {resume_current_company}")
+        print(f"[SCORING-API] location: {resume_location}")
+        print(f"[SCORING-API] experience_years: {resume_experience_years}")
+        print(f"[SCORING-API] education: {resume_education}")
+        print(f"[SCORING-API] skills: {resume_skills}")
     print(f"[SCORING-API] ==========================================")
 
     # Generate scorecard PDF immediately after scoring
-    scorecard_download_url = f"/api/v1/scoring/scores/{score.id}/download-pdf"
+    scorecard_download_url = f"/api/v1/scoring/scores/{score_id}/download-pdf"
 
     # UN03 AC1: Return unit consumption info
     return {
-        "id": str(score.id),
-        "jd_id": str(score.job_description_id),
-        "jd_title": jd.title if jd else "Job Description",
-        "jd_employment_type": jd.employment_type if jd else None,
-        "jd_remote_type": jd.remote_type if jd else None,
-        "jd_must_have_comments": jd.must_have_comments if jd and jd.must_have_comments else [],
-        "resume_id": str(score.resume_id),
-        "candidate_name": resume.candidate_name if resume else None,
-        "candidate_email": resume.candidate_email if resume else None,
-        "phone": resume.phone if resume else None,
+        "id": str(score_id),
+        "jd_id": str(score_job_description_id),
+        "jd_title": jd_title if jd_title else "Job Description",
+        "jd_employment_type": jd_employment_type,
+        "jd_remote_type": jd_remote_type,
+        "jd_must_have_comments": jd_must_have_comments,
+        "resume_id": str(score_resume_id),
+        "candidate_name": resume_candidate_name,
+        "candidate_email": resume_candidate_email,
+        "phone": resume_phone,
         # Additional resume details for Personal Info tab
-        "current_title": resume.current_title if resume else None,
-        "current_company": resume.current_company if resume else None,
-        "location": resume.location if resume else None,
-        "experience_years": float(resume.experience_years) if resume and resume.experience_years else None,
-        "professional_summary": resume.professional_summary if resume else None,
+        "current_title": resume_current_title,
+        "current_company": resume_current_company,
+        "location": resume_location,
+        "experience_years": resume_experience_years,
+        "professional_summary": resume_professional_summary,
         # Skills
-        "skills": resume.skills if resume else [],
-        "technical_skills": resume.technical_skills if resume else [],
-        "soft_skills": resume.soft_skills if resume else [],
+        "skills": resume_skills,
+        "technical_skills": resume_technical_skills,
+        "soft_skills": resume_soft_skills,
         # Education and experience
-        "education": resume.education if resume else None,
-        "education_details": resume.education if resume else [],
-        "experience": resume.experience if resume else [],
-        "experience_details": resume.experience if resume else [],
-        "certifications": resume.certifications if resume else [],
-        "languages": resume.languages if resume else [],
+        "education": resume_education,
+        "education_details": resume_education if resume_education else [],
+        "experience": resume_experience,
+        "experience_details": resume_experience,
+        "certifications": resume_certifications,
+        "languages": resume_languages,
         # Scoring results
-        "scored_by": str(score.scored_by) if score.scored_by else None,
+        "scored_by": str(score_scored_by) if score_scored_by else None,
         "overall_score": overall,
         # Raw score percentages (for display)
         "essential_score": essential_score,
@@ -686,9 +861,9 @@ async def score_resume(
         "score_formula": f"Essential: {essential_raw_total}/{num_essential*10} = {essential_score_pct:.0f}% → capped {essential_capped:.0f}/60 + Non-Essential: {non_essential_raw_total}/{num_non_essential*10} = {non_essential_score_pct:.0f}% → capped {non_essential_capped:.0f}/40 = {overall:.0f}%",
         "match_status": match_status,
         "match_reasoning": stored_match_reasoning,
-        "ai_summary": score.ai_summary,
-        "strengths": score.strengths or [],
-        "gaps": score.weaknesses or [],
+        "ai_summary": score_ai_summary,
+        "strengths": score_strengths or [],
+        "gaps": score_weaknesses or [],
         # Score breakdown with summary rows (DevRMS capped scoring)
         "score_breakdown": breakdown + [
             # Required Total summary row (DevRMS: cap at 60%)
@@ -739,7 +914,7 @@ async def score_resume(
                 "percentage": overall,
             },
         ],
-        "criteria_scores": score.scoring_details,
+        "criteria_scores": score_scoring_details,
         # Score table data with Required/Preferred grouping (DevRMS capped)
         "score_table": {
             "required": {
@@ -771,7 +946,7 @@ async def score_resume(
         "unit_consumed": unit_consumed,
         "remaining_units": remaining_units if unit_consumed else available_units,
         "external_tracking_warning": external_tracking_warning,
-        "created_at": score.created_at.isoformat() if score.created_at else None,
+        "created_at": score_created_at.isoformat() if score_created_at else None,
         # Scorecard PDF download URL - available immediately after scoring
         "scorecard_download_url": scorecard_download_url,
         "scorecard_ready": True,
@@ -2205,10 +2380,13 @@ async def start_bulk_scoring_async(
     db.add(batch)
     await db.flush()
 
-    # Create batch items and queue Celery tasks
+    # Create batch items first, then commit, then dispatch Celery tasks
+    # IMPORTANT: Must commit before dispatching tasks to avoid race condition
+    # where Celery worker can't find batch items that haven't been committed yet
     database_name = current_user.database_name
     schema_name = current_user.schema_name if current_user.isolation_type == "SCHEMA" else None
 
+    batch_items = []
     for resume_id in request.resume_ids:
         resume = resumes.get(str(resume_id))
 
@@ -2220,22 +2398,28 @@ async def start_bulk_scoring_async(
             status="queued",
         )
         db.add(item)
-        await db.flush()
+        batch_items.append(item)
 
-        # Queue Celery task
+    await db.flush()
+    await db.commit()
+
+    # Now dispatch Celery tasks after commit (data is visible to workers)
+    for item in batch_items:
         task = score_resume_task.delay(
             batch_id=str(batch.id),
             batch_item_id=str(item.id),
-            resume_id=str(resume_id),
+            resume_id=str(item.resume_id),
             jd_id=str(request.jd_id),
             tenant_id=str(current_user.tenant_id),
             user_id=str(current_user.id),
             database_name=database_name,
             schema_name=schema_name,
         )
-        item.celery_task_id = task.id
-
-    await db.commit()
+        # Update celery_task_id (optional, for tracking)
+        try:
+            item.celery_task_id = task.id
+        except Exception:
+            pass  # Item may be detached after commit
 
     return {
         "batch_id": str(batch.id),

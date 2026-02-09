@@ -52,7 +52,9 @@ class ScoringBatch(Base):
     completed_at = Column(DateTime, nullable=True)
 
     # Relationships
-    items = relationship("ScoringBatchItem", back_populates="batch", lazy="dynamic")
+    # NOTE: lazy="dynamic" is NOT compatible with async sessions (causes MissingGreenlet error)
+    # Use lazy="selectin" for async compatibility
+    items = relationship("ScoringBatchItem", back_populates="batch", lazy="selectin")
 
 
 class ScoringBatchItem(Base):
