@@ -2,6 +2,7 @@
 Resume Service
 With parsing and embedding support
 """
+import json
 import hashlib
 from datetime import datetime
 from typing import Optional, List, Dict, Any
@@ -1181,23 +1182,263 @@ class ResumeService:
         if not item:
             return None
 
-        if action == "discard":
-            item.status = "discarded"
-            await self.db.commit()
+        # Parse version_info metadata stored by Celery task
+        version_info = None
+        if item.version_info:
+            try:
+                version_info = json.loads(item.version_info)
+            except (json.JSONDecodeError, TypeError):
+                pass
+
+        # If no version_info, this is a legacy item (already has resume_id)
+        if not version_info:
+            if action == "discard":
+                item.status = "discarded"
+                await self.db.commit()
+                return None
+            elif action in ("overwrite", "version"):
+                item.status = "completed"
+                await self.db.commit()
+                if item.resume_id:
+                    return await self.get_resume_by_id(item.resume_id, tenant_id)
             return None
+
+        existing_resume_id = UUID(version_info["existing_resume_id"])
+        file_path = version_info.get("file_path")
+        parsed_data = version_info.get("parsed_data")
+
+        if action == "discard":
+            # Delete the temp file and mark as discarded
+            if file_path and os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception as e:
+                    print(f"[RESOLVE] Error deleting temp file: {e}")
+            item.status = "discarded"
+            item.version_info = None
+            await self.db.commit()
+            # Update batch counts
+            await self._update_batch_counts_async(item.batch_id)
+            return None
+
         elif action == "overwrite":
+            # Replace existing resume content with the new file
+            existing = await self.get_resume_by_id(existing_resume_id, tenant_id)
+            if not existing:
+                item.status = "error"
+                item.error_message = "Existing resume not found"
+                await self.db.commit()
+                return None
+
+            # Delete old file
+            if existing.file_path and os.path.exists(existing.file_path):
+                try:
+                    os.remove(existing.file_path)
+                except Exception:
+                    pass
+
+            # Update existing resume with new file data
+            existing.file_path = file_path
+            existing.file_name = version_info["file_name"]
+            existing.file_size = version_info.get("file_size")
+            existing.file_type = version_info.get("file_type")
+            existing.file_hash = version_info.get("file_hash")
+            existing.updated_at = datetime.utcnow()
+
+            # Update parsed fields if available
+            if parsed_data:
+                existing.candidate_name = parsed_data.get("candidate_name")
+                existing.candidate_email = parsed_data.get("email")
+                existing.phone = parsed_data.get("phone")
+                existing.location = parsed_data.get("location")
+                existing.current_title = parsed_data.get("current_title")
+                existing.current_company = parsed_data.get("current_company")
+                existing.previous_company = parsed_data.get("previous_company")
+                existing.professional_summary = parsed_data.get("professional_summary")
+                existing.skills = parsed_data.get("skills", [])
+                existing.technical_skills = parsed_data.get("technical_skills", [])
+                existing.soft_skills = parsed_data.get("soft_skills", [])
+                existing.experience = parsed_data.get("experience", [])
+                existing.education = parsed_data.get("education", [])
+                existing.certifications = parsed_data.get("certifications", [])
+                existing.languages = parsed_data.get("languages", [])
+                existing.experience_years = parsed_data.get("total_experience_years")
+                existing.notice_period = parsed_data.get("notice_period")
+                existing.is_valid_resume = parsed_data.get("is_valid_resume", False)
+                existing.projects = parsed_data.get("projects", [])
+                existing.publications = parsed_data.get("publications", [])
+                existing.awards = parsed_data.get("awards", [])
+                existing.hobbies = parsed_data.get("hobbies", [])
+                existing.references = parsed_data.get("references", [])
+                existing.volunteer_experience = parsed_data.get("volunteer_experience", [])
+                existing.achievements = parsed_data.get("achievements", [])
+                existing.linkedin_url = parsed_data.get("linkedin")
+                existing.github_url = parsed_data.get("github")
+                existing.portfolio_url = parsed_data.get("portfolio")
+                existing.objective = parsed_data.get("objective")
+                existing.additional_info = parsed_data.get("additional_info")
+                existing.extracted_text = version_info.get("extracted_text")
+                existing.status = "parsed"
+
+                # Re-generate embedding
+                try:
+                    emb_data = {
+                        "candidate_name": existing.candidate_name,
+                        "current_title": existing.current_title,
+                        "professional_summary": existing.professional_summary,
+                        "skills": existing.skills,
+                        "technical_skills": existing.technical_skills,
+                        "soft_skills": existing.soft_skills,
+                        "experience": existing.experience,
+                        "education": existing.education,
+                        "certifications": existing.certifications,
+                        "languages": existing.languages,
+                        "location": existing.location,
+                    }
+                    text_for_embedding = embedding_service.prepare_resume_text_for_embedding(emb_data)
+                    emb = await embedding_service.generate_embedding(text_for_embedding)
+                    if emb:
+                        existing.embedding = emb
+                        existing.status = "ready"
+                except Exception as e:
+                    print(f"[RESOLVE] Embedding error during overwrite: {e}")
+
             item.status = "completed"
+            item.resume_id = existing.id
+            item.version_info = None
             await self.db.commit()
-            # Return the resume
-            if item.resume_id:
-                return await self.get_resume_by_id(item.resume_id, tenant_id)
+            await self._update_batch_counts_async(item.batch_id)
+            return existing
+
         elif action == "version":
+            # Create a new resume record as a new version
+            folder_id = version_info.get("folder_id")
+            user_id = version_info.get("user_id")
+            version_number = version_info.get("version_number", 2)
+
+            resume = Resume(
+                tenant_id=UUID(version_info["tenant_id"]),
+                uploaded_by=UUID(user_id) if user_id else None,
+                folder_id=UUID(folder_id) if folder_id else None,
+                file_name=version_info["file_name"],
+                file_path=file_path,
+                file_size=version_info.get("file_size"),
+                file_type=version_info.get("file_type"),
+                file_hash=version_info.get("file_hash"),
+                status="processing",
+                is_duplicate=False,
+                version=version_number,
+                parent_resume_id=existing_resume_id,
+                is_latest_version=True,
+            )
+            self.db.add(resume)
+            await self.db.flush()
+
+            # Mark previous version as not latest
+            existing = await self.get_resume_by_id(existing_resume_id, tenant_id)
+            if existing:
+                existing.is_latest_version = False
+
+            # Apply parsed data
+            if parsed_data:
+                resume.candidate_name = parsed_data.get("candidate_name")
+                resume.candidate_email = parsed_data.get("email")
+                resume.phone = parsed_data.get("phone")
+                resume.location = parsed_data.get("location")
+                resume.current_title = parsed_data.get("current_title")
+                resume.current_company = parsed_data.get("current_company")
+                resume.previous_company = parsed_data.get("previous_company")
+                resume.professional_summary = parsed_data.get("professional_summary")
+                resume.skills = parsed_data.get("skills", [])
+                resume.technical_skills = parsed_data.get("technical_skills", [])
+                resume.soft_skills = parsed_data.get("soft_skills", [])
+                resume.experience = parsed_data.get("experience", [])
+                resume.education = parsed_data.get("education", [])
+                resume.certifications = parsed_data.get("certifications", [])
+                resume.languages = parsed_data.get("languages", [])
+                resume.experience_years = parsed_data.get("total_experience_years")
+                resume.notice_period = parsed_data.get("notice_period")
+                resume.is_valid_resume = parsed_data.get("is_valid_resume", False)
+                resume.projects = parsed_data.get("projects", [])
+                resume.publications = parsed_data.get("publications", [])
+                resume.awards = parsed_data.get("awards", [])
+                resume.hobbies = parsed_data.get("hobbies", [])
+                resume.references = parsed_data.get("references", [])
+                resume.volunteer_experience = parsed_data.get("volunteer_experience", [])
+                resume.achievements = parsed_data.get("achievements", [])
+                resume.linkedin_url = parsed_data.get("linkedin")
+                resume.github_url = parsed_data.get("github")
+                resume.portfolio_url = parsed_data.get("portfolio")
+                resume.objective = parsed_data.get("objective")
+                resume.additional_info = parsed_data.get("additional_info")
+                resume.extracted_text = version_info.get("extracted_text")
+                resume.status = "parsed"
+
+                # Generate embedding
+                try:
+                    emb_data = {
+                        "candidate_name": resume.candidate_name,
+                        "current_title": resume.current_title,
+                        "professional_summary": resume.professional_summary,
+                        "skills": resume.skills,
+                        "technical_skills": resume.technical_skills,
+                        "soft_skills": resume.soft_skills,
+                        "experience": resume.experience,
+                        "education": resume.education,
+                        "certifications": resume.certifications,
+                        "languages": resume.languages,
+                        "location": resume.location,
+                    }
+                    text_for_embedding = embedding_service.prepare_resume_text_for_embedding(emb_data)
+                    emb = await embedding_service.generate_embedding(text_for_embedding)
+                    if emb:
+                        resume.embedding = emb
+                        resume.status = "ready"
+                except Exception as e:
+                    print(f"[RESOLVE] Embedding error during version: {e}")
+
             item.status = "completed"
+            item.resume_id = resume.id
+            item.version_info = None
             await self.db.commit()
-            if item.resume_id:
-                return await self.get_resume_by_id(item.resume_id, tenant_id)
+            await self._update_batch_counts_async(item.batch_id)
+            return resume
 
         return None
+
+    async def _update_batch_counts_async(self, batch_id: UUID):
+        """Update batch completion counts (async version)"""
+        result = await self.db.execute(
+            select(ResumeUploadBatch).where(ResumeUploadBatch.id == batch_id)
+        )
+        batch = result.scalar_one_or_none()
+        if not batch:
+            return
+
+        items_result = await self.db.execute(
+            select(ResumeUploadItem).where(ResumeUploadItem.batch_id == batch_id)
+        )
+        items = list(items_result.scalars().all())
+
+        completed = sum(1 for i in items if i.status == "completed")
+        versioned = sum(1 for i in items if i.status == "versioned")
+        errors = sum(1 for i in items if i.status == "error")
+        duplicates = sum(1 for i in items if i.status == "duplicate")
+        discarded = sum(1 for i in items if i.status == "discarded")
+        pending = sum(1 for i in items if i.status in ("pending", "processing"))
+
+        batch.completed = completed
+        batch.versions = versioned
+        batch.errors = errors
+        batch.duplicates = duplicates
+        batch.pending = pending
+
+        # Batch is complete when no pending and no versioned items waiting for resolution
+        if pending == 0 and versioned == 0:
+            batch.status = "completed"
+            batch.completed_at = datetime.utcnow()
+
+        await self.db.commit()
 
     async def move_resume(
         self, resume_id: UUID, folder_id: Optional[UUID], user_id: UUID
