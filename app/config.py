@@ -25,6 +25,9 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
     FRONTEND_URL: str = ""  # Required: Set in .env (e.g., "http://localhost:3000")
 
+    # Startup options
+    SKIP_TENANT_MIGRATIONS: bool = False  # Set to true to skip tenant schema migrations on startup
+
     # Database - ALL values MUST come from environment
     DATABASE_HOST: str = ""  # Required: Set in .env
     DATABASE_PORT: int = 5432
@@ -69,6 +72,8 @@ class Settings(BaseSettings):
 
     # Admin/Upstream API
     ADMIN_API_URL: str = ""  # Required: Set in .env
+    ADMIN_API_KEY: str = ""  # Optional: API key for control plane authentication
+    DATA_PLANE_API_KEY: str = ""  # Optional: API key for receiving webhooks from Control Plane
 
     # File Storage
     UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")

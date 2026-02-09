@@ -8,8 +8,9 @@ from sqlalchemy import text
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 from pydantic import BaseModel
+import asyncio
 
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
 from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
@@ -150,11 +151,13 @@ async def check_existing_scores(
             candidate_name = row[1]
             candidate_email = row[2]
 
-            # Calculate match status
+            # Use AI-determined match status from model property (reads from scoring_details first)
             overall = float(score.overall_score) if score.overall_score else 0
-            if overall >= 70:
+            ai_match_status = score.match_status  # Uses stored AI status
+            # Format for display
+            if ai_match_status == "exact_match":
                 match_status = "Exact Match"
-            elif overall >= 50:
+            elif ai_match_status == "partial_match":
                 match_status = "Partial Match"
             else:
                 match_status = "No Match"
@@ -188,7 +191,7 @@ async def check_existing_scores(
 async def score_resume(
     request: ScoringRequest,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -285,12 +288,18 @@ async def score_resume(
         scoring_service = ResumeScoringService(db, isolation_type=current_user.isolation_type)
 
         try:
-            # UN03 AC2: Execute scoring operation
-            score = await scoring_service.score_resume(
-                tenant_id=current_user.tenant_id,
-                jd_id=request.jd_id,
-                resume_id=request.resume_id,
-                user_id=current_user.id,
+            # UN03 AC2: Execute scoring operation with timeout
+            from app.agents.scoring_agent import SCORING_TIMEOUT_SECONDS
+            from app.utils.scoring_errors import create_timeout_error
+
+            score = await asyncio.wait_for(
+                scoring_service.score_resume(
+                    tenant_id=current_user.tenant_id,
+                    jd_id=request.jd_id,
+                    resume_id=request.resume_id,
+                    user_id=current_user.id,
+                ),
+                timeout=SCORING_TIMEOUT_SECONDS
             )
 
             # UN03 AC1 & AC4: Consume unit ONLY after successful scoring (atomic)
@@ -310,7 +319,7 @@ async def score_resume(
                 overall_score=float(score.overall_score) if score.overall_score else None,
             )
 
-            # UN03 AC6: Log successful scoring attempt
+            # UN03 AC6: Log successful scoring attempt with match_result
             await log_scoring_attempt(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
@@ -321,11 +330,28 @@ async def score_resume(
                 unit_consumed=unit_consumed,
                 score_id=score.id,
                 overall_score=float(score.overall_score) if score.overall_score else None,
+                match_result=score.match_status,  # Add match result
             )
+
+        except asyncio.TimeoutError:
+            # Timeout error - human-readable message
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message=f"AI scoring timeout: Processing took longer than {SCORING_TIMEOUT_SECONDS}s",
+            )
+            raise create_timeout_error(SCORING_TIMEOUT_SECONDS, "AI resume scoring")
 
         except ValueError as e:
             # UN03 AC3: No consumption on failure (validation/parsing error)
             # UN03 AC5: Retry is allowed - no unit consumed, can try again
+            from app.utils.scoring_errors import create_parsing_error, ScoringErrorCode, ScoringError
+
             await log_scoring_attempt(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
@@ -336,13 +362,28 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"Validation error: {str(e)}",
             )
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=str(e)
-            )
+
+            # Return user-friendly error
+            error_str = str(e).lower()
+            if "not found" in error_str:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=ScoringError.create_error_response(
+                        error_code=ScoringErrorCode.JD_NOT_FOUND,
+                        user_message=str(e),
+                        retry_allowed=False,
+                    )
+                )
+            else:
+                raise create_parsing_error(str(e))
+
         except Exception as e:
-            # UN03 AC3: No consumption on failure (LLM timeout, system error, etc.)
+            # UN03 AC3: No consumption on failure (LLM/AI errors, system errors)
             # UN03 AC5: Retry is allowed - no unit consumed, can try again
+            from app.utils.scoring_errors import categorize_exception
+            import json
+            from pydantic import ValidationError
+
             await log_scoring_attempt(
                 db=main_db,
                 tenant_id=current_user.tenant_id,
@@ -353,10 +394,9 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"System error: {str(e)}",
             )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to score resume: {str(e)}"
-            )
+
+            # Categorize and return user-friendly error
+            raise categorize_exception(e)
 
     # Get JD and resume for response (common for both paths)
     # Use the same JD service instance that was used for scoring validation
@@ -393,6 +433,7 @@ async def score_resume(
 
     # Track usage to external admin API (quota decrease) - for new scoring only
     # Always call external API when a NEW score is created (not for existing/idempotent scores)
+    external_tracking_warning = None
     if unit_consumed or not existing_score:
         try:
             from app.services.usage_tracking import track_usage_external
@@ -413,9 +454,15 @@ async def score_resume(
                 tenant_id=str(current_user.tenant_id),
             )
             print(f"[SCORING] External API response: {result}")
+
+            # Check if external tracking succeeded
+            if result.get("status") == "error" or not result.get("recorded", False):
+                external_tracking_warning = f"Warning: External API tracking failed - {result.get('error', 'Unknown error')}"
+                print(f"[SCORING] WARNING: {external_tracking_warning}")
         except Exception as e:
             # Log error but don't fail the scoring operation
-            print(f"[SCORING] Failed to record usage to external API: {e}")
+            external_tracking_warning = f"Warning: External API unreachable - {str(e)}"
+            print(f"[SCORING] ERROR: {external_tracking_warning}")
 
     # Log to local audit trail
     try:
@@ -482,29 +529,33 @@ async def score_resume(
     if "| AI:" in recommendation:
         stored_match_reasoning = recommendation.split("| AI:")[-1].strip()
 
-    # Determine match_status: Use AI logic based on essential criteria pass/fail
-    # DevRMS Logic: If ALL essential criteria are "Eligible" (score >= 7), can be exact_match
+    # Determine match_status: Use DevRMS logic with must_have_skills as HARD requirement
+    # CRITICAL: If must_have_skills fails (score < 7), result is ALWAYS "no_match"
     essential_criteria_keys = ["must_have_skills", "must_have_comments"]
-    all_essential_passed = True
-    any_essential_passed = False
 
-    for key in essential_criteria_keys:
-        crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            jd_score = crit_data.get("jd_score", "")
-            crit_score = float(crit_data.get("score", 0) or 0)
-            if crit_score >= 7 or jd_score == "Eligible":
-                any_essential_passed = True
-            else:
-                all_essential_passed = False
+    # Check must_have_skills first - it's a HARD requirement
+    must_have_skills_data = criteria_data.get("must_have_skills", {})
+    must_have_skills_score = float(must_have_skills_data.get("score", 0) or 0) if isinstance(must_have_skills_data, dict) else 0
 
-    # Match status logic (DevRMS style)
-    if all_essential_passed:
-        match_status = "exact_match"
-    elif any_essential_passed:
-        match_status = "partial_match"
-    else:
+    if must_have_skills_score < 7:
+        # must_have_skills failed - ALWAYS no_match regardless of other criteria
         match_status = "no_match"
+        print(f"[SCORING-API] Must Have Skills failed ({must_have_skills_score}/10) - forcing No Match")
+    else:
+        # must_have_skills passed, check other essential criteria
+        all_essential_passed = True
+        for key in essential_criteria_keys:
+            crit_data = criteria_data.get(key, {})
+            if isinstance(crit_data, dict):
+                crit_score = float(crit_data.get("score", 0) or 0)
+                if crit_score < 7:
+                    all_essential_passed = False
+
+        # Match status logic (DevRMS style)
+        if all_essential_passed:
+            match_status = "exact_match"
+        else:
+            match_status = "partial_match"
 
     # Required criteria (dynamic based on what was evaluated)
     essential_criteria = ["must_have_skills", "must_have_comments"]
@@ -719,6 +770,7 @@ async def score_resume(
         # UN03: Unit consumption tracking
         "unit_consumed": unit_consumed,
         "remaining_units": remaining_units if unit_consumed else available_units,
+        "external_tracking_warning": external_tracking_warning,
         "created_at": score.created_at.isoformat() if score.created_at else None,
         # Scorecard PDF download URL - available immediately after scoring
         "scorecard_download_url": scorecard_download_url,
@@ -729,7 +781,7 @@ async def score_resume(
 @router.post("/bulk")
 async def bulk_score_resumes(
     request: BulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -999,16 +1051,82 @@ async def list_all_scored_resumes(
         for user_row in user_result.all():
             user_names[str(user_row.id)] = user_row.full_name
 
+    # Get current/latest version for each candidate email
+    # This shows the current version of the resume, not the version that was scored
+    current_versions = {}
+    candidate_emails = list(set(row.candidate_email for row in rows if row.candidate_email))
+    if candidate_emails:
+        try:
+            from sqlalchemy import func as sql_func
+            version_query = select(
+                Resume.candidate_email,
+                sql_func.max(Resume.version).label("max_version")
+            ).where(
+                Resume.candidate_email.in_(candidate_emails),
+                Resume.is_active == True
+            ).group_by(Resume.candidate_email)
+            version_result = await db.execute(version_query)
+            current_versions = {row[0]: row[1] for row in version_result.fetchall()}
+        except Exception as e:
+            print(f"[SCORING] Error fetching current versions: {e}")
+
     # Format response
     items = []
     for row in rows:
         score = row[0]  # ResumeScore object
-        overall = float(score.overall_score) if score.overall_score else 0
 
-        # Calculate match status from score
-        if overall >= 70:
+        # ============================================================
+        # RECALCULATE overall_score using DevRMS formula from stored criteria
+        # This ensures correct scores even for old data stored with wrong formula
+        # ============================================================
+        scoring_details = score.scoring_details or {}
+
+        # Essential criteria (always required)
+        essential_criteria = {"must_have_skills", "must_have_comments"}
+        non_essential_criteria = {"job_title", "experience", "education", "nice_to_have_skills",
+                                   "nice_to_have_comments", "industry", "location", "job_hopping"}
+
+        # Calculate raw totals from stored criteria scores
+        essential_raw_total = 0.0
+        non_essential_raw_total = 0.0
+        num_essential = 0
+        num_non_essential = 0
+
+        for key, data in scoring_details.items():
+            if key.startswith("_"):  # Skip metadata keys like _match_status
+                continue
+            if not isinstance(data, dict):
+                continue
+            crit_score = float(data.get("score", 0) or 0)
+
+            if key in essential_criteria:
+                essential_raw_total += crit_score
+                num_essential += 1
+            elif key in non_essential_criteria:
+                non_essential_raw_total += crit_score
+                num_non_essential += 1
+
+        # Calculate percentages
+        essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+        non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+        # DevRMS weighted formula: Required contributes up to 60%, Preferred up to 40%
+        essential_capped = min(essential_score_pct * 0.6, 60.0)
+        non_essential_capped = min(non_essential_score_pct * 0.4, 40.0)
+
+        # Final score = sum of weighted contributions (max 100%)
+        overall = round(essential_capped + non_essential_capped, 2)
+
+        # Fallback to stored value if no criteria data
+        if num_essential == 0 and num_non_essential == 0:
+            overall = float(score.overall_score) if score.overall_score else 0
+
+        # Use AI-determined match status from model property (reads from scoring_details first)
+        ai_match_status = score.match_status  # Uses stored AI status
+        # Format for display
+        if ai_match_status == "exact_match":
             computed_match_status = "Exact Match"
-        elif overall >= 50:
+        elif ai_match_status == "partial_match":
             computed_match_status = "Partial Match"
         else:
             computed_match_status = "No Match"
@@ -1029,8 +1147,12 @@ async def list_all_scored_resumes(
             "current_company": row.current_company,
             "location": row.location,
             "overall_score": overall,
+            "essential_score": essential_score_pct,
+            "non_essential_score": non_essential_score_pct,
+            "essential_capped": essential_capped,
+            "non_essential_capped": non_essential_capped,
             "match_status": computed_match_status,
-            "resume_version": row.resume_version or 1,
+            "resume_version": current_versions.get(row.candidate_email, row.resume_version) or 1,
             "ai_summary": score.ai_summary,
             "strengths": score.strengths or [],
             "gaps": score.weaknesses or [],
@@ -1179,25 +1301,36 @@ async def get_score_detail(
     overall = float(score.overall_score) if score.overall_score else 0
 
     # Determine match_status based on essential criteria pass/fail (DevRMS logic)
+    # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
     essential_criteria_keys = ["must_have_skills", "must_have_comments"]
-    all_essential_passed = True
-    any_essential_passed = False
 
-    for key in essential_criteria_keys:
-        crit_data = criteria_data.get(key, {})
-        if isinstance(crit_data, dict):
-            crit_score = float(crit_data.get("score", 0) or 0)
-            if crit_score >= 7:
-                any_essential_passed = True
-            else:
-                all_essential_passed = False
+    # Check must_have_skills first - it's a HARD requirement
+    must_have_skills_data = criteria_data.get("must_have_skills", {})
+    must_have_skills_score = float(must_have_skills_data.get("score", 0) or 0) if isinstance(must_have_skills_data, dict) else 0
 
-    if all_essential_passed:
-        match_status = "exact_match"
-    elif any_essential_passed:
-        match_status = "partial_match"
-    else:
+    if must_have_skills_score < 7:
+        # must_have_skills failed - ALWAYS no_match regardless of other criteria
         match_status = "no_match"
+    else:
+        # must_have_skills passed, now check other essential criteria
+        all_essential_passed = True
+        any_essential_passed = False
+
+        for key in essential_criteria_keys:
+            crit_data = criteria_data.get(key, {})
+            if isinstance(crit_data, dict):
+                crit_score = float(crit_data.get("score", 0) or 0)
+                if crit_score >= 7:
+                    any_essential_passed = True
+                else:
+                    all_essential_passed = False
+
+        if all_essential_passed:
+            match_status = "exact_match"
+        elif any_essential_passed:
+            match_status = "partial_match"
+        else:
+            match_status = "no_match"
 
     essential_criteria = ["must_have_skills", "must_have_comments"]
     non_essential_criteria = ["job_title", "experience", "education", "job_hopping",
@@ -1277,16 +1410,120 @@ async def get_score_detail(
 @router.post("/export/excel")
 async def export_scored_resumes_excel(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(get_current_user),
+    resume_ids: Optional[List[UUID]] = None,
+    match_status: Optional[str] = None,
+    search: Optional[str] = None,
+    min_score: Optional[float] = None,
+    max_score: Optional[float] = None,
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Export scored resumes to Excel.
+    Export scored resumes to Excel with user column preferences.
+
+    **RS-15: User-Level Column Preferences**
+    - Exports only columns marked as visible in user preferences
+    - Respects user's custom column order
+    - Includes JD metadata, tenant name, and export timestamp
+
+    **Column-Aware Export**:
+    - Hidden columns are automatically excluded
+    - User can customize columns before export via preferences API
+
+    **Filter-Aware Export**:
+    - Only exports resumes matching the provided filters
+    - Supports: match_status, search query, score range
+
+    **Metadata in Export**:
+    - Job Description name
+    - Organization/Tenant name
+    - Export timestamp (UTC)
+    - Total candidate count
+    - Applied filters
+
+    **Selection Validation**:
+    - If resume_ids provided as empty list, returns 400 error
+    - If resume_ids is null/not provided, exports all scored resumes for JD
     """
-    raise HTTPException(
-        status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Excel export not yet implemented"
-    )
+    from io import BytesIO
+    from fastapi.responses import StreamingResponse
+    from datetime import datetime
+    from app.services.resume_scoring import ScoringService
+    from app.services.audit import log_audit
+    from app.models.audit import AuditAction
+
+    # Validation: No selection export check
+    if resume_ids is not None and len(resume_ids) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please select at least one resume to export. Leave blank to export all scored resumes."
+        )
+
+    # Validation: Score range check
+    if min_score is not None and max_score is not None and min_score > max_score:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="min_score cannot be greater than max_score"
+        )
+
+    service = ScoringService(db)
+
+    try:
+        excel_bytes = await service.export_scores_excel(
+            tenant_id=current_user.tenant_id,
+            jd_id=jd_id,
+            user_id=current_user.id,
+            resume_ids=resume_ids,
+            match_status=match_status,
+            search=search,
+            min_score=min_score,
+            max_score=max_score,
+        )
+
+        if not excel_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No scored resumes found for export. Please score some resumes first."
+            )
+
+        # Audit logging
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.EXPORT_EXCEL,
+            entity_type="resume_score",
+            entity_id=jd_id,
+            details={
+                "jd_id": str(jd_id),
+                "resume_count": len(resume_ids) if resume_ids else "all",
+                "export_type": "resume_scoring",
+                "filters": {
+                    "match_status": match_status,
+                    "search": search,
+                    "min_score": min_score,
+                    "max_score": max_score,
+                }
+            },
+        )
+
+        # Generate filename with timestamp
+        filename = f"Resume_Scores_{jd_id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
+        return StreamingResponse(
+            BytesIO(excel_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+
+    except Exception as e:
+        print(f"[EXCEL-EXPORT] Error: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Excel export failed: {str(e)}"
+        )
 
 
 @router.post("/export/scorecard")
@@ -1309,7 +1546,7 @@ async def export_scorecards_pdf(
 @router.post("/score-enhanced")
 async def score_resume_enhanced(
     request: ScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -1831,7 +2068,8 @@ async def download_scorecard_pdf(
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
         candidate_name=resume.candidate_name or "Unknown Candidate",
         job_title=jd.title,
-        job_id=str(jd.id)[:8].upper(),
+        job_id=jd.job_id or str(jd.id),  # Use human-readable job_id (e.g., JD-001) or fallback to UUID
+        jd_version=jd.current_version or 1,  # Pass JD version number
         overall_score=float(score.overall_score or 0),
         criteria_scores=criteria_scores,
         score_breakdown=breakdown,
@@ -1864,7 +2102,7 @@ class AsyncBulkScoringRequest(BaseModel):
 @router.post("/bulk-async")
 async def start_bulk_scoring_async(
     request: AsyncBulkScoringRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_analytics")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):

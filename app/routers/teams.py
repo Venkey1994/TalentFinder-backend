@@ -95,15 +95,18 @@ async def fetch_users_by_ids(db: AsyncSession, user_ids: List[UUID]) -> Dict[UUI
     if not user_ids:
         return {}
 
-    user_ids_str = ','.join([f"'{str(uid)}'" for uid in user_ids])
+    # Use parameterized query to prevent SQL injection
+    placeholders = ', '.join([f':uid_{i}' for i in range(len(user_ids))])
+    params = {f'uid_{i}': str(uid) for i, uid in enumerate(user_ids)}
+
     query = text(f"""
         SELECT id, email, full_name, role, phone, avatar_url, is_active,
                last_login, permissions, created_at, updated_at
         FROM users
-        WHERE id IN ({user_ids_str})
+        WHERE id IN ({placeholders})
     """)
 
-    result = await db.execute(query)
+    result = await db.execute(query, params)
     rows = result.fetchall()
 
     users_dict = {}
@@ -132,6 +135,52 @@ async def get_team_member_ids(db: AsyncSession, team_id: UUID) -> List[UUID]:
         {"team_id": team_id}
     )
     return [row[0] for row in result.fetchall()]
+
+
+async def get_team_active_jobs_count(db: AsyncSession, member_ids: List[UUID]) -> int:
+    """Get count of active (published) job descriptions created by team members"""
+    if not member_ids:
+        return 0
+
+    try:
+        placeholders = ', '.join([f':uid_{i}' for i in range(len(member_ids))])
+        params = {f'uid_{i}': str(uid) for i, uid in enumerate(member_ids)}
+
+        result = await db.execute(
+            text(f"""
+                SELECT COUNT(*) FROM job_descriptions
+                WHERE created_by IN ({placeholders})
+                AND status = 'published'
+            """),
+            params
+        )
+        return result.scalar() or 0
+    except Exception as e:
+        print(f"[TEAMS] Error counting active jobs: {e}")
+        return 0
+
+
+async def get_team_resumes_count(db: AsyncSession, member_ids: List[UUID]) -> int:
+    """Get count of resumes uploaded by team members"""
+    if not member_ids:
+        return 0
+
+    try:
+        placeholders = ', '.join([f':uid_{i}' for i in range(len(member_ids))])
+        params = {f'uid_{i}': str(uid) for i, uid in enumerate(member_ids)}
+
+        result = await db.execute(
+            text(f"""
+                SELECT COUNT(*) FROM resumes
+                WHERE uploaded_by IN ({placeholders})
+                AND is_active = true
+            """),
+            params
+        )
+        return result.scalar() or 0
+    except Exception as e:
+        print(f"[TEAMS] Error counting resumes: {e}")
+        return 0
 
 
 async def format_team_response(team_row: dict, db: AsyncSession) -> dict:
@@ -177,13 +226,17 @@ async def format_team_response(team_row: dict, db: AsyncSession) -> dict:
                 "role": team_lead_user.get('role'),
             }
 
+    # Get actual team metrics
+    active_jobs_count = await get_team_active_jobs_count(db, member_ids)
+    resumes_count = await get_team_resumes_count(db, member_ids)
+
     return {
         "id": str(team_row['id']),
         "name": team_row['name'],
         "description": team_row.get('description') or "",
         "member_count": len(members_data),
-        "active_jobs_count": 0,
-        "resumes_count": 0,
+        "active_jobs_count": active_jobs_count,
+        "resumes_count": resumes_count,
         "members": members_data,
         "created_at": team_row['created_at'],
         "updated_at": team_row['updated_at'],
@@ -216,12 +269,14 @@ async def get_team_stats(
         )
         team_ids = [row[0] for row in result.fetchall()]
 
-        # Count total members
+        # Count total members using parameterized query
         total_members = 0
         if team_ids:
-            team_ids_str = ','.join([f"'{str(tid)}'" for tid in team_ids])
+            placeholders = ', '.join([f':tid_{i}' for i in range(len(team_ids))])
+            params = {f'tid_{i}': str(tid) for i, tid in enumerate(team_ids)}
             result = await db.execute(
-                text(f"SELECT COUNT(*) FROM team_members WHERE team_id IN ({team_ids_str})")
+                text(f"SELECT COUNT(*) FROM team_members WHERE team_id IN ({placeholders})"),
+                params
             )
             total_members = result.scalar() or 0
 
@@ -407,6 +462,7 @@ async def create_team(
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         # Return formatted team
@@ -516,6 +572,7 @@ async def update_team(
             details={"team_name": request.name or row[2]},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         # Fetch updated team
@@ -596,6 +653,7 @@ async def delete_team(
             details={"team_name": team_name},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         return None
@@ -680,6 +738,7 @@ async def add_team_members(
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         # Fetch updated team
@@ -774,6 +833,7 @@ async def remove_team_member(
             details={"team_name": team_name, "member_id": str(member_id)},
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
         )
 
         return None

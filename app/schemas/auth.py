@@ -153,6 +153,11 @@ class UserResponse(BaseModel):
     # RBAC: Permission IDs assigned to user
     permission_ids: Optional[list[int]] = None  # List of permission IDs from user_permissions table
     can_manage_billing: bool = False  # Only tenant admins can manage billing
+    # Tenant status info (for suspension/expiry display)
+    tenant_status: Optional[str] = None  # ACTIVE, SUSPENDED, EXPIRED, etc.
+    suspension_reason: Optional[str] = None  # User-friendly suspension reason message
+    suspension_notes: Optional[str] = None  # Additional suspension details
+    suspended_at: Optional[datetime] = None  # When the account was suspended
 
     class Config:
         from_attributes = True
@@ -241,3 +246,18 @@ class ResetPasswordRequest(BaseModel):
 class ResetPasswordResponse(BaseModel):
     success: bool
     message: str
+
+
+# 2FA Login Schemas
+class TwoFactorRequiredResponse(BaseModel):
+    """Response when 2FA is required during login"""
+    requires_2fa: bool = True
+    temp_token: str  # Temporary token to complete 2FA verification
+    message: str = "Two-factor authentication required"
+    user_email: str  # For display purposes
+
+
+class Verify2FALoginRequest(BaseModel):
+    """Request to verify 2FA code during login"""
+    temp_token: str
+    otp_code: str = Field(..., min_length=6, max_length=6, pattern=r'^\d{6}$')

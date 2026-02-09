@@ -21,7 +21,7 @@ async def websocket_notifications(
     """
     WebSocket endpoint for real-time notifications.
 
-    Connect with: ws://localhost:8001/ws/notifications?token=<jwt_token>
+    Connect with: ws://localhost:8001/api/v1/ws/notifications?token=<jwt_token>
 
     Messages sent to client:
     - {"type": "new_notification", "data": {...}} - New notification received
@@ -33,6 +33,9 @@ async def websocket_notifications(
     tenant_id = None
 
     try:
+        # Accept the connection first (required before sending close code)
+        await websocket.accept()
+
         # Authenticate the WebSocket connection
         user = await get_current_user_ws(token)
         if not user:
@@ -44,8 +47,8 @@ async def websocket_notifications(
         tenant_id = str(user.tenant_id)
         print(f"[WebSocket] User {user_id} authenticated")
 
-        # Accept and register the connection
-        await ws_manager.connect(websocket, user_id, tenant_id)
+        # Register the connection (already accepted)
+        await ws_manager.register(websocket, user_id, tenant_id)
 
         # Send connection confirmation
         try:

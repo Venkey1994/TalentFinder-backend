@@ -432,7 +432,9 @@ Description: {jd_data.get('description', 'N/A')[:1500]}
 {resume_text}
 
 === EVALUATION INSTRUCTIONS ===
-Score ALL 10 criteria (0-10 scale, 7+ is passing/eligible):
+Score ALL 10 criteria (0-10 scale, 7+ is passing/eligible).
+
+**CRITICAL: For each "reasoning" field, you MUST write a DETAILED, SPECIFIC explanation (2-3 sentences) that references ACTUAL content from the resume and JD. Do NOT write generic one-liners like "Meets requirements" or "Strong skills". Instead, mention specific skills, years, company names, technologies, degrees, locations, etc. from the resume.**
 
 Return in this exact JSON format:
 {{
@@ -440,74 +442,76 @@ Return in this exact JSON format:
         "job_title": {{
             "score": 8,
             "eligible": true,
-            "reasoning": "Candidate's current role closely matches the position"
+            "reasoning": "Candidate is currently working as a Senior Java Developer at TCS which directly aligns with the Senior Java Developer position. Their previous role as Java Developer at Infosys shows consistent career progression in this domain."
         }},
         "experience_level": {{
             "score": 7,
             "eligible": true,
-            "reasoning": "Has sufficient years of experience"
+            "reasoning": "Candidate has 6 years of total experience (3 years at TCS + 3 years at Infosys). JD requires 5-8 years, so the candidate falls within the required range."
         }},
         "must_have_skills": {{
             "score": 9,
             "eligible": true,
-            "reasoning": "Demonstrates proficiency in required skills"
+            "reasoning": "Resume shows strong proficiency in Java 8/11, Spring Boot, Microservices, and REST APIs which are all required by the JD. Has hands-on experience with SQL databases and Git version control."
         }},
         "must_have_comments": {{
             "score": 7,
             "eligible": true,
-            "reasoning": "Meets specific JD requirements"
+            "reasoning": "JD requires experience with Agile methodology - candidate mentions Scrum and sprint planning in their work experience. JD requires code review experience - candidate led code reviews at TCS."
         }},
         "education": {{
             "score": 8,
             "eligible": true,
-            "reasoning": "Education meets requirements"
+            "reasoning": "Candidate holds a B.Tech in Computer Science from Anna University which matches the JD requirement of Bachelor's degree in CS or related field."
         }},
         "job_hopping": {{
             "score": 8,
             "eligible": true,
-            "reasoning": "Stable career with 3+ years per role average"
+            "reasoning": "Candidate had 2 roles over 6 years averaging 3 years per company (TCS: 2020-2023, Infosys: 2017-2020). This indicates stable career progression without frequent job changes."
         }},
         "nice_to_have_skills": {{
             "score": 6,
             "eligible": false,
-            "reasoning": "Has some but not all preferred skills"
+            "reasoning": "JD prefers Docker, Kubernetes, and AWS experience. Resume mentions Docker basics but no Kubernetes or AWS exposure. Has some knowledge of CI/CD with Jenkins but lacks cloud deployment experience."
         }},
         "nice_to_have_comments": {{
             "score": 7,
             "eligible": true,
-            "reasoning": "Meets additional preferences"
+            "reasoning": "JD prefers Oracle Certified Java Professional certification - candidate has OCJP certification listed. However, no mention of preferred open-source contribution experience."
         }},
         "industry_domain": {{
             "score": 7,
             "eligible": true,
-            "reasoning": "Previous work is in relevant industry"
+            "reasoning": "Both TCS and Infosys are IT services companies in the technology sector. Candidate worked on banking and e-commerce projects which shows relevant domain experience for this IT role."
         }},
         "location": {{
             "score": 10,
             "eligible": true,
-            "reasoning": "Location compatible or willing to relocate"
+            "reasoning": "Candidate is based in Chennai and the job location is Chennai. No relocation needed - perfect location match."
         }}
     }},
     "essential_score": 78.3,
     "non_essential_score": 75.0,
     "overall_score": 77.0,
     "match_status": "exact_match",
-    "summary": "Strong candidate with solid technical foundation...",
-    "strengths": ["5+ years experience", "Strong skills match", "Stable career history"],
-    "gaps": ["Limited Docker experience", "No Kubernetes exposure"],
+    "summary": "Strong candidate with 6 years of Java development experience at TCS and Infosys. Excellent match for core technical requirements including Java 8/11, Spring Boot, and Microservices. Minor gaps in cloud technologies (AWS, Kubernetes) which are nice-to-have requirements.",
+    "strengths": ["6 years Java experience at TCS and Infosys", "Strong Spring Boot and Microservices skills", "OCJP certified", "Stable career - 3 years average per role"],
+    "gaps": ["No AWS or cloud platform experience", "Limited Kubernetes knowledge", "No open-source contributions mentioned"],
     "breakdown": [
-        {{"category": "Job Title Match", "score": 80, "reasoning": "Role alignment detected"}},
-        {{"category": "Experience Level", "score": 70, "reasoning": "Meets requirements"}},
-        {{"category": "Must-Have Skills", "score": 90, "reasoning": "Strong technical skills"}},
-        {{"category": "Must-Have Comments", "score": 70, "reasoning": "Meets specific requirements"}},
-        {{"category": "Education", "score": 80, "reasoning": "Appropriate education"}},
-        {{"category": "Job Hopping", "score": 80, "reasoning": "Stable career trajectory"}},
-        {{"category": "Nice-to-Have Skills", "score": 60, "reasoning": "Some preferred skills present"}},
-        {{"category": "Nice-to-Have Comments", "score": 70, "reasoning": "Additional preferences met"}},
-        {{"category": "Industry/Domain", "score": 70, "reasoning": "Relevant industry experience"}},
-        {{"category": "Location", "score": 100, "reasoning": "Location compatible"}}
+        {{"category": "Job Title Match", "score": 80, "reasoning": "Senior Java Developer at TCS aligns with the JD role. Consistent Java development career path."}},
+        {{"category": "Experience Level", "score": 70, "reasoning": "6 years total experience meets the 5-8 years requirement. All years are in relevant Java development."}},
+        {{"category": "Must-Have Skills", "score": 90, "reasoning": "Proficient in Java 8/11, Spring Boot, Microservices, REST APIs, SQL - all core JD requirements covered."}},
+        {{"category": "Must-Have Comments", "score": 70, "reasoning": "Has Agile/Scrum experience and code review leadership as required by JD."}},
+        {{"category": "Education", "score": 80, "reasoning": "B.Tech in Computer Science from Anna University matches required Bachelor's in CS."}},
+        {{"category": "Job Hopping", "score": 80, "reasoning": "2 companies in 6 years showing stable career trajectory with 3-year average tenure."}},
+        {{"category": "Nice-to-Have Skills", "score": 60, "reasoning": "Has Docker basics but lacks Kubernetes and AWS which JD prefers."}},
+        {{"category": "Nice-to-Have Comments", "score": 70, "reasoning": "Has OCJP certification as preferred. No open-source contributions."}},
+        {{"category": "Industry/Domain", "score": 70, "reasoning": "IT services background at TCS and Infosys is relevant to this technology role."}},
+        {{"category": "Location", "score": 100, "reasoning": "Based in Chennai - exact match with job location."}}
     ]
 }}
+
+**REMINDER: Write SPECIFIC reasoning with actual names, numbers, skills, and details from the resume. Never write vague statements like "Meets requirements" or "Demonstrates proficiency".**
 
 SCORING CALCULATION:
 1. Essential Score = (job_title + experience_level + must_have_skills + must_have_comments + education + job_hopping) / 60 * 100
@@ -705,9 +709,14 @@ Respond ONLY with valid JSON, no markdown or explanation."""
         overall_score = round((essential_score * 0.6) + (non_essential_score * 0.4), 2)
 
         # Determine match status (using 6 essential criteria)
+        # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
         essential_scores = [job_title_score, experience_score, must_have_skills_score, must_have_comments_score, education_score, job_hopping_score]
         essential_eligible = sum(1 for s in essential_scores if s >= 7)
-        if essential_score >= 70 and essential_eligible >= 4:
+
+        if must_have_skills_score < 7:
+            # must_have_skills failed - ALWAYS no_match regardless of other criteria
+            match_status = "no_match"
+        elif essential_score >= 70 and essential_eligible >= 4:
             match_status = "exact_match"
         elif essential_score >= 50 or essential_eligible >= 2:
             match_status = "partial_match"

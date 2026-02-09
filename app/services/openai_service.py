@@ -2,6 +2,7 @@
 OpenAI Service for AI-powered features
 """
 import json
+import re
 from typing import Optional, List, Dict, Any
 from openai import AsyncOpenAI, OpenAI, RateLimitError, APIError, APIConnectionError, AuthenticationError
 from app.config import settings
@@ -234,7 +235,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Include experience and salary ONLY if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years like '3+ years', '5 years'. OMIT if no numbers given)\\n- **Salary:** ₹X per annum/month (INCLUDE if user provided salary like '20,00,000', '5 LPA'. OMIT if no salary given)\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. CRITICAL: If user provides experience or salary values, ALWAYS include them. If not provided, omit those fields.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience and salary if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Compensation\\n- **Salary:** ₹X - ₹Y per month/annum (MANDATORY: INCLUDE this section if user provided ANY salary numbers like '70000 to 80000', '5 LPA', '20,00,000'. OMIT entire section ONLY if no salary mentioned at all)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned salary numbers, verify your description includes a ## Compensation section with those numbers. If they mentioned experience years, verify your description includes Years of Experience. Do NOT skip user-provided values.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -259,12 +260,8 @@ Return the output in this exact JSON format:
         "salary_max": null,
         "salary_currency": "INR",
         "compensation_type": "monthly",
-        "must_have_comments": [
-            "Extract ALL mandatory conditions from the generated JD"
-        ],
-        "nice_to_have_comments": [
-            "Extract optional/preferred conditions from the generated JD"
-        ]
+        "must_have_comments": [],
+        "nice_to_have_comments": []
     }}
 }}
 
@@ -319,21 +316,16 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
      * If user specifies exact years without optional language = experience_mandatory: true
      * "preferred X years" or "ideally X years" = experience_mandatory: false
 6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
-7. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
-   - "Must have", "Required", "Mandatory", "Essential", "Critical"
-   - "You must", "Candidate must", "Should have"
-   - Hard requirements with no flexibility indicated
-8. For nice_to_have_comments: **CRITICAL: Perform contextual analysis to identify and extract BOTH explicit AND implied "Nice to Have" requirements.** Extract based on language cues:
-   - **Explicit indicators:** "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
-   - **Implied optional:** "Familiarity with", "Exposure to", "Knowledge of", "Understanding of" (when not marked as required)
-   - **Secondary qualifications:** Additional certifications beyond core requirements, secondary skills, extra experience areas
-   - **Soft preferences:** Communication skills, cultural fit indicators, team preferences (unless explicitly required)
-   - **DO NOT include:** Mandatory requirements, critical skills, essential qualifications, or anything with "must/required" language
-   - **Examples:**
-     * "Familiarity with microservices architecture" → nice_to_have_comment
-     * "AWS certification is a plus" → nice_to_have_comment
-     * "Understanding of DevOps practices preferred" → nice_to_have_comment
-     * "Experience with Docker would be beneficial" → nice_to_have_comment
+7. For must_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill mandatory CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to must_have_skills), certifications (go to certifications field), education requirements, experience requirements
+   - **ONLY extract** actual CONDITIONS like: "Must be willing to relocate", "Must have valid work visa", "Must be available for night shifts", "Must be willing to travel 50%", "Must pass background check"
+   - **If the JD does NOT have such explicit non-skill conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a condition/note**
+8. For nice_to_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill PREFERRED CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to nice_to_have_skills), certifications, education, experience - these have their own fields
+   - **ONLY extract** actual PREFERRED CONDITIONS like: "Willingness to learn new technologies is a plus", "Flexibility with work hours preferred", "Own transportation would be beneficial"
+   - **If the JD does NOT have such explicit non-skill preferred conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a preferred condition/note**
 9. For experience_level: ONLY set if experience is explicitly mentioned (see rule 5). Map to one of these exact values based on years mentioned:
    - "entry" = 0-2 years (Entry Level)
    - "junior" = 2-4 years (Junior Level)
@@ -675,7 +667,7 @@ IMPORTANT - YOU MUST FOLLOW THESE RULES:
 Return the output in this exact JSON format:
 {{
     "title": "Job Title here",
-    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Include experience and salary ONLY if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years like '3+ years', '5 years'. OMIT if no numbers given)\\n- **Salary:** ₹X per annum/month (INCLUDE if user provided salary like '20,00,000', '5 LPA'. OMIT if no salary given)\\n- **Education:** Required degree\\n(Include all mandatory requirements)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets. CRITICAL: If user provides experience or salary values, ALWAYS include them. If not provided, omit those fields.",
+    "description": "Generate the job description following this EXACT markdown structure:\\n\\n# [Job Title]\\n\\n## Job Summary\\nWrite a compelling 3-5 sentence summary about the role and opportunity. Mention experience and salary if user provided specific numbers.\\n\\n## Key Responsibilities\\n- **[Area]:** Detailed responsibility description\\n(Include 5-8 responsibilities)\\n\\n## Required Skills and Qualifications\\n- **[Skill]:** Detailed explanation with technologies\\n- **Years of Experience:** X years (INCLUDE if user provided years. OMIT if no numbers given)\\n- **Education:** Required degree\\n(Include all mandatory requirements, list multiple relevant skills for the role)\\n\\n## Compensation\\n- **Salary:** ₹X - ₹Y per month/annum (MANDATORY: INCLUDE this section if user provided ANY salary numbers like '70000 to 80000', '5 LPA', '20,00,000'. OMIT entire section ONLY if no salary mentioned at all)\\n\\n## Preferred Skills\\n- **[Nice-to-have]:** Brief description\\n\\n## Preferred Qualifications\\n- Additional certifications or qualifications\\n\\n## Personal Attributes\\n- **[Trait]:** Why it matters\\n\\n## Why Join Us\\nCompelling paragraph about growth and culture.\\n\\nFORMATTING: Use ## for headers, **bold** for emphasis, - for bullets.\\n\\n**FINAL CHECK BEFORE RESPONDING:** Re-read the user prompt. If they mentioned salary numbers, verify your description includes a ## Compensation section with those numbers. If they mentioned experience years, verify your description includes Years of Experience. Do NOT skip user-provided values.",
     "extracted_params": {{
         "must_have_skills": ["skill1", "skill2", "skill3"],
         "nice_to_have_skills": ["skill1", "skill2"],
@@ -700,12 +692,8 @@ Return the output in this exact JSON format:
         "salary_max": null,
         "salary_currency": "INR",
         "compensation_type": "monthly",
-        "must_have_comments": [
-            "Extract ALL mandatory conditions from the generated JD"
-        ],
-        "nice_to_have_comments": [
-            "Extract optional/preferred conditions from the generated JD"
-        ]
+        "must_have_comments": [],
+        "nice_to_have_comments": []
     }}
 }}
 
@@ -760,21 +748,16 @@ IMPORTANT: Extract ALL skills, requirements, and details mentioned by the user. 
      * If user specifies exact years without optional language = experience_mandatory: true
      * "preferred X years" or "ideally X years" = experience_mandatory: false
 6. For compensation_type: yearly/monthly/hourly/daily based on salary context. Default to "monthly" unless "LPA", "per annum", "yearly", "annual" is mentioned.
-7. For must_have_comments: Extract ALL mandatory conditions - domain requirements, industry experience, certifications, licenses, visa requirements. Look for language like:
-   - "Must have", "Required", "Mandatory", "Essential", "Critical"
-   - "You must", "Candidate must", "Should have"
-   - Hard requirements with no flexibility indicated
-8. For nice_to_have_comments: **CRITICAL: Perform contextual analysis to identify and extract BOTH explicit AND implied "Nice to Have" requirements.** Extract based on language cues:
-   - **Explicit indicators:** "Preferred", "Nice to have", "Plus", "Bonus", "Would be great", "Desirable", "Advantageous", "Good to have", "Ideal candidate", "We'd love if"
-   - **Implied optional:** "Familiarity with", "Exposure to", "Knowledge of", "Understanding of" (when not marked as required)
-   - **Secondary qualifications:** Additional certifications beyond core requirements, secondary skills, extra experience areas
-   - **Soft preferences:** Communication skills, cultural fit indicators, team preferences (unless explicitly required)
-   - **DO NOT include:** Mandatory requirements, critical skills, essential qualifications, or anything with "must/required" language
-   - **Examples:**
-     * "Familiarity with microservices architecture" → nice_to_have_comment
-     * "AWS certification is a plus" → nice_to_have_comment
-     * "Understanding of DevOps practices preferred" → nice_to_have_comment
-     * "Experience with Docker would be beneficial" → nice_to_have_comment
+7. For must_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill mandatory CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to must_have_skills), certifications (go to certifications field), education requirements, experience requirements
+   - **ONLY extract** actual CONDITIONS like: "Must be willing to relocate", "Must have valid work visa", "Must be available for night shifts", "Must be willing to travel 50%", "Must pass background check"
+   - **If the JD does NOT have such explicit non-skill conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a condition/note**
+8. For nice_to_have_comments: **IMPORTANT: Return EMPTY ARRAY [] unless the JD explicitly contains non-skill PREFERRED CONDITIONS or NOTES.**
+   - **DO NOT extract:** Skills (go to nice_to_have_skills), certifications, education, experience - these have their own fields
+   - **ONLY extract** actual PREFERRED CONDITIONS like: "Willingness to learn new technologies is a plus", "Flexibility with work hours preferred", "Own transportation would be beneficial"
+   - **If the JD does NOT have such explicit non-skill preferred conditions, return an EMPTY ARRAY []**
+   - **DO NOT invent or infer comments - only extract what is explicitly written as a preferred condition/note**
 9. For experience_level: ONLY set if experience is explicitly mentioned (see rule 5). Map to one of these exact values based on years mentioned:
    - "entry" = 0-2 years (Entry Level)
    - "junior" = 2-4 years (Junior Level)
@@ -1285,7 +1268,7 @@ Education Level: Extract relevant education from mentioned in the job descriptio
 
 Nice to have skills: (Analyze the job description and extract any technical skills or knowledge areas that are considered "nice to have" for the role. These are skills that would be advantageous but are not essential for the role, such as "knowledge of" certain tools, technologies, or methodologies.
 
-Salary: Extract the salary from the JD. Don't include any spaces in the salary (eg: 2000-30000).
+Salary: Extract the salary from the JD ONLY if explicit salary numbers (like ₹50,000, 5 LPA, 20,00,000, 50000-80000) are clearly mentioned. If NO specific salary numbers are present in the JD text, return null/None for salary, salary_min, and salary_max. Do NOT invent, estimate, or guess salary values. Do NOT infer salary from job title, experience level, or industry. Don't include any spaces in the salary (eg: 2000-30000).
 
 key responsibilities: Extract the main duties, tasks, and responsibilities related to the role with respective experience level if provided from the provided short job description.
 
@@ -1572,6 +1555,25 @@ In Industry if no matching industry means you should return "others", and strict
                 result['industry_type'] = ''
                 safe_print(f"[TalentFlow] No industry_type extracted, leaving empty")
 
+            # === SALARY SANITIZATION ===
+            # Ensure salary values are None when the raw salary text doesn't contain actual numbers
+            # This prevents the AI from hallucinating salary values when none are mentioned in the JD
+            raw_salary = result.get('salary', '')
+            raw_salary_str = str(raw_salary).strip() if raw_salary else ''
+
+            # Check if the raw salary text contains any actual numbers
+            has_salary_numbers = bool(re.search(r'\d', raw_salary_str)) if raw_salary_str else False
+
+            if not has_salary_numbers:
+                # No numbers in salary text - clear all salary fields
+                if result.get('salary_min') is not None or result.get('salary_max') is not None:
+                    safe_print(f"[TalentFlow] SALARY SANITIZATION: No salary numbers in JD text (raw: '{raw_salary_str}'), clearing salary_min={result.get('salary_min')} and salary_max={result.get('salary_max')}")
+                result['salary_min'] = None
+                result['salary_max'] = None
+                result['salary'] = None
+            else:
+                safe_print(f"[TalentFlow] Salary extracted: raw='{raw_salary_str}', min={result.get('salary_min')}, max={result.get('salary_max')}")
+
             safe_print(f"[TalentFlow] Final extraction - experience: {result.get('experience_min')}-{result.get('experience_max')}, level: {result.get('experience_level')} (mandatory: {result.get('experience_mandatory')}), education: {result.get('education_requirements')} (mandatory: {result.get('education_mandatory')}), industry: {result.get('industry_type')} (mandatory: {result.get('industry_mandatory')})")
 
             # Debug nice-to-have fields
@@ -1633,22 +1635,23 @@ In Industry if no matching industry means you should return "others", and strict
         industry = jd_data.get("industry_type")
         job_level = jd_data.get("job_level")
 
-        system_prompt = """You are a professional HR writer. Your task is to UPDATE an existing job description
-by incorporating additional skills and requirements while PRESERVING the original writing style and natural flow.
-Keep the same tone, sentence structure, and professional language. Do NOT make it robotic or list-like."""
+        system_prompt = """You are a professional HR writer. Your task is to REGENERATE a job description
+using the provided skills and requirements. While you should maintain a professional writing style,
+you must ONLY include skills and requirements that are explicitly provided in the lists below.
+REMOVE any skills or requirements from the original description that are NOT in the provided lists."""
 
-        user_prompt = f"""Update this job description by incorporating the skills and comments listed below.
-KEEP THE SAME WRITING STYLE - natural, flowing sentences like the original.
+        user_prompt = f"""Regenerate this job description using ONLY the skills and comments provided below.
+IMPORTANT: Remove any skills or requirements from the original that are NOT in the lists below.
 
 **Job Title:** {title}
 
-**Original Job Description (PRESERVE THIS STYLE):**
+**Original Job Description (for reference style only - DO NOT keep skills that are not in the lists below):**
 {current_description}
 
-**MUST-HAVE SKILLS (ALL must appear in Required Skills section):**
+**MUST-HAVE SKILLS (ONLY these must appear in Required Skills section):**
 {chr(10).join(['  ✓ ' + skill for skill in must_have_skills]) if must_have_skills else '  None'}
 
-**NICE-TO-HAVE SKILLS (ALL must appear in Preferred Skills section):**
+**NICE-TO-HAVE SKILLS (ONLY these must appear in Preferred Skills section):**
 {chr(10).join(['  ✓ ' + skill for skill in nice_to_have_skills]) if nice_to_have_skills else '  None'}
 
 **MUST-HAVE COMMENTS (EACH as SEPARATE bullet in Required Skills):**
@@ -1659,30 +1662,33 @@ KEEP THE SAME WRITING STYLE - natural, flowing sentences like the original.
 
 **CRITICAL INSTRUCTIONS - YOU MUST FOLLOW ALL:**
 
-1. **MANDATORY SKILL INCLUSION:**
-   - EVERY skill marked with ✓ above MUST appear in the output
+1. **MANDATORY SKILL INCLUSION - ONLY FROM LISTS:**
+   - Include ONLY skills marked with ✓ above - NO OTHERS
+   - REMOVE any skill from the original description that is NOT in the lists above
    - Count: {len(must_have_skills)} must-have skills, {len(nice_to_have_skills)} nice-to-have skills
-   - DO NOT skip any skill - if "pydantic" is listed, "pydantic" MUST appear in output
    - If a skill is a single word (e.g., "pytorch", "pydantic", "fastapi"), write it as: "Experience with [skill]" or "Knowledge of [skill]"
 
-2. **COMMENT FORMATTING:**
+2. **DELETED SKILLS REMOVAL:**
+   - If the original description mentions a skill that is NOT in the lists above, DO NOT include it
+   - This is critical - user has intentionally removed those skills
+
+3. **COMMENT FORMATTING:**
    - Each Must-Have Comment = ONE separate bullet point in Required Skills
    - Each Nice-to-Have Comment = ONE separate bullet point in Preferred Skills
    - DO NOT merge multiple comments into one sentence
 
-3. **WRITING STYLE:**
+4. **WRITING STYLE:**
    - Keep natural flowing sentences, not robotic
    - Use "Strong experience with X" or "Solid background in X"
    - NOT "Proficiency in X" (too robotic)
 
-4. **VERIFICATION CHECKLIST:**
-   Before returning, verify EACH skill appears:
-   Must-Have: {', '.join(must_have_skills) if must_have_skills else 'None'}
-   Nice-to-Have: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
-   Must-Have Comments: {', '.join(must_have_comments) if must_have_comments else 'None'}
-   Nice-to-Have Comments: {', '.join(nice_to_have_comments) if nice_to_have_comments else 'None'}
+5. **VERIFICATION CHECKLIST:**
+   Before returning, verify:
+   - ONLY these Must-Have skills appear: {', '.join(must_have_skills) if must_have_skills else 'None'}
+   - ONLY these Nice-to-Have skills appear: {', '.join(nice_to_have_skills) if nice_to_have_skills else 'None'}
+   - NO OTHER SKILLS from the original description are included
 
-Return ONLY the updated job description, keeping the same format as the original:"""
+Return ONLY the updated job description:"""
 
         safe_print(f"[REFORMAT] Will check for missing skills after AI response")
 
@@ -2247,16 +2253,51 @@ SCORING CALCULATION:
         if not self.is_available():
             return self._mock_assessment_questions()
 
-        prompt = f"""Generate assessment questions for a job candidate based on:
+        # RULES-BASED CONDITION: Determine source for each round type
+        # HR Topics: Use explicit topics if provided, otherwise use general behavioral
+        hr_source = ', '.join(hr_topics) if hr_topics else 'general behavioral'
+
+        # TECHNICAL TOPICS: PRIMARY PRIORITY - If explicit topics provided, USE ONLY THOSE
+        # Do NOT derive from JD if explicit topics are given
+        if technical_topics:
+            technical_instruction = f"""
+CRITICAL: Generate ONLY from these explicit topics: {', '.join(technical_topics)}
+DO NOT use JD skills or requirements. Focus exclusively on the provided topics.
+"""
+        else:
+            technical_instruction = f"""
+No explicit topics provided. Generate from JD skills and technical requirements below.
+"""
+
+        # Coding Topics: Use explicit topics if provided, otherwise use algorithms/problem-solving
+        coding_source = ', '.join(coding_topics) if coding_topics else 'algorithms and problem-solving'
+        coding_lang = ', '.join(coding_languages) if coding_languages else 'Python (default)'
+
+        prompt = f"""Generate assessment questions for a job candidate.
 
 JOB DESCRIPTION:
 {jd_text}
 
-Generate questions in these categories:
+RULES FOR QUESTION GENERATION:
 
-1. HR/Behavioral Questions ({hr_count} questions) - Topics: {', '.join(hr_topics) or 'general behavioral'}
-2. Technical Questions ({technical_count} questions) - Topics: {', '.join(technical_topics) or 'job-related technical'}
-3. Coding Questions ({coding_count} questions) - Languages: {', '.join(coding_languages) or 'any'}, Topics: {', '.join(coding_topics) or 'algorithms'}
+1. HR/Behavioral Questions ({hr_count} questions)
+   - Topics: {hr_source}
+   - Type: Text-based behavioral questions
+
+2. Technical Questions ({technical_count} questions)
+   {technical_instruction}
+   - Type: MCQ (Multiple Choice Questions)
+   - Difficulty: Match job requirements
+
+3. Coding Questions ({coding_count} questions)
+   - Topics: {coding_source}
+   - Languages: {coding_lang}
+   - Type: Code challenges with test cases
+
+IMPORTANT:
+- For Technical questions: If explicit topics are provided, generate EXCLUSIVELY from those topics
+- Do NOT mix JD-derived questions with explicit topics for Technical round
+- Each question must have clear evaluation criteria
 
 Return in JSON format:
 {{

@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.ai_talent_match import AITalentMatchService
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
 from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -32,7 +32,7 @@ class AIMatchRunRequest(BaseModel):
     """Request to run AI Talent Match"""
     jd_id: Optional[UUID] = Field(None, description="Job Description ID to match against")
     search_query: Optional[str] = Field(None, description="Custom search query (alternative to JD)")
-    min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
+    min_similarity: float = Field(0.75, ge=0.0, le=1.0, description="Minimum similarity threshold (0.75 recommended)")
     embedding_model: str = Field("bge-small-en-v1.5", description="Local embedding model to use")
 
 
@@ -88,18 +88,9 @@ class UpdateResultStatusRequest(BaseModel):
 async def run_ai_talent_match(
     request: AIMatchRunRequest,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Run AI Talent Match using RAG pipeline.
-
-    Two-stage matching:
-    1. Vector similarity search (fast, broad)
-    2. AI re-ranking with Gemini (accurate, filtered)
-
-    This is FREE and does not consume any units.
-    """
     if not request.jd_id and not request.search_query:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -288,7 +279,7 @@ async def get_session_results(
 async def update_result_status(
     result_id: UUID,
     request: UpdateResultStatusRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -320,7 +311,7 @@ async def update_result_status(
 @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_session(
     session_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -361,7 +352,7 @@ async def get_shortlisted_candidates(
 async def submit_matches_for_scoring(
     session_id: UUID,
     resume_ids: List[UUID],
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """

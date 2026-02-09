@@ -2,7 +2,7 @@
 Reports Service
 """
 from datetime import datetime, date, timedelta
-from typing import Optional, List, Tuple
+from typing import Any, Dict, Optional, List, Tuple
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_
@@ -145,6 +145,7 @@ class ReportService:
             AuditLog.resource_id,
             AuditLog.admin_email,
             AuditLog.details,
+            AuditLog.ip_address,
             AuditLog.created_at,
         ).where(
             AuditLog.tenant_id == tenant_id
@@ -171,21 +172,26 @@ class ReportService:
             # Format action display
             action_display = self._format_action_display(str(row.action))
 
-            # Extract user name from admin_email or details
+            # Extract user name and email from admin_email or details
             user_name = None
+            user_email = None
             if row.admin_email:
+                user_email = row.admin_email
                 user_name = row.admin_email.split('@')[0].replace('.', ' ').title()
             elif row.details and isinstance(row.details, dict):
-                user_name = row.details.get('user_name') or row.details.get('email', 'System')
+                user_email = row.details.get('email')
+                user_name = row.details.get('user_name') or user_email
 
             activities.append({
                 "id": str(row.id),
                 "action": str(row.action),
                 "action_display": action_display,
                 "user_name": user_name or "System",
+                "user_email": user_email,
                 "entity_type": row.resource_type,
                 "entity_id": row.resource_id,
                 "details": row.details,
+                "ip_address": row.ip_address,
                 "time_ago": time_ago,
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             })
@@ -527,158 +533,305 @@ class ReportService:
         return b""
 
     async def export_assessment_report(
-        self, tenant_id: UUID, assessment_id: UUID, format: str = "pdf"
-    ) -> bytes:
-        """Export assessment report with results - AS-25 Implementation"""
-        from io import BytesIO
-        from reportlab.lib import colors
-        from reportlab.lib.pagesizes import letter, A4
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.lib.units import inch
-        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
-        from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+        self, tenant_id: UUID, assessment_id: UUID, user_id: UUID, format: str = "pdf", result_id: Optional[UUID] = None
+    ) -> Dict[str, Any]:
+        """
+        Export comprehensive assessment report with all results.
+        AS-25: Complete implementation with all required content.
 
-        # Fetch assessment data
-        assessment_result = await self.db.execute(
-            select(Assessment)
-            .options(joinedload(Assessment.jd))
-            .where(
-                Assessment.id == assessment_id,
-                Assessment.tenant_id == tenant_id
+        Args:
+            result_id: Optional specific result ID. If provided, generates PDF for that candidate only.
+                      If None, generates PDF for the top-scoring candidate.
+
+        Returns:
+            Dict with pdf_bytes, filename, candidate_name, jd_title
+        """
+        from app.services.pdf_templates import AssessmentPDFTemplate
+        from app.models.tenant import Tenant
+        from app.models.user import User as UserModel
+        from app.models.assessment import AssessmentQuizAns
+
+        # Fetch assessment WITHOUT job_description to avoid embedding column issues
+        try:
+            print(f"[PDF GENERATION] Fetching assessment {assessment_id}...")
+
+            assessment_query = await self.db.execute(
+                select(Assessment)
+                .where(
+                    Assessment.id == assessment_id,
+                    Assessment.tenant_id == tenant_id
+                )
             )
-        )
-        assessment = assessment_result.scalar_one_or_none()
-        if not assessment:
-            raise ValueError("Assessment not found")
+            assessment = assessment_query.scalar_one_or_none()
+            if not assessment:
+                raise ValueError(f"Assessment {assessment_id} not found in tenant {tenant_id}")
+            print(f"[PDF GENERATION] ✓ Assessment found: {assessment.title}")
 
-        # Fetch results
+            # Fetch job description separately (avoid embedding column)
+            jd_title = "N/A"
+            jd_data = None
+            if assessment.jd_id:
+                print(f"[PDF GENERATION] Fetching job description {assessment.jd_id}...")
+                from sqlalchemy import text
+                jd_query = await self.db.execute(
+                    text("""
+                        SELECT id, title, description, department, location,
+                               must_have_skills, nice_to_have_skills,
+                               experience_min, experience_max, job_level
+                        FROM job_descriptions
+                        WHERE id = :jd_id
+                    """),
+                    {"jd_id": assessment.jd_id}
+                )
+                jd_row = jd_query.fetchone()
+                if jd_row:
+                    jd_title = jd_row.title
+                    jd_data = {
+                        'id': jd_row.id,
+                        'title': jd_row.title,
+                        'description': jd_row.description,
+                        'department': jd_row.department,
+                        'location': jd_row.location,
+                        'must_have_skills': jd_row.must_have_skills,
+                        'nice_to_have_skills': jd_row.nice_to_have_skills,
+                        'experience_min': jd_row.experience_min,
+                        'experience_max': jd_row.experience_max,
+                        'job_level': jd_row.job_level,
+                    }
+                    print(f"[PDF GENERATION] ✓ Job description loaded: {jd_row.title}")
+
+        except Exception as e:
+            print(f"[PDF GENERATION] ❌ Failed to fetch assessment: {e}")
+            raise
+
+        # Skip tenant/user queries - they're in landlord DB, not tenant schema
+        # Use default values instead
+        tenant = None  # Will use "Unknown Organization" as fallback
+        user = None    # Will use "System" as fallback
+        print(f"[PDF GENERATION] Using default tenant/user values (tenant/user tables not in tenant schema)")
+
+        # Fetch assessment results
         results_query = await self.db.execute(
             select(AssessmentResult)
+            .options(
+                joinedload(AssessmentResult.attempt)
+                .joinedload(AssessmentAttempt.invitation)
+            )
             .join(AssessmentAttempt)
             .join(AssessmentInvitation)
             .where(AssessmentInvitation.assessment_id == assessment_id)
+            .order_by(AssessmentResult.overall_score.desc())
         )
         results = results_query.scalars().all()
 
-        # Create PDF
-        buffer = BytesIO()
-        doc = SimpleDocTemplate(buffer, pagesize=A4, topMargin=0.5*inch, bottomMargin=0.5*inch)
-        styles = getSampleStyleSheet()
+        if not results:
+            print(f"[REPORTS] No results found for assessment {assessment_id}")
+            raise ValueError(f"No assessment results found for assessment {assessment_id}. The assessment may not have been completed by any candidates yet.")
 
-        # Custom styles
-        title_style = ParagraphStyle(
-            'CustomTitle',
-            parent=styles['Heading1'],
-            fontSize=18,
-            spaceAfter=20,
-            alignment=TA_CENTER,
-            textColor=colors.HexColor('#1a1a1a')
+        # Get specific result if result_id provided, otherwise use first (highest scoring)
+        if result_id:
+            primary_result = next((r for r in results if r.id == result_id), None)
+            if not primary_result:
+                raise ValueError(f"Result {result_id} not found for assessment {assessment_id}")
+            print(f"[PDF GENERATION] Using specific result: {result_id}")
+        else:
+            primary_result = results[0]
+            print(f"[PDF GENERATION] Using top-scoring result: {results[0].id}")
+
+        invitation = primary_result.attempt.invitation
+
+        # Calculate time taken
+        time_taken = "N/A"
+        if primary_result.attempt.started_at and primary_result.attempt.completed_at:
+            delta = primary_result.attempt.completed_at - primary_result.attempt.started_at
+            hours = delta.seconds // 3600
+            minutes = (delta.seconds % 3600) // 60
+            time_taken = f"{hours}h {minutes}m" if hours > 0 else f"{minutes}m"
+
+        # Fetch detailed section results and questions using AssessmentQuizAns
+        detailed_sections = []
+
+        # Fetch all quiz answers for this attempt
+        quiz_query = await self.db.execute(
+            select(AssessmentQuizAns)
+            .where(AssessmentQuizAns.attempt_id == primary_result.attempt_id)
+            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
         )
-        subtitle_style = ParagraphStyle(
-            'CustomSubtitle',
-            parent=styles['Normal'],
-            fontSize=12,
-            spaceAfter=10,
-            alignment=TA_CENTER,
-            textColor=colors.HexColor('#666666')
-        )
-        section_style = ParagraphStyle(
-            'SectionHeader',
-            parent=styles['Heading2'],
-            fontSize=14,
-            spaceBefore=15,
-            spaceAfter=10,
-            textColor=colors.HexColor('#333333')
-        )
+        quiz_answers = quiz_query.scalars().all()
 
-        elements = []
+        # Group by round_type (hr, technical, coding)
+        rounds_data = {}
+        for quiz in quiz_answers:
+            round_type = quiz.round_type.lower() if quiz.round_type else 'unknown'
 
-        # Title
-        elements.append(Paragraph(f"Assessment Report: {assessment.title}", title_style))
-        if assessment.jd:
-            elements.append(Paragraph(f"Job Description: {assessment.jd.title}", subtitle_style))
-        elements.append(Paragraph(f"Generated: {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}", subtitle_style))
-        elements.append(Spacer(1, 20))
+            if round_type not in rounds_data:
+                rounds_data[round_type] = {
+                    'questions': [],
+                    'section_name': round_type.upper(),
+                    'section_type': round_type,
+                }
 
-        # Summary Statistics
-        elements.append(Paragraph("Summary Statistics", section_style))
-        total_candidates = len(results)
-        passed = sum(1 for r in results if r.passed)
-        failed = total_candidates - passed
-        avg_score = sum(r.overall_score or 0 for r in results) / total_candidates if total_candidates > 0 else 0
+            # Get candidate answer based on question type
+            candidate_answer = 'Not answered'
+            if quiz.candidate_answer_text:
+                candidate_answer = quiz.candidate_answer_text
+            elif quiz.candidate_selected_options:
+                candidate_answer = ', '.join(quiz.candidate_selected_options)
+            elif quiz.candidate_code_submission:
+                candidate_answer = f"[Code submitted in {quiz.candidate_code_language or 'unknown'}]"
 
-        summary_data = [
-            ['Metric', 'Value'],
-            ['Total Candidates', str(total_candidates)],
-            ['Passed', str(passed)],
-            ['Failed', str(failed)],
-            ['Pass Rate', f"{(passed/total_candidates*100) if total_candidates > 0 else 0:.1f}%"],
-            ['Average Score', f"{avg_score:.1f}%"],
-        ]
-        summary_table = Table(summary_data, colWidths=[3*inch, 2*inch])
-        summary_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#333333')),
-            ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, 0), 11),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
-            ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#f5f5f5')),
-            ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#cccccc')),
-            ('FONTSIZE', (0, 1), (-1, -1), 10),
-            ('TOPPADDING', (0, 1), (-1, -1), 8),
-            ('BOTTOMPADDING', (0, 1), (-1, -1), 8),
-        ]))
-        elements.append(summary_table)
-        elements.append(Spacer(1, 20))
+            # Get correct answer
+            correct_answer = 'N/A'
+            if quiz.correct_answer:
+                if isinstance(quiz.correct_answer, list):
+                    correct_answer = ', '.join(str(x) for x in quiz.correct_answer)
+                else:
+                    correct_answer = str(quiz.correct_answer)
 
-        # Candidate Results
-        if results:
-            elements.append(Paragraph("Candidate Results", section_style))
-            results_data = [['Candidate', 'Score', 'Status', 'HR', 'Technical', 'Coding']]
-            for r in results:
-                # Get invitation for candidate name
-                inv_query = await self.db.execute(
-                    select(AssessmentInvitation)
-                    .join(AssessmentAttempt)
-                    .where(AssessmentAttempt.id == r.attempt_id)
-                )
-                inv = inv_query.scalar_one_or_none()
-                candidate_name = inv.candidate_name if inv else "Unknown"
+            rounds_data[round_type]['questions'].append({
+                'question_text': quiz.question_text or 'Question not available',
+                'question_type': quiz.question_type or 'unknown',
+                'candidate_answer': candidate_answer,
+                'correct_answer': correct_answer,
+                'is_correct': quiz.is_correct if quiz.is_correct is not None else False,
+                'score': float(quiz.score) if quiz.score else 0,
+                'ai_feedback': quiz.feedback,
+            })
 
-                results_data.append([
-                    candidate_name[:20],
-                    f"{r.overall_score:.1f}%",
-                    "PASS" if r.passed else "FAIL",
-                    f"{r.hr_score:.0f}%" if r.hr_score else "N/A",
-                    f"{r.technical_score:.0f}%" if r.technical_score else "N/A",
-                    f"{r.coding_score:.0f}%" if r.coding_score else "N/A",
-                ])
+        # Convert to sections list and add scores
+        for round_type, data in rounds_data.items():
+            section_score = 0
+            if round_type == 'hr':
+                section_score = primary_result.hr_score or 0
+            elif round_type == 'technical':
+                section_score = primary_result.technical_score or 0
+            elif round_type == 'coding':
+                section_score = primary_result.coding_score or 0
 
-            results_table = Table(results_data, colWidths=[1.5*inch, 0.8*inch, 0.7*inch, 0.8*inch, 0.9*inch, 0.8*inch])
-            results_table.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#333333')),
-                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-                ('ALIGN', (0, 1), (0, -1), 'LEFT'),
-                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-                ('FONTSIZE', (0, 0), (-1, -1), 9),
-                ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#cccccc')),
-                ('TOPPADDING', (0, 0), (-1, -1), 6),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#f9f9f9')]),
-            ]))
-            elements.append(results_table)
+            detailed_sections.append({
+                'section_name': data['section_name'],
+                'section_type': data['section_type'],
+                'score': float(section_score),
+                'questions': data['questions'],
+            })
 
-        # Build PDF
-        doc.build(elements)
-        pdf_bytes = buffer.getvalue()
-        buffer.close()
+        # Build comprehensive data structure for PDF
+        assessment_data = {
+            # Header
+            'assessment_title': assessment.title,
+            'jd_title': jd_title,
 
-        return pdf_bytes
+            # Metadata
+            'tenant_name': tenant.name if tenant else 'Unknown Organization',
+            'generated_by': user.full_name if user else 'System',
+            'generated_at': datetime.utcnow(),
+            'report_id': str(assessment_id)[:8],
+
+            # Candidate Information
+            'candidate': {
+                'name': invitation.candidate_name,
+                'email': invitation.candidate_email,
+                'phone': invitation.candidate_phone or 'N/A',
+                'invited_at': invitation.created_at.strftime('%Y-%m-%d %H:%M UTC') if invitation.created_at else 'N/A',
+                'started_at': primary_result.attempt.started_at.strftime('%Y-%m-%d %H:%M UTC') if primary_result.attempt.started_at else 'N/A',
+                'completed_at': primary_result.attempt.completed_at.strftime('%Y-%m-%d %H:%M UTC') if primary_result.attempt.completed_at else 'N/A',
+                'time_taken': time_taken,
+            },
+
+            # Job Description Summary
+            'jd': {
+                'title': jd_data['title'] if jd_data else 'N/A',
+                'department': jd_data['department'] if jd_data else 'N/A',
+                'location': jd_data['location'] if jd_data else 'N/A',
+                'experience': f"{jd_data.get('experience_min', 0)}-{jd_data.get('experience_max', 0)} years" if jd_data else 'N/A',
+                'employment_type': 'N/A',  # Not in jd_data, keep as N/A
+            },
+
+            # Assessment Overview
+            'assessment_overview': {
+                'type': 'AI-Powered Assessment',
+                'total_sections': len(detailed_sections),
+                'total_questions': sum(len(s['questions']) for s in detailed_sections),
+                'total_duration': f"{assessment.duration_minutes} minutes" if assessment.duration_minutes else 'N/A',
+                'passing_threshold': 70,  # Default passing threshold
+                'proctoring_enabled': assessment.proctoring_enabled,
+            },
+
+            # Summary Statistics
+            'summary_stats': {
+                'overall_score': primary_result.overall_score or 0,
+                'hr_score': primary_result.hr_score or 0,
+                'technical_score': primary_result.technical_score or 0,
+                'coding_score': primary_result.coding_score or 0,
+                'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
+            },
+
+            # Detailed Section Results
+            'detailed_results': detailed_sections,
+
+            # AI Feedback
+            'ai_feedback': {
+                'overall_assessment': primary_result.ai_summary if hasattr(primary_result, 'ai_summary') else None,
+                'strengths': primary_result.strengths.split(';') if hasattr(primary_result, 'strengths') and primary_result.strengths else [],
+                'weaknesses': primary_result.weaknesses.split(';') if hasattr(primary_result, 'weaknesses') and primary_result.weaknesses else [],
+                'recommendations': primary_result.recommendations if hasattr(primary_result, 'recommendations') else None,
+            },
+
+            # Final Outcome
+            'final_outcome': {
+                'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
+                'overall_score': primary_result.overall_score or 0,
+                'threshold': primary_result.passing_threshold or 70,
+                'recommendation': primary_result.hiring_recommendation if hasattr(primary_result, 'hiring_recommendation') else 'N/A',
+                'reasoning': primary_result.recommendation_reason if hasattr(primary_result, 'recommendation_reason') and primary_result.recommendation_reason else 'Score-based evaluation',
+                'next_steps': 'Contact HR for next steps' if (primary_result.pass_status == 'passed' if primary_result.pass_status else False) else 'Thank you for your interest',
+            },
+        }
+
+        # Generate PDF using template
+        template = AssessmentPDFTemplate(tenant_config={
+            'footer_text': f'© {datetime.utcnow().year} {tenant.name if tenant else "TalentFlow"}. All rights reserved.'
+        })
+
+        print(f"[PDF GENERATION] Generating PDF for assessment {assessment_id}...")
+        pdf_bytes = template.generate(assessment_data)
+
+        # Validate PDF was generated
+        if not pdf_bytes or len(pdf_bytes) == 0:
+            raise ValueError("PDF template returned empty bytes")
+
+        # Verify it's actually a PDF (PDF files start with %PDF)
+        if not pdf_bytes.startswith(b'%PDF'):
+            raise ValueError(f"Generated file is not a valid PDF (starts with: {pdf_bytes[:10]})")
+
+        print(f"[PDF GENERATION] ✓ PDF generated successfully ({len(pdf_bytes):,} bytes)")
+
+        # Generate enhanced filename: {Candidate}_{JD}_{Timestamp}.pdf
+        # Include result ID suffix when generating per-candidate PDFs for uniqueness
+        candidate_name = invitation.candidate_name.replace(' ', '_').replace('/', '_')
+        jd_title_safe = (jd_title if jd_title != 'N/A' else 'Assessment').replace(' ', '_').replace('/', '_')
+        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+
+        # Add result ID suffix for bulk exports to ensure unique filenames
+        if result_id:
+            result_suffix = f"_{str(primary_result.id)[:8]}"
+            filename = f"{candidate_name}_{jd_title_safe}_{timestamp}{result_suffix}.pdf"
+        else:
+            filename = f"{candidate_name}_{jd_title_safe}_{timestamp}.pdf"
+
+        # Sanitize filename
+        import re
+        filename = re.sub(r'[^a-zA-Z0-9_.-]', '_', filename)
+
+        return {
+            'pdf_bytes': pdf_bytes,
+            'filename': filename,
+            'candidate_name': invitation.candidate_name,
+            'jd_title': jd_title,
+        }
 
     async def export_assessment_reports_bulk(
-        self, tenant_id: UUID, assessment_ids: List[UUID]
+        self, tenant_id: UUID, assessment_ids: List[UUID], user_id: UUID
     ) -> bytes:
         """Export multiple assessment reports as a ZIP file - AS-26 Implementation"""
         import zipfile
@@ -689,32 +842,48 @@ class ReportService:
         with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
             for assessment_id in assessment_ids:
                 try:
-                    # Generate individual PDF
-                    pdf_bytes = await self.export_assessment_report(tenant_id, assessment_id, "pdf")
-
-                    # Get assessment title for filename
-                    assessment_result = await self.db.execute(
-                        select(Assessment.title)
-                        .where(
-                            Assessment.id == assessment_id,
-                            Assessment.tenant_id == tenant_id
-                        )
+                    print(f"[BULK PDF] Generating PDF for assessment {assessment_id}...")
+                    # Generate individual PDF with enhanced content
+                    pdf_result = await self.export_assessment_report(
+                        tenant_id=tenant_id,
+                        assessment_id=assessment_id,
+                        user_id=user_id,
+                        format="pdf"
                     )
-                    title = assessment_result.scalar() or f"Assessment_{assessment_id}"
 
-                    # Sanitize filename
-                    safe_title = "".join(c if c.isalnum() or c in (' ', '-', '_') else '_' for c in title)
-                    filename = f"{safe_title}_Report.pdf"
+                    pdf_bytes = pdf_result["pdf_bytes"]
+                    filename = pdf_result.get("filename", f"Assessment_{assessment_id}.pdf")
+
+                    # Verify we actually got PDF bytes
+                    if not pdf_bytes or len(pdf_bytes) == 0:
+                        raise ValueError("PDF generation returned empty bytes")
 
                     # Add to ZIP
                     zip_file.writestr(filename, pdf_bytes)
+                    print(f"[BULK PDF] ✓ Successfully added {filename} ({len(pdf_bytes)} bytes)")
 
                 except Exception as e:
-                    print(f"[REPORTS] Failed to generate PDF for assessment {assessment_id}: {e}")
-                    # Add error file to ZIP
+                    import traceback
+                    error_details = traceback.format_exc()
+                    print(f"[REPORTS] ❌ Failed to generate PDF for assessment {assessment_id}:")
+                    print(error_details)
+
+                    # CRITICAL: Rollback the transaction to clear the failed state
+                    # This allows subsequent assessments to be processed
+                    try:
+                        await self.db.rollback()
+                        print(f"[REPORTS] Transaction rolled back for assessment {assessment_id}")
+                    except Exception as rollback_err:
+                        print(f"[REPORTS] Warning: Rollback failed: {rollback_err}")
+
+                    # IMPORTANT: Still add the error as a TXT file so user knows what failed
+                    # But we should fix the underlying issue
                     zip_file.writestr(
                         f"Error_{assessment_id}.txt",
-                        f"Failed to generate report: {str(e)}"
+                        f"Failed to generate PDF report for this assessment.\n\n"
+                        f"Error: {str(e)}\n\n"
+                        f"Please contact support if this issue persists.\n\n"
+                        f"Technical Details:\n{error_details}"
                     )
 
         zip_bytes = zip_buffer.getvalue()

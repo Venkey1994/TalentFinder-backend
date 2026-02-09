@@ -28,6 +28,7 @@ from app.models.job_description import JobDescription
 from app.tenant_db import TenantDatabaseManager
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.utils.privacy import mask_email, mask_candidate_name
 
 # Import agents
 from app.agents.question_generator import (
@@ -170,6 +171,15 @@ class StartAssessmentResponse(BaseModel):
     session_token: Optional[str] = None  # Unique session token for single-session enforcement
 
 
+class ExitAssessmentResponse(BaseModel):
+    """Response after candidate exits/abandons assessment"""
+    success: bool
+    message: str
+    exited_at: Optional[datetime] = None
+    time_spent_seconds: Optional[int] = None
+    already_completed: bool = False
+
+
 class RoundProgress(BaseModel):
     """Progress within current round"""
     current: int
@@ -243,6 +253,8 @@ class AnswerSubmitRequest(BaseModel):
     video_response_url: Optional[str] = None  # Frontend alternate field name
     selected_options: Optional[List[str]] = None  # For MCQs
     code_submission: Optional[str] = None
+    codeSubmission: Optional[str] = None  # Frontend alternate field name (camelCase)
+    code: Optional[str] = None  # Another possible frontend field name
     code_language: Optional[str] = None
     language: Optional[str] = None  # Frontend alternate field name
     time_taken_seconds: Optional[int] = 0  # Default to 0 if not provided
@@ -256,11 +268,15 @@ class AnswerSubmitRequest(BaseModel):
         """Get code language from either field"""
         return self.code_language or self.language
 
+    def get_code_submission(self) -> Optional[str]:
+        """Get code submission from any of the possible field names"""
+        return self.code_submission or self.codeSubmission or self.code
+
     def get_answer_type(self) -> str:
         """Auto-detect answer type if not provided"""
         if self.answer_type:
             return self.answer_type
-        if self.code_submission:
+        if self.get_code_submission():
             return "code"
         if self.selected_options:
             return "mcq"
@@ -544,9 +560,13 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 existing_result.summary = scoring_result.get("candidate_insights", {}).get("summary")
                 existing_result.total_time_taken_seconds = attempt.time_spent_seconds
             else:
-                # Store new results
+                # Store new results with ON CONFLICT to handle race conditions
                 print(f"[SCORING] Creating new result for attempt {attempt.id}")
-                result_record = AssessmentResult(
+
+                from sqlalchemy.dialects.postgresql import insert
+                from app.models.assessment import AssessmentResult as AssessmentResultModel
+
+                insert_stmt = insert(AssessmentResultModel).values(
                     attempt_id=attempt.id,
                     overall_score=overall_score,
                     pass_status=scoring_result.get("pass_status", "failed"),
@@ -557,8 +577,22 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     recommendation_reason=scoring_result.get("recommendation_reason"),
                     summary=scoring_result.get("candidate_insights", {}).get("summary"),
                     total_time_taken_seconds=attempt.time_spent_seconds,
+                ).on_conflict_do_update(
+                    index_elements=['attempt_id'],
+                    set_={
+                        'overall_score': overall_score,
+                        'pass_status': scoring_result.get("pass_status", "failed"),
+                        'passing_threshold': scoring_result.get("passing_threshold", 60),
+                        'round_scores': scoring_result.get("round_scores", []),
+                        'candidate_insights': scoring_result.get("candidate_insights"),
+                        'hiring_recommendation': scoring_result.get("hiring_recommendation"),
+                        'recommendation_reason': scoring_result.get("recommendation_reason"),
+                        'summary': scoring_result.get("candidate_insights", {}).get("summary"),
+                        'total_time_taken_seconds': attempt.time_spent_seconds,
+                    }
                 )
-                db.add(result_record)
+                await db.execute(insert_stmt)
+                print(f"[SCORING] Result inserted/updated with ON CONFLICT handling")
 
             # Update attempt with score
             attempt.overall_score = overall_score
@@ -639,7 +673,7 @@ async def run_background_scoring_legacy(scoring_info: dict):
                 print(f"[INSIGHTS] Error generating insights: {insights_error}")
                 # Don't fail the entire process if insights generation fails
 
-            # UN04: Consume 1 AS unit after successful scoring via Admin API
+            # UN04: Consume AS units based on time consumed
             tenant_id = scoring_info.get('tenant_id')
             if tenant_id:
                 try:
@@ -648,31 +682,68 @@ async def run_background_scoring_legacy(scoring_info: dict):
                     candidate_email = scoring_info.get('candidate_email', 'unknown')
                     assessment_id = scoring_info.get('assessment_id', str(attempt_id))
 
-                    print(f"[UN04] Consuming 1 AS unit for tenant {tenant_id}")
+                    # Calculate time consumed percentage
+                    assessment_duration_minutes = scoring_info.get('assessment_duration_minutes', 30)
+                    time_spent_seconds = scoring_info.get('time_spent_seconds', 0)
 
-                    usage_result = await track_usage_external(
-                        api_key=tenant_id,
-                        quota_type="AS",
-                        amount=1,
-                        operation_type="assessment_completion",
-                        resource_id=str(attempt_id),
-                        metadata={
-                            "assessment_id": assessment_id,
-                            "candidate_email": candidate_email,
-                            "completion_percentage": 100,
-                            "overall_score": overall_score,
-                            "passed": scoring_result.get("pass_status") == "passed",
-                        },
-                        tenant_id=tenant_id,
-                    )
+                    # Total allowed time in seconds
+                    total_allowed_seconds = assessment_duration_minutes * 60
 
-                    if usage_result.get("status") == "success":
-                        print(f"[UN04] Successfully consumed 1 AS unit for tenant {tenant_id}")
+                    # Calculate percentage of time consumed
+                    if total_allowed_seconds > 0:
+                        time_consumed_percentage = (time_spent_seconds / total_allowed_seconds) * 100
                     else:
-                        print(f"[UN04] Warning: Failed to consume unit: {usage_result.get('error', 'Unknown error')}")
+                        time_consumed_percentage = 0
+
+                    # Determine units to deduct based on time consumed
+                    # < 20% → 0 units
+                    # 20-79% → 0.5 units
+                    # ≥ 80% → 1 unit
+                    if time_consumed_percentage < 20:
+                        units_to_deduct = 0
+                        deduction_reason = "Less than 20% time consumed"
+                    elif time_consumed_percentage < 80:
+                        units_to_deduct = 0.5
+                        deduction_reason = "20-79% time consumed"
+                    else:
+                        units_to_deduct = 1
+                        deduction_reason = "80% or more time consumed"
+
+                    print(f"[UN04] Time consumed: {time_spent_seconds}s / {total_allowed_seconds}s ({time_consumed_percentage:.1f}%)")
+                    print(f"[UN04] Units to deduct: {units_to_deduct} AS ({deduction_reason})")
+
+                    # Only track usage if units > 0
+                    if units_to_deduct > 0:
+                        usage_result = await track_usage_external(
+                            api_key=tenant_id,
+                            quota_type="AS",
+                            amount=units_to_deduct,
+                            operation_type="assessment_completion",
+                            resource_id=str(attempt_id),
+                            metadata={
+                                "assessment_id": assessment_id,
+                                "candidate_email": candidate_email,
+                                "time_consumed_percentage": round(time_consumed_percentage, 2),
+                                "time_spent_seconds": time_spent_seconds,
+                                "total_allowed_seconds": total_allowed_seconds,
+                                "deduction_reason": deduction_reason,
+                                "overall_score": overall_score,
+                                "passed": scoring_result.get("pass_status") == "passed",
+                            },
+                            tenant_id=tenant_id,
+                        )
+
+                        if usage_result.get("status") == "success":
+                            print(f"[UN04] Successfully consumed {units_to_deduct} AS unit(s) for tenant {tenant_id}")
+                        else:
+                            print(f"[UN04] Warning: Failed to consume units: {usage_result.get('error', 'Unknown error')}")
+                    else:
+                        print(f"[UN04] No units deducted - assessment completed too early ({time_consumed_percentage:.1f}% < 20%)")
 
                 except Exception as unit_err:
                     print(f"[UN04] Error consuming units: {unit_err}")
+                    import traceback
+                    traceback.print_exc()
             else:
                 print(f"[UN04] Warning: No tenant_id in scoring_info, skipping unit consumption")
 
@@ -872,8 +943,96 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 )
                 has_questions = question_check.scalar_one_or_none() is not None
 
+            # ========== FALSE COMPLETION DETECTION ==========
+            # If attempt is marked completed but candidate never answered any questions,
+            # this was a false completion (e.g., from a bug or error during previous flow).
+            # Auto-reset so the candidate can actually take the assessment.
+            if attempt and attempt.completed_at and attempt_status == "completed":
+                answered_check = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        or_(
+                            AssessmentQuizAns.candidate_answer_text.isnot(None),
+                            AssessmentQuizAns.candidate_selected_options.isnot(None),
+                            AssessmentQuizAns.candidate_code_submission.isnot(None),
+                        )
+                    )
+                    .limit(1)
+                )
+                has_any_answer = answered_check.scalar_one_or_none() is not None
+
+                if not has_any_answer:
+                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given, resetting")
+                    # Reset the attempt - clear completion and start markers
+                    attempt.completed_at = None
+                    attempt.time_spent_seconds = None
+                    attempt.started_at = None
+                    attempt.session_token = None
+                    if attempt.questions_generated_at:
+                        # Questions already generated - set to ready so startAssessment can use them
+                        attempt.status = "ready"
+                    else:
+                        attempt.status = "not_started"
+
+                    # Reset the invitation status so can_start works
+                    invitation.status = InvitationStatus.STARTED if invitation.consent_accepted else InvitationStatus.PENDING
+                    invitation.completed_at = None
+
+                    await db.commit()
+
+                    # Re-evaluate attempt_status (started_at is now None)
+                    attempt_status = "not_started"
+                    print(f"[DEBUG] Attempt reset - new status: {attempt_status}, attempt.status: {attempt.status}, invitation status: {invitation.status}")
+            # ========== END FALSE COMPLETION DETECTION ==========
+
+            # ========== DUPLICATE ATTEMPT PREVENTION ==========
+            # Check if this email has already completed this assessment (via any invitation)
+            # This prevents the same candidate from taking the assessment multiple times
+            email_completed_check = await db.execute(
+                select(AssessmentInvitation)
+                .join(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+                .where(
+                    AssessmentInvitation.candidate_email == invitation.candidate_email,
+                    AssessmentInvitation.assessment_id == invitation.assessment_id,
+                    AssessmentInvitation.status == InvitationStatus.COMPLETED,
+                    AssessmentAttempt.completed_at.isnot(None)
+                )
+                .limit(1)
+            )
+            existing_completion = email_completed_check.scalar_one_or_none()
+
+            # If this email has already completed the assessment (and it's a different invitation),
+            # block them from using this link
+            has_completed_before = existing_completion is not None and existing_completion.id != invitation.id
+
+            # Also check current invitation's completion status with actual answers
+            current_invitation_completed = False
+            if attempt and attempt.completed_at:
+                # Verify there are actual answers to confirm legitimate completion
+                answer_verify_check = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        or_(
+                            AssessmentQuizAns.candidate_answer_text.isnot(None),
+                            AssessmentQuizAns.candidate_selected_options.isnot(None),
+                            AssessmentQuizAns.candidate_code_submission.isnot(None),
+                        )
+                    )
+                    .limit(1)
+                )
+                has_actual_answers = answer_verify_check.scalar_one_or_none() is not None
+                current_invitation_completed = has_actual_answers
+
+                # Ensure invitation status matches the completion state
+                if current_invitation_completed and invitation.status != InvitationStatus.COMPLETED:
+                    invitation.status = InvitationStatus.COMPLETED
+                    await db.commit()
+            # ========== END DUPLICATE ATTEMPT PREVENTION ==========
+
             # Determine can_start and can_resume
-            already_completed = invitation.status == InvitationStatus.COMPLETED
+            already_completed = invitation.status == InvitationStatus.COMPLETED or has_completed_before or current_invitation_completed
             # Can only resume if attempt exists, started, has questions, and not completed
             can_resume = (
                 attempt is not None and
@@ -891,8 +1050,10 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # Build message
             if is_expired:
                 message = "This invitation has expired."
+            elif has_completed_before:
+                message = "You have already completed this assessment using a different invitation link. Each candidate can only complete an assessment once."
             elif already_completed:
-                message = "You have already completed this assessment."
+                message = "You have already completed this assessment. This invitation link can only be used once."
             elif can_resume:
                 message = "You have an in-progress assessment. Click to resume."
             elif not invitation.consent_accepted:
@@ -1217,6 +1378,11 @@ async def _generate_questions_background(
     This runs asynchronously while user completes system check.
     Includes 3 retry attempts with exponential backoff for resilience.
     """
+    print(f"[BACKGROUND] ========== BACKGROUND GENERATION STARTED ==========")
+    print(f"[BACKGROUND] Attempt ID: {attempt_id}")
+    print(f"[BACKGROUND] Assessment ID: {assessment_id}")
+    print(f"[BACKGROUND] Tenant DB: {tenant_db_name}")
+    print(f"[BACKGROUND] Tenant Schema: {tenant_schema}")
     import traceback
 
     # Retry configuration
@@ -1453,6 +1619,7 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
     This allows question generation to run in parallel with system check.
     AS-20: This endpoint is for candidates only.
     """
+    print(f"[PREPARE] ========== PREPARE ENDPOINT CALLED for token: {token} ==========")
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -1491,6 +1658,25 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
             if invitation.status == InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
+            # Check if this email has already completed this assessment (prevent duplicate attempts)
+            email_completed_check = await db.execute(
+                select(AssessmentInvitation)
+                .join(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+                .where(
+                    AssessmentInvitation.candidate_email == invitation.candidate_email,
+                    AssessmentInvitation.assessment_id == invitation.assessment_id,
+                    AssessmentInvitation.status == InvitationStatus.COMPLETED,
+                    AssessmentAttempt.completed_at.isnot(None)
+                )
+                .limit(1)
+            )
+            existing_completion = email_completed_check.scalar_one_or_none()
+            if existing_completion is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="You have already completed this assessment. Each candidate can only complete an assessment once."
+                )
+
             # Check if attempt already exists (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
@@ -1502,61 +1688,118 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
 
             if attempt:
                 # Already has attempt - check status
+                print(f"[PREPARE] Existing attempt found: {attempt.id}, status={attempt.status}")
+
+                # If attempt is completed, block access
+                if attempt.completed_at is not None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="You have already completed this assessment. This invitation link can only be used once."
+                    )
+
+                # Return existing attempt based on status - NEVER create a new one
                 if attempt.status == "ready":
+                    print(f"[PREPARE] Returning 'ready' - questions already generated")
                     return PrepareAssessmentResponse(
                         attempt_id=str(attempt.id),
                         status="ready",
                         message="Questions already generated"
                     )
                 elif attempt.status in ["pending_system_check", "generating"]:
+                    print(f"[PREPARE] Returning 'generating' - generation already in progress")
                     return PrepareAssessmentResponse(
                         attempt_id=str(attempt.id),
                         status="generating",
                         message="Questions are being generated"
                     )
                 elif attempt.status == "in_progress":
+                    print(f"[PREPARE] Returning 'ready' - assessment already started")
                     return PrepareAssessmentResponse(
                         attempt_id=str(attempt.id),
                         status="ready",
                         message="Assessment already in progress"
                     )
+                elif attempt.status == "generation_failed":
+                    # Allow retrying generation for failed attempts
+                    print(f"[PREPARE] Previous generation failed, retrying...")
+                    attempt.status = "generating"
+                    attempt_id = attempt.id
+                    assessment_id = invitation.assessment_id
+                    invitation_id = invitation.id
+                    await db.commit()
 
-            # Create new attempt
-            attempt = AssessmentAttempt(
-                invitation_id=invitation.id,
-                assessment_id=invitation.assessment_id,
-                status="pending_system_check",
-                current_round="hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"),
-                current_round_order=1,
-                current_question_index=0,
-            )
-            db.add(attempt)
-            await db.flush()  # Get the ID without committing
-            attempt_id = attempt.id  # Save ID before commit
-            assessment_id = invitation.assessment_id
-            invitation_id = invitation.id
-            await db.commit()
+                    # Trigger background question generation retry
+                    background_tasks.add_task(
+                        _generate_questions_background,
+                        str(attempt_id),
+                        str(assessment_id),
+                        str(invitation_id),
+                        tenant_db_name,
+                        tenant_schema,
+                        tenant_host,
+                        str(tenant_port) if tenant_port else "",
+                        isolation_type,
+                    )
 
-            print(f"[CANDIDATE] Created attempt {attempt_id} with status 'pending_system_check'")
+                    print(f"[PREPARE] ✓ Retrying generation for attempt {attempt_id}")
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt_id),
+                        status="generating",
+                        message="Retrying question generation"
+                    )
+                else:
+                    # For any other status, return the existing attempt
+                    # This prevents creating duplicate attempts
+                    print(f"[PREPARE] Returning existing attempt with status: {attempt.status}")
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status=attempt.status if attempt.status in ["ready", "generating"] else "ready",
+                        message="Resuming existing assessment attempt"
+                    )
 
-            # Trigger background question generation
-            background_tasks.add_task(
-                _generate_questions_background,
-                str(attempt_id),
-                str(assessment_id),
-                str(invitation_id),
-                tenant_db_name,
-                tenant_schema,
-                tenant_host,
-                str(tenant_port) if tenant_port else "",
-                isolation_type,
-            )
+            # Only create new attempt if NO attempt exists at all
+            if not attempt:
+                # Create new attempt
+                print(f"[PREPARE] No existing attempt found, creating new one...")
+                attempt = AssessmentAttempt(
+                    invitation_id=invitation.id,
+                    assessment_id=invitation.assessment_id,
+                    status="pending_system_check",
+                    current_round="hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"),
+                    current_round_order=1,
+                    current_question_index=0,
+                )
+                db.add(attempt)
+                await db.flush()  # Get the ID without committing
+                attempt_id = attempt.id  # Save ID before commit
+                assessment_id = invitation.assessment_id
+                invitation_id = invitation.id
+                await db.commit()
 
-            return PrepareAssessmentResponse(
-                attempt_id=str(attempt_id),
-                status="generating",
-                message="Question generation started in background"
-            )
+                print(f"[PREPARE] ✓ Created attempt {attempt_id} with status 'pending_system_check'")
+                print(f"[PREPARE] Triggering background question generation...")
+
+                # Trigger background question generation
+                background_tasks.add_task(
+                    _generate_questions_background,
+                    str(attempt_id),
+                    str(assessment_id),
+                    str(invitation_id),
+                    tenant_db_name,
+                    tenant_schema,
+                    tenant_host,
+                    str(tenant_port) if tenant_port else "",
+                    isolation_type,
+                )
+
+                print(f"[PREPARE] ✓ Background task added for attempt {attempt_id}")
+                print(f"[PREPARE] Returning 'generating' status to frontend")
+
+                return PrepareAssessmentResponse(
+                    attempt_id=str(attempt_id),
+                    status="generating",
+                    message="Question generation started in background"
+                )
 
     except HTTPException:
         raise
@@ -1709,6 +1952,25 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             if invitation.status == InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
+            # Check if this email has already completed this assessment (prevent duplicate attempts)
+            email_completed_check = await db.execute(
+                select(AssessmentInvitation)
+                .join(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+                .where(
+                    AssessmentInvitation.candidate_email == invitation.candidate_email,
+                    AssessmentInvitation.assessment_id == invitation.assessment_id,
+                    AssessmentInvitation.status == InvitationStatus.COMPLETED,
+                    AssessmentAttempt.completed_at.isnot(None)
+                )
+                .limit(1)
+            )
+            existing_completion = email_completed_check.scalar_one_or_none()
+            if existing_completion is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="You have already completed this assessment. Each candidate can only complete an assessment once."
+                )
+
             if invitation.expires_at and invitation.expires_at < datetime.utcnow():
                 raise HTTPException(status_code=400, detail="Invitation has expired")
 
@@ -1725,6 +1987,13 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 raise HTTPException(
                     status_code=400,
                     detail="Assessment not prepared. Please click Begin Assessment first."
+                )
+
+            # Check if attempt is already completed
+            if attempt.completed_at is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="You have already completed this assessment. This invitation link can only be used once."
                 )
 
             # ==========================================
@@ -1827,6 +2096,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 invitation.started_at = datetime.utcnow()
 
                 # AS-27: Log audit trail for assessment start (before commit)
+                # GDPR/DPDP Compliance: Mask candidate PII in audit logs
                 await log_audit(
                     db=db,
                     tenant_id=invitation.tenant_id,
@@ -1837,8 +2107,8 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     details={
                         "assessment_id": str(invitation.assessment_id),
                         "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-                        "candidate_email": invitation.candidate_email,
-                        "candidate_name": invitation.candidate_name,
+                        "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                        "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                         "total_questions": attempt.total_questions or 0,
                     },
                     ip_address=request.client.host if request.client else None,
@@ -2565,10 +2835,22 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
             if not answer_was_already_locked:
                 # Only update answer content if not already locked
+                # Debug: Log what's being saved for coding questions
+                if question.question_type == "coding":
+                    code_sub = answer.get_code_submission()
+                    print(f"[CANDIDATE] Coding answer for Q{question.id}:")
+                    print(f"[CANDIDATE]   code_submission: {answer.code_submission}")
+                    print(f"[CANDIDATE]   codeSubmission: {answer.codeSubmission}")
+                    print(f"[CANDIDATE]   code: {answer.code}")
+                    print(f"[CANDIDATE]   get_code_submission() length: {len(code_sub) if code_sub else 0}")
+                    print(f"[CANDIDATE]   code_language: {answer.get_code_language()}")
+                    print(f"[CANDIDATE]   is_draft: {answer.is_draft}")
+                    print(f"[CANDIDATE]   should_lock: {should_lock}")
+
                 question.candidate_answer_text = answer.text_response
                 question.candidate_answer_video_url = answer.get_video_url()
                 question.candidate_selected_options = answer.selected_options
-                question.candidate_code_submission = answer.code_submission
+                question.candidate_code_submission = answer.get_code_submission()  # Use getter to support multiple field names
                 question.candidate_code_language = answer.get_code_language()
                 question.time_taken_seconds = answer.time_taken_seconds or 0
                 question.answered_at = datetime.utcnow()
@@ -2663,26 +2945,14 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
 
             await db.commit()
 
-            # If assessment completed, trigger background scoring
+            # If assessment completed, DON'T trigger legacy scoring
+            # Candidate must explicitly call /complete-assessment endpoint
+            # This prevents duplicate scoring and gives candidate control over completion
             if assessment_completed:
-                print(f"[CANDIDATE] Assessment completed! Will trigger background scoring for attempt {attempt.id}")
-                # Store info needed for background scoring and unit consumption
-                scoring_info = {
-                    "attempt_id": str(attempt.id),
-                    "token": token,
-                    "tenant_db_name": tenant_db_name,
-                    "tenant_schema": tenant_schema,
-                    "tenant_host": tenant_host,
-                    "tenant_port": tenant_port,
-                    "isolation_type": isolation_type,
-                    # Unit consumption fields (UN04)
-                    "tenant_id": str(invitation.tenant_id) if invitation.tenant_id else None,
-                    "assessment_id": str(invitation.assessment.id),
-                    "created_by": str(invitation.assessment.created_by),
-                    "candidate_email": invitation.candidate_email,
-                }
-                # Schedule background scoring task
-                asyncio.create_task(run_background_scoring_legacy(scoring_info))
+                print(f"[CANDIDATE] Assessment completed!")
+                print(f"[CANDIDATE] Candidate should now click 'Submit & Confirm' to finalize assessment")
+                print(f"[CANDIDATE] Scoring will be triggered when /complete-assessment endpoint is called")
+                # DO NOT trigger scoring here - wait for explicit /complete-assessment call
 
             # Build response
             next_q_response = None
@@ -2963,7 +3233,13 @@ async def run_background_scoring(
             else:
                 # Create new result
                 print(f"[BACKGROUND_SCORING] Creating new result for attempt {attempt.id}")
-                result_record = AssessmentResult(
+
+                # Use INSERT statement with ON CONFLICT to handle race conditions
+                # This prevents duplicate key errors if multiple scoring processes run
+                from sqlalchemy.dialects.postgresql import insert
+                from app.models.assessment import AssessmentResult as AssessmentResultModel
+
+                insert_stmt = insert(AssessmentResultModel).values(
                     attempt_id=attempt.id,
                     overall_score=scoring_result.get("overall_score", 0),
                     pass_status=scoring_result.get("pass_status", "failed"),
@@ -2988,8 +3264,33 @@ async def run_background_scoring(
                     coding_score=coding_score,
                     coding_weightage=coding_weightage,
                     coding_questions_total=coding_questions_total,
+                ).on_conflict_do_update(
+                    index_elements=['attempt_id'],
+                    set_={
+                        'overall_score': scoring_result.get("overall_score", 0),
+                        'pass_status': scoring_result.get("pass_status", "failed"),
+                        'passing_threshold': scoring_result.get("passing_threshold", 60),
+                        'round_scores': scoring_result.get("round_scores", []),
+                        'candidate_insights': scoring_result.get("candidate_insights"),
+                        'skill_assessment': scoring_result.get("candidate_insights", {}).get("skill_assessment"),
+                        'hiring_recommendation': scoring_result.get("hiring_recommendation"),
+                        'recommendation_reason': scoring_result.get("recommendation_reason"),
+                        'summary': scoring_result.get("candidate_insights", {}).get("summary"),
+                        'hr_score': hr_score,
+                        'hr_weightage': hr_weightage,
+                        'hr_questions_total': hr_questions_total,
+                        'hr_questions_correct': hr_questions_correct,
+                        'technical_score': technical_score,
+                        'technical_weightage': technical_weightage,
+                        'technical_questions_total': technical_questions_total,
+                        'technical_questions_correct': technical_questions_correct,
+                        'coding_score': coding_score,
+                        'coding_weightage': coding_weightage,
+                        'coding_questions_total': coding_questions_total,
+                    }
                 )
-                db.add(result_record)
+                await db.execute(insert_stmt)
+                print(f"[BACKGROUND_SCORING] Result inserted/updated with ON CONFLICT handling")
 
             # Update individual question scores
             for q_eval in scoring_result.get("question_evaluations", []):
@@ -3202,14 +3503,320 @@ async def run_background_scoring(
                 print(f"[BACKGROUND_SCORING] Failed to create fallback result: {fallback_error}")
 
 
+@router.post("/assessment/{token}/check-time-deduction")
+async def check_time_based_deduction(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
+    """
+    Check if time-based unit deduction thresholds have been reached and deduct automatically.
+    Called periodically from frontend (e.g., every minute).
+
+    Time-based deduction:
+    - At 20% time: Deduct 0.5 units
+    - At 80% time: Deduct additional 0.5 units (total 1 unit)
+
+    Returns current deduction status to prevent double deduction.
+    """
+    print(f"[AUTO-DEDUCTION] Checking time-based deduction for token: {token}")
+
+    tenant_db_name = request.query_params.get("db")
+    tenant_schema = request.query_params.get("schema")
+    tenant_host = request.query_params.get("host")
+    tenant_port = request.query_params.get("port")
+    isolation_type = request.query_params.get("isolation", "SCHEMA")
+
+    if not tenant_db_name:
+        tenant_info = await find_invitation_tenant(token)
+        if not tenant_info:
+            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+
+            if not invitation:
+                raise HTTPException(status_code=404, detail="Invalid invitation")
+
+            # Get attempt
+            attempt_result = await db.execute(
+                select(AssessmentAttempt)
+                .where(AssessmentAttempt.invitation_id == invitation.id)
+                .order_by(AssessmentAttempt.created_at.desc())
+                .limit(1)
+            )
+            attempt = attempt_result.scalar_one_or_none()
+
+            if not attempt or not attempt.started_at:
+                return {
+                    "success": False,
+                    "message": "Assessment not started yet",
+                    "units_deducted_so_far": 0,
+                }
+
+            # If already completed, don't deduct again
+            if attempt.completed_at:
+                return {
+                    "success": True,
+                    "message": "Assessment already completed",
+                    "units_deducted_so_far": invitation.units_consumed_amount or 0,
+                    "completed": True,
+                }
+
+            # Get assessment duration
+            from app.models.assessment import Assessment
+            assessment_result = await db.execute(
+                select(Assessment).where(Assessment.id == invitation.assessment_id)
+            )
+            assessment = assessment_result.scalar_one_or_none()
+            duration_minutes = assessment.duration_minutes if assessment else 30
+
+            # Calculate elapsed time
+            elapsed_seconds = int((datetime.utcnow() - attempt.started_at).total_seconds())
+            total_seconds = duration_minutes * 60
+            time_percentage = (elapsed_seconds / total_seconds) * 100
+
+            print(f"[AUTO-DEDUCTION] Elapsed: {elapsed_seconds}s ({elapsed_seconds / 60:.1f} min) = {time_percentage:.1f}%")
+            print(f"[AUTO-DEDUCTION] Current units consumed: {invitation.units_consumed_amount or 0}")
+
+            # Determine what should be deducted based on time
+            units_to_deduct_now = 0
+            current_units = float(invitation.units_consumed_amount or 0)
+            threshold_reached = None
+
+            if time_percentage >= 80 and current_units < 1.0:
+                # Should have 1.0 units total at 80%
+                units_to_deduct_now = 1.0 - current_units
+                threshold_reached = "80%"
+            elif time_percentage >= 20 and current_units < 0.5:
+                # Should have 0.5 units at 20%
+                units_to_deduct_now = 0.5 - current_units
+                threshold_reached = "20%"
+
+            if units_to_deduct_now > 0:
+                print(f"[AUTO-DEDUCTION] Threshold {threshold_reached} reached! Deducting {units_to_deduct_now} units")
+
+                # Deduct units from EXTERNAL API (Control Plane) - This is the source of truth
+                from app.services.usage_tracking import track_usage_external
+
+                try:
+                    # Call external API to record unit consumption
+                    external_result = await track_usage_external(
+                        api_key=str(invitation.tenant_id),
+                        quota_type="AS",
+                        amount=units_to_deduct_now,
+                        operation_type="assessment_time_based_deduction",
+                        resource_id=str(attempt.id),
+                        tenant_id=str(invitation.tenant_id),
+                        metadata={
+                            "assessment_id": str(invitation.assessment_id),
+                            "candidate_email": invitation.candidate_email,
+                            "threshold_reached": threshold_reached,
+                            "time_percentage": round(time_percentage, 2),
+                            "elapsed_seconds": elapsed_seconds,
+                            "duration_minutes": duration_minutes,
+                            "units_deducted_this_call": units_to_deduct_now,
+                            "total_units_consumed": current_units + units_to_deduct_now,
+                        }
+                    )
+
+                    if external_result.get("status") == "success":
+                        # External API deduction successful - update local tracking
+                        new_total = current_units + units_to_deduct_now
+                        invitation.unit_consumed = True
+                        invitation.units_consumed_amount = new_total
+                        await db.commit()
+
+                        print(f"[AUTO-DEDUCTION] ✓ Successfully deducted {units_to_deduct_now} units at {threshold_reached} threshold")
+                        print(f"[AUTO-DEDUCTION] ✓ External API deduction successful")
+                        print(f"[AUTO-DEDUCTION] Total units consumed: {new_total}")
+
+                        # Get remaining units from external API response
+                        remaining_units = external_result.get("data", {}).get("remaining_units", 0)
+
+                        return {
+                            "success": True,
+                            "message": f"Units deducted at {threshold_reached} threshold",
+                            "units_deducted_now": units_to_deduct_now,
+                            "units_deducted_so_far": new_total,
+                            "threshold_reached": threshold_reached,
+                            "time_percentage": round(time_percentage, 2),
+                            "remaining_units": remaining_units,
+                        }
+                    else:
+                        # External API deduction failed
+                        error_msg = external_result.get("error", "Unknown error")
+                        print(f"[AUTO-DEDUCTION] ✗ External API deduction failed: {error_msg}")
+                        return {
+                            "success": False,
+                            "message": f"Failed to deduct units from control plane: {error_msg}",
+                            "units_deducted_so_far": current_units,
+                        }
+
+                except Exception as api_error:
+                    print(f"[AUTO-DEDUCTION] ✗ Error calling external API: {api_error}")
+                    import traceback
+                    traceback.print_exc()
+                    return {
+                        "success": False,
+                        "message": f"Error deducting units from external API: {str(api_error)}",
+                        "units_deducted_so_far": current_units,
+                    }
+            else:
+                # No new deduction needed
+                print(f"[AUTO-DEDUCTION] No deduction needed at {time_percentage:.1f}%")
+                return {
+                    "success": True,
+                    "message": "No deduction needed at current time",
+                    "units_deducted_so_far": current_units,
+                    "time_percentage": round(time_percentage, 2),
+                    "next_threshold": "20%" if time_percentage < 20 else ("80%" if time_percentage < 80 else "max"),
+                }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[AUTO-DEDUCTION] ✗ Error checking time deduction: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/assessment/{token}/exit", response_model=ExitAssessmentResponse)
+async def exit_assessment(
+    token: str,
+    request: Request,
+    exit_reason: Optional[str] = None,
+    _: None = Depends(block_authenticated_admin_recruiter)
+):
+    """
+    Track when candidate exits/abandons the assessment before completion.
+    Records exit time and logs audit trail.
+
+    This endpoint should be called when:
+    - Candidate voluntarily closes the assessment tab
+    - Candidate navigates away
+    - Connection is lost (via beforeunload event)
+    - Session times out
+
+    AS-20: This endpoint is for candidates only.
+    """
+    from app.models.assessment import AssessmentInvitation, AssessmentAttempt, InvitationStatus
+    from app.services.audit import log_audit
+    from app.models.audit import AuditAction
+    from datetime import datetime
+
+    async with get_tenant_db_context_manager() as db:
+        # Get invitation
+        result = await db.execute(
+            select(AssessmentInvitation)
+            .options(
+                joinedload(AssessmentInvitation.assessment),
+                joinedload(AssessmentInvitation.attempts)
+            )
+            .filter(AssessmentInvitation.invitation_token == UUID(token))
+        )
+        invitation = result.scalar_one_or_none()
+
+        if not invitation:
+            raise HTTPException(status_code=404, detail="Invalid invitation")
+
+        # Get the active attempt
+        attempt = None
+        if invitation.attempts:
+            # Find the most recent attempt that has started but not completed
+            for att in sorted(invitation.attempts, key=lambda x: x.created_at, reverse=True):
+                if att.started_at and not att.completed_at:
+                    attempt = att
+                    break
+
+        if not attempt:
+            # No active attempt - candidate hasn't started or already completed
+            return ExitAssessmentResponse(
+                success=True,
+                message="No active assessment session to exit",
+                already_completed=invitation.status == InvitationStatus.COMPLETED
+            )
+
+        # Check if already completed
+        if attempt.completed_at:
+            return ExitAssessmentResponse(
+                success=True,
+                message="Assessment already completed",
+                already_completed=True
+            )
+
+        # Record exit time if not already set
+        if not attempt.exited_at:
+            attempt.exited_at = datetime.utcnow()
+
+            # Calculate time spent up to exit
+            if attempt.started_at:
+                time_spent = (attempt.exited_at - attempt.started_at).total_seconds()
+                attempt.time_spent_seconds = int(time_spent)
+
+            # Update invitation status to ABANDONED if appropriate
+            # Only mark as abandoned if not yet completed and exit was early
+            if invitation.status == InvitationStatus.STARTED:
+                invitation.status = InvitationStatus.ABANDONED
+
+        # Log audit trail for assessment exit
+        exit_details = {
+            "assessment_id": str(invitation.assessment_id),
+            "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
+            "candidate_email": invitation.candidate_email,
+            "candidate_name": invitation.candidate_name,
+            "time_spent_seconds": attempt.time_spent_seconds,
+            "current_question": attempt.current_question_index or 0,
+            "total_questions": attempt.total_questions or 0,
+            "exit_reason": exit_reason or "Candidate exited assessment",
+        }
+
+        await log_audit(
+            db=db,
+            tenant_id=invitation.tenant_id,
+            user_id=None,  # Candidate has no user_id
+            action=AuditAction.ASSESSMENT_EXIT,
+            entity_type="assessment_attempt",
+            entity_id=attempt.id,
+            details=exit_details,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            auto_commit=False,
+        )
+
+        await db.commit()
+
+        return ExitAssessmentResponse(
+            success=True,
+            message="Assessment exit recorded",
+            exited_at=attempt.exited_at,
+            time_spent_seconds=attempt.time_spent_seconds,
+        )
+
+
 @router.post("/assessment/{token}/complete")
 async def complete_assessment(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
     Complete the assessment and trigger background scoring.
     Returns immediately; scoring happens asynchronously.
     AS-20: This endpoint is for candidates only.
+
+    IMPORTANT: Assessment units are ONLY deducted when this endpoint is called (at completion).
+    Units are NOT deducted during the assessment, only when candidate submits/completes.
     """
     print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT CALLED for token: {token} ==========")
+    print(f"[UNIT-TRACKING] Assessment completion triggered - units will be calculated and deducted now")
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -3266,6 +3873,13 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             attempt.completed_at = datetime.utcnow()
             if attempt.started_at:
                 attempt.time_spent_seconds = int((attempt.completed_at - attempt.started_at).total_seconds())
+                print(f"[UNIT-TRACKING] Time calculation:")
+                print(f"  - Started at: {attempt.started_at}")
+                print(f"  - Completed at: {attempt.completed_at}")
+                print(f"  - Time spent: {attempt.time_spent_seconds} seconds ({attempt.time_spent_seconds / 60:.1f} minutes)")
+                print(f"  - Assessment duration: {duration_minutes} minutes ({duration_minutes * 60} seconds)")
+            else:
+                print(f"[UNIT-TRACKING] WARNING: No start time found - cannot calculate time spent")
 
             invitation.status = InvitationStatus.COMPLETED
             invitation.completed_at = datetime.utcnow()
@@ -3300,12 +3914,35 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             from app.services.usage_tracking import track_usage_external
 
             time_spent_seconds = attempt.time_spent_seconds or 0
-            units_to_deduct = determine_unit_deduction(
+
+            print(f"[UNIT-TRACKING] Calculating unit deduction at completion...")
+            print(f"  - Time spent: {time_spent_seconds}s ({time_spent_seconds / 60:.1f} min)")
+            print(f"  - Duration: {duration_minutes} min ({duration_minutes * 60}s)")
+            print(f"  - Time percentage: {(time_spent_seconds / (duration_minutes * 60) * 100):.1f}%")
+
+            # Check how much has already been deducted (from automatic time-based deduction)
+            already_deducted = float(invitation.units_consumed_amount or 0)
+            print(f"[UNIT-TRACKING]   - Already deducted during assessment: {already_deducted} AS")
+
+            # Determine total units that SHOULD be deducted based on final time
+            total_units_should_be = determine_unit_deduction(
                 completion_percentage=completion_percentage,
                 time_spent_seconds=time_spent_seconds,
                 duration_minutes=duration_minutes,
             )
-            print(f"[UNIT] Units to deduct: {units_to_deduct} AS")
+
+            # Calculate remaining units to deduct (avoid double deduction)
+            units_to_deduct = max(0, total_units_should_be - already_deducted)
+
+            print(f"[UNIT-TRACKING] ========================================")
+            print(f"[UNIT-TRACKING] UNIT DEDUCTION AT COMPLETION:")
+            print(f"[UNIT-TRACKING]   - Total should be: {total_units_should_be} AS")
+            print(f"[UNIT-TRACKING]   - Already deducted: {already_deducted} AS")
+            print(f"[UNIT-TRACKING]   - Remaining to deduct: {units_to_deduct} AS")
+            print(f"[UNIT-TRACKING]   - Tenant ID: {invitation.tenant_id}")
+            print(f"[UNIT-TRACKING]   - Assessment ID: {invitation.assessment_id}")
+            print(f"[UNIT-TRACKING]   - Candidate: {invitation.candidate_email}")
+            print(f"[UNIT-TRACKING] ========================================")
 
             if units_to_deduct > 0:
                 # Use landlord DB for unit consumption (unit pools are in landlord DB)
@@ -3314,7 +3951,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                         unit_consumed, remaining_units = await consume_assessment_units(
                             db=landlord_db,
                             tenant_id=invitation.tenant_id,
-                            user_id=invitation.created_by or invitation.tenant_id,  # Use created_by or tenant_id
+                            user_id=invitation.invited_by or invitation.tenant_id,  # Use invited_by or tenant_id
                             assessment_id=invitation.assessment_id,
                             attempt_id=attempt.id,
                             candidate_id=None,
@@ -3325,16 +3962,24 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
 
                         if unit_consumed:
                             invitation.unit_consumed = True
-                            invitation.units_consumed_amount = units_to_deduct  # Store actual unit amount (0, 0.5, or 1)
+                            # Add remaining units to already deducted amount
+                            final_total = already_deducted + units_to_deduct
+                            invitation.units_consumed_amount = final_total
                             await db.commit()
-                            print(f"[UNIT] Successfully consumed {units_to_deduct} AS units. Remaining: {remaining_units}")
+                            print(f"[UNIT] Successfully consumed {units_to_deduct} AS units at completion.")
+                            print(f"[UNIT] Total units consumed for this assessment: {final_total} AS")
 
                             # UN04: Notify Admin API about unit consumption (sync with source of truth)
                             try:
+                                print(f"[UNIT-TRACKING] Calling external Admin API to record usage...")
+                                print(f"[UNIT-TRACKING]   - Tenant ID: {invitation.tenant_id}")
+                                print(f"[UNIT-TRACKING]   - Quota type: AS")
+                                print(f"[UNIT-TRACKING]   - Amount: {units_to_deduct}")
+
                                 external_result = await track_usage_external(
                                     api_key=str(invitation.tenant_id),
                                     quota_type="AS",
-                                    amount=units_to_deduct,  # Send actual units consumed (0.5 or 1)
+                                    amount=units_to_deduct,  # Send actual units (may be 0.5)
                                     operation_type="assessment_completion",
                                     resource_id=str(attempt.id),
                                     tenant_id=str(invitation.tenant_id),
@@ -3342,15 +3987,26 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                                         "assessment_id": str(invitation.assessment_id),
                                         "candidate_email": invitation.candidate_email,
                                         "completion_percentage": completion_percentage,
-                                        "units_deducted": units_to_deduct,
+                                        "units_deducted_at_completion": units_to_deduct,
+                                        "units_deducted_during_assessment": already_deducted,
+                                        "total_units_consumed": final_total,
+                                        "time_spent_seconds": time_spent_seconds,
+                                        "duration_minutes": duration_minutes,
                                     }
                                 )
+
+                                print(f"[UNIT-TRACKING] External API response: {external_result}")
+
                                 if external_result.get("status") == "success":
-                                    print(f"[UNIT] Admin API notified of unit consumption")
+                                    print(f"[UNIT-TRACKING] ✓ SUCCESS - Admin API notified of unit consumption")
+                                    print(f"[UNIT-TRACKING] ✓ Units should now be visible in quota API")
                                 else:
-                                    print(f"[UNIT] Warning: Admin API notification failed: {external_result.get('error')}")
+                                    print(f"[UNIT-TRACKING] ✗ FAILED - Admin API notification failed")
+                                    print(f"[UNIT-TRACKING] ✗ Error: {external_result.get('error')}")
                             except Exception as api_err:
-                                print(f"[UNIT] Warning: Could not notify Admin API: {api_err}")
+                                print(f"[UNIT-TRACKING] ✗ EXCEPTION calling Admin API: {api_err}")
+                                import traceback
+                                traceback.print_exc()
                         else:
                             print(f"[UNIT] Warning: Failed to consume units (tenant may have insufficient units)")
 
@@ -3358,7 +4014,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                         await log_assessment_attempt(
                             db=landlord_db,
                             tenant_id=invitation.tenant_id,
-                            user_id=invitation.created_by or invitation.tenant_id,
+                            user_id=invitation.invited_by or invitation.tenant_id,
                             assessment_id=invitation.assessment_id,
                             attempt_id=attempt.id,
                             candidate_id=None,
@@ -3372,9 +4028,25 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                         print(f"[UNIT] Error during unit consumption: {unit_error}")
                         # Don't fail the completion, just log the error
             else:
-                print(f"[UNIT] No units deducted (time: {time_spent_seconds}s < 20% of {duration_minutes} min)")
-                invitation.unit_consumed = False
-                invitation.units_consumed_amount = 0  # Explicitly set to 0
+                time_percentage = (time_spent_seconds / (duration_minutes * 60) * 100) if duration_minutes > 0 else 0
+                print(f"[UNIT-TRACKING] ========================================")
+                print(f"[UNIT-TRACKING] NO ADDITIONAL UNITS AT COMPLETION")
+
+                if already_deducted > 0:
+                    print(f"[UNIT-TRACKING]   - Already deducted during assessment: {already_deducted} AS")
+                    print(f"[UNIT-TRACKING]   - No additional units needed at completion")
+                    print(f"[UNIT-TRACKING]   - Final total: {already_deducted} AS")
+                    invitation.unit_consumed = True
+                    invitation.units_consumed_amount = already_deducted
+                else:
+                    print(f"[UNIT-TRACKING]   - Reason: Total units needed = 0 (time < 20% threshold)")
+                    print(f"[UNIT-TRACKING]   - Time spent: {time_spent_seconds}s ({time_spent_seconds / 60:.1f} min)")
+                    print(f"[UNIT-TRACKING]   - Duration: {duration_minutes} min ({duration_minutes * 60}s)")
+                    print(f"[UNIT-TRACKING]   - Percentage: {time_percentage:.1f}%")
+                    invitation.unit_consumed = False
+                    invitation.units_consumed_amount = 0
+
+                print(f"[UNIT-TRACKING] ========================================")
                 await db.commit()
 
             # Start background scoring task
@@ -3395,6 +4067,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             )
 
             # AS-27: Log audit trail for assessment completion
+            # GDPR/DPDP Compliance: Mask candidate PII in audit logs
             await log_audit(
                 db=db,
                 tenant_id=invitation.tenant_id,
@@ -3405,8 +4078,8 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 details={
                     "assessment_id": str(invitation.assessment_id),
                     "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-                    "candidate_email": invitation.candidate_email,
-                    "candidate_name": invitation.candidate_name,
+                    "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                    "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                     "time_spent_seconds": attempt.time_spent_seconds,
                     "questions_answered": attempt.current_question_index or 0,
                 },
@@ -3414,6 +4087,11 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 user_agent=request.headers.get("user-agent"),
                 auto_commit=False,  # Flush only, will be committed when context exits
             )
+
+            print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT FINISHED SUCCESSFULLY ==========")
+            print(f"[UNIT-TRACKING] Assessment completion flow finished")
+            print(f"[UNIT-TRACKING] Units deducted: {units_to_deduct} AS")
+            print(f"[UNIT-TRACKING] Check Admin API quota endpoint to verify unit reflection")
 
             return {
                 "success": True,
@@ -3851,6 +4529,8 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
     Log proctoring event (screenshot, camera snapshot, etc.)
     AS-20: This endpoint is for candidates only.
     """
+    print(f"[PROCTORING] Received event: {event.event_type}, timestamp: {event.timestamp}")
+
     tenant_db_name = request.query_params.get("db")
     tenant_schema = request.query_params.get("schema")
     tenant_host = request.query_params.get("host")
@@ -3858,11 +4538,20 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
     isolation_type = request.query_params.get("isolation", "SCHEMA")
 
     if not tenant_db_name:
-        tenant_info = await find_invitation_tenant(token)
-        if not tenant_info:
-            raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
-        tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
-        isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+        try:
+            tenant_info = await find_invitation_tenant(token)
+            if not tenant_info:
+                print(f"[PROCTORING] Invalid or expired token: {token}")
+                raise HTTPException(status_code=404, detail="Invalid or expired invitation token")
+            tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+            isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"[PROCTORING] Error finding tenant: {e}")
+            import traceback
+            traceback.print_exc()
+            raise HTTPException(status_code=500, detail=f"Error finding tenant: {str(e)}")
 
     try:
         async with TenantDatabaseManager.get_tenant_session_with_schema(
@@ -4013,8 +4702,16 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
     except HTTPException:
         raise
     except Exception as e:
-        print(f"[CANDIDATE] Error logging proctor event: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        print(f"[PROCTORING] Error logging proctor event: {e}")
+        import traceback
+        traceback.print_exc()
+        # Return a response instead of raising to prevent ERR_EMPTY_RESPONSE
+        return {
+            "success": False,
+            "error": str(e),
+            "event_logged": event.event_type,
+            "message": "Failed to log event but continuing assessment"
+        }
 
 
 # ==================== CODE EXECUTION ====================

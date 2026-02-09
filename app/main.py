@@ -20,6 +20,7 @@ from app.routers import (
     folders,
     ai_talent_match,
     resume_scoring,
+    scoring_retry,
     assessments,
     reports,
     signup,
@@ -28,6 +29,7 @@ from app.routers import (
     rbac,
     master_data,
     audits,
+    audit_enforcement,
     subscription,
     support_tickets,
     internal_tickets,
@@ -53,9 +55,12 @@ from app.routers import (
     notifications,
     websocket,
     user_settings,
+    user_column_preferences,
     sessions,
     api_keys,
     integrations,
+    webhooks,
+    disputes,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -227,38 +232,56 @@ async def sync_role_tags_for_all_tenants():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events"""
-    # Startup
-    await init_db()
-
-    # Create upload directory if it doesn't exist
-    import os
     try:
-        os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
-        print(f"[STARTUP] Upload directory ready: {settings.UPLOAD_DIR}")
+        # Startup
+        print("[STARTUP] Step 1: Initializing database...")
+        await init_db()
+        print("[STARTUP] Step 1 complete: Database initialized")
+
+        # Create upload directory if it doesn't exist
+        print("[STARTUP] Step 2: Creating upload directory...")
+        import os
+        try:
+            os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+            print(f"[STARTUP] Upload directory ready: {settings.UPLOAD_DIR}")
+        except Exception as e:
+            print(f"[STARTUP] Warning: Could not create upload directory: {e}")
+        print("[STARTUP] Step 2 complete")
+
+        # Run Alembic migrations on landlord database first
+        print("[STARTUP] Step 3: Running Alembic migrations...")
+        try:
+            from app.alembic_runner import run_landlord_migrations
+            import asyncio
+            print("[STARTUP] Running Alembic migrations on landlord database...")
+            await asyncio.get_event_loop().run_in_executor(None, run_landlord_migrations)
+            print("[STARTUP] Landlord Alembic migrations complete")
+        except Exception as e:
+            print(f"[STARTUP] Alembic landlord migration warning: {e}")
+        print("[STARTUP] Step 3 complete")
+
+        # Run auto-migrations for all tenants BEFORE serving requests
+        # This prevents deadlocks from concurrent migrations with user requests
+        print("[STARTUP] Step 4: Running tenant migrations...")
+        await run_auto_migrations_for_all_tenants()
+        print("[STARTUP] Step 4 complete: Tenant migrations finished")
+
+        # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
+        # This ensures all users have correct role tags without manual intervention
+        # TEMP DISABLED: await sync_role_tags_for_all_tenants()
+
+        print("[STARTUP] Step 5: About to yield (start serving requests)...")
+        print("[STARTUP] ✅ APPLICATION STARTUP COMPLETE - Server is ready!")
+        yield
+        print("[STARTUP] Shutdown: Application shutting down...")
     except Exception as e:
-        print(f"[STARTUP] Warning: Could not create upload directory: {e}")
-
-    # Run Alembic migrations on landlord database first
-    try:
-        from app.alembic_runner import run_landlord_migrations
-        import asyncio
-        print("[STARTUP] Running Alembic migrations on landlord database...")
-        await asyncio.get_event_loop().run_in_executor(None, run_landlord_migrations)
-        print("[STARTUP] Landlord Alembic migrations complete")
-    except Exception as e:
-        print(f"[STARTUP] Alembic landlord migration warning: {e}")
-
-    # Run auto-migrations for all tenants BEFORE serving requests
-    # This prevents deadlocks from concurrent migrations with user requests
-    await run_auto_migrations_for_all_tenants()
-
-    # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
-    # This ensures all users have correct role tags without manual intervention
-    # TEMP DISABLED: await sync_role_tags_for_all_tenants()
-
-    yield
-    # Shutdown logic (if needed)
-    pass
+        print(f"[STARTUP] ❌ FATAL ERROR during startup: {e}")
+        import traceback
+        traceback.print_exc()
+        raise
+    finally:
+        # Shutdown logic (if needed)
+        pass
 
 
 app = FastAPI(
@@ -325,9 +348,38 @@ async def cors_error_middleware(request: Request, call_next):
         traceback.print_exc()
         error_response = JSONResponse(
             status_code=500,
-            content={"detail": str(exc), "type": type(exc).__name__}
+            content={"detail": "Internal server error. Please contact support."}
         )
         return add_cors_headers_to_response(error_response)
+
+
+@app.middleware("http")
+async def permission_version_middleware(request: Request, call_next):
+    """
+    ✅ NEW: Add permission version header to responses for frontend cache invalidation.
+    This allows the frontend to detect when user permissions have changed.
+    """
+    response = await call_next(request)
+
+    # Only add version header for authenticated requests
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        try:
+            from jose import jwt
+            from app.config import settings
+
+            token = auth_header.split(" ")[1]
+            payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+
+            # Extract permission version from JWT
+            permission_version = payload.get("permission_version")
+            if permission_version:
+                response.headers["X-Permission-Version"] = str(permission_version)
+        except Exception:
+            # Silently fail - don't break the request
+            pass
+
+    return response
 
 
 # ---------------------------
@@ -355,7 +407,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
     return JSONResponse(
         status_code=500,
-        content={"detail": str(exc)},
+        content={"detail": "Internal server error. Please contact support."},
         headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
@@ -390,6 +442,7 @@ app.include_router(resumes.router, prefix="/api/v1/resumes", tags=["Resumes"])
 app.include_router(folders.router, prefix="/api/v1/folders", tags=["Folders"])
 app.include_router(ai_talent_match.router, prefix="/api/v1/ai-match", tags=["AI Talent Match"])
 app.include_router(resume_scoring.router, prefix="/api/v1/scoring", tags=["Resume Scoring"])
+app.include_router(scoring_retry.router, prefix="", tags=["Resume Scoring - Retry"])
 app.include_router(assessments.router, prefix="/api/v1/assessments", tags=["Assessments"])
 app.include_router(proctoring.router, prefix="/api/v1/proctoring", tags=["Proctoring"])
 app.include_router(reports.router, prefix="/api/v1/reports", tags=["Reports & Exports"])
@@ -402,7 +455,7 @@ app.include_router(subscription.router, prefix="/api/v1/subscription", tags=["Su
 app.include_router(subscription.router, prefix="/api/v1/subscriptions", tags=["Subscription & Usage"])  # Plural alias
 app.include_router(support_tickets.router, prefix="/api/v1/support-tickets", tags=["Support Tickets"])
 app.include_router(internal_tickets.router, prefix="/api/v1/internal-tickets", tags=["Internal Support Tickets"])
-app.include_router(websocket.router, tags=["WebSocket"])  # Real-time notifications
+app.include_router(websocket.router, prefix="/api/v1", tags=["WebSocket"])  # Real-time notifications
 app.include_router(usage.router, prefix="/api/v1/usage", tags=["Usage Tracking"])
 app.include_router(external_usage.router, prefix="/api/v1/external/usage", tags=["External Usage (API Key Auth)"])
 app.include_router(addons.router, prefix="/api/v1/addons", tags=["Addons"])
@@ -420,12 +473,16 @@ app.include_router(sql_executor.router, tags=["SQL Executor (Assessment)"])
 app.include_router(consent.router, prefix="/api/v1/consent", tags=["Candidate Consent Logging"])
 app.include_router(agreement.router, prefix="/api/v1/agreements", tags=["Tenant Agreement Logging"])
 app.include_router(compliance.router, prefix="/api/v1/compliance", tags=["Compliance & Audit Enforcement"])
+app.include_router(audit_enforcement.router, prefix="/api/v1", tags=["Audit Enforcement & Immutability"])
 app.include_router(chat.router, prefix="/api/v1", tags=["Team Chat"])
 app.include_router(notifications.router, prefix="/api/v1", tags=["Notifications"])
 app.include_router(user_settings.router, prefix="/api/v1/user-settings", tags=["User Settings"])
+app.include_router(user_column_preferences.router, prefix="/api/v1", tags=["User Column Preferences (RS-15)"])
 app.include_router(sessions.router, prefix="/api/v1/sessions", tags=["User Sessions"])
 app.include_router(api_keys.router, prefix="/api/v1/api-keys", tags=["API Keys"])
 app.include_router(integrations.router, prefix="/api/v1/integrations", tags=["Integrations"])
+app.include_router(webhooks.router, prefix="/api/v1", tags=["Webhooks"])
+app.include_router(disputes.router, prefix="/api/v1", tags=["Disputes"])
 
 
 # ---------------------------

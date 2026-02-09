@@ -11,7 +11,7 @@ from datetime import datetime
 
 from app.database import get_db
 from app.services.reports import ReportService
-from app.dependencies import get_current_user, require_permission
+from app.dependencies import get_current_user, require_permission, get_tenant_db
 from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -19,10 +19,91 @@ from app.models.audit import AuditAction
 router = APIRouter()
 
 
+@router.get("/test-pdf/{assessment_id}")
+async def test_pdf_generation(
+    assessment_id: str,
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    TEST ENDPOINT - No auth required
+    Test PDF generation with hardcoded tenant ID
+    """
+    from uuid import UUID as UUIDClass
+    from app.tenant_db import TenantDatabaseManager
+    from sqlalchemy import text
+
+    # Hardcoded tenant ID for testing
+    tenant_id = UUIDClass("5159ef6b-61b5-4aec-ab9d-eb1e0549b8de")
+    assessment_uuid = UUIDClass(assessment_id)
+
+    # Get tenant database session
+    shared_db_name = "talentflow_trail"
+    schema_name = f"tenant_{str(tenant_id).replace('-', '_')}"
+
+    async with TenantDatabaseManager.get_tenant_session_with_schema(
+        database_name=shared_db_name,
+        schema_name=schema_name,
+        isolation_type="SCHEMA"
+    ) as session:
+        try:
+            # Test 1: Check if we can query assessments
+            result = await session.execute(
+                text("SELECT id, title, tenant_id FROM assessments WHERE id = :id"),
+                {"id": assessment_uuid}
+            )
+            row = result.fetchone()
+
+            if not row:
+                return {
+                    "status": "error",
+                    "message": f"Assessment {assessment_id} not found in schema {schema_name}",
+                    "schema": schema_name,
+                    "tenant_id": str(tenant_id)
+                }
+
+            # Test 2: Try to generate PDF
+            from app.services.reports import ReportService
+            report_service = ReportService(session)
+
+            pdf_result = await report_service.export_assessment_report(
+                assessment_id=assessment_uuid,
+                tenant_id=tenant_id,
+                user_id=tenant_id,  # Use tenant_id as dummy user_id
+                format="pdf"
+            )
+
+            if pdf_result and pdf_result.get("pdf_bytes"):
+                return {
+                    "status": "success",
+                    "message": "PDF generated successfully!",
+                    "assessment_id": assessment_id,
+                    "assessment_title": row.title,
+                    "schema": schema_name,
+                    "pdf_size_bytes": len(pdf_result["pdf_bytes"]),
+                    "filename": pdf_result.get("filename")
+                }
+            else:
+                return {
+                    "status": "error",
+                    "message": "PDF generation returned no data",
+                    "assessment_id": assessment_id
+                }
+
+        except Exception as e:
+            import traceback
+            return {
+                "status": "error",
+                "message": str(e),
+                "traceback": traceback.format_exc(),
+                "assessment_id": assessment_id,
+                "schema": schema_name
+            }
+
+
 @router.get("/dashboard")
 async def get_dashboard_stats(
     current_user: User = Depends(require_permission("can_view_analytics")),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Get dashboard statistics.
@@ -38,7 +119,7 @@ async def get_analytics(
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
     current_user: User = Depends(require_permission("can_view_analytics")),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Get detailed analytics data.
@@ -55,7 +136,7 @@ async def get_analytics(
 async def get_usage_report(
     period: str = Query("month", description="day, week, month, year"),
     current_user: User = Depends(require_permission("can_view_analytics")),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Get unit usage report.
@@ -76,7 +157,7 @@ async def get_audit_trail(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
     current_user: User = Depends(require_permission("can_manage_settings")),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Get audit trail logs.
@@ -98,7 +179,7 @@ async def export_jd_report(
     jd_id: UUID,
     format: str = Query("excel", description="excel or pdf"),
     current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Export JD report with all related data.
@@ -129,27 +210,36 @@ async def export_assessment_report(
     assessment_id: UUID,
     request: Request,
     format: str = Query("pdf", description="pdf or excel"),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("can_view_analytics")),  # ✅ FIX: Add permission check
+    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Export assessment report with all results.
     AS-25: Individual PDF report generation.
+
+    **Permissions**: Requires can_view_analytics permission
+    **Allowed Roles**: Tenant Admin, Admin, Recruiter
+    **Blocked Roles**: Viewer, Billing Manager, Standard User, Candidates (not authenticated)
     """
     report_service = ReportService(db)
 
     try:
-        pdf_bytes = await report_service.export_assessment_report(
+        # Generate PDF with enhanced content and metadata
+        pdf_result = await report_service.export_assessment_report(
             assessment_id=assessment_id,
             tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
             format=format,
         )
 
-        if not pdf_bytes:
+        if not pdf_result or not pdf_result.get("pdf_bytes"):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No data available for this assessment"
             )
+
+        pdf_bytes = pdf_result["pdf_bytes"]
+        filename = pdf_result.get("filename", f"Assessment_Report_{assessment_id}.pdf")
 
         # AS-27: Log audit trail for individual PDF generation
         await log_audit(
@@ -161,21 +251,24 @@ async def export_assessment_report(
             entity_id=assessment_id,
             details={
                 "assessment_id": str(assessment_id),
+                "candidate_name": pdf_result.get("candidate_name"),
+                "jd_title": pdf_result.get("jd_title"),
                 "format": format,
                 "export_type": "individual",
                 "generated_by": current_user.email,
+                "filename": filename,
             },
             ip_address=request.client.host if request.client else None,
             user_agent=request.headers.get("user-agent"),
             auto_commit=True,
         )
 
-        # Return PDF as streaming response
+        # Return PDF as streaming response with enhanced filename
         return StreamingResponse(
             BytesIO(pdf_bytes),
             media_type="application/pdf",
             headers={
-                "Content-Disposition": f"attachment; filename=Assessment_Report_{assessment_id}.pdf"
+                "Content-Disposition": f'attachment; filename="{filename}"'
             }
         )
 
@@ -192,16 +285,160 @@ async def export_assessment_report(
         )
 
 
+@router.post("/export/assessment/{assessment_id}/results/bulk")
+async def export_assessment_results_bulk(
+    assessment_id: UUID,
+    result_ids: List[UUID],  # Actually attempt IDs from frontend
+    request: Request,
+    current_user: User = Depends(require_permission("can_view_analytics")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Export multiple candidate results from one assessment as a ZIP file.
+    Used on the assessment results page when selecting multiple candidates.
+
+    NOTE: Despite the parameter name, frontend passes attempt IDs (not result IDs).
+    We look up the corresponding result IDs from the assessment_results table.
+
+    **Permissions**: Requires can_view_analytics permission
+    """
+    if not result_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No attempt IDs provided"
+        )
+
+    if len(result_ids) > 50:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Maximum 50 results can be exported at once"
+        )
+
+    # Generate one PDF per selected result
+    report_service = ReportService(db)
+
+    try:
+        import io
+        import zipfile
+        from sqlalchemy import select
+        from app.models.assessment import AssessmentResult
+
+        # STEP 1: Look up actual result IDs from attempt IDs
+        # Frontend passes attempt IDs, but we need result IDs for PDF generation
+        attempt_to_result_map = {}
+        result_query = await db.execute(
+            select(AssessmentResult).where(AssessmentResult.attempt_id.in_(result_ids))
+        )
+        results_found = result_query.scalars().all()
+
+        for result in results_found:
+            attempt_to_result_map[str(result.attempt_id)] = result.id
+
+        print(f"[BULK PDF] Mapped {len(attempt_to_result_map)} attempt IDs to result IDs")
+
+        # STEP 2: Generate PDFs
+        zip_buffer = io.BytesIO()
+        successful_pdfs = 0
+        failed_results = []
+
+        with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
+            # Generate PDF for each selected attempt
+            for attempt_id in result_ids:
+                try:
+                    # Look up the corresponding result ID
+                    actual_result_id = attempt_to_result_map.get(str(attempt_id))
+
+                    if not actual_result_id:
+                        failed_results.append(str(attempt_id))
+                        print(f"[BULK PDF] ✗ No result found for attempt {attempt_id}")
+                        continue
+
+                    pdf_result = await report_service.export_assessment_report(
+                        assessment_id=assessment_id,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        format="pdf",
+                        result_id=actual_result_id,  # Use the actual result ID
+                    )
+
+                    if pdf_result and pdf_result.get("pdf_bytes"):
+                        filename = pdf_result.get("filename", f"Result_{actual_result_id}.pdf")
+                        zip_file.writestr(filename, pdf_result["pdf_bytes"])
+                        successful_pdfs += 1
+                        print(f"[BULK PDF] ✓ Generated PDF for attempt {attempt_id} (result {actual_result_id}): {filename}")
+                    else:
+                        failed_results.append(str(attempt_id))
+                        print(f"[BULK PDF] ✗ No data for attempt {attempt_id}")
+
+                except Exception as e:
+                    failed_results.append(str(attempt_id))
+                    print(f"[BULK PDF] ✗ Error generating PDF for attempt {attempt_id}: {e}")
+
+        if successful_pdfs == 0:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Failed to generate any PDFs for the selected results"
+            )
+
+        zip_bytes = zip_buffer.getvalue()
+        print(f"[BULK PDF] Generated {successful_pdfs} PDFs, {len(failed_results)} failed")
+
+        # Log audit trail
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.EXPORT_PDF,
+            entity_type="assessment_results_bulk",
+            entity_id=assessment_id,
+            details={
+                "assessment_id": str(assessment_id),
+                "result_ids_requested": len(result_ids),
+                "pdfs_generated": successful_pdfs,
+                "failed_count": len(failed_results),
+                "export_type": "bulk_results",
+            },
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+
+        # Return ZIP file
+        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        return StreamingResponse(
+            BytesIO(zip_bytes),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="Assessment_Results_{timestamp}.zip"'
+            }
+        )
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(e)
+        )
+    except Exception as e:
+        print(f"[REPORTS] Error generating bulk PDFs: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to generate PDF reports"
+        )
+
+
 @router.post("/export/assessments/bulk")
 async def export_assessments_bulk(
     assessment_ids: List[UUID],
     request: Request,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_permission("can_view_analytics")),  # ✅ FIX: Add permission check
+    db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Export multiple assessment reports as a ZIP file.
     AS-26: Bulk PDF report generation.
+
+    **Permissions**: Requires can_view_analytics permission
+    **Allowed Roles**: Tenant Admin, Admin, Recruiter
     """
     if not assessment_ids:
         raise HTTPException(
@@ -221,6 +458,7 @@ async def export_assessments_bulk(
         zip_bytes = await report_service.export_assessment_reports_bulk(
             tenant_id=current_user.tenant_id,
             assessment_ids=assessment_ids,
+            user_id=current_user.id,
         )
 
         if not zip_bytes:

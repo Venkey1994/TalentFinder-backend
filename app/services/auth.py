@@ -49,6 +49,7 @@ class AuthService:
         database_port: int = None,
         schema_name: str = None,
         isolation_type: str = None,
+        permission_version: int = None,
     ) -> str:
         expire = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
         payload = {
@@ -61,6 +62,7 @@ class AuthService:
             "db_port": database_port,
             "schema_name": schema_name,
             "isolation_type": isolation_type,
+            "permission_version": permission_version,  # ✅ NEW: Track permission version for cache invalidation
         }
         return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
@@ -73,6 +75,7 @@ class AuthService:
         database_port: int = None,
         schema_name: str = None,
         isolation_type: str = None,
+        permission_version: int = None,
     ) -> str:
         expire = datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
         payload = {
@@ -85,6 +88,7 @@ class AuthService:
             "db_port": database_port,
             "schema_name": schema_name,
             "isolation_type": isolation_type,
+            "permission_version": permission_version,  # ✅ NEW: Track permission version for cache invalidation
         }
         return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
@@ -106,6 +110,36 @@ class AuthService:
             select(User).where(User.id == user_id, User.is_active == True)
         )
         return result.scalar_one_or_none()
+
+    async def get_user_permission_version(self, tenant_db: AsyncSession, user_id: UUID) -> int:
+        """
+        Get the current permission version for a user.
+        Used for frontend cache invalidation - version increments when permissions change.
+
+        Args:
+            tenant_db: Tenant database session
+            user_id: User ID to get version for
+
+        Returns:
+            Maximum version across all active user_roles for this user (default 1 if no roles)
+        """
+        try:
+            # Get max version from all active roles for this user
+            result = await tenant_db.execute(
+                text("""
+                    SELECT COALESCE(MAX(version), 1) as max_version
+                    FROM user_roles
+                    WHERE user_id = :user_id AND is_active = true
+                """),
+                {"user_id": user_id}
+            )
+            row = result.fetchone()
+            version = row[0] if row else 1
+            print(f"[AUTH] Permission version for user {user_id}: {version}")
+            return version
+        except Exception as e:
+            print(f"[AUTH] Error getting permission version: {e}")
+            return 1  # Default to 1 if error (version column might not exist yet)
 
     async def get_tenant_by_admin_email(self, email: str) -> Optional[Tenant]:
         """Get tenant by admin_email for tenant login.
@@ -576,6 +610,9 @@ class AuthService:
                     can_manage_usage = user_row[39]
                     can_view_internal_db = user_row[40]
 
+                # ✅ NEW: Get permission version for cache invalidation
+                permission_version = await self.get_user_permission_version(tenant_db, user_id)
+
                 # Create tokens with schema info for proper isolation
                 access_token = self.create_access_token(
                     user_id,
@@ -585,6 +622,7 @@ class AuthService:
                     database_port=tenant.database_port,
                     schema_name=tenant.schema_name,
                     isolation_type=tenant.isolation_type,
+                    permission_version=permission_version,
                 )
                 refresh_token = self.create_refresh_token(
                     user_id,
@@ -594,6 +632,7 @@ class AuthService:
                     database_port=tenant.database_port,
                     schema_name=tenant.schema_name,
                     isolation_type=tenant.isolation_type,
+                    permission_version=permission_version,
                 )
 
                 # Update last login
@@ -754,6 +793,18 @@ class AuthService:
         # For tenant users (with db_name), skip session validation
         # Tenant users authenticate against tenant database, not main user_sessions table
         if db_name:
+            # ✅ NEW: Get current permission version
+            permission_version = 1
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    db_name, db_host, db_port
+                ) as tenant_db:
+                    if schema_name:
+                        await tenant_db.execute(text(f'SET search_path TO "{schema_name}", public'))
+                    permission_version = await self.get_user_permission_version(tenant_db, user_id)
+            except Exception as e:
+                print(f"[AUTH] Error getting permission version during refresh: {e}")
+
             # Just create new tokens - the JWT itself is the validation
             new_access_token = self.create_access_token(
                 user_id, tenant_id,
@@ -762,6 +813,7 @@ class AuthService:
                 database_port=db_port,
                 schema_name=schema_name,
                 isolation_type=isolation_type,
+                permission_version=permission_version,
             )
             new_refresh_token = self.create_refresh_token(
                 user_id, tenant_id,
@@ -770,6 +822,7 @@ class AuthService:
                 database_port=db_port,
                 schema_name=schema_name,
                 isolation_type=isolation_type,
+                permission_version=permission_version,
             )
 
             return TokenResponse(
@@ -794,9 +847,10 @@ class AuthService:
         if not user:
             return None
 
-        # Create new tokens
-        new_access_token = self.create_access_token(user.id, user.tenant_id)
-        new_refresh_token = self.create_refresh_token(user.id, user.tenant_id)
+        # Create new tokens (for main database users - no permission versioning)
+        # Main database users don't have tenant RBAC, so permission_version defaults to None
+        new_access_token = self.create_access_token(user.id, user.tenant_id, permission_version=None)
+        new_refresh_token = self.create_refresh_token(user.id, user.tenant_id, permission_version=None)
 
         # Invalidate old session and create new one
         session.is_valid = False
@@ -875,6 +929,20 @@ class AuthService:
 
             await engine.dispose()
 
+            # ✅ NEW: Get permission version for new tenant admin
+            permission_version = 1  # Default for new users
+            try:
+                async with TenantDatabaseManager.get_tenant_session(
+                    tenant.database_name,
+                    settings.DATABASE_HOST,
+                    settings.DATABASE_PORT
+                ) as tenant_db:
+                    if tenant.schema_name:
+                        await tenant_db.execute(text(f'SET search_path TO "{tenant.schema_name}", public'))
+                    permission_version = await self.get_user_permission_version(tenant_db, user_id)
+            except Exception as e:
+                print(f"[AUTH] Could not get permission version for new tenant admin: {e}")
+
             # Create tokens - include isolation_type and schema_name for proper tenant isolation
             access_token = self.create_access_token(
                 user_id=user_id,
@@ -884,6 +952,7 @@ class AuthService:
                 database_port=settings.DATABASE_PORT,
                 schema_name=tenant.schema_name,
                 isolation_type=tenant.isolation_type or "DATABASE",
+                permission_version=permission_version,
             )
             refresh_token = self.create_refresh_token(
                 user_id=user_id,
@@ -893,6 +962,7 @@ class AuthService:
                 database_port=settings.DATABASE_PORT,
                 schema_name=tenant.schema_name,
                 isolation_type=tenant.isolation_type or "DATABASE",
+                permission_version=permission_version,
             )
 
             return {

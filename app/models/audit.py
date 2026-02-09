@@ -26,7 +26,13 @@ class AuditAction(str, enum.Enum):
 
     # Tenant Signup & Plan Selection (PS01)
     TENANT_SIGNUP = "tenant_signup"
+    TENANT_SIGNUP_FAILED = "tenant_signup_failed"
+    SIGNUP_EMAIL_VERIFICATION = "signup_email_verification"
+    SIGNUP_EMAIL_VERIFICATION_FAILED = "signup_email_verification_failed"
+    SIGNUP_REGISTRATION_COMPLETED = "signup_registration_completed"
+    SIGNUP_REGISTRATION_FAILED = "signup_registration_failed"
     PLAN_SELECTION = "plan_selection"
+    PLAN_SELECTION_FAILED = "plan_selection_failed"
     BILLING_CYCLE_SELECTION = "billing_cycle_selection"
 
     # User Management
@@ -57,6 +63,14 @@ class AuditAction(str, enum.Enum):
     RESUME_DELETE = "resume_delete"
     RESUME_VERSION = "resume_version"
     RESUME_MOVE = "resume_move"
+    RESUME_VIEWED = "resume_viewed"           # User views resume details
+    RESUME_SEARCHED = "resume_searched"       # User searches resumes
+    RESUME_DOWNLOADED = "resume_downloaded"   # User downloads resume file
+
+    # Embeddings
+    EMBEDDING_GENERATED = "embedding_generated"  # Embedding created successfully
+    EMBEDDING_FAILED = "embedding_failed"        # Embedding generation failed
+    EMBEDDING_UPDATED = "embedding_updated"      # Embedding regenerated
 
     # Folder
     FOLDER_CREATE = "folder_create"
@@ -77,6 +91,7 @@ class AuditAction(str, enum.Enum):
     ASSESSMENT_PUBLISH = "assessment_publish"
     ASSESSMENT_INVITE = "assessment_invite"
     ASSESSMENT_START = "assessment_start"
+    ASSESSMENT_EXIT = "assessment_exit"  # Candidate exited/abandoned mid-assessment
     ASSESSMENT_COMPLETE = "assessment_complete"
 
     # Master Data
@@ -95,11 +110,26 @@ class AuditAction(str, enum.Enum):
     PAYMENT_METHOD_ADD = "payment_method_add"
     PAYMENT_METHOD_REMOVE = "payment_method_remove"
 
+    # Addon & Usage
+    ADDON_PURCHASE = "addon_purchase"
+    ADDON_PURCHASE_FAILED = "addon_purchase_failed"
+    ADDON_APPROVE = "addon_approve"
+    ADDON_REJECT = "addon_reject"
+    SEATS_PURCHASE = "seats_purchase"
+    SEATS_PURCHASE_FAILED = "seats_purchase_failed"
+    USAGE_RECORDED = "usage_recorded"
+    USAGE_RECORDING_FAILED = "usage_recording_failed"
+    UNIT_CONSUME = "unit_consume"
+    INVOICE_GENERATED = "invoice_generated"
+
     # Subscription Activation & Resource Provisioning (PS02)
     SUBSCRIPTION_ACTIVATION = "subscription_activation"
+    SUBSCRIPTION_ACTIVATION_FAILED = "subscription_activation_failed"
     RESOURCE_PROVISIONING = "resource_provisioning"
+    RESOURCE_PROVISIONING_FAILED = "resource_provisioning_failed"
     PAYMENT_CONFIRMED = "payment_confirmed"
     PAYMENT_FAILED = "payment_failed"
+    PAYMENT_PROCESSING_ERROR = "payment_processing_error"
     ACTIVATION_FAILED = "activation_failed"
     ACTIVATION_ALERT_SENT = "activation_alert_sent"
 

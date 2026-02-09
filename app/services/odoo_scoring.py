@@ -116,27 +116,52 @@ class OdooScoringService:
         else:
             print(f"[ODOO-SCORING] SKIPPING: education (no data provided)")
 
-        # Job Hopping - skip for entry-level candidates (0-1 year experience)
-        # DevRMS rule: "If a Candidate's resume is an Intern or minimal year of experience, do not return Anything"
+        # Job Hopping - skip for entry-level candidates (0-2 years experience)
+        # Business Rule: Job hopping not relevant for entry-level positions (0-2 years)
+        # Only evaluate for mid-level+ positions (3+ years experience)
+        print(f"[JOB-HOPPING-DEBUG] ===== CHECKING JOB HOPPING LOGIC =====")
+        print(f"[JOB-HOPPING-DEBUG] experience_level string: '{experience_level}'")
         skip_job_hopping = False
         exp_lower = experience_level.lower() if experience_level else ""
-        if "entry" in exp_lower or "0-1" in exp_lower or "0-0" in exp_lower or "junior" in exp_lower:
-            skip_job_hopping = True
-        # Also check if experience_min/max indicates entry level (extract from string like "Junior Level (0-2 years)")
+
+        # Extract experience_min and exp_max from string like "Junior Level (0-2 years)" or "Mid Level (3-5 years)"
+        # Use ONLY the numeric extraction to determine if job hopping should be skipped
         if experience_level:
             import re
             match = re.search(r'\((\d+)-(\d+)', experience_level)
             if match:
                 exp_min = int(match.group(1))
-                if exp_min <= 1:
-                    skip_job_hopping = True
+                exp_max = int(match.group(2))
+                print(f"[JOB-HOPPING-DEBUG] Regex extracted: exp_min={exp_min}, exp_max={exp_max}")
+                print(f"[JOB-HOPPING-DEBUG] max(exp_min, exp_max) = {max(exp_min, exp_max)}")
 
+                # Skip job hopping for 0-2 years (entry-level)
+                if max(exp_min, exp_max) <= 2:
+                    skip_job_hopping = True
+                    print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry-level ({exp_min}-{exp_max} years <= 2)")
+                    print(f"[ODOO-SCORING] Job hopping skipped: entry-level ({exp_min}-{exp_max} years <= 2 years)")
+                else:
+                    skip_job_hopping = False
+                    print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - Experience level ({exp_min}-{exp_max} years > 2)")
+            # Fallback: check for "entry" or "junior" keywords only if regex didn't match
+            elif "entry" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Entry keyword found (no numeric range)")
+            elif "junior" in exp_lower:
+                skip_job_hopping = True
+                print(f"[JOB-HOPPING-DEBUG] ⚠️ SKIP - Junior keyword found (no numeric range)")
+            else:
+                # No numeric range and no entry/junior keywords - assume mid-level+
+                skip_job_hopping = False
+                print(f"[JOB-HOPPING-DEBUG] ✅ INCLUDE - No entry/junior keywords")
+
+        print(f"[JOB-HOPPING-DEBUG] Final decision: skip_job_hopping = {skip_job_hopping}")
         if not skip_job_hopping:
             tasks.append(self.evaluate_job_hopping(resume_text))
             criterion_names.append("job_hopping")
-            print(f"[ODOO-SCORING] Including: job_hopping")
+            print(f"[ODOO-SCORING] ✅✅✅ Including: job_hopping ✅✅✅")
         else:
-            print(f"[ODOO-SCORING] SKIPPING: job_hopping (entry-level candidate, experience: {experience_level})")
+            print(f"[ODOO-SCORING] ❌❌❌ SKIPPING: job_hopping (entry-level candidate, experience: {experience_level}) ❌❌❌")
 
         # Nice to Have Skills - only evaluate if provided
         if nice_to_have_skills and len(nice_to_have_skills) > 0:
@@ -278,7 +303,6 @@ class OdooScoringService:
                 reasoning = "Invalid result format"
 
             is_essential = criterion_key in essential_criteria
-            eligible = score_val >= 7  # Pass threshold
 
             # Sum raw scores (for display/debugging)
             if is_essential:
@@ -286,20 +310,20 @@ class OdooScoringService:
             else:
                 non_essential_raw_total += score_val
 
-            # PASS/FAIL weighted scoring (for final score calculation)
-            # Score >= 7 = PASS = gets full percentage allocation
-            # Score < 7 = FAIL = gets 0%
-            if eligible:  # PASS
-                if is_essential:
-                    essential_result += percentage_for_one_essential
-                    earned_pct = percentage_for_one_essential
-                else:
-                    non_essential_result += percentage_for_one_non_essential
-                    earned_pct = percentage_for_one_non_essential
-            else:  # FAIL
-                earned_pct = 0.0
+            # PROPORTIONAL SCORING - No threshold, use actual score percentage
+            # Calculate earned percentage based on actual score (0-10 scale)
+            # If score is 6/10 and max percentage is 30%, earned = (6/10) * 30 = 18%
+            if is_essential:
+                max_pct = percentage_for_one_essential
+                earned_pct = (score_val / 10.0) * max_pct
+                essential_result += earned_pct
+            else:
+                max_pct = percentage_for_one_non_essential
+                earned_pct = (score_val / 10.0) * max_pct
+                non_essential_result += earned_pct
 
-            jd_score = "Eligible" if eligible else "Not Eligible"
+            # Display score value directly without pass/fail threshold
+            jd_score = f"{score_val:.1f}/10"
 
             # Calculate percentage string for display (earned/max)
             if is_essential:
@@ -309,7 +333,7 @@ class OdooScoringService:
 
             criteria_scores[criterion_key] = {
                 "score": score_val,
-                "eligible": eligible,
+                "eligible": True,  # Always true now (no threshold)
                 "reasoning": reasoning,
                 "is_essential": is_essential,
                 "jd_score": jd_score,
@@ -349,27 +373,28 @@ class OdooScoringService:
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # Final score: Only add non-essential if essential >= 60%
-        # This matches DevRMS behavior where failing essential criteria means
-        # non-essential scores don't contribute
-        if essential_result >= 60.0:
-            overall_score = round(essential_result + non_essential_result, 2)
+        # Final score: Always add essential + non-essential (no threshold requirement)
+        overall_score = round(essential_result + non_essential_result, 2)
+
+        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, proportional weighted={essential_result:.2f}/60")
+        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, proportional weighted={non_essential_result:.2f}/40")
+        print(f"[ODOO-SCORING] Overall Score: {essential_result:.2f} + {non_essential_result:.2f} = {overall_score}%")
+
+        # ============================================================
+        # Determine match status based on overall score (proportional scoring)
+        # ============================================================
+        # Use overall_score (0-100%) to determine match status
+        if overall_score >= 70:
+            match_status = "exact_match"
+            match_reasoning = f"Strong match with {overall_score:.0f}% overall score. Candidate meets requirements well."
+        elif overall_score >= 50:
+            match_status = "partial_match"
+            match_reasoning = f"Partial match with {overall_score:.0f}% overall score. Candidate shows potential with some gaps."
         else:
-            overall_score = round(essential_result, 2)
+            match_status = "no_match"
+            match_reasoning = f"Limited match with {overall_score:.0f}% overall score. Significant gaps in key requirements."
 
-        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, pass/fail weighted={essential_result}/60")
-        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, pass/fail weighted={non_essential_result}/40")
-        print(f"[ODOO-SCORING] Overall Score: {essential_result} + {non_essential_result if essential_result >= 60 else 0} = {overall_score}%")
-        print(f"[ODOO-SCORING] (Non-essential {'added' if essential_result >= 60 else 'NOT added - essential < 60%'})")
-
-        # ============================================================
-        # Use AI to determine match status (like DevRMS find_relavant_irrelavant)
-        # ============================================================
-        match_status, match_reasoning = await self.determine_match_status_with_ai(
-            criteria_scores=criteria_scores,
-            essential_criteria=essential_criteria,
-            jd_description=jd_description if 'jd_description' in dir() else ""
-        )
+        print(f"[ODOO-SCORING] Match Status: {match_status} (based on {overall_score:.0f}% score)")
 
         # Build detailed breakdown for UI display - ONLY INCLUDE EVALUATED CRITERIA
         required_breakdown = []
@@ -504,76 +529,71 @@ class OdooScoringService:
         evaluation_summary = "\n\n".join(evaluation_lines)
 
         system_prompt = """
-You are an AI-powered Candidate Selection Assistant responsible for evaluating job applications based on a Job Description (JD) and candidate resumes. Your role is to analyze and compare a candidate's qualifications against the job requirements and classify their resume as Relevant, Partially Relevant, or Irrelevant while ensuring a fair, adaptable, and human-like approach to screening.
+You are an AI-powered Candidate Selection Assistant. Evaluate job applications and classify resumes as: Exact Match, Partial Match, or No Match.
 
-### Rule ###
-Before proceeding, first check whether the candidate's resume content is:
-- Realistic (e.g., no exaggerated claims like "100 years of experience")
-- Complete enough to evaluate (e.g., includes relevant details like skills, work history, education)
-- Humanly plausible and internally consistent
+### CRITICAL RULES FOR MATCH DETERMINATION ###
 
-You must provide one of the match: Exact Match, Partial Match, No Match anyone of this
-Consider 'Criteria' from "Resume score" (user input).
+**ESSENTIAL CRITERIA = "esst" (Must Have Skills, Must Have Comments)**
+**NON-ESSENTIAL CRITERIA = "non_esst" (all other criteria)**
 
-*** If a candidate does not meet the 'Essential' criteria that means, then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial match candidate. ***
-*** If the Non-essential criteria's rating is low means its okay, do not make them as unfit if they good in Essential criterias ***
+*** STRICT MATCHING RULES - FOLLOW EXACTLY ***
 
-Key Screening Principles:
+1. **NO MATCH** - Use when:
+   - ALL essential criteria (esst) are "Not Eligible" (score < 7)
+   - The candidate completely lacks the must-have skills required for the job
+   - There is NO overlap between candidate's skills and job requirements
+   - Example: Job requires Java, Python, AWS but candidate only has HTML, CSS
 
-1. No Resume Matches 100% of the JD
-   - In the real world, no candidate's resume will perfectly match the job description.
-   - A human recruiter quickly assesses a resume by checking past roles, skills, platforms, and industry experience and often decides that the candidate is worth interviewing despite some gaps.
-   - Your evaluation should mimic this approach, considering potential fit and adaptability rather than strictly eliminating candidates based on missing keywords.
+2. **PARTIAL MATCH** - Use when:
+   - SOME essential criteria are "Eligible" and SOME are "Not Eligible"
+   - The candidate has SOME of the must-have skills but is missing others
+   - At least ONE essential criteria is "Eligible" (score >= 7)
+   - Example: Job requires 5 skills, candidate has 2-3 of them
 
-2. The Interview Matters More Than Just Resume Screening
-   - Resume screening is only a preliminary step—the real selection happens during the interview, where a deeper understanding of the candidate is gained.
-   - If a candidate shows strong potential (e.g., similar industry experience, transferable skills, or the ability to learn missing skills quickly), they should be considered for an interview rather than rejected outright.
+3. **EXACT MATCH** - Use when:
+   - ALL essential criteria (esst) are "Eligible" (score >= 7)
+   - The candidate meets all the must-have requirements
+   - Non-essential criteria being low is OK for Exact Match
 
-3. Contextual & Semantic Understanding
-   - Analyze the Job Description (JD) beyond just matching keywords—understand:
-     - Required skills (both technical and soft skills)
-     - Experience level ***(Overqualification is not penalized) ***
-     - Certifications, education, and licenses
-     - Roles and responsibilities
-     - Industry and platform relevance
-     - Job nature (full-time, contract, remote, industry-specific needs)
-   - Interpret resume information holistically, even if some qualifications are not explicitly mentioned but can be inferred from experience.
+*** KEY DECISION LOGIC ***
+- Look at "Eligible Status" for criteria marked as "esst" (essential)
+- If ALL esst criteria show "Not Eligible" → NO MATCH (reject)
+- If MIXED esst criteria (some Eligible, some Not Eligible) → PARTIAL MATCH
+- If ALL esst criteria show "Eligible" → EXACT MATCH
 
-4. Handling Resume Gaps & Incomplete Information
-   - Recognize that candidates may omit certain details but still possess the necessary experience or skills.
-   - If a required skill is missing but a candidate has similar experience or the ability to adapt, consider them for further evaluation rather than rejecting outright.
-   - Prioritize potential over rigid keyword matching.
+*** NON-ESSENTIAL CRITERIA RULES ***
+- Non-essential (non_esst) criteria do NOT affect the match decision
+- A candidate can be "Exact Match" even if non-essential criteria are low
+- Only use non-essential for additional context, not for match determination
 
-Matching:
-- Exact Match: The candidate sufficiently aligns with the job requirements based on their overall experience, skills, industry exposure, and ability to perform the role effectively.
-- Partial Match: The candidate possesses several important qualifications but has gaps that may require upskilling, adaptation, or further clarification in an interview. These gaps could be in skills, experience, certifications, industry background, role exposure, or other key areas.
-- No Match: The candidate lacks fundamental alignment with the job requirements, even after considering transferable skills, adaptability, and potential for upskilling. Marking a resume as irrelevant means rejecting the candidate, so this decision must be made cautiously to avoid unfair disqualifications.
+*** OVERQUALIFICATION ***
+- Overqualification is NOT penalized
+- A senior candidate applying for junior role can still be Exact Match
 
-Final Instruction:
-When making a decision, if there is uncertainty, favor giving promising candidates a chance rather than rejecting them too quickly. Consider potential, adaptability, and transferable skills instead of focusing only on strict resume-JD matches.
-Your ultimate goal is to enhance the candidate selection process by focusing on potential, adaptability, and fairness, ensuring that qualified candidates are not overlooked due to minor omissions in their resumes.
+Example Outputs:
 
-*** If a candidate does not meet the 'Essential' criteria that means, then they should not be considered as an exact match. However, if they meet most of the requirements, they may still be considered a partial match candidate. ***
-*** If the Non-essential criteria's rating is low means its okay, do not make them as unfit if they good in Essential criterias ***
-*** Overqualification is not penalized ***
-
-Example Output (BE SPECIFIC like this):
+NO MATCH Example:
 {
-    "matching": "Partial Match",
-    "reasoning": "The candidate has a relevant educational background and extensive experience in Quality Assurance and Compliance, which aligns well with the job requirements. However, they do not fully meet the essential criteria regarding must-have skills, particularly in software and systems testing processes and managing five or more staff in a similar environment. Despite these gaps, their overall qualifications suggest they could still be a strong candidate for the role."
+    "matching": "no match",
+    "reasoning": "The candidate does not meet ANY of the essential criteria. Must Have Skills shows 'Not Eligible' with score 3/10 - the candidate lacks Java, Python, and AWS which are mandatory requirements. Must Have Comments also shows 'Not Eligible'. Without the core required skills, this candidate cannot be considered for the role."
 }
 
-*** IMPORTANT: Your reasoning MUST be specific and detailed like the example above ***
-- Mention SPECIFIC strengths the candidate has (education, experience areas, skills)
-- Mention SPECIFIC gaps or missing criteria (name the actual skills/requirements not met)
-- Provide an overall assessment of their potential fit
-- Reference the actual criteria names and scores from the Resume Score input
-- DO NOT give generic responses like "candidate aligns well" without specifics
+PARTIAL MATCH Example:
+{
+    "matching": "partial match",
+    "reasoning": "The candidate meets SOME essential criteria but not all. Must Have Skills shows 'Eligible' with score 7/10 - they have Java and Python. However, Must Have Comments shows 'Not Eligible' with score 5/10 - missing AWS experience. With partial alignment to requirements, they may be considered with additional training."
+}
+
+EXACT MATCH Example:
+{
+    "matching": "exact match",
+    "reasoning": "The candidate meets ALL essential criteria. Must Have Skills shows 'Eligible' with score 8/10 - strong match on Java, Python, AWS. Must Have Comments shows 'Eligible' with score 7/10. All mandatory requirements are satisfied, making this candidate a strong fit for the role."
+}
 
 Note:
-- First Analyse that is that a proper resume content or not, Only Evaluate the resume content if others result as "No Match"
-- Do not mention ```json in your response
 - Provide result only in lower case for matching field
+- Do not mention ```json in your response
+- Be SPECIFIC about which skills are matched/missing
 """
 
         user_prompt = f"""Job Description: {jd_description if jd_description else "Not provided"}
@@ -581,15 +601,21 @@ Note:
 Resume Score (Evaluation Results):
 {evaluation_summary}
 
-INSTRUCTIONS FOR YOUR RESPONSE:
-1. Analyze the Resume Score above - look at each criteria's Rating, Eligible Status, and Reasoning
-2. Identify SPECIFIC strengths (which criteria scored well and why)
-3. Identify SPECIFIC gaps (which criteria scored poorly or are "Not Eligible" and what skills/requirements are missing)
-4. Write a detailed "reasoning" that mentions actual criteria names, specific skills, and specific gaps
-5. If Essential criteria are "Not Eligible", candidate cannot be "Exact Match" but may be "Partial Match"
-6. Non-essential criteria being low is okay if Essential criteria are good
+*** FOLLOW THESE STEPS EXACTLY ***
 
-Your reasoning should be like: "The candidate has [specific strength 1] and [specific strength 2], which aligns well with the job requirements. However, they do not fully meet the essential criteria regarding [specific gap 1], particularly in [specific skill/requirement]. Despite these gaps, [overall assessment]."
+STEP 1: Find all criteria marked as "Criteria: esst" (essential)
+STEP 2: Check their "Eligible Status" - is it "Eligible" or "Not Eligible"?
+STEP 3: Apply the matching rule:
+   - If ALL esst criteria are "Not Eligible" → Return "no match"
+   - If SOME esst criteria are "Eligible", SOME are "Not Eligible" → Return "partial match"
+   - If ALL esst criteria are "Eligible" → Return "exact match"
+
+STEP 4: Write reasoning that explains:
+   - Which essential skills/requirements are MET (Eligible)
+   - Which essential skills/requirements are MISSING (Not Eligible)
+   - Be SPECIFIC - name the actual skills from the Score Reasoning
+
+*** CRITICAL: If Must Have Skills AND Must Have Comments are BOTH "Not Eligible", you MUST return "no match" ***
 """
 
         try:
@@ -619,7 +645,16 @@ Your reasoning should be like: "The candidate has [specific strength 1] and [spe
             # Convert to snake_case format
             match_status = matching.lower().replace(" ", "_")
 
-            print(f"[ODOO-SCORING] AI Match Status: {match_status}")
+            # ============================================================
+            # LIKE DEVRMS: Trust AI decision completely
+            # AI analyzes all criteria holistically and makes nuanced decisions
+            # AI can determine "partial match" even if some scores are < 7
+            # AI considers potential, transferable skills, and overall fit
+            # ============================================================
+
+            print(f"[ODOO-SCORING] AI Match Decision: {match_status}")
+            print(f"[ODOO-SCORING] AI Reasoning: {reasoning[:200]}...")
+            print(f"[ODOO-SCORING] Final Match Status: {match_status} (AI decision trusted, no override)")
             return (match_status, reasoning)
 
         except Exception as e:
@@ -633,26 +668,33 @@ Your reasoning should be like: "The candidate has [specific strength 1] and [spe
     ) -> Tuple[str, str]:
         """
         Fallback threshold-based match status when AI is unavailable.
-        Uses DevRMS logic: essential criteria must all pass for exact match.
+        Uses DevRMS logic:
+        - must_have_skills is a HARD requirement - if it fails, result is NO MATCH
+        - All essential criteria must pass for exact match
         """
-        # Check if all essential criteria passed (score >= 7)
+        # CRITICAL: must_have_skills is a hard requirement
+        # If must_have_skills fails (score < 7), result is ALWAYS "no_match"
+        must_have_skills_data = criteria_scores.get("must_have_skills", {})
+        must_have_skills_score = must_have_skills_data.get("score", 0) if isinstance(must_have_skills_data, dict) else 0
+
+        if must_have_skills_score < 7:
+            return ("no_match", f"Must Have Skills failed (score: {must_have_skills_score}/10). This is a hard requirement.")
+
+        # Check if all other essential criteria passed (score >= 7)
         essential_all_passed = True
-        essential_any_passed = False
+        failed_criteria = []
 
         for key in essential_criteria:
             data = criteria_scores.get(key, {})
-            score = data.get("score", 0)
-            if score >= 7:
-                essential_any_passed = True
-            else:
+            score = data.get("score", 0) if isinstance(data, dict) else 0
+            if score < 7:
                 essential_all_passed = False
+                failed_criteria.append(key.replace("_", " ").title())
 
         if essential_all_passed and len(essential_criteria) > 0:
             return ("exact_match", "All essential criteria passed (score >= 7)")
-        elif essential_any_passed:
-            return ("partial_match", "Some essential criteria passed, but not all")
         else:
-            return ("no_match", "Essential criteria not met")
+            return ("partial_match", f"Must Have Skills passed, but other criteria failed: {', '.join(failed_criteria)}")
 
     async def evaluate_job_title(self, resume_text: str, job_title: str) -> Tuple[str, float, str]:
         """Evaluate job title alignment - EXACT ODOO PROMPT"""
@@ -800,8 +842,13 @@ Resume:
 
     async def evaluate_must_have_skills(self, resume_text: str, must_have_skills: List[str], job_title: str, jd_description: str) -> Tuple[str, float, str]:
         """Evaluate must-have skills alignment - EXACT ODOO PROMPT (Full Version)"""
-        skills_str = ", ".join(must_have_skills) if must_have_skills else "False"
-        if skills_str == "False":
+        # Check if must_have_skills is empty or None before processing
+        if not must_have_skills or len(must_have_skills) == 0:
+            return None
+
+        skills_str = ", ".join(must_have_skills)
+        # Additional check for empty string after join
+        if not skills_str or skills_str.strip() == "":
             return None
 
         system_prompt = """
@@ -888,8 +935,13 @@ Resume:
 
     async def evaluate_must_have_comments(self, resume_text: str, must_have_comments: List[str]) -> Tuple[str, float, str]:
         """Evaluate must-have comments/requirements - EXACT ODOO PROMPT"""
-        comments_str = ", ".join(must_have_comments) if must_have_comments else "False"
-        if comments_str == "False":
+        # Check if must_have_comments is empty or None before processing
+        if not must_have_comments or len(must_have_comments) == 0:
+            return None
+
+        comments_str = ", ".join(must_have_comments)
+        # Additional check for empty string after join
+        if not comments_str or comments_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1072,8 +1124,13 @@ Candidate Resume: {resume_text if resume_text else "False"}
 
     async def evaluate_nice_to_have_skills(self, resume_text: str, nice_to_have_skills: List[str]) -> Tuple[str, float, str]:
         """Evaluate nice-to-have skills - EXACT ODOO PROMPT (Full Version)"""
-        skills_str = ", ".join(nice_to_have_skills) if nice_to_have_skills else "False"
-        if skills_str == "False":
+        # Check if nice_to_have_skills is empty or None before processing
+        if not nice_to_have_skills or len(nice_to_have_skills) == 0:
+            return None
+
+        skills_str = ", ".join(nice_to_have_skills)
+        # Additional check for empty string after join
+        if not skills_str or skills_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1137,8 +1194,13 @@ Resume:
 
     async def evaluate_nice_to_have_comments(self, resume_text: str, nice_to_have_comments: List[str]) -> Tuple[str, float, str]:
         """Evaluate nice-to-have comments/preferences - EXACT ODOO PROMPT"""
-        comments_str = ", ".join(nice_to_have_comments) if nice_to_have_comments else "False"
-        if comments_str == "False":
+        # Check if nice_to_have_comments is empty or None before processing
+        if not nice_to_have_comments or len(nice_to_have_comments) == 0:
+            return None
+
+        comments_str = ", ".join(nice_to_have_comments)
+        # Additional check for empty string after join
+        if not comments_str or comments_str.strip() == "":
             return None
 
         system_prompt = """
@@ -1290,10 +1352,13 @@ Resume:
     async def _call_openai(self, system_prompt: str, user_prompt: str, criterion_name: str) -> Optional[Tuple[str, float, str]]:
         """Make OpenAI API call and parse response"""
         try:
+            # Append consistent reasoning length instruction to all criterion prompts
+            enhanced_system_prompt = system_prompt + "\n\nIMPORTANT: The explanation/reasoning MUST be exactly 2-3 sentences. Not too short (no single phrases) and not too long (no paragraphs). Provide specific details about what matched or didn't match."
+
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": enhanced_system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
                 temperature=0.1,

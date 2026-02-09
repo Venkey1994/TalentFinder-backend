@@ -1550,6 +1550,20 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('jd:delete', 'Delete Job Description', 'Delete job descriptions', 'jd', 'delete', TRUE),
 ('jd:export', 'Export Job Descriptions', 'Export JD data to various formats', 'jd', 'export', TRUE),
 ('jd:duplicate', 'Duplicate Job Description', 'Create copies of existing JDs', 'jd', 'duplicate', TRUE),
+('jd:archive', 'Archive Job Description', 'Archive job descriptions', 'jd', 'archive', TRUE),
+('jd:disable', 'Disable Job Description', 'Disable job descriptions', 'jd', 'disable', TRUE),
+
+-- Resume Scoring
+('resume_scoring:create', 'Score Resumes', 'Run AI scoring on resumes', 'resume_scoring', 'create', TRUE),
+('resume_scoring:export', 'Export Scores', 'Export scoring results', 'resume_scoring', 'export', TRUE),
+('resume_scoring:download', 'Download Scorecard', 'Download resume scorecards', 'resume_scoring', 'download', TRUE),
+('resume_scoring:delete', 'Delete Scores', 'Delete scoring results', 'resume_scoring', 'delete', TRUE),
+
+-- AI Talent Match
+('ai_talent_match:create', 'Run AI Match', 'Run AI talent matching', 'ai_talent_match', 'create', TRUE),
+('ai_talent_match:apply', 'Apply for Job', 'Apply candidates to jobs', 'ai_talent_match', 'apply', TRUE),
+('ai_talent_match:delete', 'Delete Match', 'Delete AI match results', 'ai_talent_match', 'delete', TRUE),
+('ai_talent_match:export', 'Export Match', 'Export AI match results', 'ai_talent_match', 'export', TRUE),
 
 -- Resumes
 ('resumes:create', 'Upload Resumes', 'Upload and create resume records', 'resumes', 'create', TRUE),
@@ -1563,15 +1577,20 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('resumes:bulk_upload', 'Bulk Upload Resumes', 'Upload multiple resumes at once', 'resumes', 'bulk_upload', TRUE),
 
 -- My Resumes (Own Uploads)
+('my_resumes:create', 'Upload My Resumes', 'Upload own resumes', 'my_resumes', 'create', TRUE),
 ('my_resumes:read', 'View My Resumes', 'View own uploaded resumes', 'my_resumes', 'read', TRUE),
 ('my_resumes:update', 'Update My Resumes', 'Edit own uploaded resumes', 'my_resumes', 'update', TRUE),
 ('my_resumes:delete', 'Delete My Resumes', 'Delete own uploaded resumes', 'my_resumes', 'delete', TRUE),
+('my_resumes:archive', 'Archive My Resumes', 'Archive own uploaded resumes', 'my_resumes', 'archive', TRUE),
+('my_resumes:apply_assessment', 'Apply to Assessment', 'Apply resumes to assessments', 'my_resumes', 'apply_assessment', TRUE),
 
 -- Internal Database
 ('internal_db:read', 'Access Internal Database', 'Access internal candidate database', 'internal_db', 'read', TRUE),
 ('internal_db:create', 'Add to Internal DB', 'Add candidates to internal database', 'internal_db', 'create', TRUE),
 ('internal_db:delete', 'Delete from Internal DB', 'Remove candidates from internal database', 'internal_db', 'delete', TRUE),
 ('internal_db:export', 'Export Internal DB', 'Export internal database', 'internal_db', 'export', TRUE),
+('internal_db:archive', 'Archive in Internal DB', 'Archive candidates in internal database', 'internal_db', 'archive', TRUE),
+('internal_db:apply_assessment', 'Apply to Assessment', 'Apply internal DB candidates to assessments', 'internal_db', 'apply_assessment', TRUE),
 
 -- Assessments
 ('assessments:create', 'Create Assessments', 'Create new assessments', 'assessments', 'create', TRUE),
@@ -1581,6 +1600,7 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('assessments:invite', 'Invite Candidates', 'Send assessment invitations', 'assessments', 'invite', TRUE),
 ('assessments:review', 'Review Assessments', 'Review and evaluate submissions', 'assessments', 'review', TRUE),
 ('assessments:export', 'Export Assessment Results', 'Export assessment data', 'assessments', 'export', TRUE),
+('assessments:archive', 'Archive Assessments', 'Archive assessments', 'assessments', 'archive', TRUE),
 
 -- Candidates
 ('candidates:create', 'Add Candidates', 'Add new candidate profiles', 'candidates', 'create', TRUE),
@@ -1622,6 +1642,12 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('settings:update', 'Update Settings', 'Modify system settings', 'settings', 'update', TRUE),
 ('settings:integrations', 'Manage Integrations', 'Configure external integrations', 'settings', 'integrations', TRUE),
 ('settings:branding', 'Manage Branding', 'Customize company branding', 'settings', 'branding', TRUE),
+('settings:general', 'General Settings', 'Access general settings', 'settings', 'general', TRUE),
+('settings:permissions_roles', 'Permissions & Roles', 'Access permissions and roles settings', 'settings', 'permissions_roles', TRUE),
+('settings:api_management', 'API Management', 'Access API management settings', 'settings', 'api_management', TRUE),
+
+-- Support
+('support:security_settings', 'Security Settings', 'Access security settings', 'support', 'security_settings', TRUE),
 
 -- Users
 ('users:create', 'Create Users', 'Invite and create new users', 'users', 'create', TRUE),
@@ -1640,6 +1666,22 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 -- Billing (RBAC03)
 ('billing:read', 'View Billing', 'View billing information and payment methods', 'billing', 'read', TRUE),
 ('billing:update', 'Manage Billing', 'Update billing information and payment methods', 'billing', 'update', TRUE),
+('billing:upgrade', 'Upgrade Plan', 'Upgrade subscription plan', 'billing', 'upgrade', TRUE),
+
+-- Payment Methods
+('payment_methods:create', 'Add Payment Method', 'Add new payment methods', 'payment_methods', 'create', TRUE),
+('payment_methods:read', 'View Payment Methods', 'View payment methods', 'payment_methods', 'read', TRUE),
+('payment_methods:update', 'Edit Payment Method', 'Edit payment methods', 'payment_methods', 'update', TRUE),
+('payment_methods:delete', 'Delete Payment Method', 'Delete payment methods', 'payment_methods', 'delete', TRUE),
+
+-- Billing History
+('billing_history:read', 'View Billing History', 'View billing history', 'billing_history', 'read', TRUE),
+
+-- Refund History
+('refund_history:read', 'View Refund History', 'View refund history', 'refund_history', 'read', TRUE),
+
+-- Dispute History
+('dispute_history:read', 'View Dispute History', 'View dispute history', 'dispute_history', 'read', TRUE),
 
 -- Invoices
 ('invoices:create', 'Create Invoices', 'Generate new invoices', 'invoices', 'create', TRUE),
@@ -1651,6 +1693,7 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 ('usage:read', 'View Usage', 'View usage metrics and quota information', 'usage', 'read', TRUE),
 ('usage:update', 'Manage Usage', 'Update usage quotas and limits', 'usage', 'update', TRUE),
 ('usage:export', 'Export Usage Data', 'Export usage reports', 'usage', 'export', TRUE),
+('usage:upgrade', 'Upgrade Quota', 'Upgrade usage quotas', 'usage', 'upgrade', TRUE),
 
 -- Audit Logs
 ('audit:read', 'View Audit Logs', 'Access system audit logs', 'audit', 'read', TRUE),
@@ -1685,7 +1728,59 @@ INSERT INTO permissions (code, name, description, module, action, is_system) VAL
 
 -- Import/Export
 ('import:bulk_data', 'Bulk Import Data', 'Import data from external sources', 'import', 'bulk_data', TRUE),
-('export:bulk_data', 'Bulk Export Data', 'Export system data in bulk', 'export', 'bulk_data', TRUE)
+('export:bulk_data', 'Bulk Export Data', 'Export system data in bulk', 'export', 'bulk_data', TRUE),
+
+-- Scoring (Frontend-expected codes)
+('scoring:read', 'View Scoring Results', 'View resume scoring results', 'scoring', 'read', TRUE),
+('scoring:score', 'Score Resumes', 'Run resume scoring operations', 'scoring', 'score', TRUE),
+('scoring:export', 'Export Scoring Data', 'Export scoring results', 'scoring', 'export', TRUE),
+('scoring:download', 'Download Scoring Results', 'Download scoring reports', 'scoring', 'download', TRUE),
+('scoring:delete', 'Delete Scoring Results', 'Delete scoring data', 'scoring', 'delete', TRUE),
+
+-- AI Match (Frontend-expected codes)
+('ai_match:read', 'View AI Match Results', 'View AI talent matching results', 'ai_match', 'read', TRUE),
+('ai_match:run', 'Run AI Match', 'Execute AI talent matching', 'ai_match', 'run', TRUE),
+('ai_match:apply', 'Apply AI Match', 'Apply AI matching to candidates', 'ai_match', 'apply', TRUE),
+('ai_match:delete', 'Delete AI Match Results', 'Delete AI matching data', 'ai_match', 'delete', TRUE),
+('ai_match:export', 'Export AI Match Results', 'Export AI matching data', 'ai_match', 'export', TRUE),
+
+-- My Resumes Upload (Frontend-expected code)
+('my_resumes:upload', 'Upload My Resumes', 'Upload resumes to personal database', 'my_resumes', 'upload', TRUE),
+
+-- Internal Database Upload (Frontend-expected code)
+('internal_db:upload', 'Upload to Internal DB', 'Upload candidates to internal database', 'internal_db', 'upload', TRUE),
+
+-- Current Plan (Frontend-expected codes)
+('current_plan:read', 'View Current Plan', 'View current subscription plan details', 'current_plan', 'read', TRUE),
+('current_plan:upgrade', 'Upgrade Plan', 'Upgrade subscription plan', 'current_plan', 'upgrade', TRUE),
+
+-- Billing/Refund/Dispute History with 'view' action (Frontend-expected codes)
+('billing_history:view', 'View Billing History', 'View billing transaction history', 'billing_history', 'view', TRUE),
+('refund_history:view', 'View Refund History', 'View refund transaction history', 'refund_history', 'view', TRUE),
+('dispute_history:view', 'View Dispute History', 'View payment dispute history', 'dispute_history', 'view', TRUE),
+
+-- General Settings (Frontend-expected codes)
+('general_settings:read', 'View General Settings', 'View general application settings', 'general_settings', 'read', TRUE),
+('general_settings:update', 'Update General Settings', 'Modify general application settings', 'general_settings', 'update', TRUE),
+
+-- Permissions & Roles (Frontend-expected codes)
+('permissions_roles:read', 'View Permissions & Roles', 'View permissions and roles configuration', 'permissions_roles', 'read', TRUE),
+('permissions_roles:update', 'Update Permissions & Roles', 'Modify permissions and roles', 'permissions_roles', 'update', TRUE),
+
+-- API Management (Frontend-expected codes)
+('api_management:read', 'View API Settings', 'View API management settings', 'api_management', 'read', TRUE),
+('api_management:update', 'Update API Settings', 'Modify API management configuration', 'api_management', 'update', TRUE),
+
+-- Branding (Frontend-expected codes)
+('branding:read', 'View Branding', 'View branding and customization settings', 'branding', 'read', TRUE),
+('branding:update', 'Update Branding', 'Modify branding and customization', 'branding', 'update', TRUE),
+
+-- Support (Frontend-expected code)
+('support:read', 'Access Support', 'Access support and help resources', 'support', 'read', TRUE),
+
+-- Security Settings (Frontend-expected codes)
+('security_settings:read', 'View Security Settings', 'View security configuration settings', 'security_settings', 'read', TRUE),
+('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE)
 
 ON CONFLICT (code) DO NOTHING
 """
@@ -1721,20 +1816,21 @@ RBAC_SEED_ROLE_PERMISSIONS = [
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p WHERE r.code = 'admin'
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
-    # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB permissions
+    # Recruiter gets JD, Resumes, Assessments, Analytics, Internal DB, Scoring, AI Match, My Resumes permissions
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db')
+       WHERE r.code = 'recruiter' AND p.module IN ('jd', 'resumes', 'assessments', 'analytics', 'internal_db', 'scoring', 'ai_match', 'my_resumes', 'resume_scoring', 'ai_talent_match')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
-    # RBAC03: Billing Manager gets billing, invoices, and usage read permissions only
+    # RBAC03: Billing Manager gets billing, invoices, usage, billing_history, refund_history, dispute_history, current_plan read permissions
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
+       WHERE r.code = 'billing_manager' AND p.action IN ('read', 'view') AND p.module IN ('billing', 'invoices', 'usage', 'billing_history', 'refund_history', 'dispute_history', 'current_plan')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
     # Viewer gets read-only permissions for JD, Resumes, Analytics
+    # Viewer gets read-only permissions for JD, Resumes, Analytics, Scoring, AI Match
     """INSERT INTO role_permissions (role_id, permission_id)
        SELECT r.id, p.id FROM roles r, permissions p
-       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics')
+       WHERE r.code = 'viewer' AND p.action = 'read' AND p.module IN ('jd', 'resumes', 'analytics', 'scoring', 'ai_match', 'resume_scoring', 'ai_talent_match')
        ON CONFLICT (role_id, permission_id) DO NOTHING""",
 ]
 
@@ -6233,8 +6329,11 @@ async def run_alembic_migrations_for_tenant(
         if schema_name:
             env["TENANT_SCHEMA"] = schema_name
 
-        # Change to project root
-        project_root = "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend"
+        # Change to project root (dynamically determine from this file's location)
+        import pathlib
+        project_root = str(pathlib.Path(__file__).resolve().parent.parent.parent)
+
+        print(f"[ALEMBIC] Running migrations from: {project_root}")
 
         # Run Alembic upgrade head
         result = subprocess.run(

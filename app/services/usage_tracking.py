@@ -217,6 +217,7 @@ class UsageTrackingService:
         resource_id: Optional[str] = None,
         user_id: Optional[UUID] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        consumption_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Record usage for a tenant. Deducts from their quota.
@@ -246,6 +247,7 @@ class UsageTrackingService:
                             resource_id VARCHAR(255),
                             user_id UUID,
                             metadata JSONB,
+                            control_plane_consumption_id VARCHAR(255),
                             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                         )
                     """))
@@ -262,8 +264,8 @@ class UsageTrackingService:
             await self.db.execute(
                 text("""
                     INSERT INTO usage_records
-                    (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, created_at)
-                    VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :created_at)
+                    (tenant_id, quota_type, amount, operation_type, resource_id, user_id, metadata, control_plane_consumption_id, created_at)
+                    VALUES (:tenant_id, :quota_type, :amount, :operation_type, :resource_id, :user_id, :metadata, :consumption_id, :created_at)
                 """),
                 {
                     "tenant_id": tenant_id,
@@ -273,6 +275,7 @@ class UsageTrackingService:
                     "resource_id": resource_id,
                     "user_id": user_id,
                     "metadata": metadata_json,
+                    "consumption_id": consumption_id,
                     "created_at": datetime.utcnow()
                 }
             )
@@ -411,18 +414,8 @@ async def track_resume_upload(
     if file_size_kb:
         metadata["file_size_kb"] = file_size_kb
 
-    # Record locally
-    local_result = await service.record_usage(
-        tenant_id=tenant_id,
-        quota_type=QuotaType.RESUME_UPLOAD,
-        amount=1,
-        operation_type="resume_upload",
-        resource_id=resume_id,
-        user_id=user_id,
-        metadata=metadata if metadata else None,
-    )
-
-    # Also record to external admin API (this is the source of truth for quota)
+    # Call external API first to get consumption_id
+    consumption_id = None
     try:
         external_result = await track_usage_external(
             api_key=str(tenant_id),
@@ -434,8 +427,21 @@ async def track_resume_upload(
             metadata=metadata if metadata else None,
         )
         print(f"[USAGE] Resume upload tracked externally: {external_result}")
+        consumption_id = external_result.get("consumption_id")
     except Exception as e:
         print(f"[USAGE] Failed to track resume upload externally: {e}")
+
+    # Record locally with consumption_id from CP
+    local_result = await service.record_usage(
+        tenant_id=tenant_id,
+        quota_type=QuotaType.RESUME_UPLOAD,
+        amount=1,
+        operation_type="resume_upload",
+        resource_id=resume_id,
+        user_id=user_id,
+        metadata=metadata if metadata else None,
+        consumption_id=consumption_id,
+    )
 
     return local_result
 
@@ -604,36 +610,52 @@ async def check_quota_external(
                         total_remaining = -1
                         can_fulfill = True  # Unlimited always allows
                     else:
+                        # Get subscription remaining
                         sub_remaining = subscription.get("remaining")
                         if sub_remaining is None:
                             sub_remaining = max(0, limit - used)
+                        elif isinstance(sub_remaining, (int, float)):
+                            sub_remaining = float(sub_remaining)
+                        elif isinstance(sub_remaining, str):
+                            try:
+                                sub_remaining = float(sub_remaining)
+                            except ValueError:
+                                sub_remaining = 0
                         else:
-                            sub_remaining = int(sub_remaining) if str(sub_remaining).isdigit() else 0
+                            sub_remaining = 0
 
+                        # Get addon remaining
                         addon_remaining = addon.get("remaining", 0)
-                        if isinstance(addon_remaining, str) and addon_remaining.isdigit():
-                            addon_remaining = int(addon_remaining)
-                        elif not isinstance(addon_remaining, (int, float)):
+                        if isinstance(addon_remaining, (int, float)):
+                            addon_remaining = float(addon_remaining)
+                        elif isinstance(addon_remaining, str):
+                            try:
+                                addon_remaining = float(addon_remaining)
+                            except ValueError:
+                                addon_remaining = 0
+                        else:
                             addon_remaining = 0
 
+                        # Calculate total remaining
                         total_remaining = q.get("total_remaining")
                         if total_remaining is None:
                             total_remaining = sub_remaining + addon_remaining
+                        elif isinstance(total_remaining, (int, float)):
+                            total_remaining = float(total_remaining)
+                        elif isinstance(total_remaining, str):
+                            try:
+                                total_remaining = float(total_remaining)
+                            except ValueError:
+                                total_remaining = sub_remaining + addon_remaining
                         else:
-                            total_remaining = int(total_remaining) if str(total_remaining).isdigit() else sub_remaining + addon_remaining
+                            total_remaining = sub_remaining + addon_remaining
 
                         can_fulfill = total_remaining >= amount
 
                     print(f"[QUOTA-CHECK] External API success: {quota_type} - remaining={total_remaining}, can_fulfill={can_fulfill}, unlimited={is_unlimited}")
 
-                    # If external API returns 0 limit, try local fallback (external might not have correct data)
-                    if limit == 0 and not is_unlimited:
-                        print(f"[QUOTA-CHECK] External API returned limit=0, trying local fallback")
-                        local_result = await get_local_quota()
-                        if local_result and local_result.get("limit", 0) > 0:
-                            print(f"[QUOTA-CHECK] Using local quota instead: {local_result}")
-                            return local_result
-
+                    # External API is the source of truth - use its data even if limit/remaining is 0
+                    # Do NOT fall back to local when external API succeeds
                     return {
                         "allowed": can_fulfill,
                         "available": can_fulfill,
@@ -757,10 +779,23 @@ async def track_usage_external(
             if response.status_code == 200:
                 data = response.json()
                 print(f"[USAGE-EXTERNAL] SUCCESS - Recorded: {quota_type} x{amount}")
+
+                # Extract new fields from Control Plane response (DP01)
+                response_data = data.get("data", {})
+                consumption_id = response_data.get("consumption_id")
+                remaining_units = response_data.get("remaining_units", {})
+
+                if consumption_id:
+                    print(f"[USAGE-EXTERNAL] Consumption ID: {consumption_id}")
+                if remaining_units:
+                    print(f"[USAGE-EXTERNAL] Remaining units: {remaining_units}")
+
                 return {
                     "status": "success",
                     "recorded": True,
                     "data": data,
+                    "consumption_id": consumption_id,  # NEW: For dispute filing
+                    "remaining_units": remaining_units,  # NEW: Real-time balances
                 }
             elif response.status_code == 402:
                 # Quota exhausted

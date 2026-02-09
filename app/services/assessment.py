@@ -25,6 +25,7 @@ from app.models.assessment import (
 )
 from app.models.job_description import JobDescription
 from app.models.user import User
+from app.services.jd_analyzer import JDAnalyzerService
 
 
 class AssessmentService:
@@ -36,6 +37,8 @@ class AssessmentService:
         self.db = db
         # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
         self.skip_tenant_filter = False
+        # Initialize JD Analyzer Service for metadata extraction
+        self.jd_analyzer = JDAnalyzerService()
 
     async def _retry_on_deadlock(self, operation, *args, **kwargs):
         """Execute an async operation with retry logic for deadlock errors."""
@@ -324,14 +327,33 @@ class AssessmentService:
         )
         jd = jd_result.scalar_one_or_none()
 
-        # Extract JD metadata for snapshot
+        # Validate JD exists and is published
+        if not jd:
+            raise ValueError(f"Job Description with ID {data.jd_id} not found")
+
+        # Import JDStatus enum for validation
+        from app.models.job_description import JDStatus
+
+        # Ensure only published JDs can be used for assessments
+        if jd.status != JDStatus.PUBLISHED:
+            raise ValueError(
+                f"Cannot create assessment for JD '{jd.title}' (status: {jd.status}). "
+                f"Only published Job Descriptions can be used for assessments."
+            )
+
+        # ✅ USE JD ANALYZER SERVICE: Extract JD metadata for snapshot
+        print(f"[ASSESSMENT-CREATE] Analyzing JD metadata using JDAnalyzerService")
+        jd_metadata = self.jd_analyzer.analyze(jd)
+        print(f"[ASSESSMENT-CREATE] Analysis complete: {self.jd_analyzer.get_analysis_summary(jd)}")
+
+        # Extract individual fields from analyzer result
         jd_version = jd.current_version if jd and hasattr(jd, 'current_version') and jd.current_version else 1
-        jd_experience_level = self._determine_experience_level(jd) if jd else None
-        jd_complexity = self._determine_complexity(jd) if jd else None
-        jd_primary_domain = jd.industry_type if jd else None
-        jd_skill_depth = jd.must_have_skills if jd else []
-        jd_coding_required = jd.coding_required if jd else False
-        jd_supported_languages = jd.supported_languages if jd else []
+        jd_experience_level = jd_metadata['experience_level']
+        jd_complexity = jd_metadata['complexity']
+        jd_primary_domain = jd_metadata['primary_domain']
+        jd_skill_depth = jd_metadata['skill_depth']
+        jd_coding_required = jd_metadata['coding_required']
+        jd_supported_languages = jd_metadata['supported_languages']
 
         # Generate sequence_number with retry logic to handle race conditions
         # This prevents duplicate AS-XXX IDs when multiple assessments are created concurrently
@@ -346,6 +368,16 @@ class AssessmentService:
                     .where(Assessment.tenant_id == tenant_id)
                 )
                 next_sequence_number = (max_seq_result.scalar() or 0) + 1
+
+                # Get status from request or default to DRAFT
+                from app.models.assessment import AssessmentStatus as ASStatus
+                request_status = getattr(data, 'status', ASStatus.DRAFT)
+
+                # If status is PUBLISHED, set published_at timestamp
+                published_at_time = None
+                if request_status == ASStatus.PUBLISHED or request_status == "published":
+                    from datetime import datetime
+                    published_at_time = datetime.utcnow()
 
                 assessment = Assessment(
                     tenant_id=tenant_id,
@@ -374,6 +406,8 @@ class AssessmentService:
                     coding_topics=data.coding_topics or [],
                     coding_languages=data.coding_languages or [],
                     proctoring_enabled=getattr(data, 'proctoring_enabled', True),  # Use configured proctoring or default to True
+                    status=request_status,  # Use status from request or default to DRAFT
+                    published_at=published_at_time,  # Set published_at if status is PUBLISHED
                 )
                 self.db.add(assessment)
                 await self.db.flush()
@@ -397,6 +431,54 @@ class AssessmentService:
                     import traceback
                     traceback.print_exc()
 
+                # Create Version 1 in version history (in same transaction)
+                # This ensures version history is always created atomically with the assessment
+                try:
+                    from app.models.assessment import AssessmentVersionHistory
+                    import uuid
+                    from datetime import datetime
+
+                    # Set appropriate change summary based on status
+                    change_summary = "Initial assessment created as draft"
+                    if assessment.status == AssessmentStatus.PUBLISHED or assessment.status == "published":
+                        change_summary = "Initial assessment created and published"
+
+                    # Get user name for version history
+                    from app.models.user import User
+                    user_result = await self.db.execute(
+                        select(User.full_name).where(User.id == user_id)
+                    )
+                    user_name = user_result.scalar() or "Unknown"
+
+                    version_history = AssessmentVersionHistory(
+                        id=uuid.uuid4(),
+                        assessment_id=assessment.id,
+                        version=1,
+                        title=assessment.title,
+                        description=assessment.description,
+                        hr_enabled=assessment.hr_enabled,
+                        hr_percentage=assessment.hr_percentage,
+                        hr_topics=assessment.hr_topics,
+                        technical_enabled=assessment.technical_enabled,
+                        technical_percentage=assessment.technical_percentage,
+                        technical_topics=assessment.technical_topics,
+                        coding_enabled=assessment.coding_enabled,
+                        coding_percentage=assessment.coding_percentage,
+                        coding_topics=assessment.coding_topics,
+                        coding_languages=assessment.coding_languages,
+                        changed_by=user_id,
+                        changed_by_name=user_name,
+                        change_summary=change_summary,
+                        created_at=assessment.created_at or datetime.utcnow(),
+                    )
+                    self.db.add(version_history)
+                    print(f"[VERSION_HISTORY] Created Version 1 for assessment {assessment.id}")
+                except Exception as e:
+                    print(f"[VERSION_HISTORY] Failed to create version history: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    # Don't fail the entire request if version history fails
+
                 await self.db.commit()
                 return assessment
 
@@ -417,78 +499,11 @@ class AssessmentService:
         # All retries exhausted
         raise Exception(f"Failed to create assessment after {max_retries} attempts due to sequence number collision: {last_error}")
 
-    def _determine_experience_level(self, jd) -> str:
-        """Determine experience level from JD metadata."""
-        # First check job_level if available
-        if jd.job_level:
-            level_map = {
-                'entry': 'junior',
-                'junior': 'junior',
-                'mid': 'mid',
-                'mid-level': 'mid',
-                'senior': 'senior',
-                'lead': 'lead',
-                'principal': 'expert',
-                'staff': 'expert',
-                'expert': 'expert',
-            }
-            return level_map.get(jd.job_level.lower(), 'mid')
-
-        # Otherwise derive from experience years
-        if jd.experience_min is not None:
-            if jd.experience_min <= 1:
-                return 'junior'
-            elif jd.experience_min <= 3:
-                return 'mid'
-            elif jd.experience_min <= 6:
-                return 'senior'
-            elif jd.experience_min <= 10:
-                return 'lead'
-            else:
-                return 'expert'
-
-        return 'mid'  # Default
-
-    def _determine_complexity(self, jd) -> str:
-        """Determine job complexity from JD metadata."""
-        complexity_score = 0
-
-        # Factor 1: Number of must-have skills
-        if jd.must_have_skills:
-            skill_count = len(jd.must_have_skills)
-            if skill_count > 10:
-                complexity_score += 3
-            elif skill_count > 5:
-                complexity_score += 2
-            else:
-                complexity_score += 1
-
-        # Factor 2: Experience requirements
-        if jd.experience_min is not None:
-            if jd.experience_min >= 8:
-                complexity_score += 3
-            elif jd.experience_min >= 5:
-                complexity_score += 2
-            elif jd.experience_min >= 2:
-                complexity_score += 1
-
-        # Factor 3: Coding requirement
-        if jd.coding_required:
-            complexity_score += 1
-
-        # Factor 4: Certifications
-        if jd.certifications and len(jd.certifications) > 0:
-            complexity_score += 1
-
-        # Map score to complexity level
-        if complexity_score >= 7:
-            return 'expert'
-        elif complexity_score >= 5:
-            return 'high'
-        elif complexity_score >= 3:
-            return 'medium'
-        else:
-            return 'low'
+    # NOTE: JD metadata analysis methods moved to JDAnalyzerService
+    # See app/services/jd_analyzer.py for:
+    # - determine_experience_level(jd)
+    # - determine_complexity(jd)
+    # - analyze(jd) - full metadata extraction
 
     async def update_assessment(
         self, assessment_id: UUID, tenant_id: UUID, data, is_admin: bool = False, user_id: UUID = None
@@ -1092,28 +1107,46 @@ class AssessmentService:
         attempt.technical_score = scores['technical_score']
         attempt.coding_score = scores['coding_score']
 
-        # Calculate overall score using weighted averages
-        overall_score = 0.0
-        total_weightage = 0.0
+        # Save individual round marks to database
+        attempt.hr_marks_earned = scores.get('hr_marks_earned')
+        attempt.hr_total_marks = scores.get('hr_total_marks')
+        attempt.technical_marks_earned = scores.get('technical_marks_earned')
+        attempt.technical_total_marks = scores.get('technical_total_marks')
+        attempt.coding_marks_earned = scores.get('coding_marks_earned')
+        attempt.coding_total_marks = scores.get('coding_total_marks')
 
-        if assessment.hr_enabled and assessment.hr_percentage and scores['hr_score'] is not None:
-            hr_pct = float(assessment.hr_percentage)
-            overall_score += (scores['hr_score'] * hr_pct) / 100
-            total_weightage += hr_pct
+        # Calculate overall score using SIMPLE TOTAL MARKS formula
+        # Formula: (total_marks_earned / total_possible_marks) * 100
+        # Each question is marked out of 10 points
 
-        if assessment.technical_enabled and assessment.technical_percentage and scores['technical_score'] is not None:
-            tech_pct = float(assessment.technical_percentage)
-            overall_score += (scores['technical_score'] * tech_pct) / 100
-            total_weightage += tech_pct
+        # Get all questions to calculate total marks
+        from app.models.assessment import AssessmentQuizAns
+        questions_result = await self.db.execute(
+            select(AssessmentQuizAns)
+            .where(AssessmentQuizAns.attempt_id == attempt_id)
+        )
+        all_questions = questions_result.scalars().all()
 
-        if assessment.coding_enabled and assessment.coding_percentage and scores['coding_score'] is not None:
-            coding_pct = float(assessment.coding_percentage)
-            overall_score += (scores['coding_score'] * coding_pct) / 100
-            total_weightage += coding_pct
+        if all_questions:
+            # Calculate total possible marks (each question = 10 marks)
+            total_possible_marks = sum(float(q.points) if q.points else 10.0 for q in all_questions)
 
-        # Normalize if weightages don't add up to 100
-        if total_weightage > 0 and total_weightage != 100:
-            overall_score = (overall_score * 100) / total_weightage
+            # Calculate total marks earned
+            total_marks_earned = sum(float(q.score) if q.score else 0.0 for q in all_questions)
+
+            # Overall score = (earned / possible) * 100
+            overall_score = (total_marks_earned / total_possible_marks * 100) if total_possible_marks > 0 else 0.0
+
+            # Save overall marks to database
+            attempt.total_marks_earned = total_marks_earned
+            attempt.total_possible_marks = total_possible_marks
+
+            logger.info(f"[SCORE_CALC] Overall Score: {total_marks_earned}/{total_possible_marks} = {overall_score:.2f}%")
+        else:
+            overall_score = 0.0
+            attempt.total_marks_earned = 0.0
+            attempt.total_possible_marks = 0.0
+            logger.warning(f"[SCORE_CALC] No questions found for overall score calculation")
 
         attempt.overall_score = overall_score
         attempt.completed_at = datetime.utcnow()

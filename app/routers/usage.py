@@ -10,7 +10,7 @@ from datetime import datetime
 import httpx
 from sqlalchemy import text
 
-from app.dependencies import get_current_user, CurrentUser
+from app.dependencies import get_current_user, CurrentUser, get_tenant_db
 from app.tenant_db import TenantDatabaseManager
 from app.services.usage_tracking import (
     UsageTrackingService,
@@ -19,6 +19,9 @@ from app.services.usage_tracking import (
     check_quota_external,
 )
 from app.config import settings
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # External Admin API URL (from settings)
 ADMIN_API_URL = settings.ADMIN_API_URL
@@ -46,6 +49,7 @@ class UsageResponse(BaseModel):
 async def record_usage(
     request: RecordUsageRequest,
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Record usage for the current tenant.
@@ -110,6 +114,28 @@ async def record_usage(
         # For FREE TRIAL users, skip external API - just use local recording
         if is_free_trial:
             print(f"[USAGE] Free trial user - skipping external API call")
+            # Log audit for usage recording
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.USAGE_RECORDED,
+                    entity_type="quota",
+                    details={
+                        "quota_type": request.quota_type,
+                        "amount": request.amount or 1,
+                        "operation_type": request.operation_type,
+                        "resource_id": request.resource_id,
+                        "source": "local",
+                    },
+                    units_consumed=request.amount or 1,
+                    unit_type=request.quota_type,
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                print(f"[USAGE] Audit log failed (non-fatal): {audit_err}")
+
             return UsageResponse(
                 status="success",
                 message=f"Usage recorded locally: {request.amount or 1} {request.quota_type}",
@@ -128,6 +154,63 @@ async def record_usage(
         )
 
         if external_result.get("status") == "success":
+            # Persist consumption_id from CP to local usage_records
+            cp_consumption_id = external_result.get("consumption_id")
+            if cp_consumption_id and local_success:
+                try:
+                    async with TenantDatabaseManager.get_tenant_session(
+                        current_user.database_name,
+                        current_user.database_host,
+                        current_user.database_port,
+                    ) as tenant_db:
+                        from sqlalchemy import text
+                        await tenant_db.execute(
+                            text("""
+                                UPDATE usage_records
+                                SET control_plane_consumption_id = :cp_id
+                                WHERE id = (
+                                    SELECT id FROM usage_records
+                                    WHERE tenant_id = :tenant_id
+                                    AND resource_id = :resource_id
+                                    AND control_plane_consumption_id IS NULL
+                                    ORDER BY created_at DESC
+                                    LIMIT 1
+                                )
+                            """),
+                            {
+                                "cp_id": cp_consumption_id,
+                                "tenant_id": str(current_user.tenant_id),
+                                "resource_id": request.resource_id,
+                            }
+                        )
+                        await tenant_db.commit()
+                        print(f"[USAGE] Saved consumption_id {cp_consumption_id} to local record")
+                except Exception as cp_err:
+                    print(f"[USAGE] Failed to save consumption_id locally (non-fatal): {cp_err}")
+
+            # Log audit for usage recording
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.USAGE_RECORDED,
+                    entity_type="quota",
+                    details={
+                        "quota_type": request.quota_type,
+                        "amount": request.amount or 1,
+                        "operation_type": request.operation_type,
+                        "resource_id": request.resource_id,
+                        "source": "external",
+                        "consumption_id": cp_consumption_id,
+                    },
+                    units_consumed=request.amount or 1,
+                    unit_type=request.quota_type,
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                print(f"[USAGE] Audit log failed (non-fatal): {audit_err}")
+
             return UsageResponse(
                 status="success",
                 message=f"Usage recorded: {request.amount or 1} {request.quota_type}",
@@ -143,6 +226,28 @@ async def record_usage(
 
     except Exception as e:
         print(f"[USAGE] Error recording usage: {e}")
+
+        # Log audit for usage recording failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USAGE_RECORDING_FAILED,
+                entity_type="quota",
+                details={
+                    "quota_type": request.quota_type,
+                    "amount": request.amount or 1,
+                    "operation_type": request.operation_type,
+                    "resource_id": request.resource_id,
+                    "error_code": "USAGE_RECORDING_ERROR",
+                    "error_message": str(e),
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[USAGE] Audit log failed (non-fatal): {audit_err}")
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to record usage: {str(e)}"
@@ -413,14 +518,19 @@ async def get_quota_status(
     Calls external admin API (talentflowapi.mo.vc/api/v1/external/usage/{tenant_id}/quota-status)
     which is the SINGLE SOURCE OF TRUTH for all quota data including addons.
 
-    Returns (from external API):
+    Returns (from external API) - TENANT-SPECIFIC DATA ONLY:
     - is_trial: true/false
     - quota_source: "FREE_TRIAL" or "SUBSCRIPTION_PLAN"
     - plan_name: "Free Trial (STANDARD)" or "Professional" etc.
     - trial_info: Trial details + credits (if trial)
-    - plan_info: Plan ID, name, tier (if subscription)
+    - plan_info: Tenant-specific plan data (if subscription)
+        - plan_id, plan_name, plan_tier
+        - subscribed_price: What this tenant actually pays (not common plan price)
+        - billing_period: MONTHLY/ANNUAL
+        - allocated_quotas: Quotas allocated to this specific tenant
+        - isolation_type: SCHEMA/DATABASE/DEDICATED
     - quotas: RU, RS, AS, AIU, max_jobs, max_seats with subscription + addon details
-    - billing_period: start/end dates
+    - billing_period: start/end dates for this tenant
     """
     tenant_id = str(current_user.tenant_id)
 
@@ -517,27 +627,9 @@ async def get_quota_status(
                                 local_trial_start = cs_row[4]
                                 local_trial_end = cs_row[5]
 
-                                # Use admin API data as the single source of truth for quotas
-                                # Only override billing period dates from local company_settings
-                                if local_plan_start and local_plan_end:
-                                    print(f"[USAGE] Setting billing period from company_settings: start={local_plan_start}, end={local_plan_end}")
-                                    api_data["plan_start_date"] = local_plan_start.isoformat() + "Z" if hasattr(local_plan_start, 'isoformat') else str(local_plan_start)
-                                    api_data["plan_expiry_date"] = local_plan_end.isoformat() + "Z" if hasattr(local_plan_end, 'isoformat') else str(local_plan_end)
-                                    api_data["billing_period"] = {
-                                        "start": api_data["plan_start_date"],
-                                        "end": api_data["plan_expiry_date"],
-                                    }
-
-                                # Include trial dates from company_settings
-                                if local_trial_start:
-                                    api_data["trial_start_date"] = local_trial_start.isoformat() + "Z" if hasattr(local_trial_start, 'isoformat') else str(local_trial_start)
-                                    print(f"[USAGE] Setting trial_start_date from company_settings: {api_data['trial_start_date']}")
-                                if local_trial_end:
-                                    api_data["trial_end_date"] = local_trial_end.isoformat() + "Z" if hasattr(local_trial_end, 'isoformat') else str(local_trial_end)
-                                    print(f"[USAGE] Setting trial_end_date from company_settings: {api_data['trial_end_date']}")
-
-                                # All quota data comes from admin API - no local overrides
-                                print(f"[USAGE] Using admin API quotas as source of truth")
+                                # Admin API is single source of truth for ALL data including dates and quotas
+                                # Do NOT override any data locally - sync TO Admin API instead
+                                print(f"[USAGE] Using Admin API as single source of truth for all data")
 
                     except Exception as local_err:
                         import traceback

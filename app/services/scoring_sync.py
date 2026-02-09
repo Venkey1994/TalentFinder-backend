@@ -67,6 +67,30 @@ def score_resume_sync(
         # Extract criteria scores
         criteria_scores = score_data.get("criteria_scores", {}) or {}
 
+        # CRITICAL FIX: Ensure ALL 10 criteria exist (AI sometimes skips job_hopping and location)
+        required_criteria = [
+            "job_title", "experience", "must_have_skills", "must_have_comments",
+            "education", "job_hopping", "nice_to_have_skills", "nice_to_have_comments",
+            "industry", "location"
+        ]
+
+        # Add missing criteria with default values
+        for criterion in required_criteria:
+            if criterion not in criteria_scores:
+                print(f"[SCORING-FIX] AI missed criterion '{criterion}', adding default")
+                # Default: score 7 for essential, 5 for non-essential
+                is_essential = criterion in ["job_title", "experience", "must_have_skills", "must_have_comments", "education", "job_hopping"]
+                default_score = 7 if is_essential else 5
+                criteria_scores[criterion] = {
+                    "score": default_score,
+                    "eligible": default_score >= 7,
+                    "reasoning": f"Not evaluated by AI - using default score",
+                    "is_essential": is_essential
+                }
+
+        print(f"[DEBUG-AI-RESPONSE] Criteria keys after fix: {list(criteria_scores.keys())}")
+        print(f"[DEBUG-AI-RESPONSE] Total criteria: {len(criteria_scores)}")
+
         # Helper function to safely get score value
         def safe_get_score(criteria_dict: dict, key: str) -> float:
             criteria = criteria_dict.get(key, {}) or {}
