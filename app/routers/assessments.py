@@ -2664,6 +2664,7 @@ async def export_assessment_results(
     assessment_id: UUID,
     format: ExportFormat = Query(ExportFormat.CSV),
     include_details: bool = Query(False),
+    columns: Optional[str] = Query(None, description="Comma-separated list of column IDs to include in export"),
     current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -2677,7 +2678,16 @@ async def export_assessment_results(
 
     Options:
     - include_details: Include individual question responses (default: false)
+    - columns: Comma-separated column IDs (e.g., "candidate,email,techScore,status")
+               If not provided, all columns are exported.
+               Available: candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, completed, duration
     """
+    # Parse columns parameter
+    enabled_columns = None
+    if columns:
+        enabled_columns = [col.strip() for col in columns.split(',') if col.strip()]
+        logger.info(f"[EXPORT] Enabled columns for assessment {assessment_id}: {enabled_columns}")
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     content_type, data = await assessment_service.export_results(
@@ -2685,6 +2695,7 @@ async def export_assessment_results(
         tenant_id=current_user.tenant_id,
         format=format.value,
         include_details=include_details,
+        enabled_columns=enabled_columns,
     )
 
     if not data:

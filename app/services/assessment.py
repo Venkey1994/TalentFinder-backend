@@ -12,6 +12,9 @@ from sqlalchemy.exc import DBAPIError
 import csv
 import io
 import json
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 
 from app.models.assessment import (
     Assessment,
@@ -1613,14 +1616,39 @@ class AssessmentService:
         await self.db.commit()
         return cloned
 
-    # 3. Export Results API
+    # 3. Export Results API - UPDATED to support column selection
     async def export_results(
-        self, assessment_id: UUID, tenant_id: UUID, format: str = "csv", include_details: bool = False
+        self,
+        assessment_id: UUID,
+        tenant_id: UUID,
+        format: str = "csv",
+        include_details: bool = False,
+        enabled_columns: Optional[List[str]] = None
     ) -> Tuple[Optional[str], Optional[bytes]]:
-        """Export assessment results to CSV/Excel/JSON."""
+        """
+        Export assessment results to CSV/Excel/JSON with column selection support.
+
+        Args:
+            assessment_id: Assessment UUID
+            tenant_id: Tenant UUID
+            format: Export format (csv, excel, json)
+            include_details: Include detailed question responses
+            enabled_columns: List of column IDs to include (e.g., ['candidate', 'email', 'techScore'])
+                           If None, all columns are exported
+        """
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return None, None
+
+        # Get JD title for the jdTitle column
+        jd_title = "N/A"
+        if assessment.jd_id:
+            jd = await self.db.execute(
+                select(JobDescription).where(JobDescription.id == assessment.jd_id)
+            )
+            jd_obj = jd.scalar_one_or_none()
+            if jd_obj:
+                jd_title = jd_obj.title
 
         # Get all completed attempts with invitation data
         query = (
@@ -1630,30 +1658,85 @@ class AssessmentService:
                 AssessmentInvitation.assessment_id == assessment_id,
                 AssessmentAttempt.completed_at.isnot(None),
             )
-            .order_by(AssessmentAttempt.overall_score.desc())
+            .order_by(AssessmentAttempt.completed_at.desc())
         )
 
         result = await self.db.execute(query)
         rows = result.all()
 
-        # Prepare data
+        # Define column mapping (column_id -> (db_field, display_name, formatter))
+        def format_score(value):
+            """Format score as percentage with % symbol"""
+            if value is None:
+                return "-"
+            return f"{int(float(value))}%"
+
+        def format_date(value):
+            """Format datetime to YYYY-MM-DD HH:MM"""
+            if not value:
+                return "-"
+            return value.strftime("%Y-%m-%d %H:%M")
+
+        def format_duration(seconds):
+            """Format duration in minutes"""
+            if not seconds:
+                return "-"
+            return f"{int(seconds / 60)} min"
+
+        def format_status(status_value):
+            """Format status enum to display string"""
+            if not status_value:
+                return "Unknown"
+            status_map = {
+                "completed": "Completed",
+                "started": "In Progress",
+                "pending": "Pending",
+                "expired": "Expired",
+                "failed": "Failed"
+            }
+            return status_map.get(status_value.lower(), status_value.capitalize())
+
+        # Column mapping with conditional columns
+        all_columns = {
+            'candidate': ('name', 'Candidate Name', lambda attempt, inv: inv.candidate_name or 'Unknown'),
+            'email': ('email', 'Email', lambda attempt, inv: inv.candidate_email or '-'),
+            'jdTitle': ('jd_title', 'JD Title', lambda attempt, inv: jd_title),
+            'phone': ('phone', 'Phone', lambda attempt, inv: inv.candidate_phone or '-'),
+            'inviteSource': ('invite_source', 'Invite Source', lambda attempt, inv: getattr(inv, 'invite_source', None) or 'Manual'),
+            'techScore': ('tech_score', 'Tech Score (%)', lambda attempt, inv: format_score(attempt.technical_score)),
+            'codingScore': ('coding_score', 'Coding Score (%)', lambda attempt, inv: format_score(attempt.coding_score)),
+            'status': ('status', 'Status', lambda attempt, inv: format_status(inv.status.value if inv.status else None)),
+            'completed': ('completed_at', 'Completed', lambda attempt, inv: format_date(attempt.completed_at)),
+            'duration': ('duration', 'Duration', lambda attempt, inv: format_duration(attempt.time_spent_seconds)),
+        }
+
+        # If no columns specified, use all columns
+        if not enabled_columns:
+            enabled_columns = list(all_columns.keys())
+
+        # Filter out conditional columns based on assessment configuration
+        final_columns = []
+        for col_id in enabled_columns:
+            if col_id in all_columns:
+                # Skip techScore if technical round not enabled
+                if col_id == 'techScore' and not assessment.technical_enabled:
+                    continue
+                # Skip codingScore if coding round not enabled
+                if col_id == 'codingScore' and not assessment.coding_enabled:
+                    continue
+                final_columns.append(col_id)
+
+        # Build export data
         export_data = []
         for attempt, invitation in rows:
-            row = {
-                "candidate_name": invitation.candidate_name,
-                "candidate_email": invitation.candidate_email,
-                "started_at": attempt.started_at.isoformat() if attempt.started_at else "",
-                "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else "",
-                "time_spent_minutes": round(attempt.time_spent_seconds / 60, 1) if attempt.time_spent_seconds else 0,
-                "hr_score": float(attempt.hr_score) if attempt.hr_score else 0,
-                "technical_score": float(attempt.technical_score) if attempt.technical_score else 0,
-                "coding_score": float(attempt.coding_score) if attempt.coding_score else 0,
-                "overall_score": float(attempt.overall_score) if attempt.overall_score else 0,
-                "passed": "Yes" if attempt.passed else "No",
-                "status": invitation.status.value if invitation.status else "unknown",
-            }
+            row = {}
+            for col_id in final_columns:
+                if col_id in all_columns:
+                    _, display_name, formatter = all_columns[col_id]
+                    row[display_name] = formatter(attempt, invitation)
             export_data.append(row)
 
+        # Return based on format
         if format == "json":
             return "application/json", json.dumps(export_data, indent=2).encode('utf-8')
 
@@ -1662,22 +1745,80 @@ class AssessmentService:
                 return "text/csv", b"No results to export"
 
             output = io.StringIO()
-            writer = csv.DictWriter(output, fieldnames=export_data[0].keys())
+            fieldnames = [all_columns[col_id][1] for col_id in final_columns if col_id in all_columns]
+            writer = csv.DictWriter(output, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(export_data)
             return "text/csv", output.getvalue().encode('utf-8')
 
         elif format == "excel":
-            # For Excel, we'll return CSV format with Excel-compatible headers
-            # A full Excel implementation would require openpyxl library
             if not export_data:
-                return "text/csv", b"No results to export"
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"No results to export"
 
-            output = io.StringIO()
-            writer = csv.DictWriter(output, fieldnames=export_data[0].keys())
-            writer.writeheader()
-            writer.writerows(export_data)
-            return "application/vnd.ms-excel", output.getvalue().encode('utf-8')
+            # Create Excel workbook with proper formatting
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Assessment Results"
+
+            # Define styles
+            header_font = Font(bold=True, color="FFFFFF")
+            header_fill = PatternFill(start_color="4B5563", end_color="4B5563", fill_type="solid")
+            header_alignment = Alignment(horizontal="center", vertical="center")
+            border = Border(
+                left=Side(style='thin', color='D1D5DB'),
+                right=Side(style='thin', color='D1D5DB'),
+                top=Side(style='thin', color='D1D5DB'),
+                bottom=Side(style='thin', color='D1D5DB')
+            )
+
+            # Write headers
+            fieldnames = [all_columns[col_id][1] for col_id in final_columns if col_id in all_columns]
+            for col_idx, header in enumerate(fieldnames, start=1):
+                cell = ws.cell(row=1, column=col_idx, value=header)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = header_alignment
+                cell.border = border
+
+            # Write data rows
+            for row_idx, row_data in enumerate(export_data, start=2):
+                for col_idx, header in enumerate(fieldnames, start=1):
+                    value = row_data.get(header, '-')
+                    cell = ws.cell(row=row_idx, column=col_idx, value=value)
+                    cell.border = border
+
+                    # Center-align specific columns
+                    if any(keyword in header for keyword in ['Score', 'Status', 'Duration']):
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                    else:
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+
+            # Auto-adjust column widths
+            column_widths = {
+                'Candidate Name': 25,
+                'Email': 30,
+                'JD Title': 30,
+                'Phone': 15,
+                'Invite Source': 15,
+                'Tech Score (%)': 12,
+                'Coding Score (%)': 12,
+                'Status': 12,
+                'Completed': 20,
+                'Duration': 12,
+            }
+            for col_idx, header in enumerate(fieldnames, start=1):
+                width = column_widths.get(header, 15)
+                ws.column_dimensions[get_column_letter(col_idx)].width = width
+
+            # Freeze header row
+            ws.freeze_panes = "A2"
+
+            # Save to BytesIO
+            output = io.BytesIO()
+            wb.save(output)
+            output.seek(0)
+
+            return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", output.getvalue()
 
         return None, None
 
