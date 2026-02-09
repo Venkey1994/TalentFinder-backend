@@ -234,6 +234,27 @@ async def score_resume(
             unit_consumed=False,
             error_message=str(validation_error),
         )
+        # Log to tenant audit trail
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SCORING_FAILED,
+                entity_type="resume_score",
+                details={
+                    "reason": "blocked",
+                    "resume_id": str(request.resume_id),
+                    "jd_id": str(request.jd_id),
+                    "error": str(validation_error)[:500],
+                },
+                ip_address=http_request.client.host if http_request.client else None,
+                units_consumed=0,
+                unit_type="RS",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise
 
     from app.services.job_description import JDService
@@ -279,6 +300,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message="Job description not found",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "jd_not_found",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": "Job description not found",
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Job description not found"
@@ -345,6 +387,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"AI scoring timeout: Processing took longer than {SCORING_TIMEOUT_SECONDS}s",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "timeout",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": f"AI scoring timeout ({SCORING_TIMEOUT_SECONDS}s)",
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
             raise create_timeout_error(SCORING_TIMEOUT_SECONDS, "AI resume scoring")
 
         except ValueError as e:
@@ -362,6 +425,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"Validation error: {str(e)}",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "validation_error",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": str(e)[:500],
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
 
             # Return user-friendly error
             error_str = str(e).lower()
@@ -394,6 +478,27 @@ async def score_resume(
                 unit_consumed=False,
                 error_message=f"System error: {str(e)}",
             )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "system_error",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": str(e)[:500],
+                    },
+                    ip_address=http_request.client.host if http_request.client else None,
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
 
             # Categorize and return user-friendly error
             raise categorize_exception(e)
@@ -482,6 +587,8 @@ async def score_resume(
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
+            units_consumed=1,
+            unit_type="RS",
             auto_commit=True,
         )
     except Exception as e:

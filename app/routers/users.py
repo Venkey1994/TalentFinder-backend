@@ -581,6 +581,8 @@ async def check_user_limit(
                 },
                 ip_address=request.client.host if request.client else None,
                 user_agent=request.headers.get("user-agent"),
+                units_consumed=0,
+                unit_type="max_seats",
             )
         except Exception as e:
             print(f"[DEBUG] Failed to log USER_LIMIT_EXCEEDED audit: {e}")
@@ -2424,6 +2426,8 @@ async def create_user(
             },
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
+            units_consumed=1,
+            unit_type="max_seats",
             auto_commit=True,
         )
     except Exception as e:
