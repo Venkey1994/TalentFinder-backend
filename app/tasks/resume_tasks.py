@@ -427,20 +427,33 @@ def process_resume_task(
                             "candidate_name": existing.candidate_name,
                         }
 
-                # Same email but different file hash = NEW VERSION (updated resume)
-                # This is the expected flow when someone uploads an updated version of their resume
-                # The name check was removed because it incorrectly marked updated resumes as duplicates
-                print(f"[CELERY-RESUME] Same email, different content - treating as NEW VERSION")
+                # Same email but different file hash = POTENTIAL NEW VERSION
+                # Mark as "versioned" and wait for user to resolve via popup
+                print(f"[CELERY-RESUME] Same email, different content - marked as VERSIONED (requires user resolution)")
 
-                # Different content - create new version
-                is_new_version = True
-                max_version = db.query(Resume.version).filter(
-                    Resume.tenant_id == UUID(tenant_id),
-                    Resume.candidate_email == candidate_email,
-                    Resume.is_active == True,
-                ).order_by(Resume.version.desc()).first()
-                version_number = (max_version[0] if max_version else 0) + 1
-                print(f"[CELERY-RESUME] New version detected: {file_name} (email: {candidate_email}, version: {version_number})")
+                # Mark as versioned - don't auto-create, wait for user decision
+                update_batch_item(
+                    db, batch_item_id, "versioned",
+                    existing_by_email.id,
+                    f"Updated resume detected. Please choose how to handle this version.",
+                    candidate_name=existing_by_email.candidate_name,
+                    candidate_email=candidate_email
+                )
+                update_batch_counts(db, batch_id)
+
+                # Release lock before returning
+                if advisory_lock_id:
+                    try:
+                        db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": advisory_lock_id})
+                        print(f"[CELERY-LOCK] Lock released (versioned - pending resolution)")
+                    except:
+                        pass
+
+                return {
+                    "status": "versioned",
+                    "existing_resume_id": str(existing_by_email.id),
+                    "candidate_name": existing_by_email.candidate_name,
+                }
 
                 # DON'T create resume yet - hold for user resolution
                 # Store all metadata needed to create the resume later
