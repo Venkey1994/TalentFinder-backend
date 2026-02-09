@@ -185,9 +185,6 @@ class AgreementService:
         )
         self.db.add(audit_log)
 
-        # Update agreement_log with audit reference
-        agreement_log.audit_log_id = audit_log.id
-
         await self.db.commit()
         await self.db.refresh(agreement_log)
 
