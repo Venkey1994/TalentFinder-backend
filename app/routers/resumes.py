@@ -1794,6 +1794,24 @@ async def get_resume_versions(
     return response_versions
 
 
+@router.options("/{resume_id}/download")
+async def download_resume_options(resume_id: UUID):
+    """
+    Handle CORS preflight request for resume download.
+    This is required for cross-origin file downloads.
+    """
+    from fastapi.responses import Response
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            "Access-Control-Max-Age": "3600",  # Cache preflight for 1 hour
+        }
+    )
+
+
 @router.get("/{resume_id}/download")
 async def download_resume(
     resume_id: UUID,
@@ -1854,6 +1872,7 @@ async def download_resume(
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
 
     # Return file with attachment disposition to force download with original extension
+    # CORS FIX: Add CORS headers for cross-origin downloads
     return FileResponse(
         file_path,
         filename=filename,
@@ -1861,6 +1880,27 @@ async def download_resume(
         headers={
             "Content-Disposition": f"attachment; filename=\"{filename}\"",
             "Content-Type": content_type,
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+        }
+    )
+
+
+@router.options("/{resume_id}/preview")
+async def preview_resume_options(resume_id: UUID):
+    """
+    Handle CORS preflight request for resume preview.
+    This is required for cross-origin file previews.
+    """
+    from fastapi.responses import Response
+    return Response(
+        status_code=200,
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            "Access-Control-Max-Age": "3600",
         }
     )
 
@@ -1913,6 +1953,9 @@ async def preview_resume(
             headers={
                 "Content-Disposition": f"inline; filename=\"{filename}\"",
                 "Content-Type": "application/pdf",
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization",
             }
         )
 
@@ -1936,6 +1979,9 @@ async def preview_resume(
                     headers={
                         "Content-Disposition": f"attachment; filename=\"{filename}\"",
                         "X-Preview-Fallback": "true",
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization",
                     }
                 )
 
@@ -2007,6 +2053,9 @@ async def preview_resume(
                     headers={
                         "Content-Disposition": f"inline; filename=\"{pdf_filename}\"",
                         "Content-Type": "application/pdf",
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization",
                     }
                 )
             else:
@@ -2021,6 +2070,9 @@ async def preview_resume(
                         "Content-Disposition": f"attachment; filename=\"{filename}\"",
                         "X-Preview-Fallback": "true",
                         "X-Conversion-Error": result.stderr.decode()[:200] if result.stderr else "Unknown error",
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, OPTIONS",
+                        "Access-Control-Allow-Headers": "Content-Type, Authorization",
                     }
                 )
         except subprocess.TimeoutExpired:
@@ -2032,6 +2084,9 @@ async def preview_resume(
                 headers={
                     "Content-Disposition": f"attachment; filename=\"{filename}\"",
                     "X-Preview-Fallback": "true",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
                 }
             )
         except HTTPException:
@@ -2047,6 +2102,9 @@ async def preview_resume(
                 headers={
                     "Content-Disposition": f"attachment; filename=\"{filename}\"",
                     "X-Preview-Fallback": "true",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
                 }
             )
 
@@ -2057,6 +2115,9 @@ async def preview_resume(
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f"inline; filename=\"{filename}\"",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
         }
     )
 

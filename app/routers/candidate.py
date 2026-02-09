@@ -986,8 +986,53 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                     print(f"[DEBUG] Attempt reset - new status: {attempt_status}, attempt.status: {attempt.status}, invitation status: {invitation.status}")
             # ========== END FALSE COMPLETION DETECTION ==========
 
+            # ========== DUPLICATE ATTEMPT PREVENTION ==========
+            # Check if this email has already completed this assessment (via any invitation)
+            # This prevents the same candidate from taking the assessment multiple times
+            email_completed_check = await db.execute(
+                select(AssessmentInvitation)
+                .join(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+                .where(
+                    AssessmentInvitation.candidate_email == invitation.candidate_email,
+                    AssessmentInvitation.assessment_id == invitation.assessment_id,
+                    AssessmentInvitation.status == InvitationStatus.COMPLETED,
+                    AssessmentAttempt.completed_at.isnot(None)
+                )
+                .limit(1)
+            )
+            existing_completion = email_completed_check.scalar_one_or_none()
+
+            # If this email has already completed the assessment (and it's a different invitation),
+            # block them from using this link
+            has_completed_before = existing_completion is not None and existing_completion.id != invitation.id
+
+            # Also check current invitation's completion status with actual answers
+            current_invitation_completed = False
+            if attempt and attempt.completed_at:
+                # Verify there are actual answers to confirm legitimate completion
+                answer_verify_check = await db.execute(
+                    select(AssessmentQuizAns)
+                    .where(
+                        AssessmentQuizAns.attempt_id == attempt.id,
+                        or_(
+                            AssessmentQuizAns.candidate_answer_text.isnot(None),
+                            AssessmentQuizAns.candidate_selected_options.isnot(None),
+                            AssessmentQuizAns.candidate_code_submission.isnot(None),
+                        )
+                    )
+                    .limit(1)
+                )
+                has_actual_answers = answer_verify_check.scalar_one_or_none() is not None
+                current_invitation_completed = has_actual_answers
+
+                # Ensure invitation status matches the completion state
+                if current_invitation_completed and invitation.status != InvitationStatus.COMPLETED:
+                    invitation.status = InvitationStatus.COMPLETED
+                    await db.commit()
+            # ========== END DUPLICATE ATTEMPT PREVENTION ==========
+
             # Determine can_start and can_resume
-            already_completed = invitation.status == InvitationStatus.COMPLETED
+            already_completed = invitation.status == InvitationStatus.COMPLETED or has_completed_before or current_invitation_completed
             # Can only resume if attempt exists, started, has questions, and not completed
             can_resume = (
                 attempt is not None and
@@ -1005,8 +1050,10 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # Build message
             if is_expired:
                 message = "This invitation has expired."
+            elif has_completed_before:
+                message = "You have already completed this assessment using a different invitation link. Each candidate can only complete an assessment once."
             elif already_completed:
-                message = "You have already completed this assessment."
+                message = "You have already completed this assessment. This invitation link can only be used once."
             elif can_resume:
                 message = "You have an in-progress assessment. Click to resume."
             elif not invitation.consent_accepted:
@@ -1611,6 +1658,25 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
             if invitation.status == InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
+            # Check if this email has already completed this assessment (prevent duplicate attempts)
+            email_completed_check = await db.execute(
+                select(AssessmentInvitation)
+                .join(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+                .where(
+                    AssessmentInvitation.candidate_email == invitation.candidate_email,
+                    AssessmentInvitation.assessment_id == invitation.assessment_id,
+                    AssessmentInvitation.status == InvitationStatus.COMPLETED,
+                    AssessmentAttempt.completed_at.isnot(None)
+                )
+                .limit(1)
+            )
+            existing_completion = email_completed_check.scalar_one_or_none()
+            if existing_completion is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="You have already completed this assessment. Each candidate can only complete an assessment once."
+                )
+
             # Check if attempt already exists (get latest if multiple exist)
             attempt_result = await db.execute(
                 select(AssessmentAttempt)
@@ -1623,6 +1689,15 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
             if attempt:
                 # Already has attempt - check status
                 print(f"[PREPARE] Existing attempt found: {attempt.id}, status={attempt.status}")
+
+                # If attempt is completed, block access
+                if attempt.completed_at is not None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="You have already completed this assessment. This invitation link can only be used once."
+                    )
+
+                # Return existing attempt based on status - NEVER create a new one
                 if attempt.status == "ready":
                     print(f"[PREPARE] Returning 'ready' - questions already generated")
                     return PrepareAssessmentResponse(
@@ -1644,48 +1719,87 @@ async def prepare_assessment(token: str, request: Request, background_tasks: Bac
                         status="ready",
                         message="Assessment already in progress"
                     )
+                elif attempt.status == "generation_failed":
+                    # Allow retrying generation for failed attempts
+                    print(f"[PREPARE] Previous generation failed, retrying...")
+                    attempt.status = "generating"
+                    attempt_id = attempt.id
+                    assessment_id = invitation.assessment_id
+                    invitation_id = invitation.id
+                    await db.commit()
 
-            # Create new attempt
-            print(f"[PREPARE] No existing attempt found, creating new one...")
-            attempt = AssessmentAttempt(
-                invitation_id=invitation.id,
-                assessment_id=invitation.assessment_id,
-                status="pending_system_check",
-                current_round="hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"),
-                current_round_order=1,
-                current_question_index=0,
-            )
-            db.add(attempt)
-            await db.flush()  # Get the ID without committing
-            attempt_id = attempt.id  # Save ID before commit
-            assessment_id = invitation.assessment_id
-            invitation_id = invitation.id
-            await db.commit()
+                    # Trigger background question generation retry
+                    background_tasks.add_task(
+                        _generate_questions_background,
+                        str(attempt_id),
+                        str(assessment_id),
+                        str(invitation_id),
+                        tenant_db_name,
+                        tenant_schema,
+                        tenant_host,
+                        str(tenant_port) if tenant_port else "",
+                        isolation_type,
+                    )
 
-            print(f"[PREPARE] ✓ Created attempt {attempt_id} with status 'pending_system_check'")
-            print(f"[PREPARE] Triggering background question generation...")
+                    print(f"[PREPARE] ✓ Retrying generation for attempt {attempt_id}")
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt_id),
+                        status="generating",
+                        message="Retrying question generation"
+                    )
+                else:
+                    # For any other status, return the existing attempt
+                    # This prevents creating duplicate attempts
+                    print(f"[PREPARE] Returning existing attempt with status: {attempt.status}")
+                    return PrepareAssessmentResponse(
+                        attempt_id=str(attempt.id),
+                        status=attempt.status if attempt.status in ["ready", "generating"] else "ready",
+                        message="Resuming existing assessment attempt"
+                    )
 
-            # Trigger background question generation
-            background_tasks.add_task(
-                _generate_questions_background,
-                str(attempt_id),
-                str(assessment_id),
-                str(invitation_id),
-                tenant_db_name,
-                tenant_schema,
-                tenant_host,
-                str(tenant_port) if tenant_port else "",
-                isolation_type,
-            )
+            # Only create new attempt if NO attempt exists at all
+            if not attempt:
+                # Create new attempt
+                print(f"[PREPARE] No existing attempt found, creating new one...")
+                attempt = AssessmentAttempt(
+                    invitation_id=invitation.id,
+                    assessment_id=invitation.assessment_id,
+                    status="pending_system_check",
+                    current_round="hr" if invitation.assessment.hr_enabled else ("technical" if invitation.assessment.technical_enabled else "coding"),
+                    current_round_order=1,
+                    current_question_index=0,
+                )
+                db.add(attempt)
+                await db.flush()  # Get the ID without committing
+                attempt_id = attempt.id  # Save ID before commit
+                assessment_id = invitation.assessment_id
+                invitation_id = invitation.id
+                await db.commit()
 
-            print(f"[PREPARE] ✓ Background task added for attempt {attempt_id}")
-            print(f"[PREPARE] Returning 'generating' status to frontend")
+                print(f"[PREPARE] ✓ Created attempt {attempt_id} with status 'pending_system_check'")
+                print(f"[PREPARE] Triggering background question generation...")
 
-            return PrepareAssessmentResponse(
-                attempt_id=str(attempt_id),
-                status="generating",
-                message="Question generation started in background"
-            )
+                # Trigger background question generation
+                background_tasks.add_task(
+                    _generate_questions_background,
+                    str(attempt_id),
+                    str(assessment_id),
+                    str(invitation_id),
+                    tenant_db_name,
+                    tenant_schema,
+                    tenant_host,
+                    str(tenant_port) if tenant_port else "",
+                    isolation_type,
+                )
+
+                print(f"[PREPARE] ✓ Background task added for attempt {attempt_id}")
+                print(f"[PREPARE] Returning 'generating' status to frontend")
+
+                return PrepareAssessmentResponse(
+                    attempt_id=str(attempt_id),
+                    status="generating",
+                    message="Question generation started in background"
+                )
 
     except HTTPException:
         raise
@@ -1838,6 +1952,25 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             if invitation.status == InvitationStatus.COMPLETED:
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
+            # Check if this email has already completed this assessment (prevent duplicate attempts)
+            email_completed_check = await db.execute(
+                select(AssessmentInvitation)
+                .join(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+                .where(
+                    AssessmentInvitation.candidate_email == invitation.candidate_email,
+                    AssessmentInvitation.assessment_id == invitation.assessment_id,
+                    AssessmentInvitation.status == InvitationStatus.COMPLETED,
+                    AssessmentAttempt.completed_at.isnot(None)
+                )
+                .limit(1)
+            )
+            existing_completion = email_completed_check.scalar_one_or_none()
+            if existing_completion is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="You have already completed this assessment. Each candidate can only complete an assessment once."
+                )
+
             if invitation.expires_at and invitation.expires_at < datetime.utcnow():
                 raise HTTPException(status_code=400, detail="Invitation has expired")
 
@@ -1854,6 +1987,13 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 raise HTTPException(
                     status_code=400,
                     detail="Assessment not prepared. Please click Begin Assessment first."
+                )
+
+            # Check if attempt is already completed
+            if attempt.completed_at is not None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="You have already completed this assessment. This invitation link can only be used once."
                 )
 
             # ==========================================

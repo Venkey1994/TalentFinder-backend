@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 import os
 import aiofiles
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func, or_, String
+from sqlalchemy import select, update, delete, func, or_, and_, String
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
@@ -138,7 +138,10 @@ class ResumeService:
 
         if search:
             # Split search query by spaces and commas for multi-keyword search
+            print(f"[MULTI-KEYWORD-SEARCH] Original search string: '{search}'")
             search_terms = [term.strip() for term in search.replace(',', ' ').split() if term.strip()]
+            print(f"[MULTI-KEYWORD-SEARCH] Extracted search terms: {search_terms}")
+            print(f"[MULTI-KEYWORD-SEARCH] Number of terms: {len(search_terms)}")
 
             if search_terms:
                 # Build OR conditions for each search term
@@ -148,38 +151,74 @@ class ResumeService:
                     # Normalize phone search term (remove special chars)
                     phone_search = ''.join(c for c in term if c.isdigit())
 
-                    term_conditions = [
-                        Resume.candidate_name.ilike(search_filter),
-                        Resume.candidate_email.ilike(search_filter),
-                        Resume.file_name.ilike(search_filter),
-                        Resume.current_title.ilike(search_filter),
-                        Resume.current_company.ilike(search_filter),
-                        Resume.location.ilike(search_filter),
-                    ]
+                    term_conditions = []
 
-                    # Add phone search
-                    # For phone numbers, search both raw and with just digits
-                    term_conditions.append(Resume.phone.ilike(search_filter))
+                    # Search in text fields (with NULL safety using COALESCE)
+                    term_conditions.append(func.coalesce(Resume.candidate_name, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.candidate_email, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.file_name, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.current_title, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.current_company, '').ilike(search_filter))
+                    term_conditions.append(func.coalesce(Resume.location, '').ilike(search_filter))
+
+                    # Add phone search (with NULL safety)
+                    term_conditions.append(func.coalesce(Resume.phone, '').ilike(search_filter))
                     if phone_search and len(phone_search) >= 3:
-                        # Also search for digit-only pattern in phone field
-                        # This helps match "+1 (555) 123-4567" when searching "5551234567"
-                        term_conditions.append(Resume.phone.ilike(f'%{phone_search}%'))
+                        term_conditions.append(func.coalesce(Resume.phone, '').ilike(f'%{phone_search}%'))
 
                     # Search in skills JSON array (case-insensitive partial match)
+                    # Only search if not NULL and not empty array
                     term_conditions.append(
-                        func.cast(Resume.skills, String).ilike(search_filter)
+                        func.coalesce(func.cast(Resume.skills, String), '').ilike(search_filter)
                     )
 
                     # Search in technical_skills JSON array
                     term_conditions.append(
-                        func.cast(Resume.technical_skills, String).ilike(search_filter)
+                        func.coalesce(func.cast(Resume.technical_skills, String), '').ilike(search_filter)
+                    )
+
+                    # Search in soft_skills JSON array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.soft_skills, String), '').ilike(search_filter)
+                    )
+
+                    # Search in professional_summary (with NULL check using COALESCE)
+                    term_conditions.append(
+                        func.coalesce(Resume.professional_summary, '').ilike(search_filter)
+                    )
+
+                    # Search in extracted_text (with NULL check using COALESCE)
+                    term_conditions.append(
+                        func.coalesce(Resume.extracted_text, '').ilike(search_filter)
+                    )
+
+                    # Search in education JSON array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.education, String), '').ilike(search_filter)
+                    )
+
+                    # Search in experience JSON array
+                    term_conditions.append(
+                        func.coalesce(func.cast(Resume.experience, String), '').ilike(search_filter)
                     )
 
                     # Combine all conditions for this term with OR
+                    print(f"[MULTI-KEYWORD-SEARCH] Term '{term}': Built {len(term_conditions)} field conditions")
                     search_conditions.append(or_(*term_conditions))
 
-                # Combine all term conditions with OR (match ANY keyword)
-                query = query.where(or_(*search_conditions))
+                # Combine all term conditions with AND (match ALL keywords)
+                print(f"[MULTI-KEYWORD-SEARCH] Total search conditions built: {len(search_conditions)}")
+                print(f"[MULTI-KEYWORD-SEARCH] Applying AND logic - resume must have ALL {len(search_conditions)} keywords")
+
+                # Debug: Print SQL query structure
+                try:
+                    from sqlalchemy.dialects import postgresql
+                    compiled_query = query.statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+                    print(f"[MULTI-KEYWORD-SEARCH] SQL Query: {compiled_query}")
+                except Exception as e:
+                    print(f"[MULTI-KEYWORD-SEARCH] Could not compile query for debug: {e}")
+
+                query = query.where(and_(*search_conditions))
 
         if skills:
             # Search in skills JSON array (OR logic - match ANY skill)

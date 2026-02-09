@@ -3073,9 +3073,9 @@ async def get_result_details(
         if total_violations == 0:
             calculated_integrity = "clean"
         elif total_violations <= 5:
-            calculated_integrity = "flagged"  # Minor violations (1-5)
+            calculated_integrity = "suspicious"  # Minor violations (1-5)
         else:
-            calculated_integrity = "suspicious"  # Significant violations (6+)
+            calculated_integrity = "flagged"  # Significant violations (6+)
 
         # Use calculated status (more accurate than static database value)
         proctoring_stats["integrity_status"] = calculated_integrity
