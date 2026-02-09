@@ -663,6 +663,8 @@ def process_resume_task(
                     "is_new_version": is_new_version,
                     "version": version_number,
                 },
+                units_consumed=1,
+                unit_type="RU",
             )
         except Exception as e:
             print(f"[CELERY-AUDIT] Failed to log audit for {file_name}: {e}")
@@ -814,6 +816,8 @@ def log_audit_sync(
     entity_type: str,
     entity_id: str,
     details: dict = None,
+    units_consumed: int = 0,
+    unit_type: str = None,
 ):
     """
     Synchronous audit log insert for Celery tasks.
@@ -839,8 +843,8 @@ def log_audit_sync(
                 CAST(:details AS jsonb),
                 NULL,
                 NULL,
-                0,
-                NULL,
+                :units_consumed,
+                :unit_type,
                 CURRENT_TIMESTAMP
             )
         """),
@@ -852,6 +856,8 @@ def log_audit_sync(
             "entity_type": entity_type,
             "entity_id": entity_id,
             "details": details_json,
+            "units_consumed": units_consumed,
+            "unit_type": unit_type,
         }
     )
     db.commit()

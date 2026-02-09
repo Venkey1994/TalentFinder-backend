@@ -1973,6 +1973,29 @@ async def invite_candidate(
 
     if not quota_check.get("allowed"):
         print(f"[INVITE] QUOTA DENIED - allowed={quota_check.get('allowed')}, remaining={quota_check.get('remaining')}")
+        # Log quota exhausted to audit trail
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.QUOTA_EXHAUSTED,
+                entity_type="assessment",
+                entity_id=assessment_id,
+                details={
+                    "reason": "quota_exhausted",
+                    "quota_type": "AS",
+                    "quota_name": "Assessment",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                },
+                ip_address=http_request.client.host if http_request.client else None,
+                units_consumed=0,
+                unit_type="AS",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
@@ -3834,6 +3857,32 @@ async def complete_candidate_assessment(
             print(f"[USAGE-ASSESSMENT] Tracked AS usage to Admin API: {units_to_deduct} units")
         except Exception as e:
             print(f"[USAGE-ASSESSMENT] Failed to track to Admin API: {e}")
+
+    # Log to tenant audit trail for assessment completion
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=assessment.tenant_id,
+            user_id=assessment.created_by,
+            action=AuditAction.ASSESSMENT_COMPLETE,
+            entity_type="assessment",
+            entity_id=assessment.id,
+            details={
+                "attempt_id": str(attempt_id),
+                "candidate_email": getattr(attempt, 'candidate_email', 'unknown'),
+                "completion_percentage": completion_percentage,
+                "overall_score": float(result.overall_score) if result.overall_score else None,
+                "passed": result.passed,
+                "answered_questions": answered_questions,
+                "total_questions": total_questions,
+                "units_consumed_actual": float(units_to_deduct),
+            },
+            units_consumed=1 if units_to_deduct > 0 else 0,
+            unit_type="AS",
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log assessment completion: {e}")
 
     # Add completion info to response
     result_dict = {
