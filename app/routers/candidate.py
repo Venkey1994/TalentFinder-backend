@@ -1413,6 +1413,12 @@ async def _generate_questions_background(
 
             jd = assessment.job_description
 
+            # 🔍 DEBUG: Log assessment topics from database
+            print(f"[BACKGROUND] 📊 Assessment Topics from DB:")
+            print(f"  - HR topics: {assessment.hr_topics}")
+            print(f"  - Technical topics: {assessment.technical_topics}")
+            print(f"  - Coding topics: {assessment.coding_topics}")
+
             # Build inputs for the agent
             jd_input = build_jd_input(jd)
             assessment_config_input = build_assessment_config(assessment, jd)
@@ -1421,6 +1427,12 @@ async def _generate_questions_background(
             print(f"[BACKGROUND] JD Input: title={jd_input.get('title')}, has_description={bool(jd_input.get('description'))}, required_skills={len(jd_input.get('required_skills', []))}")
             print(f"[BACKGROUND] Assessment Config: duration={assessment_config_input.get('total_duration_minutes')} min, rounds={len(assessment_config_input.get('rounds', []))}")
             print(f"[BACKGROUND] Rounds config: {[(r.get('type'), r.get('weightage_percent')) for r in assessment_config_input.get('rounds', [])]}")
+
+            # 🔍 DEBUG: Print detailed round configuration with topics
+            for round_config in assessment_config_input.get('rounds', []):
+                round_type = round_config.get('type', 'unknown')
+                topics = round_config.get('suggested_topics', [])
+                print(f"[BACKGROUND] 📋 {round_type.upper()} Round: {len(topics)} topics = {topics}")
 
             # Validate configuration before generation
             if not jd_input.get('title'):
@@ -2319,6 +2331,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             assessment = invitation.assessment
             jd = assessment.job_description
 
+            # 🔍 DEBUG: Log assessment topics from database
+            print(f"[CANDIDATE] 📊 Assessment Topics from DB:")
+            print(f"  - HR topics: {assessment.hr_topics}")
+            print(f"  - Technical topics: {assessment.technical_topics}")
+            print(f"  - Coding topics: {assessment.coding_topics}")
+
             # Build rounds info
             rounds = []
             if assessment.hr_enabled:
@@ -2362,6 +2380,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 assessment_config_input = build_assessment_config(assessment, jd)  # Pass JD for auto-detection
 
                 print(f"[CANDIDATE] Assessment config with auto-detection: {assessment_config_input.get('coding_auto_detection', {})}")
+
+                # 🔍 DEBUG: Print detailed round configuration with topics
+                for round_config in assessment_config_input.get('rounds', []):
+                    round_type = round_config.get('type', 'unknown')
+                    topics = round_config.get('suggested_topics', [])
+                    print(f"[CANDIDATE] 📋 {round_type.upper()} Round: {len(topics)} topics = {topics}")
 
                 # Generate questions using autonomous agent
                 agent = QuestionGeneratorAgent()
