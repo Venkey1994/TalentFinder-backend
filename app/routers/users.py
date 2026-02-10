@@ -762,12 +762,15 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             # Legacy field for backward compatibility
             "can_access_internal_db": get_bool('can_view_internal_db'),
 
-            # Feature Flags - these should be role-based or separate
-            "can_run_scoring": False,
-            "can_run_ai_interviews": False,
-            "can_run_ai_match": False,
-            "can_bulk_operations": False,
-            "can_export": False,
+            # Feature Flags - from boolean columns
+            "can_view_scoring": get_bool('can_view_scoring'),
+            "can_run_scoring": get_bool('can_run_scoring'),
+            "can_run_ai_interviews": get_bool('can_run_ai_interviews'),
+            "can_view_ai_match": get_bool('can_view_ai_match'),
+            "can_run_ai_match": get_bool('can_run_ai_match'),
+            "can_bulk_operations": get_bool('can_bulk_operations'),
+            "can_export": get_bool('can_export'),
+            "can_api_access": get_bool('can_api_access'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -1544,8 +1547,10 @@ async def list_users(
         "invoices:delete": "can_delete_invoices",
         "usage:read": "can_view_usage_granular",
         "usage:manage": "can_manage_usage",
+        "scoring:read": "can_view_scoring",
         "scoring:score": "can_run_scoring",
         "ai_interviews:run": "can_run_ai_interviews",
+        "ai_match:read": "can_view_ai_match",
         "ai_match:run": "can_run_ai_match",
         "bulk_operations:execute": "can_bulk_operations",
         "export:execute": "can_export",
@@ -1760,6 +1765,16 @@ async def get_user(
                 "roles:read": "can_view_roles",
                 "roles:update": "can_update_roles",
                 "roles:delete": "can_delete_roles",
+                "usage:read": "can_view_usage_granular",
+                "usage:manage": "can_manage_usage",
+                "scoring:read": "can_view_scoring",
+                "scoring:score": "can_run_scoring",
+                "ai_interviews:run": "can_run_ai_interviews",
+                "ai_match:read": "can_view_ai_match",
+                "ai_match:run": "can_run_ai_match",
+                "bulk_operations:execute": "can_bulk_operations",
+                "export:execute": "can_export",
+                "api:access": "can_api_access",
             }
 
             # Update permissions object based on actual permission_ids

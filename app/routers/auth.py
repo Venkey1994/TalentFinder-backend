@@ -1010,8 +1010,10 @@ async def get_current_user_info(
             can_view_usage_granular=getattr(current_user, 'can_view_usage_granular', False),
             can_manage_usage=getattr(current_user, 'can_manage_usage', False),
             # Feature flags permissions
+            can_view_scoring=getattr(current_user, 'can_view_scoring', False),
             can_run_scoring=getattr(current_user, 'can_run_scoring', False),
             can_run_ai_interviews=getattr(current_user, 'can_run_ai_interviews', False),
+            can_view_ai_match=getattr(current_user, 'can_view_ai_match', False),
             can_run_ai_match=getattr(current_user, 'can_run_ai_match', False),
             can_bulk_operations=getattr(current_user, 'can_bulk_operations', False),
             can_export=getattr(current_user, 'can_export', False),

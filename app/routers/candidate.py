@@ -4,7 +4,7 @@ Candidate Assessment Router
 Public endpoints for candidates taking assessments.
 Authentication is token-based (invitation_token), not JWT.
 """
-from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks, status
 from pydantic import BaseModel, EmailStr
 from typing import Optional, List, Dict, Any
 from uuid import UUID
@@ -12,6 +12,7 @@ import uuid as uuid_module
 from datetime import datetime, timedelta
 from sqlalchemy import select, update, or_, delete
 from sqlalchemy.orm import joinedload
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 
 from app.models.assessment import (
@@ -26,6 +27,7 @@ from app.models.assessment import (
 )
 from app.models.job_description import JobDescription
 from app.tenant_db import TenantDatabaseManager
+from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.utils.privacy import mask_email, mask_candidate_name
@@ -4778,7 +4780,61 @@ LANGUAGE_VERSIONS = {
     "kotlin": {"language": "kotlin", "version": "1.8.20"},
     "swift": {"language": "swift", "version": "5.3.3"},
     "sql": {"language": "sqlite3", "version": "3.36.0"},  # SQL uses SQLite for execution
+    # Note: agno and langchain are not execution languages, so they won't be in this list
 }
+
+
+@router.post("/assessment/filter-languages")
+async def filter_available_languages(request: Request):
+    """
+    Filter a list of assigned languages against available compilers.
+    This is a utility endpoint that doesn't require database access.
+
+    Frontend should pass the assessment's coding_languages array.
+
+    Request body:
+    {
+        "assigned_languages": ["python", "agno", "langchain", "java"]
+    }
+
+    Response:
+    {
+        "available_languages": [...],
+        "unavailable_languages": [...],
+        "total_assigned": 4,
+        "total_available": 2
+    }
+    """
+    body = await request.json()
+    assigned_languages = body.get("assigned_languages", [])
+
+    # Filter to only include languages that exist in LANGUAGE_VERSIONS
+    available_languages = []
+    unavailable_languages = []
+
+    for lang in assigned_languages:
+        lang_lower = lang.lower().strip()
+        if lang_lower in LANGUAGE_VERSIONS:
+            available_languages.append({
+                "code": lang,
+                "display_name": lang.capitalize(),
+                "compiler_info": LANGUAGE_VERSIONS[lang_lower],
+                "available": True
+            })
+        else:
+            unavailable_languages.append({
+                "code": lang,
+                "display_name": lang.capitalize(),
+                "available": False,
+                "reason": "No compiler available"
+            })
+
+    return {
+        "available_languages": available_languages,
+        "unavailable_languages": unavailable_languages,
+        "total_assigned": len(assigned_languages),
+        "total_available": len(available_languages)
+    }
 
 
 @router.post("/code/run")

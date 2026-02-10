@@ -233,6 +233,15 @@ class CandidateAnswerSubmit(BaseModel):
     answer: str  # Text answer or MCQ option ID or code
 
 
+class CandidateAnswerDraftSave(BaseModel):
+    """Save answer as draft (not locked, can be edited)"""
+    question_id: UUID
+    answer_text: Optional[str] = None  # Text answer for HR/Technical questions
+    selected_options: Optional[List[str]] = None  # Selected options for MCQ: ["a"] or ["a", "c"]
+    code_submission: Optional[str] = None  # Code for coding questions
+    code_language: Optional[str] = None  # Language used: python, java, etc.
+
+
 class AssessmentProgressResponse(BaseModel):
     attempt_id: UUID
     current_section: str

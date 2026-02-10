@@ -33,6 +33,7 @@ from app.schemas.assessment import (
     CandidateAssessmentStart,
     AssessmentProgressResponse,
     CandidateAnswerSubmit,
+    CandidateAnswerDraftSave,
     # New schemas for 6 APIs
     AssessmentStatsResponse,
     AssessmentCloneRequest,
@@ -3641,14 +3642,46 @@ async def start_candidate_assessment(
     return progress
 
 
+@router.post("/candidate/answer/draft")
+async def save_candidate_answer_draft(
+    request: CandidateAnswerDraftSave,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Save answer as draft (not locked, can be edited).
+    This allows candidates to save progress without final submission.
+    Auto-saves happen periodically or when user makes changes.
+    """
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.save_answer_draft(
+        question_id=request.question_id,
+        answer_text=request.answer_text,
+        selected_options=request.selected_options,
+        code_submission=request.code_submission,
+        code_language=request.code_language,
+    )
+
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not save answer draft",
+        )
+
+    return {
+        "success": True,
+        "message": "Draft saved successfully",
+        "auto_saved_at": result.updated_at.isoformat() if result.updated_at else None,
+    }
+
+
 @router.post("/candidate/answer")
 async def submit_candidate_answer(
     request: CandidateAnswerSubmit,
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Submit answer for a question.
-    Auto-saves progress.
+    Submit final answer for a question (locked, cannot be edited).
+    This is called when user clicks "Submit" button.
     """
     assessment_service = AssessmentService(db)
     result = await assessment_service.submit_answer(

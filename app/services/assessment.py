@@ -1057,9 +1057,57 @@ class AssessmentService:
     #
     #     return questions
 
+    async def save_answer_draft(
+        self,
+        question_id: UUID,
+        answer_text: Optional[str] = None,
+        selected_options: Optional[list] = None,
+        code_submission: Optional[str] = None,
+        code_language: Optional[str] = None
+    ) -> Optional[AssessmentQuizAns]:
+        """
+        Save answer as draft (not locked, can be edited).
+        This allows candidates to save progress without final submission.
+        """
+        result = await self.db.execute(
+            select(AssessmentQuizAns).where(AssessmentQuizAns.id == question_id)
+        )
+        question = result.scalar_one_or_none()
+        if not question:
+            return None
+
+        # Save draft data based on question type
+        if answer_text is not None:
+            question.candidate_answer_text = answer_text
+        if selected_options is not None:
+            question.candidate_selected_options = selected_options
+        if code_submission is not None:
+            question.candidate_code_submission = code_submission
+        if code_language is not None:
+            question.candidate_code_language = code_language
+
+        # Mark as draft (not locked, not answered yet)
+        question.is_locked = False
+        question.status = "pending"  # Still pending, not "answered"
+
+        # Update attempt's auto_saved_at timestamp
+        attempt_result = await self.db.execute(
+            select(AssessmentAttempt).where(AssessmentAttempt.id == question.attempt_id)
+        )
+        attempt = attempt_result.scalar_one_or_none()
+        if attempt:
+            attempt.auto_saved_at = datetime.utcnow()
+
+        await self.db.commit()
+        return question
+
     async def submit_answer(
         self, question_id: UUID, answer: str
     ) -> Optional[AssessmentQuizAns]:
+        """
+        Submit final answer (locked, cannot be edited).
+        This is called when user clicks "Submit" button.
+        """
         result = await self.db.execute(
             select(AssessmentQuizAns).where(AssessmentQuizAns.id == question_id)
         )
@@ -1070,6 +1118,7 @@ class AssessmentService:
         question.candidate_answer_text = answer
         question.answered_at = datetime.utcnow()
         question.status = "answered"
+        question.is_locked = True  # Lock the answer
 
         # Auto-grade MCQ
         if question.question_type in ["mcq", "single_choice"] and question.correct_answer:
