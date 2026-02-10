@@ -1523,6 +1523,10 @@ async def resolve_duplicate(
         tenant_id=current_user.tenant_id,
     )
 
+    # Discard action returns None (no resume created) - that's valid
+    if request.action == "discard":
+        return {"status": "discarded", "message": "Resume discarded successfully"}
+
     if not result:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
