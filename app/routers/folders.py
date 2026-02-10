@@ -323,6 +323,58 @@ async def delete_folder(
         folder_name=folder_name,
     )
 
+@router.post("/fix-counts")
+async def fix_folder_counts(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Recalculate and fix resume counts for all folders.
+    This endpoint counts actual resumes in each folder and updates the folder's resume_count field.
+    """
+    from sqlalchemy import select, update, func
+    from app.models.folder import Folder
+    from app.models.resume import Resume
+    
+    # Get all folders for this tenant
+    folders_result = await db.execute(
+        select(Folder).where(Folder.tenant_id == current_user.tenant_id)
+    )
+    folders = folders_result.scalars().all()
+    
+    fixed_folders = []
+    for folder in folders:
+        # Count active resumes in this folder
+        count_result = await db.execute(
+            select(func.count()).where(
+                Resume.folder_id == folder.id,
+                Resume.tenant_id == current_user.tenant_id,
+                Resume.is_active == True
+            )
+        )
+        correct_count = count_result.scalar() or 0
+        
+        # Update if count is different
+        if folder.resume_count != correct_count:
+            await db.execute(
+                update(Folder)
+                .where(Folder.id == folder.id)
+                .values(resume_count=correct_count)
+            )
+            fixed_folders.append({
+                "id": str(folder.id),
+                "name": folder.name,
+                "old_count": folder.resume_count or 0,
+                "new_count": correct_count
+            })
+    
+    await db.commit()
+    
+    return {
+        "message": f"Fixed {len(fixed_folders)} folders",
+        "fixed_folders": fixed_folders
+    }
+
     # Audit log: folder deleted
     try:
         await log_audit(

@@ -3,6 +3,7 @@ Celery Tasks for Resume Processing
 Handles async bulk resume uploads
 """
 import os
+import json
 import hashlib
 from datetime import datetime
 from uuid import UUID, uuid4
@@ -106,6 +107,7 @@ def process_resume_task(
         # Parse resume first to get email for duplicate check
         parsed = None
         candidate_email = None
+        version_number = 1  # Initialize early to prevent UnboundLocalError
         parsing_error = None
         try:
             parser = get_resume_parser()
@@ -365,8 +367,6 @@ def process_resume_task(
         # Lock based on email hash to ensure only one worker processes this email at a time
 
         existing_by_email = None
-        is_new_version = False
-        version_number = 1
         advisory_lock_id = None
 
         if candidate_email:
@@ -427,31 +427,89 @@ def process_resume_task(
                         }
 
                 # Same email but different file hash = POTENTIAL NEW VERSION
-                # Mark as "versioned" and wait for user to resolve via popup
+                # DON'T create resume yet - hold for user resolution
+                # Store all metadata needed to create the resume later
                 print(f"[CELERY-RESUME] Same email, different content - marked as VERSIONED (requires user resolution)")
+                version_number = (existing_by_email.version or 1) + 1
+                version_metadata = {
+                    "file_path": file_path,
+                    "file_name": file_name,
+                    "file_size": len(file_content),
+                    "file_type": file_ext.lstrip("."),
+                    "file_hash": file_hash,
+                    "version_number": version_number,
+                    "existing_resume_id": str(existing_by_email.id),
+                    "candidate_email": candidate_email,
+                    "tenant_id": tenant_id,
+                    "user_id": user_id,
+                    "folder_id": folder_id,
+                }
+                # Store parsed data if available
+                if parsed and not parsing_error:
+                    version_metadata["parsed_data"] = {
+                        "candidate_name": parsed.candidate_name,
+                        "email": parsed.email,
+                        "phone": parsed.phone,
+                        "location": parsed.location,
+                        "current_title": parsed.current_title,
+                        "current_company": parsed.current_company,
+                        "previous_company": parsed.previous_company,
+                        "professional_summary": parsed.professional_summary,
+                        "skills": parsed.skills or [],
+                        "technical_skills": parsed.technical_skills or [],
+                        "soft_skills": parsed.soft_skills or [],
+                        "experience": parsed.experience or [],
+                        "education": parsed.education or [],
+                        "certifications": parsed.certifications or [],
+                        "languages": parsed.languages or [],
+                        "total_experience_years": parsed.total_experience_years,
+                        "notice_period": parsed.notice_period,
+                        "is_valid_resume": parsed.is_valid_resume,
+                        "projects": parsed.projects or [],
+                        "publications": parsed.publications or [],
+                        "awards": parsed.awards or [],
+                        "hobbies": parsed.hobbies or [],
+                        "references": parsed.references or [],
+                        "volunteer_experience": parsed.volunteer_experience or [],
+                        "achievements": parsed.achievements or [],
+                        "linkedin": parsed.linkedin,
+                        "github": parsed.github,
+                        "portfolio": parsed.portfolio,
+                        "objective": parsed.objective,
+                        "additional_info": parsed.additional_info,
+                    }
+                    # Extract text
+                    try:
+                        version_metadata["extracted_text"] = parser.extract_text(file_content, file_name)
+                    except ValueError:
+                        version_metadata["extracted_text"] = None
 
-                # Mark as versioned - don't auto-create, wait for user decision
-                update_batch_item(
-                    db, batch_item_id, "versioned",
-                    existing_by_email.id,
-                    f"Updated resume detected. Please choose how to handle this version.",
-                    candidate_name=existing_by_email.candidate_name,
-                    candidate_email=candidate_email
+                # Mark as versioned (pending user resolution) - no resume_id yet
+                update_batch_item(db, batch_item_id, "versioned", None,
+                                  candidate_name=parsed.candidate_name if parsed else None,
+                                  candidate_email=candidate_email)
+                # Store version metadata in version_info column
+                db.execute(
+                    update(ResumeUploadItem)
+                    .where(ResumeUploadItem.id == UUID(batch_item_id))
+                    .values(version_info=json.dumps(version_metadata))
                 )
+                db.commit()
                 update_batch_counts(db, batch_id)
 
-                # Release lock before returning
+                # Release lock
                 if advisory_lock_id:
                     try:
                         db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": advisory_lock_id})
-                        print(f"[CELERY-LOCK] Lock released (versioned - pending resolution)")
+                        print(f"[CELERY-LOCK] Lock released (version pending resolution)")
                     except:
                         pass
 
+                print(f"[CELERY-RESUME] Version held for user resolution: {file_name} (v{version_number})")
                 return {
                     "status": "versioned",
                     "existing_resume_id": str(existing_by_email.id),
-                    "candidate_name": existing_by_email.candidate_name,
+                    "candidate_name": parsed.candidate_name if parsed else None,
                 }
 
         # FALLBACK DATABASE-LEVEL DUPLICATE DETECTION (for resumes without email)
@@ -540,7 +598,7 @@ def process_resume_task(
                                 "candidate_name": existing.candidate_name,
                             }
 
-        # Create resume record with version info
+        # Create resume record (only reached for truly new resumes - versions return early above)
         resume = Resume(
             tenant_id=UUID(tenant_id),
             uploaded_by=UUID(user_id),
@@ -552,17 +610,13 @@ def process_resume_task(
             file_hash=file_hash,
             status="processing",
             is_duplicate=False,
-            version=version_number,
-            parent_resume_id=existing_by_email.id if is_new_version else None,
+            version=1,
+            parent_resume_id=None,
             is_latest_version=True,
         )
         db.add(resume)
         db.flush()
         resume_id = resume.id
-
-        # If new version, mark previous as not latest
-        if is_new_version and existing_by_email:
-            existing_by_email.is_latest_version = False
 
         # Use already parsed data if available
         if parsed and not parsing_error:
@@ -658,6 +712,22 @@ def process_resume_task(
 
         db.commit()
 
+        # Update folder resume count
+        if folder_id:
+            try:
+                from sqlalchemy import update as sql_update
+                count_result = db.execute(
+                    select(func.count()).where(Resume.folder_id == UUID(folder_id), Resume.is_active == True)
+                )
+                count = count_result.scalar()
+                db.execute(
+                    sql_update(Folder).where(Folder.id == UUID(folder_id)).values(resume_count=count)
+                )
+                db.commit()
+                print(f"[CELERY-FOLDER-COUNT] Updated folder {folder_id} count to {count}")
+            except Exception as e:
+                print(f"[CELERY-FOLDER-COUNT] Failed to update folder count: {e}")
+
         # Log to audit trail for each successfully processed resume
         try:
             log_audit_sync(
@@ -673,8 +743,8 @@ def process_resume_task(
                     "file_size_kb": len(file_content) // 1024,
                     "upload_type": "bulk",
                     "batch_id": batch_id,
-                    "is_new_version": is_new_version,
-                    "version": version_number,
+                    "is_new_version": False,
+                    "version": 1,
                 },
                 units_consumed=1,
                 unit_type="RU",
@@ -682,9 +752,8 @@ def process_resume_task(
         except Exception as e:
             print(f"[CELERY-AUDIT] Failed to log audit for {file_name}: {e}")
 
-        # Update batch item status - use "versioned" for new versions
-        item_status = "versioned" if is_new_version else "completed"
-        update_batch_item(db, batch_item_id, item_status, resume_id,
+        # Update batch item status
+        update_batch_item(db, batch_item_id, "completed", resume_id,
                           candidate_name=resume.candidate_name)
         update_batch_counts(db, batch_id)
 
@@ -702,8 +771,8 @@ def process_resume_task(
                     "file_name": file_name,
                     "file_size_kb": len(file_content) // 1024,
                     "batch_id": batch_id,
-                    "is_new_version": is_new_version,
-                    "version": version_number,
+                    "is_new_version": False,
+                    "version": 1,
                 }
             )
             print(f"[CELERY-QUOTA] {file_name}: {usage_result}")
@@ -723,8 +792,7 @@ def process_resume_task(
         except Exception as e:
             print(f"[CELERY-RESUME] Usage tracking error: {e}")
 
-        status_msg = f"v{version_number}" if is_new_version else "new"
-        print(f"[CELERY-RESUME] Completed: {file_name} ({status_msg}, resume_id: {resume_id})")
+        print(f"[CELERY-RESUME] Completed: {file_name} (new, resume_id: {resume_id})")
 
         return {
             "status": "success",
@@ -820,14 +888,14 @@ def update_batch_counts(db: Session, batch_id: str):
     duplicates = sum(1 for i in items if i.status == "duplicate")
     pending = sum(1 for i in items if i.status in ("pending", "processing"))
 
-    batch.completed = completed + versioned  # Both are successful uploads
+    batch.completed = completed  # Only fully completed items (versioned are pending resolution)
     batch.versions = versioned
     batch.errors = errors
     batch.duplicates = duplicates
     batch.pending = pending
 
-    # Check if all items are processed
-    if pending == 0:
+    # Batch is complete when no pending tasks AND no versioned items waiting for resolution
+    if pending == 0 and versioned == 0:
         batch.status = "completed"
         batch.completed_at = datetime.utcnow()
 
