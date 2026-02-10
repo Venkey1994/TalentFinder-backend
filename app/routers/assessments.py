@@ -1062,6 +1062,14 @@ async def create_assessment(
             user_id=current_user.id,
             data=request,
         )
+
+        # 🔍 DEBUG: Log timezone info
+        from datetime import datetime
+        server_utc_now = datetime.utcnow()
+        print(f"[TIMEZONE_DEBUG] Server UTC time NOW: {server_utc_now.isoformat()}")
+        print(f"[TIMEZONE_DEBUG] Assessment created_at (UTC): {assessment.created_at.isoformat() if assessment.created_at else 'None'}")
+        print(f"[TIMEZONE_DEBUG] Expected IST display: {assessment.created_at.isoformat() if assessment.created_at else 'None'} + 5:30")
+
     except ValueError as e:
         # Catch JD validation errors (not found, not published, duplicate assessment)
         raise HTTPException(
