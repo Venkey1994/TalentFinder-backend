@@ -3785,7 +3785,7 @@ async def complete_candidate_assessment(
             await track_usage_external(
                 api_key=str(assessment.tenant_id),
                 quota_type="AS",  # Assessment quota
-                amount=int(units_to_deduct),  # 0, 0.5, or 1 (Admin API may need int, will handle fractional separately)
+                amount=float(units_to_deduct),  # 0.5, 0.7, or 1.0 - pass actual fractional amount
                 operation_type="assessment_completion",
                 resource_id=str(attempt_id),
                 tenant_id=str(assessment.tenant_id),
@@ -3820,6 +3820,8 @@ async def complete_candidate_assessment(
                 "answered_questions": answered_questions,
                 "total_questions": total_questions,
                 "units_consumed_actual": float(units_to_deduct),
+                "balance_before": available_units if available_units is not None and available_units != -1 else None,
+                "balance_after": remaining_units if remaining_units is not None and remaining_units != -1 else None,
             },
             units_consumed=1 if units_to_deduct > 0 else 0,
             unit_type="AS",
