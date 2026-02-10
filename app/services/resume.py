@@ -1175,12 +1175,26 @@ class ResumeService:
     async def resolve_duplicate(
         self, batch_item_id: UUID, action: str, tenant_id: UUID
     ) -> Optional[Resume]:
+        print(f"[RESOLVE-DEBUG] Starting resolution: item_id={batch_item_id}, action={action}")
+
         result = await self.db.execute(
             select(ResumeUploadItem).where(ResumeUploadItem.id == batch_item_id)
         )
         item = result.scalar_one_or_none()
         if not item:
+            print(f"[RESOLVE-ERROR] Batch item {batch_item_id} not found!")
             return None
+
+        print(f"[RESOLVE-DEBUG] Found item: file_name={item.file_name}, status={item.status}, "
+              f"has_version_info={item.version_info is not None}, has_resume_id={item.resume_id is not None}, "
+              f"candidate_email={item.candidate_email}")
+
+        # Validate that item is in correct status for resolution
+        if item.status not in ('versioned', 'duplicate', 'pending', 'completed'):
+            print(f"[RESOLVE-WARNING] Unexpected item status: {item.status}")
+
+        if action == "version" and item.status != "versioned":
+            print(f"[RESOLVE-WARNING] Attempting to create version from item with status '{item.status}' (expected 'versioned')")
 
         # Parse version_info metadata stored by Celery task
         version_info = None
@@ -1188,15 +1202,28 @@ class ResumeService:
             try:
                 version_info = json.loads(item.version_info)
             except (json.JSONDecodeError, TypeError):
-                pass
+                print(f"[RESOLVE-ERROR] Failed to parse version_info JSON for item {batch_item_id}")
 
         # If no version_info, this is a legacy item (already has resume_id)
         if not version_info:
+            print(f"[RESOLVE-ERROR] No version_info found for item {batch_item_id}, status={item.status}, has_resume_id={item.resume_id is not None}")
+
             if action == "discard":
                 item.status = "discarded"
                 await self.db.commit()
                 return None
             elif action in ("overwrite", "version"):
+                # ❌ CRITICAL FIX: Don't fake success for version action!
+                if action == "version" and not item.resume_id:
+                    # If trying to create a version but no version_info exists, this is an error
+                    print(f"[RESOLVE-ERROR] Cannot create version: version_info is NULL for item {batch_item_id}")
+                    raise ValueError(
+                        "Cannot create version: Resume metadata not available. "
+                        "This may occur if the resume was not properly processed during bulk upload. "
+                        "Please try re-uploading the file."
+                    )
+
+                # For overwrite or if resume_id already exists, mark as completed
                 item.status = "completed"
                 await self.db.commit()
                 if item.resume_id:
@@ -1316,6 +1343,9 @@ class ResumeService:
             user_id = version_info.get("user_id")
             version_number = version_info.get("version_number", 2)
 
+            print(f"[RESOLVE-VERSION] Creating version {version_number} for existing resume {existing_resume_id}")
+            print(f"[RESOLVE-VERSION] Batch item: {batch_item_id}, file_path: {file_path}")
+
             resume = Resume(
                 tenant_id=UUID(version_info["tenant_id"]),
                 uploaded_by=UUID(user_id) if user_id else None,
@@ -1327,6 +1357,7 @@ class ResumeService:
                 file_hash=version_info.get("file_hash"),
                 status="processing",
                 is_duplicate=False,
+                is_active=True,  # Explicitly set to active
                 version=version_number,
                 parent_resume_id=existing_resume_id,
                 is_latest_version=True,
@@ -1334,13 +1365,17 @@ class ResumeService:
             self.db.add(resume)
             await self.db.flush()
 
+            print(f"[RESOLVE-VERSION] New resume created with ID: {resume.id}")
+
             # Mark previous version as not latest
             existing = await self.get_resume_by_id(existing_resume_id, tenant_id)
             if existing:
                 existing.is_latest_version = False
+                print(f"[RESOLVE-VERSION] Marked existing resume {existing.id} as not latest")
 
             # Apply parsed data
             if parsed_data:
+                print(f"[RESOLVE-VERSION] Applying parsed data for {parsed_data.get('candidate_name', 'Unknown')}")
                 resume.candidate_name = parsed_data.get("candidate_name")
                 resume.candidate_email = parsed_data.get("email")
                 resume.phone = parsed_data.get("phone")
@@ -1394,13 +1429,20 @@ class ResumeService:
                     if emb:
                         resume.embedding = emb
                         resume.status = "ready"
+                        print(f"[RESOLVE-VERSION] Embedding generated successfully")
                 except Exception as e:
                     print(f"[RESOLVE] Embedding error during version: {e}")
+            else:
+                print(f"[RESOLVE-VERSION] WARNING: No parsed_data available in version_info")
 
             item.status = "completed"
             item.resume_id = resume.id
             item.version_info = None
+
+            print(f"[RESOLVE-VERSION] Committing version {resume.id} (version={resume.version}, parent_resume_id={resume.parent_resume_id})")
             await self.db.commit()
+            print(f"[RESOLVE-VERSION] ✅ Version committed successfully! Resume ID: {resume.id}")
+
             await self._update_batch_counts_async(item.batch_id)
             return resume
 
@@ -1472,12 +1514,25 @@ class ResumeService:
         if not resume or not resume.candidate_email:
             return []
 
-        # Find all versions by candidate email
+        # Determine the base resume ID (root of the version chain)
+        # If this resume has a parent, use the parent as base
+        # Otherwise, this resume itself is the base
+        base_resume_id = resume.parent_resume_id if resume.parent_resume_id else resume.id
+
+        # Find all versions in this version chain:
+        # - The base resume (parent_resume_id = NULL, id = base_resume_id)
+        # - All child versions (parent_resume_id = base_resume_id)
+        # This ensures we only get resumes that are truly versions of each other,
+        # not all resumes with the same email address
         result = await self.db.execute(
             select(Resume)
             .where(
                 Resume.tenant_id == tenant_id,
-                Resume.candidate_email == resume.candidate_email,
+                Resume.is_active == True,  # Only return active resumes
+                or_(
+                    Resume.id == base_resume_id,
+                    Resume.parent_resume_id == base_resume_id
+                )
             )
             .order_by(Resume.version.desc())
         )
