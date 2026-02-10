@@ -409,6 +409,121 @@ async def get_consumption_history(
     )
     await db.commit()
 
+    # If unit_consumption_logs has no data, fall back to audit_logs in tenant schema
+    # This handles the case where TenantUnitPool was never allocated (common for trials/new tenants)
+    if not history and current_user.database_name:
+        try:
+            import asyncpg
+            from app.config import settings as app_settings
+
+            # Connect directly via asyncpg (avoids auto-migration issues)
+            db_host = current_user.database_host or app_settings.DATABASE_HOST
+            db_port = current_user.database_port or app_settings.DATABASE_PORT
+            db_name = current_user.database_name
+            schema_name = current_user.schema_name
+
+            print(f"[UNIT-POOL] Fallback: querying audit_logs from {db_name}.{schema_name or 'public'}")
+
+            conn = await asyncpg.connect(
+                host=db_host,
+                port=db_port,
+                user=app_settings.DATABASE_USER,
+                password=app_settings.DATABASE_PASSWORD,
+                database=db_name,
+                timeout=10,
+            )
+            try:
+                # Set search_path for schema isolation
+                if schema_name:
+                    await conn.execute(f'SET search_path TO "{schema_name}", public')
+
+                # Build query
+                where_parts = ["a.units_consumed > 0", "a.unit_type IS NOT NULL"]
+                query_params = []
+                param_idx = 1
+
+                if unit_type:
+                    where_parts.append(f"a.unit_type = ${param_idx}")
+                    query_params.append(unit_type)
+                    param_idx += 1
+                if user_id:
+                    where_parts.append(f"a.user_id = ${param_idx}::uuid")
+                    query_params.append(user_id)
+                    param_idx += 1
+                if start_date:
+                    where_parts.append(f"a.created_at >= ${param_idx}")
+                    query_params.append(start_date)
+                    param_idx += 1
+                if end_date:
+                    where_parts.append(f"a.created_at <= ${param_idx}")
+                    query_params.append(end_date)
+                    param_idx += 1
+                if status and status.upper() == "SUCCESS":
+                    where_parts.append("a.action NOT LIKE '%_failed'")
+                    where_parts.append("a.action != 'quota_exhausted'")
+                    where_parts.append("a.action != 'user_limit_exceeded'")
+
+                where_clause = " AND ".join(where_parts)
+
+                # Count total
+                count_sql = f"SELECT COUNT(*) FROM audit_logs a WHERE {where_clause}"
+                total_count = await conn.fetchval(count_sql, *query_params)
+
+                # Get records (JOIN users to get name/email)
+                data_sql = f"""
+                    SELECT a.id, a.action, a.entity_type, a.entity_id, a.user_id,
+                           a.units_consumed, a.unit_type, a.details, a.created_at,
+                           u.full_name AS user_name, u.email AS user_email
+                    FROM audit_logs a
+                    LEFT JOIN users u ON a.user_id = u.id
+                    WHERE {where_clause}
+                    ORDER BY a.created_at DESC
+                    LIMIT ${param_idx} OFFSET ${param_idx + 1}
+                """
+                query_params.extend([limit, offset])
+                rows = await conn.fetch(data_sql, *query_params)
+
+                history = []
+                for row in rows:
+                    import json
+                    details = json.loads(row['details']) if row['details'] and isinstance(row['details'], str) else (row['details'] or {})
+                    actual_units = details.get("units_consumed_actual", row['units_consumed']) if isinstance(details, dict) else row['units_consumed']
+                    entity_name = None
+                    if isinstance(details, dict):
+                        entity_name = details.get("candidate_name") or details.get("file_name") or details.get("jd_title")
+                    history.append({
+                        "id": str(row['id']),
+                        "unit_type": row['unit_type'],
+                        "units_consumed": float(actual_units) if actual_units else float(row['units_consumed']),
+                        "status": "SUCCESS",
+                        "user_id": str(row['user_id']) if row['user_id'] else None,
+                        "user_email": row['user_email'],
+                        "user_name": row['user_name'],
+                        "entity_type": row['entity_type'],
+                        "entity_id": str(row['entity_id']) if row['entity_id'] else None,
+                        "entity_name": entity_name,
+                        "balance_before": details.get("balance_before") if isinstance(details, dict) else None,
+                        "balance_after": details.get("balance_after") if isinstance(details, dict) else None,
+                        "created_at": row['created_at'].isoformat() if row['created_at'] else None,
+                        "source": "audit_logs",
+                    })
+
+                return {
+                    "items": history,
+                    "total": total_count or 0,
+                    "limit": limit,
+                    "offset": offset,
+                    "visibility": visibility,
+                    "source": "audit_logs",
+                    "note": "Consumption data sourced from audit logs" if history else None,
+                }
+            finally:
+                await conn.close()
+        except Exception as fallback_err:
+            print(f"[UNIT-POOL] Audit log fallback failed: {fallback_err}")
+            import traceback
+            traceback.print_exc()
+
     return {
         "items": history,
         "total": len(history),

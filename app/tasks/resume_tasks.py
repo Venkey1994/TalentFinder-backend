@@ -707,6 +707,19 @@ def process_resume_task(
                 }
             )
             print(f"[CELERY-QUOTA] {file_name}: {usage_result}")
+
+            # Write consumption record to unit_consumption_logs (main DB)
+            # so it appears in the dispute/billing page
+            log_consumption_sync(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                unit_type="RU",
+                units_consumed=1,
+                status="SUCCESS",
+                entity_type="resume",
+                entity_id=str(resume_id),
+                entity_name=file_name,
+            )
         except Exception as e:
             print(f"[CELERY-RESUME] Usage tracking error: {e}")
 
@@ -875,3 +888,70 @@ def log_audit_sync(
     )
     db.commit()
     print(f"[CELERY-AUDIT] Audit log created: action={action}, entity_type={entity_type}, entity_id={entity_id}")
+
+
+def log_consumption_sync(
+    tenant_id: str,
+    user_id: str,
+    unit_type: str,
+    units_consumed: int,
+    status: str,
+    entity_type: str = None,
+    entity_id: str = None,
+    entity_name: str = None,
+):
+    """
+    Synchronous consumption log insert for Celery tasks.
+    Writes to unit_consumption_logs in the MAIN database (not tenant DB).
+    This ensures consumption records appear in the dispute/billing page.
+    """
+    main_db = None
+    try:
+        main_db = get_sync_session(settings.DATABASE_NAME)
+        consumption_id = str(uuid4())
+
+        main_db.execute(
+            text("""
+                INSERT INTO unit_consumption_logs (
+                    id, tenant_id, unit_type, units_consumed, status,
+                    user_id, entity_type, entity_id, entity_name, created_at
+                ) VALUES (
+                    CAST(:id AS uuid),
+                    CAST(:tenant_id AS uuid),
+                    :unit_type,
+                    :units_consumed,
+                    :status,
+                    CAST(:user_id AS uuid),
+                    :entity_type,
+                    CAST(:entity_id AS uuid),
+                    :entity_name,
+                    CURRENT_TIMESTAMP
+                )
+            """),
+            {
+                "id": consumption_id,
+                "tenant_id": tenant_id,
+                "unit_type": unit_type,
+                "units_consumed": units_consumed,
+                "status": status,
+                "user_id": user_id,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "entity_name": entity_name,
+            }
+        )
+        main_db.commit()
+        print(f"[CELERY-CONSUMPTION] Logged: {unit_type} x{units_consumed} ({status}) for entity={entity_id}")
+    except Exception as e:
+        print(f"[CELERY-CONSUMPTION] Failed to log consumption: {e}")
+        if main_db:
+            try:
+                main_db.rollback()
+            except Exception:
+                pass
+    finally:
+        if main_db:
+            try:
+                main_db.close()
+            except Exception:
+                pass

@@ -194,26 +194,46 @@ async def list_resumes(
     if education:
         print(f"[EDUCATION-FILTER] Received education filter: '{education}'")
 
-    items, total = await resume_service.list_resumes(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data
-        folder_id=folder_id,
-        search=search,
-        skills=skills_list,
-        experience_min=experience_min,
-        experience_max=experience_max,
-        location=location,
-        education=education,
-        current_company=current_company,
-        previous_company=previous_company,
-        notice_period=notice_period,
-        upload_date_from=upload_date_from,
-        upload_date_to=upload_date_to,
-        source_type=source_type,
-        sort_by=sort_by,
-        page=page,
-        page_size=page_size,
-    )
+    try:
+        items, total = await resume_service.list_resumes(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data
+            folder_id=folder_id,
+            search=search,
+            skills=skills_list,
+            experience_min=experience_min,
+            experience_max=experience_max,
+            location=location,
+            education=education,
+            current_company=current_company,
+            previous_company=previous_company,
+            notice_period=notice_period,
+            upload_date_from=upload_date_from,
+            upload_date_to=upload_date_to,
+            source_type=source_type,
+            sort_by=sort_by,
+            page=page,
+            page_size=page_size,
+        )
+    except Exception as search_err:
+        # Audit log: search failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SEARCH_FAILED,
+                entity_type="resume",
+                details={
+                    "search_query": search,
+                    "source": source,
+                    "error": str(search_err)[:200],
+                },
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise
 
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
@@ -911,6 +931,29 @@ async def upload_single_resume(
                 except Exception as version_err:
                     print(f"[DUPLICATE-CHECK] Version count error (using default): {version_err}")
 
+                # Audit log: duplicate detected
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.DUPLICATE_DETECTED,
+                        entity_type="resume",
+                        entity_id=existing.id,
+                        details={
+                            "candidate_name": existing.candidate_name,
+                            "candidate_email": candidate_email,
+                            "existing_resume_id": str(existing.id),
+                            "new_file_name": file.filename,
+                            "existing_file_name": existing.file_name,
+                            "is_exact_duplicate": is_exact_duplicate,
+                        },
+                        ip_address=request.client.host if request.client else None,
+                        auto_commit=True,
+                    )
+                except Exception as audit_err:
+                    logger.warning(f"[AUDIT] Failed to log duplicate detected: {audit_err}")
+
                 # Return 409 with existing resume details for frontend popup
                 print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
                 raise HTTPException(
@@ -968,6 +1011,33 @@ async def upload_single_resume(
             user_id=current_user.id,
             file_size_kb=len(file_content) // 1024,
         )
+
+        # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
+        try:
+            from app.services.unit_pool import UnitPoolService
+            from app.database import get_db as _get_main_db
+            from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
+
+            # Use the tenant db for consumption logging (unit_consumption_logs is in main db)
+            # We need to get a main_db session
+            pool_service = UnitPoolService(db)
+            await pool_service._log_consumption(
+                tenant_id=current_user.tenant_id,
+                unit_type="RU",
+                units_consumed=1,
+                status="SUCCESS",
+                user_id=current_user.id,
+                user_email=current_user.email,
+                user_name=current_user.name,
+                entity_type="resume",
+                entity_id=resume_id,
+                entity_name=resume_dict.get("candidate_name", file.filename),
+                balance_before=quota_check.get("remaining", None),
+                balance_after=max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
+                ip_address=request.client.host if request.client else None,
+            )
+        except Exception as consumption_err:
+            print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
 
         # Log activity to control plane (fire-and-forget)
         log_resume_uploaded(
@@ -1189,6 +1259,25 @@ async def upload_bulk_resumes(
                 tenant_status="ACTIVE",
                 request=request,
             )
+
+            # Also log to main audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.RESUME_UPLOAD_FAILED,
+                    entity_type="resume",
+                    details={
+                        "file_name": result.file_name,
+                        "error_type": result.error.error_type if result.error else "unknown",
+                        "error_message": result.error.error_message if result.error else "Validation failed",
+                        "upload_type": "bulk",
+                    },
+                    ip_address=request.client.host if request.client else None,
+                )
+            except Exception:
+                pass
 
     # Commit audit logs for rejected files
     if validation_errors:
@@ -1572,6 +1661,26 @@ async def resolve_duplicate_and_upload(
 
     # Handle discard action
     if action == 'discard':
+        # Audit log: duplicate resolved - discard
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.DUPLICATE_RESOLVED,
+                entity_type="resume",
+                entity_id=existing_resume_id,
+                details={
+                    "resolution": "discard",
+                    "candidate_name": existing.candidate_name,
+                    "candidate_email": existing.candidate_email,
+                    "existing_resume_id": str(existing_resume_id),
+                    "file_name": file.filename,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            logger.warning(f"[AUDIT] Failed to log duplicate resolution (discard): {audit_err}")
         return existing
 
     # For overwrite and version, check quota
@@ -1677,6 +1786,53 @@ async def resolve_duplicate_and_upload(
     except Exception as e:
         print(f"[USAGE-RESUME] Usage tracking error: {e}")
 
+    # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
+    try:
+        from app.services.unit_pool import UnitPoolService
+        pool_service = UnitPoolService(main_db)
+        await pool_service._log_consumption(
+            tenant_id=current_user.tenant_id,
+            unit_type="RU",
+            units_consumed=1,
+            status="SUCCESS",
+            user_id=current_user.id,
+            user_email=current_user.email,
+            user_name=current_user.name,
+            entity_type="resume",
+            entity_id=resume_id,
+            entity_name=existing.candidate_name or file.filename,
+            balance_before=quota_check.get("remaining", None),
+            balance_after=max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
+        )
+        await main_db.commit()
+    except Exception as consumption_err:
+        print(f"[USAGE-RESUME] Failed to log consumption record: {consumption_err}")
+
+    # Audit log: duplicate resolved - overwrite/version
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.DUPLICATE_RESOLVED,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "resolution": action,
+                "candidate_name": existing.candidate_name,
+                "candidate_email": existing.candidate_email,
+                "existing_resume_id": str(existing_resume_id),
+                "new_resume_id": str(resume_id),
+                "file_name": file.filename,
+                "file_size_kb": file_size_kb,
+            },
+            units_consumed=1,
+            unit_type="RU",
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.warning(f"[AUDIT] Failed to log duplicate resolution ({action}): {audit_err}")
+
     return resume_data
 
 
@@ -1712,10 +1868,48 @@ async def move_resume_to_folder(
     )
 
     if not success:
+        # Audit log: resume move failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_MOVE_FAILED,
+                entity_type="resume",
+                entity_id=resume_id,
+                details={
+                    "candidate_name": candidate_name,
+                    "target_folder_id": str(folder_id) if folder_id else None,
+                    "target_folder_name": folder_name,
+                    "error": "Could not move resume",
+                },
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Could not move resume",
         )
+
+    # Audit log: resume move success
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_MOVE,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "candidate_name": candidate_name,
+                "target_folder_id": str(folder_id) if folder_id else None,
+                "target_folder_name": folder_name or "Root",
+            },
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.warning(f"[AUDIT] Failed to log resume move: {audit_err}")
 
     # Log activity to control plane
     log_resume_moved(

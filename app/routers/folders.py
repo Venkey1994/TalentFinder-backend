@@ -10,6 +10,11 @@ from app.schemas.resume import FolderCreate, FolderUpdate, FolderResponse
 from app.services.folder import FolderService
 from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
 from app.services.activity_logging import log_activity_async
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+import logging
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -123,14 +128,57 @@ async def create_folder(
             folder_name=folder["name"],
         )
 
+        # Audit log: folder created
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.FOLDER_CREATE,
+                entity_type="folder",
+                entity_id=folder["id"],
+                details={
+                    "folder_name": folder["name"],
+                    "parent_id": str(request.parent_id) if request.parent_id else None,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            logger.warning(f"[AUDIT] Failed to log folder create: {audit_err}")
+
         return folder
     except ValueError as e:
-        # Depth validation error
+        # Depth validation error — audit log failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.FOLDER_CREATE_FAILED,
+                entity_type="folder",
+                details={"folder_name": request.name, "error": str(e)},
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         )
     except Exception as e:
+        # Audit log failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.FOLDER_CREATE_FAILED,
+                entity_type="folder",
+                details={"folder_name": request.name, "error": str(e)[:200]},
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to create folder: {str(e)}",
@@ -166,6 +214,20 @@ async def update_folder(
     )
 
     if not folder:
+        # Audit log: folder update failure (not found)
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.FOLDER_UPDATE_FAILED,
+                entity_type="folder",
+                entity_id=folder_id,
+                details={"error": "Folder not found", "folder_id": str(folder_id)},
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Folder not found",
@@ -181,6 +243,24 @@ async def update_folder(
             old_name=old_name,
             new_name=request.name,
         )
+
+    # Audit log: folder updated
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.FOLDER_UPDATE,
+            entity_type="folder",
+            entity_id=folder_id,
+            details={
+                "old_name": old_name,
+                "new_name": request.name or old_name,
+            },
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.warning(f"[AUDIT] Failed to log folder update: {audit_err}")
 
     return folder
 
@@ -215,6 +295,20 @@ async def delete_folder(
     )
 
     if not success:
+        # Audit log: folder delete failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.FOLDER_DELETE_FAILED,
+                entity_type="folder",
+                entity_id=folder_id,
+                details={"folder_name": folder_name, "error": "Folder not found"},
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Folder not found",
@@ -228,3 +322,21 @@ async def delete_folder(
         folder_id=str(folder_id),
         folder_name=folder_name,
     )
+
+    # Audit log: folder deleted
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.FOLDER_DELETE,
+            entity_type="folder",
+            entity_id=folder_id,
+            details={
+                "folder_name": folder_name,
+                "move_resumes_to": str(move_resumes_to) if move_resumes_to else None,
+            },
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.warning(f"[AUDIT] Failed to log folder delete: {audit_err}")

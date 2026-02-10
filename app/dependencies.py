@@ -1359,6 +1359,33 @@ def block_viewer_operation(operation: str, operation_type: str = "operational"):
         current_user: CurrentUser = Depends(get_current_user),
     ) -> CurrentUser:
         if is_viewer(current_user):
+            # Audit log: permission denied (viewer blocked)
+            try:
+                if current_user.database_name:
+                    from app.services.audit import log_audit
+                    from app.models.audit import AuditAction
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=current_user.database_name,
+                        database_host=current_user.database_host,
+                        database_port=current_user.database_port,
+                        schema_name=getattr(current_user, 'schema_name', None),
+                    ) as audit_db:
+                        await log_audit(
+                            db=audit_db,
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.id,
+                            action=AuditAction.VIEWER_ACTION_BLOCKED,
+                            entity_type=operation,
+                            details={
+                                "action_attempted": operation,
+                                "action_type": operation_type,
+                                "role": "viewer",
+                                "reason": "Viewer role does not have permission",
+                            },
+                            auto_commit=True,
+                        )
+            except Exception:
+                pass  # Don't block the error response if audit fails
             raise ViewerActionBlockedException(
                 action=operation,
                 action_type=operation_type
@@ -1388,6 +1415,32 @@ def block_viewer_download(export_type: str = "data"):
             permissions = getattr(current_user, 'permissions', {})
             if isinstance(permissions, dict) and permissions.get('can_export', False):
                 return current_user  # Policy allows export
+            # Audit log: viewer download blocked
+            try:
+                if current_user.database_name:
+                    from app.services.audit import log_audit
+                    from app.models.audit import AuditAction
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=current_user.database_name,
+                        database_host=current_user.database_host,
+                        database_port=current_user.database_port,
+                        schema_name=getattr(current_user, 'schema_name', None),
+                    ) as audit_db:
+                        await log_audit(
+                            db=audit_db,
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.id,
+                            action=AuditAction.VIEWER_DOWNLOAD_BLOCKED,
+                            entity_type="export",
+                            details={
+                                "export_type": export_type,
+                                "role": "viewer",
+                                "reason": "Viewer role cannot export data",
+                            },
+                            auto_commit=True,
+                        )
+            except Exception:
+                pass
             raise ViewerDownloadBlockedException(export_type=export_type)
         return current_user
 
