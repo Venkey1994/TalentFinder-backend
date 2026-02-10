@@ -107,6 +107,7 @@ def process_resume_task(
         # Parse resume first to get email for duplicate check
         parsed = None
         candidate_email = None
+        version_number = 1  # Initialize early to prevent UnboundLocalError
         parsing_error = None
         try:
             parser = get_resume_parser()

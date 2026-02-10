@@ -1516,23 +1516,28 @@ async def resolve_duplicate(
     Resolve a duplicate resume.
     Actions: 'discard', 'overwrite', or 'version'
     """
+    print(f"[ENDPOINT-RESOLVE] Called with batch_item_id={request.batch_item_id}, action={request.action}, tenant={current_user.tenant_id}")
     resume_service = ResumeService(db)
     result = await resume_service.resolve_duplicate(
         batch_item_id=request.batch_item_id,
         action=request.action,
         tenant_id=current_user.tenant_id,
     )
+    print(f"[ENDPOINT-RESOLVE] Service returned: result={result is not None}, action={request.action}")
 
     # Discard action returns None (no resume created) - that's valid
     if request.action == "discard":
+        print(f"[ENDPOINT-RESOLVE] Returning discard response")
         return {"status": "discarded", "message": "Resume discarded successfully"}
 
     if not result:
+        print(f"[ENDPOINT-RESOLVE] ERROR: Service returned None/invalid result")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid duplicate resolution request",
         )
 
+    print(f"[ENDPOINT-RESOLVE] Success: Returning resume {result.id if hasattr(result, 'id') else 'N/A'}")
     return result
 
 

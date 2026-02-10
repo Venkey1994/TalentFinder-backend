@@ -1,6 +1,8 @@
 """
 AI Talent Match Router
-With RAG pipeline endpoints
+2-stage matching pipeline:
+- Stage 1: Cosine similarity retrieval using pgvector
+- Stage 2: Min-max normalization (1-10 scale)
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
