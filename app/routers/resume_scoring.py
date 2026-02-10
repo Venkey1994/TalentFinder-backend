@@ -649,6 +649,8 @@ async def score_resume(
                 "overall_score": score_overall_score,
                 "candidate_name": resume_candidate_name,
                 "jd_title": jd_title,
+                "balance_before": available_units if available_units is not None and available_units != -1 else None,
+                "balance_after": max(0, (available_units or 1) - 1) if unit_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),

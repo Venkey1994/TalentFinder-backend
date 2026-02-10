@@ -578,6 +578,8 @@ async def check_user_limit(
                     "current_users": current_count,
                     "max_users": max_users,
                     "plan_name": limits["plan_name"],
+                    "balance_before": limits.get("remaining", 0),
+                    "balance_after": limits.get("remaining", 0),
                 },
                 ip_address=request.client.host if request.client else None,
                 user_agent=request.headers.get("user-agent"),
@@ -1829,7 +1831,7 @@ async def create_user(
                     print(f"[DEBUG] Reconstructed email from multiple @ symbols: {request.email}")
 
     # RBAC01: Check user limit before creating
-    await check_user_limit(
+    user_limits_info = await check_user_limit(
         tenant_db=db,
         main_db=main_db,
         tenant_id=current_user.tenant_id,
@@ -2423,6 +2425,8 @@ async def create_user(
                 "email": request.email,
                 "name": request.name,
                 "role": role_str_log,
+                "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
+                "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
             },
             ip_address=req.client.host if req.client else None,
             user_agent=req.headers.get("user-agent"),
