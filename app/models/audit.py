@@ -82,12 +82,22 @@ class AuditAction(str, enum.Enum):
     SCORING_COMPLETE = "scoring_complete"
     SCORING_FAILED = "scoring_failed"
 
+    # Duplicate detection & resolution
+    DUPLICATE_DETECTED = "duplicate_detected"
+    DUPLICATE_RESOLVED = "duplicate_resolved"
+
     # Failed operations
     RESUME_UPLOAD_FAILED = "resume_upload_failed"
+    RESUME_MOVE_FAILED = "resume_move_failed"
+    SEARCH_FAILED = "search_failed"
+    FOLDER_CREATE_FAILED = "folder_create_failed"
+    FOLDER_UPDATE_FAILED = "folder_update_failed"
+    FOLDER_DELETE_FAILED = "folder_delete_failed"
     QUOTA_EXHAUSTED = "quota_exhausted"
 
     # AI Match
     AI_MATCH_RUN = "ai_match_run"
+    AI_MATCH_FAILED = "ai_match_failed"
 
     # Assessment
     ASSESSMENT_CREATE = "assessment_create"

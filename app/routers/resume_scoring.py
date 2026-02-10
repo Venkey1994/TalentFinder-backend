@@ -603,6 +603,7 @@ async def score_resume(
     # Track usage to external admin API (quota decrease) - for new scoring only
     # Always call external API when a NEW score is created (not for existing/idempotent scores)
     external_tracking_warning = None
+    unit_actually_consumed = unit_consumed  # Track if unit was consumed (locally or externally)
     if unit_consumed or not existing_score:
         try:
             from app.services.usage_tracking import track_usage_external
@@ -628,6 +629,35 @@ async def score_resume(
             if result.get("status") == "error" or not result.get("recorded", False):
                 external_tracking_warning = f"Warning: External API tracking failed - {result.get('error', 'Unknown error')}"
                 print(f"[SCORING] WARNING: {external_tracking_warning}")
+            else:
+                # External API confirmed unit deduction
+                unit_actually_consumed = True
+
+                # Log SUCCESS consumption record if local pool consumption failed
+                # This ensures the dispute page shows the correct unit deduction
+                if not unit_consumed:
+                    try:
+                        from app.services.unit_pool import UnitPoolService
+                        pool_service = UnitPoolService(main_db)
+                        await pool_service._log_consumption(
+                            tenant_id=current_user.tenant_id,
+                            unit_type="RS",
+                            units_consumed=1,
+                            status="SUCCESS",
+                            user_id=current_user.id,
+                            user_email=current_user.email,
+                            user_name=current_user.name,
+                            entity_type="resume_score",
+                            entity_id=score_id,
+                            entity_name=f"Resume {request.resume_id}",
+                            job_description_id=request.jd_id,
+                            balance_before=available_units if available_units is not None else 0,
+                            balance_after=max(0, (available_units or 0) - 1),
+                        )
+                        await main_db.commit()
+                        print(f"[SCORING] Logged SUCCESS consumption record after external API deduction")
+                    except Exception as log_err:
+                        print(f"[SCORING] Warning: Failed to log consumption record: {log_err}")
         except Exception as e:
             # Log error but don't fail the scoring operation
             external_tracking_warning = f"Warning: External API unreachable - {str(e)}"
@@ -650,11 +680,11 @@ async def score_resume(
                 "candidate_name": resume_candidate_name,
                 "jd_title": jd_title,
                 "balance_before": available_units if available_units is not None and available_units != -1 else None,
-                "balance_after": max(0, (available_units or 1) - 1) if unit_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),
+                "balance_after": max(0, (available_units or 1) - 1) if unit_actually_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),
             },
             ip_address=http_request.client.host if http_request.client else None,
             user_agent=http_request.headers.get("user-agent"),
-            units_consumed=1 if unit_consumed else 0,
+            units_consumed=1 if unit_actually_consumed else 0,
             unit_type="RS",
             auto_commit=True,  # Creates its own transaction
         )
@@ -945,8 +975,8 @@ async def score_resume(
             }
         },
         # UN03: Unit consumption tracking
-        "unit_consumed": unit_consumed,
-        "remaining_units": remaining_units if unit_consumed else available_units,
+        "unit_consumed": unit_actually_consumed,
+        "remaining_units": remaining_units if unit_actually_consumed else available_units,
         "external_tracking_warning": external_tracking_warning,
         "created_at": score_created_at.isoformat() if score_created_at else None,
         # Scorecard PDF download URL - available immediately after scoring
@@ -1045,6 +1075,7 @@ async def bulk_score_resumes(
     # Track usage for each scored resume in tenant database AND external API
     from app.services.usage_tracking import track_usage_external
 
+    total_units_consumed = 0
     for resume_id in request.resume_ids:
         # Track locally
         await track_resume_scoring(
@@ -1056,8 +1087,9 @@ async def bulk_score_resumes(
         )
 
         # Track to Admin API
+        unit_tracked = False
         try:
-            await track_usage_external(
+            ext_result = await track_usage_external(
                 api_key=str(current_user.tenant_id),
                 quota_type="RS",  # Resume Scoring quota
                 amount=1,
@@ -1069,8 +1101,54 @@ async def bulk_score_resumes(
                 }
             )
             print(f"[USAGE-SCORING] Tracked RS usage to Admin API for resume {resume_id}")
+            if ext_result.get("recorded", False):
+                unit_tracked = True
+                total_units_consumed += 1
+
+                # Log SUCCESS consumption record for dispute/history visibility
+                try:
+                    from app.services.unit_pool import UnitPoolService
+                    pool_service = UnitPoolService(main_db)
+                    await pool_service._log_consumption(
+                        tenant_id=current_user.tenant_id,
+                        unit_type="RS",
+                        units_consumed=1,
+                        status="SUCCESS",
+                        user_id=current_user.id,
+                        user_email=current_user.email,
+                        user_name=current_user.name,
+                        entity_type="resume_score",
+                        entity_name=f"Resume {resume_id}",
+                        job_description_id=request.jd_id,
+                        balance_before=remaining - total_units_consumed + 1,
+                        balance_after=remaining - total_units_consumed,
+                    )
+                    await main_db.commit()
+                except Exception as log_err:
+                    print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
         except Exception as e:
             print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
+
+        # Audit log: scoring complete for each resume in bulk
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SCORING_COMPLETE,
+                entity_type="resume_score",
+                details={
+                    "resume_id": str(resume_id),
+                    "jd_id": str(request.jd_id),
+                    "jd_title": jd.title,
+                    "scoring_type": "bulk",
+                },
+                units_consumed=1 if unit_tracked else 0,
+                unit_type="RS",
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[AUDIT] Failed to log bulk scoring: {audit_err}")
 
     return result
 
@@ -1836,6 +1914,30 @@ async def score_resume_enhanced(
                 overall_score=float(score.overall_score) if score.overall_score else 0,
             )
 
+            # Audit log: enhanced scoring complete
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_COMPLETE,
+                    entity_type="resume_score",
+                    entity_id=score.id,
+                    details={
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "overall_score": float(score.overall_score) if score.overall_score else 0,
+                        "scoring_type": "enhanced_10_criteria",
+                        "balance_before": available_units if available_units is not None and available_units != -1 else None,
+                        "balance_after": max(0, (available_units or 1) - 1) if available_units is not None and available_units != -1 else None,
+                    },
+                    units_consumed=1,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                print(f"[AUDIT] Failed to log enhanced scoring: {audit_err}")
+
         except Exception as e:
             # Log failed attempt
             await log_scoring_attempt(
@@ -1848,6 +1950,28 @@ async def score_resume_enhanced(
                 unit_consumed=False,
                 error_message=str(e),
             )
+
+            # Audit log: enhanced scoring failed
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": str(e)[:200],
+                        "scoring_type": "enhanced_10_criteria",
+                    },
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Scoring failed: {str(e)}"
