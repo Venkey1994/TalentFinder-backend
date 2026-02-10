@@ -266,6 +266,17 @@ async def lifespan(app: FastAPI):
         await run_auto_migrations_for_all_tenants()
         print("[STARTUP] Step 4 complete: Tenant migrations finished")
 
+        # Run assessment version history column migration
+        print("[STARTUP] Step 4.5: Adding missing assessment columns...")
+        try:
+            from app.startup.add_assessment_version_columns import migrate_all_tenants_assessment_columns
+            await migrate_all_tenants_assessment_columns()
+            print("[STARTUP] Step 4.5 complete: Assessment columns migrated")
+        except Exception as e:
+            print(f"[STARTUP] Warning: Assessment column migration failed: {e}")
+            import traceback
+            traceback.print_exc()
+
         # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
         # This ensures all users have correct role tags without manual intervention
         # TEMP DISABLED: await sync_role_tags_for_all_tenants()
