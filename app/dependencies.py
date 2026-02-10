@@ -1859,6 +1859,22 @@ async def check_read_only_mode(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
+            # Check if columns exist first
+            schema = current_user.schema_name if current_user.isolation_type == "SCHEMA" else "public"
+            check_result = await tenant_db.execute(
+                text("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = :schema AND table_name = 'company_settings'
+                    AND column_name = 'is_read_only'
+                """),
+                {"schema": schema}
+            )
+            column_exists = check_result.scalar() is not None
+
+            if not column_exists:
+                # Columns don't exist yet, return False (not in read-only mode)
+                return False
+
             result = await tenant_db.execute(
                 text("""
                     SELECT is_read_only, read_only_reason, read_only_violations
@@ -1907,6 +1923,22 @@ async def enforce_read_only_check(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
+            # Check if columns exist first
+            schema = current_user.schema_name if current_user.isolation_type == "SCHEMA" else "public"
+            check_result = await tenant_db.execute(
+                text("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = :schema AND table_name = 'company_settings'
+                    AND column_name = 'is_read_only'
+                """),
+                {"schema": schema}
+            )
+            column_exists = check_result.scalar() is not None
+
+            if not column_exists:
+                # Columns don't exist yet, skip check
+                return
+
             result = await tenant_db.execute(
                 text("""
                     SELECT is_read_only, read_only_reason, read_only_violations

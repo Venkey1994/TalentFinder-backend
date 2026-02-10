@@ -270,6 +270,7 @@ class AssessmentService:
                 "jd_id": a.jd_id,
                 "jd_title": jd_titles.get(jd_id_str, "Unknown") if jd_id_str else "Unknown",
                 "jd_short_id": jd_short_ids.get(jd_id_str) if jd_id_str else None,  # JD's short ID (e.g., JD-001)
+                "jd_version": getattr(a, 'jd_version', None),  # JD version at time of assessment creation
                 "created_by": a.created_by,
                 "created_by_name": user_names.get(str(a.created_by), "System") if a.created_by else "System",
                 "sequence_number": seq_num,
