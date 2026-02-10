@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 import os
 import aiofiles
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func, or_, and_, String
+from sqlalchemy import select, update, delete, func, or_, and_, String, text
 from sqlalchemy.orm import selectinload
 
 from app.config import settings
@@ -1341,9 +1341,27 @@ class ResumeService:
             # Create a new resume record as a new version
             folder_id = version_info.get("folder_id")
             user_id = version_info.get("user_id")
-            version_number = version_info.get("version_number", 2)
+            candidate_email = version_info.get("candidate_email")
 
-            print(f"[RESOLVE-VERSION] Creating version {version_number} for existing resume {existing_resume_id}")
+            # Acquire advisory lock to prevent race conditions when creating multiple versions
+            # Use email-based lock to ensure sequential version creation for same candidate
+            import hashlib
+            email_hash = hashlib.md5(f"{tenant_id}:{candidate_email}".encode()).hexdigest()
+            lock_id = int(email_hash[:15], 16)
+
+            print(f"[RESOLVE-VERSION] Acquiring lock for email: {candidate_email} (lock_id: {lock_id})")
+            await self.db.execute(text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": lock_id})
+
+            # IMPORTANT: Recalculate version number at resolution time
+            # Don't use cached version_number from version_info, as it may be stale
+            # if multiple versions were uploaded simultaneously
+            current_max_version = await self._get_max_version_by_email(
+                tenant_id,
+                candidate_email
+            )
+            version_number = current_max_version + 1
+
+            print(f"[RESOLVE-VERSION] Creating version {version_number} (recalculated from current max: {current_max_version}) for existing resume {existing_resume_id}")
             print(f"[RESOLVE-VERSION] Batch item: {batch_item_id}, file_path: {file_path}")
 
             resume = Resume(
@@ -1442,6 +1460,18 @@ class ResumeService:
             print(f"[RESOLVE-VERSION] Committing version {resume.id} (version={resume.version}, parent_resume_id={resume.parent_resume_id})")
             await self.db.commit()
             print(f"[RESOLVE-VERSION] ✅ Version committed successfully! Resume ID: {resume.id}")
+
+            # Update folder resume count
+            if folder_id:
+                await self._update_folder_count(UUID(folder_id))
+                print(f"[RESOLVE-VERSION] Updated folder count for {folder_id}")
+
+            # Release advisory lock
+            try:
+                await self.db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
+                print(f"[RESOLVE-VERSION] Lock released for {candidate_email}")
+            except Exception as e:
+                print(f"[RESOLVE-VERSION] Warning: Failed to release lock: {e}")
 
             await self._update_batch_counts_async(item.batch_id)
             return resume

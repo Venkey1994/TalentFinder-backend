@@ -712,6 +712,22 @@ def process_resume_task(
 
         db.commit()
 
+        # Update folder resume count
+        if folder_id:
+            try:
+                from sqlalchemy import update as sql_update
+                count_result = db.execute(
+                    select(func.count()).where(Resume.folder_id == UUID(folder_id), Resume.is_active == True)
+                )
+                count = count_result.scalar()
+                db.execute(
+                    sql_update(Folder).where(Folder.id == UUID(folder_id)).values(resume_count=count)
+                )
+                db.commit()
+                print(f"[CELERY-FOLDER-COUNT] Updated folder {folder_id} count to {count}")
+            except Exception as e:
+                print(f"[CELERY-FOLDER-COUNT] Failed to update folder count: {e}")
+
         # Log to audit trail for each successfully processed resume
         try:
             log_audit_sync(

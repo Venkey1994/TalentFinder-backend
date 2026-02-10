@@ -2487,3 +2487,107 @@ async def share_resume(
         "success": True,
         "message": f"Resume shared successfully to {request.to_email}",
     }
+
+
+@router.post("/fix-version-numbers")
+async def fix_resume_version_numbers(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Fix version numbers for all resumes.
+    Ensures all resumes without a parent have version=1.
+    """
+    from sqlalchemy import update as sql_update
+    
+    # Update all resumes without parent_resume_id to have version=1
+    await db.execute(
+        sql_update(ResumeModel)
+        .where(
+            ResumeModel.tenant_id == current_user.tenant_id,
+            ResumeModel.parent_resume_id == None,
+            or_(ResumeModel.version == None, ResumeModel.version == 0)
+        )
+        .values(version=1)
+    )
+    
+    await db.commit()
+    
+    return {"message": "Version numbers fixed successfully"}
+
+
+@router.post("/fix-broken-version-chains")
+async def fix_broken_version_chains(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Fix broken version chains where multiple resumes for same candidate
+    have separate version chains. Merges them into a single chain.
+    """
+    from sqlalchemy import select, update as sql_update, func
+    from collections import defaultdict
+    
+    # Get all resumes grouped by email
+    result = await db.execute(
+        select(ResumeModel.candidate_email, func.array_agg(ResumeModel.id))
+        .where(
+            ResumeModel.tenant_id == current_user.tenant_id,
+            ResumeModel.is_active == True,
+            ResumeModel.candidate_email != None
+        )
+        .group_by(ResumeModel.candidate_email)
+        .having(func.count(ResumeModel.id) > 1)
+    )
+    
+    fixed_emails = []
+    
+    for email, resume_ids in result.fetchall():
+        # Get all resumes for this email
+        resumes_result = await db.execute(
+            select(ResumeModel)
+            .where(ResumeModel.id.in_(resume_ids))
+            .order_by(ResumeModel.created_at.asc())
+        )
+        resumes = list(resumes_result.scalars().all())
+        
+        if len(resumes) <= 1:
+            continue
+            
+        # Find the oldest resume - this will be Version 1 (root)
+        root_resume = resumes[0]
+        
+        # Check if we need to fix this chain
+        needs_fix = False
+        for resume in resumes:
+            if resume.id != root_resume.id and resume.parent_resume_id != root_resume.id:
+                needs_fix = True
+                break
+        
+        if not needs_fix:
+            continue
+            
+        # Fix the chain
+        root_resume.version = 1
+        root_resume.parent_resume_id = None
+        root_resume.is_latest_version = False
+        
+        # Update all other resumes to point to root
+        for idx, resume in enumerate(resumes[1:], start=2):
+            resume.version = idx
+            resume.parent_resume_id = root_resume.id
+            resume.is_latest_version = (idx == len(resumes))
+        
+        fixed_emails.append({
+            "email": email,
+            "candidate_name": root_resume.candidate_name,
+            "total_versions": len(resumes),
+            "root_version_id": str(root_resume.id)
+        })
+    
+    await db.commit()
+    
+    return {
+        "message": f"Fixed {len(fixed_emails)} candidates",
+        "fixed": fixed_emails
+    }
