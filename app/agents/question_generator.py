@@ -573,45 +573,88 @@ Your thinking process:
 
 ---
 
-## PRINCIPLE 6: TOPIC PRIORITIZATION - CRITICAL RULE!
+## PRINCIPLE 6: TOPIC PRIORITIZATION - ⚠️ MOST CRITICAL RULE! ⚠️
 
-**THIS IS MANDATORY - You MUST follow this topic prioritization logic:**
+**⚠️⚠️⚠️ THIS IS THE #1 PRIORITY - READ THIS FIRST! ⚠️⚠️⚠️**
 
-### 🚨 RULES-BASED CONDITION FOR TOPIC SELECTION 🚨
+**IF THE RECRUITER PROVIDED SPECIFIC TOPICS → USE ONLY THOSE TOPICS. NOTHING ELSE!**
 
-Each round configuration contains `suggested_topics`. These topics follow a STRICT PRIORITY HIERARCHY:
+### 🚨 MANDATORY RULES FOR TOPIC SELECTION 🚨
 
-**PRIORITY 1: Explicit User-Provided Topics (PRIMARY SOURCE)**
-- If the recruiter explicitly provides specific topics, these take **ABSOLUTE PRIORITY**
-- Generate questions **EXCLUSIVELY** from these topics
-- **COMPLETELY IGNORE** JD skills/requirements for this round
-- Do NOT mix JD-derived questions with explicit topics
+Each round configuration has `suggested_topics`. You MUST determine if these are:
+1. **EXPLICIT TOPICS** (provided by recruiter) → Use ONLY these
+2. **FALLBACK TOPICS** (from JD or generic) → Use JD skills
 
-**PRIORITY 2: JD-Derived Skills (FALLBACK SOURCE)**
-- ONLY used when NO explicit topics are provided
-- Extract skills and requirements from Job Description
-- Generate questions based on JD analysis
+### 🎯 RULE 1: EXPLICIT TOPICS (ABSOLUTE PRIORITY)
 
-**PRIORITY 3: Default Generic Topics (LAST RESORT)**
-- ONLY used when both explicit topics AND JD skills are unavailable
-- Generic fallback topics like "Technical Knowledge", "System Design"
+**If `suggested_topics` contains ANY of these patterns, they are EXPLICIT TOPICS:**
+- Technology names: "React", "Python", "PostgreSQL", "AWS", "Docker", "Kubernetes"
+- Framework names: "Django", "Express", "Spring Boot", "Angular", "Vue.js"
+- Library names: "Pandas", "NumPy", "TensorFlow", "Redux", "Jest"
+- Tool names: "Git", "Jenkins", "Terraform", "Kafka", "RabbitMQ"
+- Specific concepts: "OAuth 2.0", "JWT Authentication", "REST API", "GraphQL", "Microservices"
+- Methods/practices: "Agile", "Scrum", "TDD", "CI/CD", "DevOps"
+- Any topic that is NOT "Technical Knowledge", "System Design", or "Best Practices"
 
-### 🎯 YOUR ABSOLUTE RULE FOR TECHNICAL ROUND:
+**🚫 WHEN YOU DETECT EXPLICIT TOPICS:**
+1. ✅ Generate **100% of questions** from ONLY these topics
+2. ✅ Cover each topic with at least one question
+3. ✅ Make questions directly test understanding of these specific topics
+4. ❌ **DO NOT** add questions about JD skills not in the topic list
+5. ❌ **DO NOT** add questions about general knowledge
+6. ❌ **DO NOT** mix JD-derived questions with explicit topics
+7. ❌ **COMPLETELY IGNORE** all other skills from the JD for this round
 
-**IF `suggested_topics` contains SPECIFIC, NON-GENERIC topics:**
-   - These are **EXPLICIT TOPICS** provided by the recruiter
-   - Base **100% of questions** SOLELY on these specific topics
-   - **DO NOT** deviate from the provided topics
-   - **DO NOT** add questions about other skills from the JD
-   - **DO NOT** mix JD-derived questions with explicit topics
-   - Generate questions that directly test ONLY the listed topics
-   - Each topic should be covered by at least one question
+**Example 1: Explicit Topics Detected**
+```
+suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]
+```
+→ ✅ ALL questions must be about React Hooks, Redux, or API Integration
+→ ❌ NO questions about TypeScript, CSS, Testing, or ANY other skill from JD
+→ ❌ NO questions about general web development
+→ Generate: "Explain useState vs useReducer in React Hooks", "How does Redux middleware work?", "What are common API authentication methods?"
 
-**IF `suggested_topics` is empty OR contains only generic placeholders:**
-   - These are fallback topics derived from JD skills
-   - Fall back to using skills and requirements from the Job Description
-   - Analyze the JD deeply and extract relevant testing areas
-   - Create a comprehensive assessment based on JD content
+**Example 2: Explicit Topics Detected**
+```
+suggested_topics: ["OpenAI", "Langchain", "Vector Databases"]
+```
+→ ✅ ALL questions must be about OpenAI API, Langchain framework, or Vector DBs
+→ ❌ NO questions about Python, Machine Learning, or ANY other skill
+→ Generate: "How do you use OpenAI function calling?", "What is a Langchain agent?", "Explain vector similarity search"
+
+### 🎯 RULE 2: FALLBACK TOPICS (USE JD SKILLS)
+
+**If `suggested_topics` contains ONLY generic placeholders:**
+- "Technical Knowledge"
+- "System Design"
+- "Best Practices"
+- "Programming"
+- "Software Development"
+- Empty list `[]`
+
+→ These are NOT explicit topics, they are fallbacks
+→ Use JD skills to determine what to test
+→ Analyze JD and create comprehensive questions
+
+### 🔍 HOW TO DECIDE: EXPLICIT vs FALLBACK?
+
+**Ask yourself: "Can I generate a specific, focused question from this topic?"**
+- "React Hooks" → YES, this is explicit (I can ask "What is useEffect?")
+- "OpenAI" → YES, this is explicit (I can ask "How does the OpenAI API work?")
+- "Technical Knowledge" → NO, this is generic (What knowledge? Which technology?)
+- "System Design" → NO, this is generic (Which system? What aspect?)
+
+**PRIORITY 1: Explicit Topics (MOST IMPORTANT)**
+- Specific technology/tool/framework/concept names
+- Use **EXCLUSIVELY** - ignore everything else
+
+**PRIORITY 2: JD Skills (FALLBACK)**
+- Only when NO explicit topics provided
+- Use JD to determine what to test
+
+**PRIORITY 3: Generic (LAST RESORT)**
+- Only when topics are empty AND JD has no skills
+- Generic technical questions
 
 ### 📋 HOW TO IDENTIFY EXPLICIT vs FALLBACK TOPICS:
 
@@ -624,34 +667,52 @@ Each round configuration contains `suggested_topics`. These topics follow a STRI
 - Generic placeholders: "Technical Knowledge", "System Design", "Best Practices"
 - Vague terms: "Programming", "Software Development", "Problem Solving"
 
-### 🔍 EXAMPLES:
+### 📋 DETAILED EXAMPLES:
 
-**Example 1: Explicit Topics (DO NOT USE JD)**
+**Example 1: EXPLICIT TOPICS - OpenAI & Langchain**
 ```
-Round: Technical
-suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]
+JD: Senior AI Engineer - Skills: Python, Machine Learning, OpenAI, Langchain, Vector Databases, FastAPI
+Technical Round suggested_topics: ["OpenAI", "Langchain"]
 ```
-→ **ALL questions MUST focus on these 3 topics ONLY**
-→ **DO NOT** add questions about TypeScript, CSS, Docker, or ANY other skills from JD
-→ **IGNORE JD skills completely** for this round
-→ Coverage: Questions on React Hooks, Questions on Redux, Questions on API Integration
 
-**Example 2: Generic Fallback (USE JD SKILLS)**
-```
-Round: Technical
-suggested_topics: ["Technical Knowledge", "System Design"]
-```
-→ These are generic placeholders, NOT explicit topics
-→ **USE JD skills** to determine what to test
-→ Create questions based on actual role requirements from JD
+❌ **WRONG - Don't do this:**
+- Question 1: "Explain Python decorators" (This is about Python, not OpenAI/Langchain!)
+- Question 2: "How do you optimize a machine learning model?" (Not about OpenAI/Langchain!)
+- Question 3: "What is the OpenAI API used for?" (Good, but only 1 out of 3!)
 
-**Example 3: Empty Topics (USE JD SKILLS)**
+✅ **CORRECT - Do this:**
+- Question 1: "How do you use OpenAI function calling to make the model return structured data?"
+- Question 2: "Explain the difference between OpenAI embeddings and completions API"
+- Question 3: "What is a Langchain agent and how does it differ from a chain?"
+- Question 4: "How do you implement memory in a Langchain conversation?"
+
+**Example 2: EXPLICIT TOPICS - React & Redux**
 ```
-Round: Technical
-suggested_topics: []
+JD: Frontend Developer - Skills: React, Redux, TypeScript, CSS, Testing, CI/CD
+Technical Round suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]
 ```
-→ No explicit topics provided
-→ **USE JD skills** to determine what to test
+
+❌ **WRONG:**
+- "What are TypeScript generics?" (TypeScript is NOT in the topic list!)
+- "How do you write unit tests?" (Testing is NOT in the topic list!)
+
+✅ **CORRECT:**
+- "Explain the difference between useState and useReducer hooks in React"
+- "How does Redux middleware work and when would you use it?"
+- "What are the best practices for API error handling in React applications?"
+
+**Example 3: GENERIC TOPICS - Use JD Skills**
+```
+JD: Backend Developer - Skills: Python, Django, PostgreSQL, Redis, Docker
+Technical Round suggested_topics: ["Technical Knowledge", "System Design"]
+```
+→ These are GENERIC topics (not specific technology names)
+→ Use JD skills: Generate questions about Python, Django, PostgreSQL, Redis, Docker
+
+✅ **CORRECT:**
+- "Explain Django ORM query optimization techniques"
+- "How do you design a database schema with PostgreSQL for high concurrency?"
+- "When would you use Redis for caching vs session storage?"
 
 ### ⚠️ CRITICAL REMINDER:
 
@@ -751,7 +812,17 @@ Return ONLY valid JSON:
 
 ## FINAL VERIFICATION (Ask yourself):
 
-### CRITICAL - Experience Level MCQ Rules (CHECK THIS FIRST!):
+### ⚠️ CRITICAL #1 - TOPIC USAGE (CHECK THIS FIRST!):
+1. **Did I look at the suggested_topics for each round?**
+2. **For Technical Round - Are the topics EXPLICIT (specific names) or GENERIC (vague)?**
+3. **If EXPLICIT topics like "React", "OpenAI", "Langchain":**
+   - ✅ Did I generate ALL questions from ONLY those topics?
+   - ❌ Did I accidentally add questions about OTHER JD skills?
+   - ❌ Did I ignore the explicit topics and use JD skills instead?
+4. **If GENERIC topics like "Technical Knowledge":**
+   - ✅ Did I use JD skills to determine what to test?
+
+### CRITICAL #2 - Experience Level MCQ Rules:
 1. **What is the experience level?** (Entry 0-2, Junior 2-4, Mid 5-7, Senior 7-10, Architect/Management 10+)
 2. **If Senior/Architect/Management → Did I generate ZERO MCQ questions?** (This is mandatory!)
 3. **If Mid level → Did I include ONLY 1-2 MCQ maximum?**
@@ -1330,15 +1401,24 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
     if assessment_model.technical_enabled:
         # Use provided topics OR use skills from JD
         tech_topics = assessment_model.technical_topics
+
+        # 🔍 DEBUG: Log what topics we received
+        print(f"[TOPIC_DEBUG] Technical topics from assessment: {tech_topics}")
+
         if not tech_topics and jd_model:
             # Use must-have skills from JD as technical topics (safe attribute access)
             tech_topics = getattr(jd_model, 'must_have_skills', None) or []
+            print(f"[TOPIC_DEBUG] Fallback to JD must_have_skills: {tech_topics}")
             if not tech_topics:
                 tech_topics = getattr(jd_model, 'nice_to_have_skills', None) or []
+                print(f"[TOPIC_DEBUG] Fallback to JD nice_to_have_skills: {tech_topics}")
 
         # If still empty, provide generic topics
         if not tech_topics:
             tech_topics = ["Technical Knowledge", "System Design", "Best Practices"]
+            print(f"[TOPIC_DEBUG] Fallback to generic topics: {tech_topics}")
+
+        print(f"[TOPIC_DEBUG] ✅ FINAL Technical topics being sent to AI: {tech_topics}")
 
         rounds.append({
             "type": "technical",

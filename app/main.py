@@ -266,6 +266,17 @@ async def lifespan(app: FastAPI):
         await run_auto_migrations_for_all_tenants()
         print("[STARTUP] Step 4 complete: Tenant migrations finished")
 
+        # Run assessment version history column migration
+        print("[STARTUP] Step 4.5: Adding missing assessment columns...")
+        try:
+            from app.startup.add_assessment_version_columns import migrate_all_tenants_assessment_columns
+            await migrate_all_tenants_assessment_columns()
+            print("[STARTUP] Step 4.5 complete: Assessment columns migrated")
+        except Exception as e:
+            print(f"[STARTUP] Warning: Assessment column migration failed: {e}")
+            import traceback
+            traceback.print_exc()
+
         # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
         # This ensures all users have correct role tags without manual intervention
         # TEMP DISABLED: await sync_role_tags_for_all_tenants()
@@ -323,7 +334,7 @@ def add_cors_headers_to_response(response: Response) -> Response:
     """Add CORS headers to any response."""
     response.headers["Access-Control-Allow-Origin"] = "*"
     response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-Session-Token, x-session-token"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Requested-With, Accept, Origin, X-Session-Token, x-session-token, X-Invitation-Token, x-invitation-token"
     return response
 
 
@@ -394,7 +405,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
         headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token, X-Invitation-Token, x-invitation-token",
         }
     )
 
@@ -411,7 +422,7 @@ async def global_exception_handler(request: Request, exc: Exception):
         headers={
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Session-Token, x-session-token, X-Invitation-Token, x-invitation-token",
         }
     )
 

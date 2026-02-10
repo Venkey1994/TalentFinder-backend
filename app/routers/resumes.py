@@ -153,6 +153,7 @@ async def list_resumes(
     upload_date_from: Optional[str] = Query(None, description="Upload date from (YYYY-MM-DD)"),
     upload_date_to: Optional[str] = Query(None, description="Upload date to (YYYY-MM-DD)"),
     source_type: Optional[str] = Query(None, description="Source type filter"),
+    sort_by: Optional[str] = Query("date-desc", description="Sort order: date-desc, date-asc, name-asc, name-desc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
@@ -209,6 +210,7 @@ async def list_resumes(
         upload_date_from=upload_date_from,
         upload_date_to=upload_date_to,
         source_type=source_type,
+        sort_by=sort_by,
         page=page,
         page_size=page_size,
     )
@@ -563,6 +565,17 @@ async def get_resume(
     resume_dict = {c.name: getattr(resume, c.name) for c in resume.__table__.columns}
     resume_dict["uploaded_by_name"] = uploaded_by_name
     resume_dict["version_count"] = version_count
+
+    # Coerce JSONB fields that should be lists but may have been stored as dicts ({})
+    list_fields = [
+        "skills", "technical_skills", "soft_skills", "education", "experience",
+        "certifications", "languages", "projects", "publications", "awards",
+        "hobbies", "references", "volunteer_experience", "achievements",
+    ]
+    for field in list_fields:
+        val = resume_dict.get(field)
+        if val is None or (isinstance(val, dict) and not val):
+            resume_dict[field] = []
 
     # Log resume view audit (RESUME_STORAGE_CONTROLS)
     from app.models.audit import AuditAction

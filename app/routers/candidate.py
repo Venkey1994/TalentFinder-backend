@@ -1413,6 +1413,12 @@ async def _generate_questions_background(
 
             jd = assessment.job_description
 
+            # 🔍 DEBUG: Log assessment topics from database
+            print(f"[BACKGROUND] 📊 Assessment Topics from DB:")
+            print(f"  - HR topics: {assessment.hr_topics}")
+            print(f"  - Technical topics: {assessment.technical_topics}")
+            print(f"  - Coding topics: {assessment.coding_topics}")
+
             # Build inputs for the agent
             jd_input = build_jd_input(jd)
             assessment_config_input = build_assessment_config(assessment, jd)
@@ -1421,6 +1427,12 @@ async def _generate_questions_background(
             print(f"[BACKGROUND] JD Input: title={jd_input.get('title')}, has_description={bool(jd_input.get('description'))}, required_skills={len(jd_input.get('required_skills', []))}")
             print(f"[BACKGROUND] Assessment Config: duration={assessment_config_input.get('total_duration_minutes')} min, rounds={len(assessment_config_input.get('rounds', []))}")
             print(f"[BACKGROUND] Rounds config: {[(r.get('type'), r.get('weightage_percent')) for r in assessment_config_input.get('rounds', [])]}")
+
+            # 🔍 DEBUG: Print detailed round configuration with topics
+            for round_config in assessment_config_input.get('rounds', []):
+                round_type = round_config.get('type', 'unknown')
+                topics = round_config.get('suggested_topics', [])
+                print(f"[BACKGROUND] 📋 {round_type.upper()} Round: {len(topics)} topics = {topics}")
 
             # Validate configuration before generation
             if not jd_input.get('title'):
@@ -2319,6 +2331,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             assessment = invitation.assessment
             jd = assessment.job_description
 
+            # 🔍 DEBUG: Log assessment topics from database
+            print(f"[CANDIDATE] 📊 Assessment Topics from DB:")
+            print(f"  - HR topics: {assessment.hr_topics}")
+            print(f"  - Technical topics: {assessment.technical_topics}")
+            print(f"  - Coding topics: {assessment.coding_topics}")
+
             # Build rounds info
             rounds = []
             if assessment.hr_enabled:
@@ -2362,6 +2380,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 assessment_config_input = build_assessment_config(assessment, jd)  # Pass JD for auto-detection
 
                 print(f"[CANDIDATE] Assessment config with auto-detection: {assessment_config_input.get('coding_auto_detection', {})}")
+
+                # 🔍 DEBUG: Print detailed round configuration with topics
+                for round_config in assessment_config_input.get('rounds', []):
+                    round_type = round_config.get('type', 'unknown')
+                    topics = round_config.get('suggested_topics', [])
+                    print(f"[CANDIDATE] 📋 {round_type.upper()} Round: {len(topics)} topics = {topics}")
 
                 # Generate questions using autonomous agent
                 agent = QuestionGeneratorAgent()
@@ -4846,6 +4870,305 @@ async def execute_code(code_request: CodeExecutionRequest):
             success=False,
             error=f"Failed to execute code: {str(e)}"
         )
+
+
+# ==================== CODE SUBMISSION WITH TEST CASE EVALUATION ====================
+
+class CodeSubmissionRequest(BaseModel):
+    """Request to submit code for evaluation against all test cases"""
+    attempt_id: str
+    question_id: str
+    language: str
+    code: str
+
+
+class TestCaseResult(BaseModel):
+    """Result of a single test case"""
+    test_number: int
+    passed: bool
+    input: Optional[str] = None  # Hidden for hidden tests
+    expected_output: Optional[str] = None  # Hidden for hidden tests
+    actual_output: Optional[str] = None
+    error: Optional[str] = None
+    is_hidden: bool
+
+
+class CodeSubmissionResponse(BaseModel):
+    """Response from code submission"""
+    success: bool
+    tests_passed: int
+    tests_total: int
+    test_results: List[TestCaseResult]
+    score_percentage: float
+    message: str
+    error: Optional[str] = None
+
+
+@router.post("/code/submit")
+async def submit_code_solution(
+    submission: CodeSubmissionRequest,
+    request: Request,
+    db_manager: TenantDatabaseManager = Depends()
+) -> CodeSubmissionResponse:
+    """
+    Submit code solution and evaluate against all test cases.
+
+    This endpoint:
+    1. Retrieves the question with all test cases
+    2. Runs code against each test case
+    3. Calculates score based on passed tests
+    4. Saves the submission to database
+    5. Returns detailed results (hiding inputs/outputs for hidden tests)
+    """
+    import httpx
+
+    print(f"[CODE_SUBMIT] Received submission for question {submission.question_id}")
+
+    # Get tenant ID from attempt
+    async with db_manager.get_session() as db:
+        try:
+            # Get attempt to verify it exists and get tenant_id
+            attempt = await db.get(AssessmentAttempt, UUID(submission.attempt_id))
+            if not attempt:
+                return CodeSubmissionResponse(
+                    success=False,
+                    tests_passed=0,
+                    tests_total=0,
+                    test_results=[],
+                    score_percentage=0.0,
+                    message="Attempt not found",
+                    error="Invalid attempt ID"
+                )
+
+            tenant_id = str(attempt.tenant_id)
+
+        except Exception as e:
+            print(f"[CODE_SUBMIT] Error getting attempt: {e}")
+            return CodeSubmissionResponse(
+                success=False,
+                tests_passed=0,
+                tests_total=0,
+                test_results=[],
+                score_percentage=0.0,
+                message="Failed to retrieve attempt",
+                error=str(e)
+            )
+
+    # Get question with test cases from tenant database
+    async with db_manager.get_tenant_session(tenant_id) as tenant_db:
+        try:
+            # Get the question
+            question = await tenant_db.get(AssessmentQuizAns, UUID(submission.question_id))
+            if not question:
+                return CodeSubmissionResponse(
+                    success=False,
+                    tests_passed=0,
+                    tests_total=0,
+                    test_results=[],
+                    score_percentage=0.0,
+                    message="Question not found",
+                    error="Invalid question ID"
+                )
+
+            # Verify question type is coding
+            if question.question_type != "coding":
+                return CodeSubmissionResponse(
+                    success=False,
+                    tests_passed=0,
+                    tests_total=0,
+                    test_results=[],
+                    score_percentage=0.0,
+                    message="This is not a coding question",
+                    error="Invalid question type"
+                )
+
+            # Get test cases
+            test_cases = question.test_cases or []
+            if not test_cases:
+                return CodeSubmissionResponse(
+                    success=False,
+                    tests_passed=0,
+                    tests_total=0,
+                    test_results=[],
+                    score_percentage=0.0,
+                    message="No test cases available for this question",
+                    error="Missing test cases"
+                )
+
+            print(f"[CODE_SUBMIT] Running code against {len(test_cases)} test cases")
+
+            # Run code against each test case
+            test_results: List[TestCaseResult] = []
+            tests_passed = 0
+
+            # Map language to Piston API format
+            lang_lower = submission.language.lower().strip()
+            lang_info = LANGUAGE_VERSIONS.get(lang_lower)
+
+            if not lang_info:
+                return CodeSubmissionResponse(
+                    success=False,
+                    tests_passed=0,
+                    tests_total=len(test_cases),
+                    test_results=[],
+                    score_percentage=0.0,
+                    message=f"Unsupported language: {submission.language}",
+                    error=f"Supported languages: {', '.join(LANGUAGE_VERSIONS.keys())}"
+                )
+
+            piston_url = "https://emkc.org/api/v2/piston/execute"
+
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                for idx, test_case in enumerate(test_cases, 1):
+                    if not isinstance(test_case, dict):
+                        continue
+
+                    test_input = test_case.get("input", "")
+                    expected_output = test_case.get("expected_output", "")
+                    is_hidden = test_case.get("is_hidden", False)
+
+                    # Prepare Piston API payload
+                    payload = {
+                        "language": lang_info["language"],
+                        "version": lang_info["version"],
+                        "files": [
+                            {
+                                "name": f"main.{_get_file_extension(lang_lower)}",
+                                "content": submission.code
+                            }
+                        ],
+                        "stdin": test_input,
+                        "run_timeout": 10000,
+                        "compile_timeout": 10000
+                    }
+
+                    try:
+                        # Execute code
+                        response = await client.post(piston_url, json=payload)
+
+                        if response.status_code != 200:
+                            test_results.append(TestCaseResult(
+                                test_number=idx,
+                                passed=False,
+                                input=None if is_hidden else test_input,
+                                expected_output=None if is_hidden else expected_output,
+                                actual_output=None,
+                                error="Code execution service error",
+                                is_hidden=is_hidden
+                            ))
+                            continue
+
+                        result = response.json()
+
+                        # Check for compile errors
+                        compile_result = result.get("compile", {})
+                        if compile_result.get("stderr"):
+                            test_results.append(TestCaseResult(
+                                test_number=idx,
+                                passed=False,
+                                input=None if is_hidden else test_input,
+                                expected_output=None if is_hidden else expected_output,
+                                actual_output=None,
+                                error=f"Compilation error: {compile_result.get('stderr')[:200]}",
+                                is_hidden=is_hidden
+                            ))
+                            continue
+
+                        # Get run result
+                        run_result = result.get("run", {})
+                        stdout = (run_result.get("stdout", "") or "").strip()
+                        stderr = run_result.get("stderr", "")
+
+                        # Check for runtime errors
+                        if stderr:
+                            test_results.append(TestCaseResult(
+                                test_number=idx,
+                                passed=False,
+                                input=None if is_hidden else test_input,
+                                expected_output=None if is_hidden else expected_output,
+                                actual_output=stdout if stdout else None,
+                                error=f"Runtime error: {stderr[:200]}",
+                                is_hidden=is_hidden
+                            ))
+                            continue
+
+                        # Compare output
+                        expected = expected_output.strip()
+                        actual = stdout
+                        passed = (actual == expected)
+
+                        if passed:
+                            tests_passed += 1
+
+                        test_results.append(TestCaseResult(
+                            test_number=idx,
+                            passed=passed,
+                            input=None if is_hidden else test_input,
+                            expected_output=None if is_hidden else expected_output,
+                            actual_output=actual if not is_hidden or not passed else None,
+                            error=None if passed else "Output mismatch",
+                            is_hidden=is_hidden
+                        ))
+
+                    except httpx.TimeoutException:
+                        test_results.append(TestCaseResult(
+                            test_number=idx,
+                            passed=False,
+                            input=None if is_hidden else test_input,
+                            expected_output=None if is_hidden else expected_output,
+                            actual_output=None,
+                            error="Execution timeout - possible infinite loop",
+                            is_hidden=is_hidden
+                        ))
+                    except Exception as e:
+                        print(f"[CODE_SUBMIT] Test case {idx} error: {e}")
+                        test_results.append(TestCaseResult(
+                            test_number=idx,
+                            passed=False,
+                            input=None if is_hidden else test_input,
+                            expected_output=None if is_hidden else expected_output,
+                            actual_output=None,
+                            error=f"Execution error: {str(e)[:200]}",
+                            is_hidden=is_hidden
+                        ))
+
+            # Calculate score
+            score_percentage = (tests_passed / len(test_cases) * 100) if test_cases else 0.0
+
+            # Save submission to database (update the answer)
+            try:
+                question.candidate_answer_text = submission.code
+                question.code_language = submission.language
+                question.status = "answered"
+                await tenant_db.commit()
+                print(f"[CODE_SUBMIT] Saved submission for question {submission.question_id}")
+            except Exception as e:
+                print(f"[CODE_SUBMIT] Error saving submission: {e}")
+                await tenant_db.rollback()
+
+            # Return results
+            return CodeSubmissionResponse(
+                success=True,
+                tests_passed=tests_passed,
+                tests_total=len(test_cases),
+                test_results=test_results,
+                score_percentage=round(score_percentage, 2),
+                message=f"Submission evaluated: {tests_passed}/{len(test_cases)} tests passed"
+            )
+
+        except Exception as e:
+            print(f"[CODE_SUBMIT] Error: {e}")
+            import traceback
+            traceback.print_exc()
+            return CodeSubmissionResponse(
+                success=False,
+                tests_passed=0,
+                tests_total=0,
+                test_results=[],
+                score_percentage=0.0,
+                message="Submission failed",
+                error=str(e)
+            )
 
 
 def _get_file_extension(language: str) -> str:
