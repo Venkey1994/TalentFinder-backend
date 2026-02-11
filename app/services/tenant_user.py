@@ -317,6 +317,9 @@ class TenantUserService:
                            u.can_delete_invoices, u.can_view_usage_granular, u.can_manage_usage,
                            u.can_view_internal_db, u.can_create_internal_db, u.can_update_internal_db,
                            u.can_delete_internal_db,
+                           u.can_view_scoring, u.can_run_scoring, u.can_run_ai_interviews,
+                           u.can_view_ai_match, u.can_run_ai_match, u.can_bulk_operations,
+                           u.can_export, u.can_api_access,
                            ur.role_id
                     FROM users u
                     LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
@@ -352,7 +355,10 @@ class TenantUserService:
                            can_view_invoices_granular, can_create_invoices, can_update_invoices,
                            can_delete_invoices, can_view_usage_granular, can_manage_usage,
                            can_view_internal_db, can_create_internal_db, can_update_internal_db,
-                           can_delete_internal_db
+                           can_delete_internal_db,
+                           can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                           can_view_ai_match, can_run_ai_match, can_bulk_operations,
+                           can_export, can_api_access
                     FROM users WHERE id = :id
                 """)
                 result = await self.db.execute(sql, {"id": user_id})
@@ -389,7 +395,10 @@ class TenantUserService:
                        can_view_invoices_granular, can_create_invoices, can_update_invoices,
                        can_delete_invoices, can_view_usage_granular, can_manage_usage,
                        can_view_internal_db, can_create_internal_db, can_update_internal_db,
-                       can_delete_internal_db
+                       can_delete_internal_db,
+                       can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                       can_view_ai_match, can_run_ai_match, can_bulk_operations,
+                       can_export, can_api_access
                 FROM users WHERE email = :email
             """)
             result = await self.db.execute(sql, {"email": email})
@@ -419,14 +428,7 @@ class TenantUserService:
             'can_view_billing': row[20] if len(row) > 20 else False,
             'can_view_invoices': row[21] if len(row) > 21 else False,
             'can_view_usage': row[22] if len(row) > 22 else False,
-            # Feature flags (not in tenant databases, always False)
-            'can_run_scoring': False,
-            'can_run_ai_interviews': False,
-            'can_run_ai_match': False,
-            'can_bulk_operations': False,
-            'can_export': False,
-            'can_api_access': False,
-            # Granular permissions (RBAC) - starting at index 23 (shifted from 29 due to no feature flags)
+            # Granular permissions (RBAC) - starting at index 23
             'can_manage_roles': row[23] if len(row) > 23 else False,
             'can_view_jd': row[24] if len(row) > 24 else False,
             'can_update_jd': row[25] if len(row) > 25 else False,
@@ -464,6 +466,15 @@ class TenantUserService:
             'can_create_internal_db': row[57] if len(row) > 57 else False,
             'can_update_internal_db': row[58] if len(row) > 58 else False,
             'can_delete_internal_db': row[59] if len(row) > 59 else False,
+            # Feature flags - read from database columns (index 60-67)
+            'can_view_scoring': row[60] if len(row) > 60 else False,
+            'can_run_scoring': row[61] if len(row) > 61 else False,
+            'can_run_ai_interviews': row[62] if len(row) > 62 else False,
+            'can_view_ai_match': row[63] if len(row) > 63 else False,
+            'can_run_ai_match': row[64] if len(row) > 64 else False,
+            'can_bulk_operations': row[65] if len(row) > 65 else False,
+            'can_export': row[66] if len(row) > 66 else False,
+            'can_api_access': row[67] if len(row) > 67 else False,
         }
 
         # Normalize role - convert uppercase and map admin -> tenant_admin
@@ -479,6 +490,22 @@ class TenantUserService:
                 role_value = "recruiter"  # Default
         else:
             role_value = "recruiter"
+
+        # Get permissions JSONB column (index 7) and merge with boolean columns
+        permissions_jsonb = row[7] if len(row) > 7 else None
+        if permissions_jsonb:
+            # If JSONB exists, parse it and merge with perms dict
+            if isinstance(permissions_jsonb, str):
+                import json
+                try:
+                    jsonb_perms = json.loads(permissions_jsonb)
+                    # Merge JSONB into perms (JSONB takes priority)
+                    perms.update(jsonb_perms)
+                except:
+                    pass
+            elif isinstance(permissions_jsonb, dict):
+                # Already a dict, merge it
+                perms.update(permissions_jsonb)
 
         return {
             "id": row[0],
@@ -547,6 +574,9 @@ class TenantUserService:
                            u.can_delete_invoices, u.can_view_usage_granular, u.can_manage_usage,
                            u.can_view_internal_db, u.can_create_internal_db, u.can_update_internal_db,
                            u.can_delete_internal_db,
+                           u.can_view_scoring, u.can_run_scoring, u.can_run_ai_interviews,
+                           u.can_view_ai_match, u.can_run_ai_match, u.can_bulk_operations,
+                           u.can_export, u.can_api_access,
                            ur.role_id
                     FROM users u
                     LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
@@ -858,7 +888,9 @@ class TenantUserService:
                                    can_view_billing_granular, can_update_billing, can_manage_billing,
                                    can_view_invoices_granular, can_create_invoices, can_update_invoices, can_delete_invoices,
                                    can_view_usage_granular, can_manage_usage,
-                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db)
+                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db,
+                                   can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access)
                 VALUES (:id, :email, :password_hash, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
@@ -873,7 +905,9 @@ class TenantUserService:
                         :can_view_billing_granular, :can_update_billing, :can_manage_billing,
                         :can_view_invoices_granular, :can_create_invoices, :can_update_invoices, :can_delete_invoices,
                         :can_view_usage_granular, :can_manage_usage,
-                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db)
+                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db,
+                        :can_view_scoring, :can_run_scoring, :can_run_ai_interviews,
+                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -938,6 +972,15 @@ class TenantUserService:
                 "can_create_internal_db": permissions.get("can_create_internal_db", False),
                 "can_update_internal_db": permissions.get("can_update_internal_db", False),
                 "can_delete_internal_db": permissions.get("can_delete_internal_db", False),
+                # Feature Flags
+                "can_view_scoring": permissions.get("can_view_scoring", False),
+                "can_run_scoring": permissions.get("can_run_scoring", False),
+                "can_run_ai_interviews": permissions.get("can_run_ai_interviews", False),
+                "can_view_ai_match": permissions.get("can_view_ai_match", False),
+                "can_run_ai_match": permissions.get("can_run_ai_match", False),
+                "can_bulk_operations": permissions.get("can_bulk_operations", False),
+                "can_export": permissions.get("can_export", False),
+                "can_api_access": permissions.get("can_api_access", False),
             }
             print(f"[DEBUG] Storing HASH in BOTH columns: password and password_hash (for compatibility)")
         elif has_password_hash_col:
@@ -958,7 +1001,9 @@ class TenantUserService:
                                    can_view_billing_granular, can_update_billing, can_manage_billing,
                                    can_view_invoices_granular, can_create_invoices, can_update_invoices, can_delete_invoices,
                                    can_view_usage_granular, can_manage_usage,
-                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db)
+                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db,
+                                   can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
@@ -973,7 +1018,9 @@ class TenantUserService:
                         :can_view_billing_granular, :can_update_billing, :can_manage_billing,
                         :can_view_invoices_granular, :can_create_invoices, :can_update_invoices, :can_delete_invoices,
                         :can_view_usage_granular, :can_manage_usage,
-                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db)
+                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db,
+                        :can_view_scoring, :can_run_scoring, :can_run_ai_interviews,
+                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -1038,6 +1085,15 @@ class TenantUserService:
                 "can_create_internal_db": permissions.get("can_create_internal_db", False),
                 "can_update_internal_db": permissions.get("can_update_internal_db", False),
                 "can_delete_internal_db": permissions.get("can_delete_internal_db", False),
+                # Feature Flags
+                "can_view_scoring": permissions.get("can_view_scoring", False),
+                "can_run_scoring": permissions.get("can_run_scoring", False),
+                "can_run_ai_interviews": permissions.get("can_run_ai_interviews", False),
+                "can_view_ai_match": permissions.get("can_view_ai_match", False),
+                "can_run_ai_match": permissions.get("can_run_ai_match", False),
+                "can_bulk_operations": permissions.get("can_bulk_operations", False),
+                "can_export": permissions.get("can_export", False),
+                "can_api_access": permissions.get("can_api_access", False),
             }
             print(f"[DEBUG] Storing hash in {pwd_col}")
         else:
@@ -1057,7 +1113,9 @@ class TenantUserService:
                                    can_view_billing_granular, can_update_billing, can_manage_billing,
                                    can_view_invoices_granular, can_create_invoices, can_update_invoices, can_delete_invoices,
                                    can_view_usage_granular, can_manage_usage,
-                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db)
+                                   can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db,
+                                   can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
@@ -1072,7 +1130,9 @@ class TenantUserService:
                         :can_view_billing_granular, :can_update_billing, :can_manage_billing,
                         :can_view_invoices_granular, :can_create_invoices, :can_update_invoices, :can_delete_invoices,
                         :can_view_usage_granular, :can_manage_usage,
-                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db)
+                        :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db,
+                        :can_view_scoring, :can_run_scoring, :can_run_ai_interviews,
+                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -1137,6 +1197,15 @@ class TenantUserService:
                 "can_create_internal_db": permissions.get("can_create_internal_db", False),
                 "can_update_internal_db": permissions.get("can_update_internal_db", False),
                 "can_delete_internal_db": permissions.get("can_delete_internal_db", False),
+                # Feature Flags
+                "can_view_scoring": permissions.get("can_view_scoring", False),
+                "can_run_scoring": permissions.get("can_run_scoring", False),
+                "can_run_ai_interviews": permissions.get("can_run_ai_interviews", False),
+                "can_view_ai_match": permissions.get("can_view_ai_match", False),
+                "can_run_ai_match": permissions.get("can_run_ai_match", False),
+                "can_bulk_operations": permissions.get("can_bulk_operations", False),
+                "can_export": permissions.get("can_export", False),
+                "can_api_access": permissions.get("can_api_access", False),
             }
             print(f"[DEBUG] Storing hash in password column")
 
@@ -1272,9 +1341,19 @@ class TenantUserService:
             'can_create_invoices', 'can_view_invoices_granular', 'can_update_invoices', 'can_delete_invoices',
             # Granular permissions for Usage
             'can_view_usage_granular', 'can_manage_usage',
+            # Feature Flags
+            'can_view_scoring', 'can_run_scoring', 'can_run_ai_interviews',
+            'can_view_ai_match', 'can_run_ai_match', 'can_bulk_operations',
+            'can_export', 'can_api_access',
         ]
 
+        # Get existing permissions from JSONB column (handle string or dict)
         current_perms = existing.get("permissions", {})
+        if isinstance(current_perms, str):
+            try:
+                current_perms = json.loads(current_perms)
+            except:
+                current_perms = {}
         perms_updated = False
 
         # Get existing columns in users table to avoid errors with missing columns

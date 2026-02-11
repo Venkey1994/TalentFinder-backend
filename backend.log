@@ -12308,3 +12308,24 @@ INFO  [sqlalchemy.engine.Engine] ROLLBACK
 [WebSocket] Cleaned up connection for user 5ebf2dde-ac9d-4b9a-abad-6c5247076ec6
 [STARTUP] Shutdown: Application shutting down...
 INFO:     Stopping reloader process [154122]
+Traceback (most recent call last):
+  File "/usr/lib/python3.10/runpy.py", line 196, in _run_module_as_main
+    return _run_code(code, main_globals, None,
+  File "/usr/lib/python3.10/runpy.py", line 86, in _run_code
+    exec(code, run_globals)
+  File "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend/app/main.py", line 14, in <module>
+    from app.routers import (
+  File "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend/app/routers/__init__.py", line 4, in <module>
+    from app.routers import (
+  File "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend/app/routers/auth.py", line 30, in <module>
+    from app.services.auth import AuthService
+  File "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend/app/services/__init__.py", line 4, in <module>
+    from app.services.auth import AuthService
+  File "/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend/app/services/auth.py", line 7, in <module>
+    from jose import jwt, JWTError
+ModuleNotFoundError: No module named 'jose'
+[CONFIG] Looking for .env at: /home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend/.env
+[CONFIG] .env exists: True
+[CONFIG] Settings loaded successfully
+[CONFIG] OPENAI_API_KEY: Set (sk-proj-Rd...)
+[CONFIG] GEMINI_API_KEY: Set

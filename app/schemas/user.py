@@ -33,8 +33,10 @@ class UserCreate(BaseModel):
     can_view_invoices: bool = False
     can_view_usage: bool = False
     # RBAC06: Feature flags permissions
+    can_view_scoring: bool = False  # View scoring results
     can_run_scoring: bool = False
     can_run_ai_interviews: bool = False
+    can_view_ai_match: bool = False  # View AI match results
     can_run_ai_match: bool = False
     can_bulk_operations: bool = False
     can_export: bool = False
@@ -143,8 +145,10 @@ class UserUpdate(BaseModel):
     can_view_invoices: Optional[bool] = None
     can_view_usage: Optional[bool] = None
     # RBAC06: Feature flags permissions
+    can_view_scoring: Optional[bool] = None  # View scoring results
     can_run_scoring: Optional[bool] = None
     can_run_ai_interviews: Optional[bool] = None
+    can_view_ai_match: Optional[bool] = None  # View AI match results
     can_run_ai_match: Optional[bool] = None
     can_bulk_operations: Optional[bool] = None
     can_export: Optional[bool] = None
