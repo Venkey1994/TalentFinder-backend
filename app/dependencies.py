@@ -1926,6 +1926,20 @@ async def check_read_only_mode(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
+            # Check if is_read_only column exists first
+            column_check = await tenant_db.execute(
+                text("""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_name = 'company_settings' AND column_name = 'is_read_only'
+                """)
+            )
+            has_readonly_column = column_check.fetchone() is not None
+
+            if not has_readonly_column:
+                # Column doesn't exist yet - not in read-only mode
+                return False
+
             result = await tenant_db.execute(
                 text("""
                     SELECT is_read_only, read_only_reason, read_only_violations
@@ -1974,6 +1988,20 @@ async def enforce_read_only_check(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
+            # Check if is_read_only column exists first
+            column_check = await tenant_db.execute(
+                text("""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_name = 'company_settings' AND column_name = 'is_read_only'
+                """)
+            )
+            has_readonly_column = column_check.fetchone() is not None
+
+            if not has_readonly_column:
+                # Column doesn't exist yet - skip read-only enforcement
+                return
+
             result = await tenant_db.execute(
                 text("""
                     SELECT is_read_only, read_only_reason, read_only_violations

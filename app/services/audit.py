@@ -414,10 +414,19 @@ class AuditService:
             print(f"[AUDIT-DEBUG] Inserting audit log into tenant database using existing session")
 
             # Insert audit log using raw SQL for schema compatibility
+            # Determine category based on action type
+            # Valid values: SYSTEM_OPERATIONS, DATA_ACCESS, AUTHENTICATION
+            if "usage" in action_str.lower() or unit_type:
+                category = "SYSTEM_OPERATIONS"  # Usage tracking is a system operation
+            elif "login" in action_str.lower() or "auth" in action_str.lower():
+                category = "AUTHENTICATION"
+            else:
+                category = "DATA_ACCESS"
+
             sql = text("""
                 INSERT INTO audit_logs (
                     id, tenant_id, user_id, action, entity_type, entity_id,
-                    details, ip_address, user_agent, units_consumed, unit_type, created_at
+                    details, ip_address, user_agent, units_consumed, unit_type, category, created_at
                 ) VALUES (
                     CAST(:audit_id AS uuid),
                     CAST(:tenant_id AS uuid),
@@ -430,6 +439,7 @@ class AuditService:
                     :user_agent,
                     :units_consumed,
                     :unit_type,
+                    :category,
                     CURRENT_TIMESTAMP
                 )
             """)
@@ -448,6 +458,7 @@ class AuditService:
                     "user_agent": user_agent,
                     "units_consumed": units_consumed or 0,
                     "unit_type": unit_type,
+                    "category": category,
                 }
             )
             print(f"[AUDIT-DEBUG] Insert executed for action={action_str}")
@@ -567,12 +578,16 @@ class AuditService:
         params["limit"] = page_size
         params["offset"] = offset
 
-        # Check if unit_consumption_logs table exists before attempting JOIN
-        # (avoids transaction abort from failed query)
-        ucl_check = await self.db.execute(text(
-            "SELECT EXISTS (SELECT FROM information_schema.tables "
-            "WHERE table_name = 'unit_consumption_logs')"
-        ))
+        # Check if unit_consumption_logs table exists AND is in current search_path
+        # (avoids transaction abort from cross-schema JOIN)
+        # NOTE: unit_consumption_logs is in main DB public schema, not accessible from tenant schemas
+        ucl_check = await self.db.execute(text("""
+            SELECT EXISTS (
+                SELECT FROM information_schema.tables
+                WHERE table_name = 'unit_consumption_logs'
+                AND table_schema = ANY(current_schemas(false))
+            )
+        """))
         has_ucl_table = ucl_check.scalar()
 
         if has_ucl_table:
