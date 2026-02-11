@@ -1427,7 +1427,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             "suggested_topics": tech_topics,
         })
 
-    # Include coding round info - let the agent decide if it's truly needed
+    # Include coding round info - ONLY if compilers are available
     if assessment_model.coding_enabled:
         detected_languages = []
         if jd_model:
@@ -1437,30 +1437,63 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
 
         languages = assessment_model.coding_languages or detected_languages or []
 
-        # Use provided topics OR generate generic coding topics
-        coding_topics = assessment_model.coding_topics
-        if not coding_topics:
-            # Generate coding topics based on languages
-            if languages:
-                # Use language-specific topics
-                coding_topics = [f"{lang} Programming" for lang in languages]
-                coding_topics.extend(["Data Structures", "Algorithms"])
-            else:
-                # Generic coding topics
-                coding_topics = [
-                    "Data Structures",
-                    "Algorithms",
-                    "Problem Solving",
-                    "Code Optimization"
-                ]
+        # ==================== COMPILER AVAILABILITY CHECK ====================
+        # List of languages that have compilers (can execute code via Piston API)
+        # These match the LANGUAGE_VERSIONS dictionary in candidate.py
+        compiler_languages = [
+            "python", "python3",
+            "javascript", "js",
+            "java",
+            "typescript", "ts",
+            "cpp", "c++", "c",
+            "csharp", "cs",
+            "go",
+            "rust",
+            "ruby",
+            "php",
+            "kotlin",
+            "swift",
+            "sql"
+        ]
 
-        rounds.append({
-            "type": "coding",
-            "enabled": True,
-            "weightage_percent": assessment_model.coding_percentage,
-            "suggested_topics": coding_topics,
-            "suggested_languages": list(set(languages)) if languages else [],
-        })
+        # Filter languages to only those with compilers
+        languages_with_compilers = [
+            lang for lang in languages
+            if lang.lower() in compiler_languages
+        ]
+
+        # ONLY add coding round if AT LEAST ONE language has a compiler
+        if languages_with_compilers:
+            print(f"[COMPILER-CHECK] ✅ Coding round enabled - languages with compilers: {languages_with_compilers}")
+
+            # Use provided topics OR generate generic coding topics
+            coding_topics = assessment_model.coding_topics
+            if not coding_topics:
+                # Generate coding topics based on languages
+                if languages_with_compilers:
+                    # Use language-specific topics
+                    coding_topics = [f"{lang} Programming" for lang in languages_with_compilers]
+                    coding_topics.extend(["Data Structures", "Algorithms"])
+                else:
+                    # Generic coding topics
+                    coding_topics = [
+                        "Data Structures",
+                        "Algorithms",
+                        "Problem Solving",
+                        "Code Optimization"
+                    ]
+
+            rounds.append({
+                "type": "coding",
+                "enabled": True,
+                "weightage_percent": assessment_model.coding_percentage,
+                "suggested_topics": coding_topics,
+                "suggested_languages": list(set(languages_with_compilers)),  # Only compiler languages
+            })
+        else:
+            print(f"[COMPILER-CHECK] ❌ Coding round DISABLED - No compilers for languages: {languages}")
+            print(f"[COMPILER-CHECK] ℹ️  Languages without compilers: {languages}")
+            # Don't add coding round - no compilers available
 
     return {
         "total_duration_minutes": assessment_model.duration_minutes,
