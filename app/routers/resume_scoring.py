@@ -2087,6 +2087,80 @@ async def bulk_download_scorecards(
                 if num_essential == 0 and num_non_essential == 0:
                     calculated_overall = float(score.overall_score or 0)
 
+                # Get scored_by user name
+                scored_by_name = ""
+                if score.scored_by:
+                    try:
+                        from app.models.user import User
+                        user_query = select(User).where(User.id == score.scored_by)
+                        user_result = await main_db.execute(user_query)
+                        scorer = user_result.scalar_one_or_none()
+                        if scorer:
+                            scored_by_name = scorer.full_name or scorer.email or ""
+                    except Exception:
+                        scored_by_name = ""
+
+                # Format scoring timestamp
+                scoring_timestamp = ""
+                if score.created_at:
+                    try:
+                        scoring_timestamp = score.created_at.strftime("%d-%m-%Y %H:%M:%S")
+                    except Exception:
+                        scoring_timestamp = str(score.created_at)
+
+                # Compute match status
+                if calculated_overall >= 70:
+                    match_status_label = "Exact Match"
+                elif calculated_overall >= 50:
+                    match_status_label = "Partial Match"
+                else:
+                    match_status_label = "No Match"
+
+                # Build JD experience range
+                jd_experience_range = ""
+                if jd.experience_min is not None or jd.experience_max is not None:
+                    exp_min = jd.experience_min if jd.experience_min is not None else 0
+                    exp_max = jd.experience_max if jd.experience_max is not None else ""
+                    if exp_max:
+                        jd_experience_range = f"{exp_min}-{exp_max} years"
+                    else:
+                        jd_experience_range = f"{exp_min}+ years"
+
+                # Build must-have skills string (JSONB can be list of strings or list of dicts)
+                jd_must_have_skills = ""
+                if jd.must_have_skills:
+                    if isinstance(jd.must_have_skills, list):
+                        skill_names = []
+                        for s in jd.must_have_skills:
+                            if isinstance(s, dict):
+                                skill_names.append(s.get("skill", s.get("name", str(s))))
+                            else:
+                                skill_names.append(str(s))
+                        jd_must_have_skills = ", ".join(skill_names)
+                    else:
+                        jd_must_have_skills = str(jd.must_have_skills)
+
+                # Build education string (JSONB can be dict, list, or string)
+                jd_education = ""
+                if jd.education_requirements:
+                    if isinstance(jd.education_requirements, dict):
+                        parts = []
+                        if jd.education_requirements.get("degree"):
+                            parts.append(str(jd.education_requirements["degree"]))
+                        if jd.education_requirements.get("field"):
+                            parts.append(f"in {jd.education_requirements['field']}")
+                        jd_education = " ".join(parts) if parts else str(jd.education_requirements)
+                    elif isinstance(jd.education_requirements, list):
+                        edu_items = []
+                        for e in jd.education_requirements:
+                            if isinstance(e, dict):
+                                edu_items.append(e.get("degree", e.get("name", str(e))))
+                            else:
+                                edu_items.append(str(e))
+                        jd_education = ", ".join(edu_items)
+                    else:
+                        jd_education = str(jd.education_requirements)
+
                 # Generate PDF
                 pdf_bytes = pdf_scorecard_service.generate_scorecard(
                     candidate_name=resume.candidate_name or "Unknown Candidate",
@@ -2100,7 +2174,23 @@ async def bulk_download_scorecards(
                     strengths=score.strengths or [],
                     gaps=score.weaknesses or [],
                     required_score=required_percentage,
-                    preferred_score=preferred_percentage
+                    preferred_score=preferred_percentage,
+                    # Enhanced scorecard data
+                    candidate_email=resume.candidate_email or "",
+                    candidate_phone=resume.phone or "",
+                    candidate_title=resume.current_title or "",
+                    candidate_company=resume.current_company or "",
+                    candidate_location=resume.location or "",
+                    candidate_experience_years=float(resume.experience_years) if resume.experience_years else None,
+                    jd_department=jd.department or "",
+                    jd_location=jd.location or "",
+                    jd_employment_type=" / ".join(filter(None, [jd.employment_type, getattr(jd, 'remote_type', '')])) or "",
+                    jd_experience_range=jd_experience_range,
+                    jd_must_have_skills=jd_must_have_skills,
+                    jd_education=jd_education,
+                    match_status=match_status_label,
+                    scoring_timestamp=scoring_timestamp,
+                    scored_by_name=scored_by_name,
                 )
 
                 # Add PDF to ZIP with candidate name
@@ -2269,12 +2359,86 @@ async def download_scorecard_pdf(
     if num_essential == 0 and num_non_essential == 0:
         calculated_overall = float(score.overall_score or 0)
 
+    # Get scored_by user name
+    scored_by_name = ""
+    if score.scored_by:
+        try:
+            from app.models.user import User
+            user_query = select(User).where(User.id == score.scored_by)
+            user_result = await main_db.execute(user_query)
+            scorer = user_result.scalar_one_or_none()
+            if scorer:
+                scored_by_name = scorer.full_name or scorer.email or ""
+        except Exception:
+            scored_by_name = ""
+
+    # Format scoring timestamp
+    scoring_timestamp = ""
+    if score.created_at:
+        try:
+            scoring_timestamp = score.created_at.strftime("%d-%m-%Y %H:%M:%S")
+        except Exception:
+            scoring_timestamp = str(score.created_at)
+
+    # Compute match status
+    if calculated_overall >= 70:
+        match_status_label = "Exact Match"
+    elif calculated_overall >= 50:
+        match_status_label = "Partial Match"
+    else:
+        match_status_label = "No Match"
+
+    # Build JD experience range
+    jd_experience_range = ""
+    if jd.experience_min is not None or jd.experience_max is not None:
+        exp_min = jd.experience_min if jd.experience_min is not None else 0
+        exp_max = jd.experience_max if jd.experience_max is not None else ""
+        if exp_max:
+            jd_experience_range = f"{exp_min}-{exp_max} years"
+        else:
+            jd_experience_range = f"{exp_min}+ years"
+
+    # Build must-have skills string (JSONB can be list of strings or list of dicts)
+    jd_must_have_skills = ""
+    if jd.must_have_skills:
+        if isinstance(jd.must_have_skills, list):
+            skill_names = []
+            for s in jd.must_have_skills:
+                if isinstance(s, dict):
+                    skill_names.append(s.get("skill", s.get("name", str(s))))
+                else:
+                    skill_names.append(str(s))
+            jd_must_have_skills = ", ".join(skill_names)
+        else:
+            jd_must_have_skills = str(jd.must_have_skills)
+
+    # Build education string (JSONB can be dict, list, or string)
+    jd_education = ""
+    if jd.education_requirements:
+        if isinstance(jd.education_requirements, dict):
+            parts = []
+            if jd.education_requirements.get("degree"):
+                parts.append(str(jd.education_requirements["degree"]))
+            if jd.education_requirements.get("field"):
+                parts.append(f"in {jd.education_requirements['field']}")
+            jd_education = " ".join(parts) if parts else str(jd.education_requirements)
+        elif isinstance(jd.education_requirements, list):
+            edu_items = []
+            for e in jd.education_requirements:
+                if isinstance(e, dict):
+                    edu_items.append(e.get("degree", e.get("name", str(e))))
+                else:
+                    edu_items.append(str(e))
+            jd_education = ", ".join(edu_items)
+        else:
+            jd_education = str(jd.education_requirements)
+
     # Generate PDF
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
         candidate_name=resume.candidate_name or "Unknown Candidate",
         job_title=jd.title,
-        job_id=jd.job_id or str(jd.id),  # Use human-readable job_id (e.g., JD-001) or fallback to UUID
-        jd_version=jd.current_version or 1,  # Pass JD version number
+        job_id=jd.job_id or str(jd.id),
+        jd_version=jd.current_version or 1,
         overall_score=calculated_overall,
         criteria_scores=criteria_scores,
         score_breakdown=breakdown,
@@ -2282,7 +2446,23 @@ async def download_scorecard_pdf(
         strengths=score.strengths or [],
         gaps=score.weaknesses or [],
         required_score=required_percentage,
-        preferred_score=preferred_percentage
+        preferred_score=preferred_percentage,
+        # Enhanced scorecard data
+        candidate_email=resume.candidate_email or "",
+        candidate_phone=resume.phone or "",
+        candidate_title=resume.current_title or "",
+        candidate_company=resume.current_company or "",
+        candidate_location=resume.location or "",
+        candidate_experience_years=float(resume.experience_years) if resume.experience_years else None,
+        jd_department=jd.department or "",
+        jd_location=jd.location or "",
+        jd_employment_type=" / ".join(filter(None, [jd.employment_type, getattr(jd, 'remote_type', '')])) or "",
+        jd_experience_range=jd_experience_range,
+        jd_must_have_skills=jd_must_have_skills,
+        jd_education=jd_education,
+        match_status=match_status_label,
+        scoring_timestamp=scoring_timestamp,
+        scored_by_name=scored_by_name,
     )
 
     # Return PDF as download
