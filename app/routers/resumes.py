@@ -1600,12 +1600,41 @@ async def resolve_duplicate(
     request: DuplicateResolutionRequest,
     current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     Resolve a duplicate resume.
-    Actions: 'discard', 'overwrite', or 'version'
+    Actions:
+    - 'discard': Don't save new resume (NO unit deduction)
+    - 'overwrite': Replace existing resume (DEDUCTS 1 upload unit)
+    - 'version': Save as new version (DEDUCTS 1 upload unit)
     """
     print(f"[ENDPOINT-RESOLVE] Called with batch_item_id={request.batch_item_id}, action={request.action}, tenant={current_user.tenant_id}")
+
+    # For overwrite and version, check quota BEFORE processing
+    if request.action in ['overwrite', 'version']:
+        from app.services.usage_tracking import check_quota_external
+
+        quota_check = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
+        )
+
+        if not quota_check.get("allowed"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_EXHAUSTED",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                    "remaining": 0,
+                    "action_required": "upgrade_or_addon",
+                }
+            )
+
     resume_service = ResumeService(db)
     result = await resume_service.resolve_duplicate(
         batch_item_id=request.batch_item_id,
@@ -1616,7 +1645,7 @@ async def resolve_duplicate(
 
     # Discard action returns None (no resume created) - that's valid
     if request.action == "discard":
-        print(f"[ENDPOINT-RESOLVE] Returning discard response")
+        print(f"[ENDPOINT-RESOLVE] Returning discard response (no unit deduction)")
         return {"status": "discarded", "message": "Resume discarded successfully"}
 
     if not result:
@@ -1625,6 +1654,29 @@ async def resolve_duplicate(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid duplicate resolution request",
         )
+
+    # CRITICAL: Deduct units for overwrite and version actions
+    if request.action in ['overwrite', 'version']:
+        try:
+            from app.services.usage_tracking import track_usage_external
+
+            await track_usage_external(
+                api_key=str(current_user.tenant_id),
+                quota_type="RU",
+                amount=1,
+                operation_type=f"resume_upload_{request.action}",
+                resource_id=str(result.id),
+                tenant_id=str(current_user.tenant_id),
+                metadata={
+                    "file_name": result.file_name,
+                    "action": request.action,
+                    "batch_item_id": str(request.batch_item_id),
+                }
+            )
+            print(f"[ENDPOINT-RESOLVE] ✅ Unit deducted successfully for {request.action}")
+        except Exception as e:
+            print(f"[ENDPOINT-RESOLVE] ⚠️ Unit deduction failed: {e}")
+            # Don't fail the request if unit tracking fails
 
     print(f"[ENDPOINT-RESOLVE] Success: Returning resume {result.id if hasattr(result, 'id') else 'N/A'}")
     return result
