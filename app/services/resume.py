@@ -1352,129 +1352,140 @@ class ResumeService:
             print(f"[RESOLVE-VERSION] Acquiring lock for email: {candidate_email} (lock_id: {lock_id})")
             await self.db.execute(text("SELECT pg_advisory_lock(:lock_id)"), {"lock_id": lock_id})
 
-            # IMPORTANT: Recalculate version number at resolution time
-            # Don't use cached version_number from version_info, as it may be stale
-            # if multiple versions were uploaded simultaneously
-            current_max_version = await self._get_max_version_by_email(
-                tenant_id,
-                candidate_email
-            )
-            version_number = current_max_version + 1
-
-            print(f"[RESOLVE-VERSION] Creating version {version_number} (recalculated from current max: {current_max_version}) for existing resume {existing_resume_id}")
-            print(f"[RESOLVE-VERSION] Batch item: {batch_item_id}, file_path: {file_path}")
-
-            resume = Resume(
-                tenant_id=UUID(version_info["tenant_id"]),
-                uploaded_by=UUID(user_id) if user_id else None,
-                folder_id=UUID(folder_id) if folder_id else None,
-                file_name=version_info["file_name"],
-                file_path=file_path,
-                file_size=version_info.get("file_size"),
-                file_type=version_info.get("file_type"),
-                file_hash=version_info.get("file_hash"),
-                status="processing",
-                is_duplicate=False,
-                is_active=True,  # Explicitly set to active
-                version=version_number,
-                parent_resume_id=existing_resume_id,
-                is_latest_version=True,
-            )
-            self.db.add(resume)
-            await self.db.flush()
-
-            print(f"[RESOLVE-VERSION] New resume created with ID: {resume.id}")
-
-            # Mark previous version as not latest
-            existing = await self.get_resume_by_id(existing_resume_id, tenant_id)
-            if existing:
-                existing.is_latest_version = False
-                print(f"[RESOLVE-VERSION] Marked existing resume {existing.id} as not latest")
-
-            # Apply parsed data
-            if parsed_data:
-                print(f"[RESOLVE-VERSION] Applying parsed data for {parsed_data.get('candidate_name', 'Unknown')}")
-                resume.candidate_name = parsed_data.get("candidate_name")
-                resume.candidate_email = parsed_data.get("email")
-                resume.phone = parsed_data.get("phone")
-                resume.location = parsed_data.get("location")
-                resume.current_title = parsed_data.get("current_title")
-                resume.current_company = parsed_data.get("current_company")
-                resume.previous_company = parsed_data.get("previous_company")
-                resume.professional_summary = parsed_data.get("professional_summary")
-                resume.skills = parsed_data.get("skills", [])
-                resume.technical_skills = parsed_data.get("technical_skills", [])
-                resume.soft_skills = parsed_data.get("soft_skills", [])
-                resume.experience = parsed_data.get("experience", [])
-                resume.education = parsed_data.get("education", [])
-                resume.certifications = parsed_data.get("certifications", [])
-                resume.languages = parsed_data.get("languages", [])
-                resume.experience_years = parsed_data.get("total_experience_years")
-                resume.notice_period = parsed_data.get("notice_period")
-                resume.is_valid_resume = parsed_data.get("is_valid_resume", False)
-                resume.projects = parsed_data.get("projects", [])
-                resume.publications = parsed_data.get("publications", [])
-                resume.awards = parsed_data.get("awards", [])
-                resume.hobbies = parsed_data.get("hobbies", [])
-                resume.references = parsed_data.get("references", [])
-                resume.volunteer_experience = parsed_data.get("volunteer_experience", [])
-                resume.achievements = parsed_data.get("achievements", [])
-                resume.linkedin_url = parsed_data.get("linkedin")
-                resume.github_url = parsed_data.get("github")
-                resume.portfolio_url = parsed_data.get("portfolio")
-                resume.objective = parsed_data.get("objective")
-                resume.additional_info = parsed_data.get("additional_info")
-                resume.extracted_text = version_info.get("extracted_text")
-                resume.status = "parsed"
-
-                # Generate embedding
-                try:
-                    emb_data = {
-                        "candidate_name": resume.candidate_name,
-                        "current_title": resume.current_title,
-                        "professional_summary": resume.professional_summary,
-                        "skills": resume.skills,
-                        "technical_skills": resume.technical_skills,
-                        "soft_skills": resume.soft_skills,
-                        "experience": resume.experience,
-                        "education": resume.education,
-                        "certifications": resume.certifications,
-                        "languages": resume.languages,
-                        "location": resume.location,
-                    }
-                    text_for_embedding = embedding_service.prepare_resume_text_for_embedding(emb_data)
-                    emb = await embedding_service.generate_embedding(text_for_embedding)
-                    if emb:
-                        resume.embedding = emb
-                        resume.status = "ready"
-                        print(f"[RESOLVE-VERSION] Embedding generated successfully")
-                except Exception as e:
-                    print(f"[RESOLVE] Embedding error during version: {e}")
-            else:
-                print(f"[RESOLVE-VERSION] WARNING: No parsed_data available in version_info")
-
-            item.status = "completed"
-            item.resume_id = resume.id
-            item.version_info = None
-
-            print(f"[RESOLVE-VERSION] Committing version {resume.id} (version={resume.version}, parent_resume_id={resume.parent_resume_id})")
-            await self.db.commit()
-            print(f"[RESOLVE-VERSION] ✅ Version committed successfully! Resume ID: {resume.id}")
-
-            # Update folder resume count
-            if folder_id:
-                await self._update_folder_count(UUID(folder_id))
-                print(f"[RESOLVE-VERSION] Updated folder count for {folder_id}")
-
-            # Release advisory lock
+            # CRITICAL: Wrap in try/finally to ensure lock is ALWAYS released
             try:
-                await self.db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
-                print(f"[RESOLVE-VERSION] Lock released for {candidate_email}")
-            except Exception as e:
-                print(f"[RESOLVE-VERSION] Warning: Failed to release lock: {e}")
+                # IMPORTANT: Recalculate version number at resolution time
+                # Don't use cached version_number from version_info, as it may be stale
+                # if multiple versions were uploaded simultaneously
+                current_max_version = await self._get_max_version_by_email(
+                    tenant_id,
+                    candidate_email
+                )
+                version_number = current_max_version + 1
 
-            await self._update_batch_counts_async(item.batch_id)
-            return resume
+                print(f"[RESOLVE-VERSION] Creating version {version_number} (recalculated from current max: {current_max_version}) for existing resume {existing_resume_id}")
+                print(f"[RESOLVE-VERSION] Batch item: {batch_item_id}, file_path: {file_path}")
+
+                # CRITICAL FIX: Find the ROOT resume (Version 1) to link all versions to
+                # Don't use existing_resume_id directly as it could be any version in the chain
+                existing = await self.get_resume_by_id(existing_resume_id, tenant_id)
+                root_resume_id = existing.parent_resume_id if existing.parent_resume_id else existing.id
+
+                print(f"[RESOLVE-VERSION] Root resume ID: {root_resume_id} (existing: {existing_resume_id}, version: {existing.version})")
+
+                resume = Resume(
+                    tenant_id=UUID(version_info["tenant_id"]),
+                    uploaded_by=UUID(user_id) if user_id else None,
+                    folder_id=UUID(folder_id) if folder_id else None,
+                    file_name=version_info["file_name"],
+                    file_path=file_path,
+                    file_size=version_info.get("file_size"),
+                    file_type=version_info.get("file_type"),
+                    file_hash=version_info.get("file_hash"),
+                    status="processing",
+                    is_duplicate=False,
+                    is_active=True,  # Explicitly set to active
+                    version=version_number,
+                    parent_resume_id=root_resume_id,  # FIX: Always link to root, not to any random version
+                    is_latest_version=True,
+                )
+                self.db.add(resume)
+                await self.db.flush()
+
+                print(f"[RESOLVE-VERSION] New resume created with ID: {resume.id}")
+
+                # Mark previous version as not latest
+                existing = await self.get_resume_by_id(existing_resume_id, tenant_id)
+                if existing:
+                    existing.is_latest_version = False
+                    print(f"[RESOLVE-VERSION] Marked existing resume {existing.id} as not latest")
+
+                # Apply parsed data
+                if parsed_data:
+                    print(f"[RESOLVE-VERSION] Applying parsed data for {parsed_data.get('candidate_name', 'Unknown')}")
+                    resume.candidate_name = parsed_data.get("candidate_name")
+                    resume.candidate_email = parsed_data.get("email")
+                    resume.phone = parsed_data.get("phone")
+                    resume.location = parsed_data.get("location")
+                    resume.current_title = parsed_data.get("current_title")
+                    resume.current_company = parsed_data.get("current_company")
+                    resume.previous_company = parsed_data.get("previous_company")
+                    resume.professional_summary = parsed_data.get("professional_summary")
+                    resume.skills = parsed_data.get("skills", [])
+                    resume.technical_skills = parsed_data.get("technical_skills", [])
+                    resume.soft_skills = parsed_data.get("soft_skills", [])
+                    resume.experience = parsed_data.get("experience", [])
+                    resume.education = parsed_data.get("education", [])
+                    resume.certifications = parsed_data.get("certifications", [])
+                    resume.languages = parsed_data.get("languages", [])
+                    resume.experience_years = parsed_data.get("total_experience_years")
+                    resume.notice_period = parsed_data.get("notice_period")
+                    resume.is_valid_resume = parsed_data.get("is_valid_resume", False)
+                    resume.projects = parsed_data.get("projects", [])
+                    resume.publications = parsed_data.get("publications", [])
+                    resume.awards = parsed_data.get("awards", [])
+                    resume.hobbies = parsed_data.get("hobbies", [])
+                    resume.references = parsed_data.get("references", [])
+                    resume.volunteer_experience = parsed_data.get("volunteer_experience", [])
+                    resume.achievements = parsed_data.get("achievements", [])
+                    resume.linkedin_url = parsed_data.get("linkedin")
+                    resume.github_url = parsed_data.get("github")
+                    resume.portfolio_url = parsed_data.get("portfolio")
+                    resume.objective = parsed_data.get("objective")
+                    resume.additional_info = parsed_data.get("additional_info")
+                    resume.extracted_text = version_info.get("extracted_text")
+                    resume.status = "parsed"
+
+                    # Generate embedding
+                    try:
+                        emb_data = {
+                            "candidate_name": resume.candidate_name,
+                            "current_title": resume.current_title,
+                            "professional_summary": resume.professional_summary,
+                            "skills": resume.skills,
+                            "technical_skills": resume.technical_skills,
+                            "soft_skills": resume.soft_skills,
+                            "experience": resume.experience,
+                            "education": resume.education,
+                            "certifications": resume.certifications,
+                            "languages": resume.languages,
+                            "location": resume.location,
+                        }
+                        text_for_embedding = embedding_service.prepare_resume_text_for_embedding(emb_data)
+                        emb = await embedding_service.generate_embedding(text_for_embedding)
+                        if emb:
+                            resume.embedding = emb
+                            resume.status = "ready"
+                            print(f"[RESOLVE-VERSION] Embedding generated successfully")
+                    except Exception as e:
+                        print(f"[RESOLVE] Embedding error during version: {e}")
+                else:
+                    print(f"[RESOLVE-VERSION] WARNING: No parsed_data available in version_info")
+
+                item.status = "completed"
+                item.resume_id = resume.id
+                item.version_info = None
+
+                print(f"[RESOLVE-VERSION] Committing version {resume.id} (version={resume.version}, parent_resume_id={resume.parent_resume_id})")
+                await self.db.commit()
+                print(f"[RESOLVE-VERSION] ✅ Version committed successfully! Resume ID: {resume.id}")
+
+                # Update folder resume count
+                if folder_id:
+                    await self._update_folder_count(UUID(folder_id))
+                    print(f"[RESOLVE-VERSION] Updated folder count for {folder_id}")
+
+                await self._update_batch_counts_async(item.batch_id)
+                return resume
+
+            finally:
+                # CRITICAL: Always release lock, even if error occurs
+                try:
+                    await self.db.execute(text("SELECT pg_advisory_unlock(:lock_id)"), {"lock_id": lock_id})
+                    print(f"[RESOLVE-VERSION] Lock released for {candidate_email}")
+                except Exception as e:
+                    print(f"[RESOLVE-VERSION] ERROR: Failed to release lock: {e}")
+                    # Don't re-raise - we want to return the result even if unlock fails
 
         return None
 
