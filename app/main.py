@@ -9,8 +9,13 @@ from contextlib import asynccontextmanager
 import traceback
 import asyncio
 
+import logging
+
 from app.config import settings
 from app.database import init_db
+
+# Suppress verbose SQLAlchemy SQL echo at INFO level
+logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 from app.routers import (
     auth,
     tenants,
@@ -262,20 +267,24 @@ async def lifespan(app: FastAPI):
 
         # Run auto-migrations for all tenants BEFORE serving requests
         # This prevents deadlocks from concurrent migrations with user requests
-        print("[STARTUP] Step 4: Running tenant migrations...")
-        await run_auto_migrations_for_all_tenants()
-        print("[STARTUP] Step 4 complete: Tenant migrations finished")
+        if settings.SKIP_TENANT_MIGRATIONS:
+            print("[STARTUP] Step 4: Skipped tenant migrations (SKIP_TENANT_MIGRATIONS=true)")
+            print("[STARTUP] Step 4.5: Skipped assessment column migrations (SKIP_TENANT_MIGRATIONS=true)")
+        else:
+            print("[STARTUP] Step 4: Running tenant migrations...")
+            await run_auto_migrations_for_all_tenants()
+            print("[STARTUP] Step 4 complete: Tenant migrations finished")
 
-        # Run assessment version history column migration
-        print("[STARTUP] Step 4.5: Adding missing assessment columns...")
-        try:
-            from app.startup.add_assessment_version_columns import migrate_all_tenants_assessment_columns
-            await migrate_all_tenants_assessment_columns()
-            print("[STARTUP] Step 4.5 complete: Assessment columns migrated")
-        except Exception as e:
-            print(f"[STARTUP] Warning: Assessment column migration failed: {e}")
-            import traceback
-            traceback.print_exc()
+            # Run assessment version history column migration
+            print("[STARTUP] Step 4.5: Adding missing assessment columns...")
+            try:
+                from app.startup.add_assessment_version_columns import migrate_all_tenants_assessment_columns
+                await migrate_all_tenants_assessment_columns()
+                print("[STARTUP] Step 4.5 complete: Assessment columns migrated")
+            except Exception as e:
+                print(f"[STARTUP] Warning: Assessment column migration failed: {e}")
+                import traceback
+                traceback.print_exc()
 
         # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
         # This ensures all users have correct role tags without manual intervention

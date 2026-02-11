@@ -11,7 +11,7 @@ from app.config import settings
 # after schema changes (this error occurs when cached plans become stale)
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,
+    echo=settings.SQL_ECHO,
     poolclass=NullPool,
     connect_args={"prepared_statement_cache_size": 0},
 )

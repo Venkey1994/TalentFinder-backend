@@ -27,6 +27,7 @@ class Settings(BaseSettings):
 
     # Startup options
     SKIP_TENANT_MIGRATIONS: bool = False  # Set to true to skip tenant schema migrations on startup
+    SQL_ECHO: bool = False  # Set to true to echo all SQL queries (independent of DEBUG)
 
     # Database - ALL values MUST come from environment
     DATABASE_HOST: str = ""  # Required: Set in .env
