@@ -22,27 +22,41 @@ from app.models.tenant import TenantStatus
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login/form")
 
 
+def normalize_ip(ip: str) -> str:
+    """
+    Normalize an IP address by stripping IPv6-mapped IPv4 prefix.
+    e.g. '::ffff:192.168.1.1' -> '192.168.1.1'
+         '::ffff:127.0.0.1'   -> '127.0.0.1'
+    """
+    if ip and ip.startswith("::ffff:"):
+        return ip[7:]  # Strip '::ffff:' prefix (7 chars)
+    return ip
+
+
 def get_client_ip(request: Request) -> str:
     """
     Get the real client IP address, considering proxy headers.
     Use this consistently across all audit/activity logging.
+    Normalizes IPv6-mapped IPv4 addresses to plain IPv4.
     """
+    ip = None
+
     # Check for X-Forwarded-For header (common when behind proxy/load balancer)
     forwarded_for = request.headers.get("x-forwarded-for")
     if forwarded_for:
         # X-Forwarded-For can contain multiple IPs, first one is the client
-        return forwarded_for.split(",")[0].strip()
+        ip = forwarded_for.split(",")[0].strip()
+    elif request.headers.get("x-real-ip"):
+        # Check for X-Real-IP header
+        ip = request.headers.get("x-real-ip").strip()
+    elif request.client:
+        # Fall back to direct client IP
+        ip = request.client.host
 
-    # Check for X-Real-IP header
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
+    if not ip:
+        return "unknown"
 
-    # Fall back to direct client IP
-    if request.client:
-        return request.client.host
-
-    return "unknown"
+    return normalize_ip(ip)
 
 
 @dataclass

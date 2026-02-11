@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.unit_pool import UnitPoolService, UnitPoolError, InsufficientUnitsError
-from app.dependencies import get_current_user, require_tenant_admin, CurrentUser, enforce_read_only_check
+from app.dependencies import get_current_user, get_client_ip, require_tenant_admin, CurrentUser, enforce_read_only_check
 from app.models.tenant import Tenant
 from app.models.unit_pool import UnitType
 from app.services.audit import log_audit
@@ -1392,7 +1392,7 @@ async def admin_adjust_units(
             notes=data.notes,
             reference_type=data.reference_type,
             reference_id=data.reference_id,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return {
@@ -1433,7 +1433,7 @@ async def admin_set_units(
             actor_name=current_user.name,
             reason=data.reason,
             notes=data.notes,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return {
@@ -1787,7 +1787,7 @@ async def admin_approve_addon_request(
                     "approval_notes": data.approval_notes,
                     "source": "unit_pool_addon",
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 units_consumed=int(addon.approved_units) if addon.approved_units else int(addon.requested_units),
                 unit_type=addon.unit_type,
@@ -2010,7 +2010,7 @@ async def consume_units(
         entity_name=data.entity_name,
         job_description_id=UUID(data.job_description_id) if data.job_description_id else None,
         candidate_id=UUID(data.candidate_id) if data.candidate_id else None,
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         request_id=request.headers.get("x-request-id"),
     )
@@ -2044,7 +2044,7 @@ async def consume_units(
                 "remaining_units": remaining,
                 "source": "unit_pool",
             },
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             units_consumed=int(data.units),
             unit_type=data.unit_type,
@@ -2747,7 +2747,7 @@ async def process_manual_refund(
     service = UnitPoolService(db)
 
     # Get request metadata
-    request_ip = request.client.host if request.client else None
+    request_ip = get_client_ip(request)
     request_id = request.headers.get("X-Request-ID")
 
     try:
@@ -2848,7 +2848,7 @@ async def create_refund_correction(
     service = UnitPoolService(db)
 
     # Get request metadata
-    request_ip = request.client.host if request.client else None
+    request_ip = get_client_ip(request)
     request_id = request.headers.get("X-Request-ID")
 
     try:

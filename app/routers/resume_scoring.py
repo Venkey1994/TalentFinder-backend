@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel
 import asyncio
 
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, get_client_ip
 from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
@@ -249,7 +249,7 @@ async def score_resume(
                     "jd_id": str(request.jd_id),
                     "error": str(validation_error)[:500],
                 },
-                ip_address=http_request.client.host if http_request.client else None,
+                ip_address=get_client_ip(http_request),
                 units_consumed=0,
                 unit_type="RS",
                 auto_commit=True,
@@ -329,7 +329,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": "Job description not found",
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -431,7 +431,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": f"AI scoring timeout ({SCORING_TIMEOUT_SECONDS}s)",
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -469,7 +469,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": str(e)[:500],
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -522,7 +522,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": str(e)[:500],
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -682,7 +682,7 @@ async def score_resume(
                 "balance_before": available_units if available_units is not None and available_units != -1 else None,
                 "balance_after": max(0, (available_units or 1) - 1) if unit_actually_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),
             },
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             units_consumed=1 if unit_actually_consumed else 0,
             unit_type="RS",

@@ -11,7 +11,7 @@ from datetime import datetime
 
 from app.database import get_db
 from app.services.reports import ReportService
-from app.dependencies import get_current_user, require_permission, get_tenant_db
+from app.dependencies import get_current_user, require_permission, get_tenant_db, get_client_ip
 from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -258,7 +258,7 @@ async def export_assessment_report(
                 "generated_by": current_user.email,
                 "filename": filename,
             },
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -398,7 +398,7 @@ async def export_assessment_results_bulk(
                 "failed_count": len(failed_results),
                 "export_type": "bulk_results",
             },
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -482,7 +482,7 @@ async def export_assessments_bulk(
                 "export_type": "bulk",
                 "generated_by": current_user.email,
             },
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             auto_commit=True,
         )

@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.ai_talent_match import AITalentMatchService
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, get_client_ip
 from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -135,7 +135,7 @@ async def run_ai_talent_match(
                     "embedding_model": request.embedding_model,
                     "min_similarity": request.min_similarity,
                 },
-                ip_address=http_request.client.host if http_request.client else None,
+                ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
             )
@@ -181,7 +181,7 @@ async def run_ai_talent_match(
                     "execution_time_ms": _execution_time_ms,
                     "embedding_model": request.embedding_model,
                 },
-                ip_address=http_request.client.host if http_request.client else None,
+                ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
             )

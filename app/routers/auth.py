@@ -32,7 +32,7 @@ from app.services.password_reset import PasswordResetService
 from app.services.email import send_password_reset_otp, verify_password_reset_otp
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, get_tenant_db, CurrentUser, get_client_ip
 from app.services.activity_logging import log_login, log_logout, log_activity_async
 from app.tenant_db import TenantDatabaseManager
 
@@ -372,7 +372,7 @@ async def login(
                     "reason": result.code.value,
                     "error_message": result.message
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -383,7 +383,7 @@ async def login(
             email=request.email,
             reason=result.code.value,
             error_message=result.message,
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
         )
 
         # Return user-friendly error message based on error code
@@ -419,7 +419,7 @@ async def login(
                     entity_type="user",
                     entity_id=result.user.id,
                     details={"email": request.email},
-                    ip_address=req.client.host if req.client else None,
+                    ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                 )
@@ -515,7 +515,7 @@ async def login(
                     tenant_db=tenant_db,
                     user_id=str(result.user.id),
                     refresh_token=result.tokens.refresh_token,
-                    ip_address=req.client.host if req.client else None,
+                    ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                 )
     except Exception as e:
@@ -527,7 +527,7 @@ async def login(
         tenant_id=result.user.tenant_id,
         user_id=result.user.id,
         user_email=result.user.email,
-        ip_address=req.client.host if req.client else None,
+        ip_address=get_client_ip(req),
     )
 
     return result
@@ -577,7 +577,7 @@ async def login_form(
                     entity_type="user",
                     entity_id=result.user.id,
                     details={"email": form_data.username},
-                    ip_address=req.client.host if req.client else None,
+                    ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                 )
@@ -677,7 +677,7 @@ async def verify_2fa_login(
                             action=AuditAction.LOGIN_FAILED,
                             entity_type="user",
                             details={"email": email, "reason": "invalid_2fa_code"},
-                            ip_address=req.client.host if req.client else None,
+                            ip_address=get_client_ip(req),
                             user_agent=req.headers.get("user-agent"),
                             auto_commit=True,
                         )
@@ -707,7 +707,7 @@ async def verify_2fa_login(
                     entity_type="user",
                     entity_id=user_id,
                     details={"email": email, "2fa_verified": True},
-                    ip_address=req.client.host if req.client else None,
+                    ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                 )
@@ -720,7 +720,7 @@ async def verify_2fa_login(
                     tenant_db=tenant_db,
                     user_id=user_id,
                     refresh_token=login_data["tokens"]["refresh_token"],
-                    ip_address=req.client.host if req.client else None,
+                    ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                 )
             except Exception as e:
@@ -732,7 +732,7 @@ async def verify_2fa_login(
             tenant_id=UUID(tenant_id),
             user_id=UUID(user_id),
             user_email=email,
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
         )
 
         # Reconstruct the LoginResponse from stored data
@@ -809,7 +809,7 @@ async def logout(
                     entity_type="user",
                     entity_id=current_user.id,
                     details={"email": current_user.email},
-                    ip_address=req.client.host if req.client else None,
+                    ip_address=get_client_ip(req),
                     user_agent=req.headers.get("user-agent"),
                     auto_commit=True,
                 )
@@ -1106,7 +1106,7 @@ async def change_password(
             entity_type="user",
             entity_id=current_user.id,
             details={"email": current_user.email},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -1146,7 +1146,7 @@ async def forgot_password(
                 action=AuditAction.PASSWORD_RESET_RATE_LIMITED,
                 entity_type="user",
                 details={"email": email, "reason": "rate_limited"},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1165,7 +1165,7 @@ async def forgot_password(
     if user_type and user_data:
         # User found - send OTP
         full_name = user_data.get('full_name', '')
-        ip_address = req.client.host if req.client else None
+        ip_address = get_client_ip(req)
         user_agent = req.headers.get("user-agent")
 
         success, message = await send_password_reset_otp(
@@ -1234,7 +1234,7 @@ async def verify_reset_otp(
                 action=AuditAction.PASSWORD_RESET_FAILED,
                 entity_type="user",
                 details={"email": email, "reason": "invalid_otp"},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1257,7 +1257,7 @@ async def verify_reset_otp(
             action=AuditAction.PASSWORD_RESET_OTP_VERIFIED,
             entity_type="user",
             details={"email": email},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -1350,7 +1350,7 @@ async def reset_password(
                 action=AuditAction.PASSWORD_RESET_FAILED,
                 entity_type="user",
                 details={"email": email, "reason": "password_update_failed"},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1370,7 +1370,7 @@ async def reset_password(
             action=AuditAction.PASSWORD_RESET_COMPLETED,
             entity_type="user",
             details={"email": email, "user_type": user_type},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:

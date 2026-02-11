@@ -59,7 +59,8 @@ from app.dependencies import (
     get_tenant_db,
     block_billing_manager_operational,
     block_billing_manager_write,
-    block_viewer_operation
+    block_viewer_operation,
+    get_client_ip,
 )
 from app.models.job_description import JDStatus
 
@@ -670,7 +671,7 @@ async def create_job_description(
             entity_type="job_description",
             entity_id=jd_id_val,
             details={"title": jd_title_str, "jd_number": jd_number_str},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -1007,7 +1008,7 @@ async def publish_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str, "jd_number": jd_number_str},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -1058,7 +1059,7 @@ async def archive_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -1157,7 +1158,7 @@ async def republish_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str, "jd_number": jd_number_str, "version": jd_version, "action_type": "republish"},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -1241,7 +1242,7 @@ async def delete_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )

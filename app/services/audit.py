@@ -12,6 +12,7 @@ import logging
 
 from app.models.audit import AuditLog, AuditAction
 from app.models.user import User
+from app.dependencies import normalize_ip
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +384,10 @@ class AuditService:
         import json
         import uuid as uuid_module
         from sqlalchemy import text
+
+        # Normalize IPv6-mapped IPv4 addresses (e.g. ::ffff:192.168.1.1 -> 192.168.1.1)
+        if ip_address:
+            ip_address = normalize_ip(ip_address)
 
         audit_id = uuid_module.uuid4()
         details_json = json.dumps(details or {})

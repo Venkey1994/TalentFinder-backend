@@ -43,6 +43,7 @@ from app.dependencies import (
     require_rbac_permission,
     require_any_permission,
     get_tenant_db,
+    get_client_ip,
     CurrentUser,
     enforce_read_only_check,
     block_billing_manager_operational,
@@ -759,7 +760,7 @@ async def upload_single_resume(
                     "error": validation_result.error.error_message if validation_result.error else "Validation failed",
                     "validation_type": validation_result.error.error_type if validation_result.error else None,
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=False,
@@ -808,7 +809,7 @@ async def upload_single_resume(
                     "balance_before": quota_check.get('remaining', 0),
                     "balance_after": quota_check.get('remaining', 0),
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
@@ -948,7 +949,7 @@ async def upload_single_resume(
                             "existing_file_name": existing.file_name,
                             "is_exact_duplicate": is_exact_duplicate,
                         },
-                        ip_address=request.client.host if request.client else None,
+                        ip_address=get_client_ip(request),
                         auto_commit=True,
                     )
                 except Exception as audit_err:
@@ -1034,10 +1035,14 @@ async def upload_single_resume(
                 entity_name=resume_dict.get("candidate_name", file.filename),
                 balance_before=quota_check.get("remaining", None),
                 balance_after=max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
             )
         except Exception as consumption_err:
             print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
+            try:
+                await db.rollback()
+            except Exception:
+                pass
 
         # Log activity to control plane (fire-and-forget)
         log_resume_uploaded(
@@ -1066,7 +1071,7 @@ async def upload_single_resume(
                     "balance_before": quota_check.get("remaining", None),
                     "balance_after": max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=1,
                 unit_type="RU",
                 auto_commit=False,
@@ -1110,7 +1115,7 @@ async def upload_single_resume(
                     "file_name": file.filename,
                     "error": error_msg[:500],
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
@@ -1153,7 +1158,7 @@ async def upload_single_resume(
                     "file_name": file.filename,
                     "error": str(e)[:500],
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
@@ -1274,7 +1279,7 @@ async def upload_bulk_resumes(
                         "error_message": result.error.error_message if result.error else "Validation failed",
                         "upload_type": "bulk",
                     },
-                    ip_address=request.client.host if request.client else None,
+                    ip_address=get_client_ip(request),
                 )
             except Exception:
                 pass
@@ -2074,7 +2079,7 @@ async def delete_resume(
             "deletion_type": "permanent",
             "warning_acknowledged": True,
         },
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
     )
 
     # Log activity (fire-and-forget, won't block or affect transaction)
