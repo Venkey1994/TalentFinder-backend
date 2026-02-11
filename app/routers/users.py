@@ -656,7 +656,7 @@ async def check_user_limit(
 
 
 def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
-    """Convert user dict to UserResponse-compatible dict - reads from boolean columns"""
+    """Convert user dict to UserResponse-compatible dict - reads from permissions JSONB column"""
 
     # Get role (no normalization - keep as-is)
     role_str = (user.get("role") or "recruiter").lower()
@@ -665,8 +665,22 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
     from app.utils.role_utils import get_role_display_name
     role_display = get_role_display_name(role_str)
 
-    # Helper function to safely get boolean value
+    # Get permissions from JSONB column OR fallback to boolean columns
+    permissions_json = user.get("permissions", {})
+    if isinstance(permissions_json, str):
+        import json
+        try:
+            permissions_json = json.loads(permissions_json)
+        except:
+            permissions_json = {}
+
+    # Helper function to safely get boolean value - check JSONB first, then column
     def get_bool(key: str) -> bool:
+        # First check permissions JSONB column
+        if key in permissions_json:
+            val = permissions_json[key]
+            return bool(val) if val is not None else False
+        # Fallback to boolean column
         val = user.get(key)
         return bool(val) if val is not None else False
 
@@ -2265,6 +2279,28 @@ async def create_user(
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
 
+            # ========== Resume Scoring ==========
+            elif perm_code == 'scoring:read':
+                request.can_view_scoring = True
+            elif perm_code == 'scoring:score':
+                request.can_run_scoring = True
+
+            # ========== AI Talent Match ==========
+            elif perm_code == 'ai_match:read':
+                request.can_view_ai_match = True
+            elif perm_code == 'ai_match:run':
+                request.can_run_ai_match = True
+
+            # ========== Other Features ==========
+            elif perm_code == 'ai_interviews:run':
+                request.can_run_ai_interviews = True
+            elif perm_code == 'bulk_operations:execute':
+                request.can_bulk_operations = True
+            elif perm_code == 'export:execute':
+                request.can_export = True
+            elif perm_code == 'api:access':
+                request.can_api_access = True
+
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
         # This ensures granular control - partial permissions don't grant "manage" access
@@ -3030,6 +3066,28 @@ async def update_user(
                 request.can_view_usage = True
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
+
+            # ========== Resume Scoring ==========
+            elif perm_code == 'scoring:read':
+                request.can_view_scoring = True
+            elif perm_code == 'scoring:score':
+                request.can_run_scoring = True
+
+            # ========== AI Talent Match ==========
+            elif perm_code == 'ai_match:read':
+                request.can_view_ai_match = True
+            elif perm_code == 'ai_match:run':
+                request.can_run_ai_match = True
+
+            # ========== Other Features ==========
+            elif perm_code == 'ai_interviews:run':
+                request.can_run_ai_interviews = True
+            elif perm_code == 'bulk_operations:execute':
+                request.can_bulk_operations = True
+            elif perm_code == 'export:execute':
+                request.can_export = True
+            elif perm_code == 'api:access':
+                request.can_api_access = True
 
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations

@@ -61,6 +61,20 @@ def upgrade():
                 WHERE can_run_ai_match = true
             """)
             print("  ✓ Granted can_view_ai_match to users with can_run_ai_match")
+
+        # 3. Sync boolean columns to JSONB permissions column
+        has_permissions_jsonb = 'permissions' in columns
+        if has_permissions_jsonb:
+            op.execute("""
+                UPDATE users
+                SET permissions = permissions ||
+                    jsonb_build_object(
+                        'can_view_scoring', can_view_scoring,
+                        'can_view_ai_match', can_view_ai_match
+                    )
+                WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
+            """)
+            print("  ✓ Synced boolean columns to JSONB permissions column")
     else:
         # Landlord database: no role column, no RUN permissions
         print("  → Detected landlord database (no 'role' column)")

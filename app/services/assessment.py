@@ -383,6 +383,12 @@ class AssessmentService:
                     from datetime import datetime
                     published_at_time = datetime.utcnow()
 
+                # 🔍 DEBUG: Log topics being saved
+                print(f"[ASSESSMENT-CREATE] 🔍 Topics from request:")
+                print(f"  HR topics: {data.hr_topics}")
+                print(f"  Technical topics: {data.technical_topics}")
+                print(f"  Coding topics: {data.coding_topics}")
+
                 assessment = Assessment(
                     tenant_id=tenant_id,
                     sequence_number=next_sequence_number,  # Persistent sequence for AS-001, AS-002, etc.
@@ -415,6 +421,13 @@ class AssessmentService:
                 )
                 self.db.add(assessment)
                 await self.db.flush()
+
+                # 🔍 DEBUG: Log topics after save
+                print(f"[ASSESSMENT-CREATE] ✅ Assessment saved to DB:")
+                print(f"  Assessment ID: {assessment.id}")
+                print(f"  HR topics in DB: {assessment.hr_topics}")
+                print(f"  Technical topics in DB: {assessment.technical_topics}")
+                print(f"  Coding topics in DB: {assessment.coding_topics}")
 
                 # Log assessment creation for "total created" tracking (never decreases)
                 # Use AuditLog (not ActivityLog) for proper audit trail that persists

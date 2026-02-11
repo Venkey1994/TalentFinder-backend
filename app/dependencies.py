@@ -131,10 +131,12 @@ class CurrentUser:
     # Granular permissions - Usage
     can_view_usage_granular: bool = False
     can_manage_usage: bool = False
-    # Feature flags permissions
-    can_run_scoring: bool = False
+    # Feature flags permissions - GRANULAR (VIEW + RUN)
+    can_view_scoring: bool = False  # NEW: View resume scoring page/results
+    can_run_scoring: bool = False   # Run scoring operations
     can_run_ai_interviews: bool = False
-    can_run_ai_match: bool = False
+    can_view_ai_match: bool = False  # NEW: View AI talent match page/results
+    can_run_ai_match: bool = False   # Run AI match operations
     can_bulk_operations: bool = False
     can_export: bool = False
     can_api_access: bool = False
@@ -748,9 +750,11 @@ async def get_current_user(
             # Granular permissions - Usage
             can_view_usage_granular=True,
             can_manage_usage=True,
-            # Feature flags
+            # Feature flags - GRANULAR (VIEW + RUN)
+            can_view_scoring=True,  # NEW: View resume scoring
             can_run_scoring=True,
             can_run_ai_interviews=True,
+            can_view_ai_match=True,  # NEW: View AI talent match
             can_run_ai_match=True,
             can_bulk_operations=True,
             can_export=True,
@@ -933,9 +937,11 @@ async def get_current_user(
             # Granular permissions - Usage - tenant_admin gets ALL
             can_view_usage_granular=get_permission('can_view_usage_granular'),
             can_manage_usage=get_permission('can_manage_usage'),
-            # Feature flags permissions - tenant_admin gets ALL
+            # Feature flags permissions - tenant_admin gets ALL - GRANULAR (VIEW + RUN)
+            can_view_scoring=get_permission('can_view_scoring'),  # NEW: View resume scoring
             can_run_scoring=get_permission('can_run_scoring'),
             can_run_ai_interviews=get_permission('can_run_ai_interviews'),
+            can_view_ai_match=get_permission('can_view_ai_match'),  # NEW: View AI talent match
             can_run_ai_match=get_permission('can_run_ai_match'),
             can_bulk_operations=get_permission('can_bulk_operations'),
             can_export=get_permission('can_export'),
