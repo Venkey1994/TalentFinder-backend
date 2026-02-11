@@ -411,7 +411,7 @@ async def resend_verification(
         )
 
     # Get request info for tracking
-    ip_address = req.client.host if req.client else None
+    ip_address = get_client_ip(req)
     user_agent = req.headers.get("user-agent")
 
     # Send new verification email (stores OTP in database)

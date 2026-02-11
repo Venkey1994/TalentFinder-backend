@@ -21,6 +21,8 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
 class DashboardStats(BaseModel):
     total_resumes: int
+    my_resumes: int = 0  # Resumes uploaded by current user
+    internal_db_resumes: int = 0  # All tenant resumes (internal database)
     resumes_this_week: int
     total_jds: int
     active_jds: int  # Published JDs
@@ -166,6 +168,17 @@ async def get_dashboard(
         select(func.count(Resume.id)).where(Resume.tenant_id == tenant_id)
     )
     total_resumes = total_resumes_result.scalar() or 0
+
+    # My Resumes: uploaded by current user
+    my_resumes_result = await db.execute(
+        select(func.count(Resume.id)).where(
+            and_(Resume.tenant_id == tenant_id, Resume.uploaded_by == current_user.id)
+        )
+    )
+    my_resumes = my_resumes_result.scalar() or 0
+
+    # Internal DB resumes: all tenant resumes (same as total_resumes)
+    internal_db_resumes = total_resumes
 
     resumes_this_week_result = await db.execute(
         select(func.count(Resume.id)).where(
@@ -469,6 +482,8 @@ async def get_dashboard(
 
     stats = DashboardStats(
         total_resumes=total_resumes,
+        my_resumes=my_resumes,
+        internal_db_resumes=internal_db_resumes,
         resumes_this_week=resumes_this_week,
         total_jds=total_jds,
         active_jds=active_jds,

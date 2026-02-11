@@ -21,7 +21,8 @@ from app.dependencies import (
     require_rbac_permission,
     get_tenant_db,
     CurrentUser,
-    ViewerPermissionExpansionBlockedException
+    ViewerPermissionExpansionBlockedException,
+    get_client_ip,
 )
 from app.models.user import User, UserRole
 from app.config import settings
@@ -581,7 +582,7 @@ async def check_user_limit(
                     "balance_before": limits.get("remaining", 0),
                     "balance_after": limits.get("remaining", 0),
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 units_consumed=0,
                 unit_type="max_seats",
@@ -635,7 +636,7 @@ async def check_user_limit(
                     "percentage_used": percentage_used,
                     "remaining_seats": max_users - current_count,
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
             )
 
@@ -1109,7 +1110,7 @@ async def get_user_limits_status(
                 "max_users": limits["max"],
                 "percentage_used": percentage_used,
             },
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -2442,7 +2443,7 @@ async def create_user(
             entity_type="user",
             entity_id=user.get("id"),
             details={"email": request.email, "name": request.name, "role": request.role.value if request.role else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception as e:
@@ -2479,7 +2480,7 @@ async def create_user(
                 "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
                 "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
             },
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             units_consumed=1,
             unit_type="max_seats",
@@ -3307,7 +3308,7 @@ async def update_user(
             entity_type="user",
             entity_id=user_id,
             details={"updated_fields": list(update_data.keys()), "email": user.get("email")},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -3404,7 +3405,7 @@ async def deactivate_user_post(
             entity_type="user",
             entity_id=user_id,
             details={"email": user_info.get("email") if user_info else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -3484,7 +3485,7 @@ async def deactivate_user(
             entity_type="user",
             entity_id=user_id,
             details={"email": user_info.get("email") if user_info else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -3547,7 +3548,7 @@ async def activate_user(
             entity_type="user",
             entity_id=user_id,
             details={"email": user_info.get("email") if user_info else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:

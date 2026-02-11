@@ -30,6 +30,7 @@ from app.tenant_db import TenantDatabaseManager
 from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.dependencies import get_client_ip
 from app.utils.privacy import mask_email, mask_candidate_name
 
 # Import agents
@@ -1302,7 +1303,7 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
                 raise HTTPException(status_code=400, detail="Assessment already completed")
 
             # Get client info for consent logging
-            ip_address = consent.ip_address or (request.client.host if request.client else "unknown")
+            ip_address = consent.ip_address or (get_client_ip(request))
             user_agent = request.headers.get("User-Agent", "unknown")
             incoming_session_token = request.headers.get("X-Session-Token")
 
@@ -2168,7 +2169,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             # ==========================================
             import secrets
             current_user_agent = request.headers.get("user-agent", "")[:500]
-            current_ip = request.client.host if request.client else None
+            current_ip = get_client_ip(request)
             incoming_session_token = request.headers.get("X-Session-Token")
 
             # DEBUG: Log session state for troubleshooting
@@ -2277,7 +2278,7 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                         "total_questions": attempt.total_questions or 0,
                     },
-                    ip_address=request.client.host if request.client else None,
+                    ip_address=get_client_ip(request),
                     user_agent=request.headers.get("user-agent"),
                     auto_commit=False,  # Don't commit here, will commit below
                 )
@@ -3978,7 +3979,7 @@ async def exit_assessment(
             entity_type="assessment_attempt",
             entity_id=attempt.id,
             details=exit_details,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
             auto_commit=False,
         )
@@ -4271,7 +4272,7 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                     "time_spent_seconds": attempt.time_spent_seconds,
                     "questions_answered": attempt.current_question_index or 0,
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 auto_commit=False,  # Flush only, will be committed when context exits
             )

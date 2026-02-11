@@ -11,7 +11,7 @@ from app.config import settings
 # after schema changes (this error occurs when cached plans become stale)
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,
+    echo=settings.SQL_ECHO,
     poolclass=NullPool,
     connect_args={"prepared_statement_cache_size": 0},
 )
@@ -950,6 +950,47 @@ async def init_db():
             print("[MIGRATION] Ensured assessment_quiz_ans.is_locked column exists")
         except Exception as e:
             print(f"[MIGRATION] Warning during is_locked column check: {e}")
+
+        # Ensure unit_consumption_logs table exists (for tenants provisioned before unit pool feature)
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS unit_consumption_logs (
+                    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                    tenant_id UUID NOT NULL,
+                    unit_type VARCHAR(10) NOT NULL,
+                    units_consumed NUMERIC(10, 2) NOT NULL DEFAULT 1.0,
+                    status VARCHAR(30) NOT NULL,
+                    user_id UUID NOT NULL,
+                    user_email VARCHAR(255),
+                    user_name VARCHAR(255),
+                    team_id UUID,
+                    team_name VARCHAR(255),
+                    entity_type VARCHAR(50),
+                    entity_id UUID,
+                    entity_name VARCHAR(255),
+                    job_description_id UUID,
+                    candidate_id UUID,
+                    balance_before NUMERIC(10, 2),
+                    balance_after NUMERIC(10, 2),
+                    ip_address VARCHAR(50),
+                    user_agent VARCHAR(500),
+                    request_id VARCHAR(100),
+                    failure_reason TEXT,
+                    overall_score NUMERIC(5, 2),
+                    audit_log_id UUID,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_tenant_date ON unit_consumption_logs(tenant_id, created_at)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_user_date ON unit_consumption_logs(user_id, created_at)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_type_status ON unit_consumption_logs(unit_type, status)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_team_date ON unit_consumption_logs(team_id, created_at)"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_score ON unit_consumption_logs(overall_score) WHERE unit_type = 'RS' AND overall_score IS NOT NULL"))
+            await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_consumption_audit_log ON unit_consumption_logs(audit_log_id) WHERE audit_log_id IS NOT NULL"))
+            print("[MIGRATION] Ensured unit_consumption_logs table exists")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during unit_consumption_logs table creation: {e}")
 
         # UN04: Add team_id, team_name, overall_score, and audit_log_id columns to unit_consumption_logs
         try:

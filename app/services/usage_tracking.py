@@ -441,6 +441,7 @@ async def track_resume_upload(
     # Call external API first to get consumption_id
     consumption_id = None
     try:
+        print(f"[USAGE] Calling track_usage_external for tenant={tenant_id}, resume={resume_id}")
         external_result = await track_usage_external(
             api_key=str(tenant_id),
             quota_type="RU",
@@ -452,8 +453,11 @@ async def track_resume_upload(
         )
         print(f"[USAGE] Resume upload tracked externally: {external_result}")
         consumption_id = external_result.get("consumption_id")
+        print(f"[USAGE] Consumption ID from external API: {consumption_id}")
     except Exception as e:
-        print(f"[USAGE] Failed to track resume upload externally: {e}")
+        print(f"[USAGE] EXCEPTION - Failed to track resume upload externally: {e}")
+        import traceback
+        print(f"[USAGE] TRACEBACK: {traceback.format_exc()}")
 
     # Record locally with consumption_id from CP
     local_result = await service.record_usage(
@@ -832,11 +836,14 @@ async def track_usage_external(
                     "detail": data.get("detail", {}),
                 }
             else:
-                print(f"[USAGE-EXTERNAL] FAILED - HTTP {response.status_code}: {response.text}")
+                error_text = response.text
+                print(f"[USAGE-EXTERNAL] FAILED - HTTP {response.status_code}")
+                print(f"[USAGE-EXTERNAL] Error response: {error_text}")
+                print(f"[USAGE-EXTERNAL] Request payload: {payload}")
                 return {
                     "status": "error",
                     "recorded": False,
-                    "error": f"HTTP {response.status_code}: {response.text}",
+                    "error": f"HTTP {response.status_code}: {error_text}",
                 }
 
     except Exception as e:

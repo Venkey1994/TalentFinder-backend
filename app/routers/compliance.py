@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.services.audit_enforcement import AuditEnforcementService, IMMUTABLE_AUDIT_TABLES
 from app.models.audit import CorrectionType, DataSubjectType
-from app.dependencies import get_current_user, require_tenant_admin, CurrentUser
+from app.dependencies import get_current_user, get_client_ip, require_tenant_admin, CurrentUser
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +138,7 @@ async def create_correction(
             original_value=request.original_value,
             corrected_value=request.corrected_value,
             correction_data=request.correction_data,
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             requires_approval=request.requires_approval,
         )

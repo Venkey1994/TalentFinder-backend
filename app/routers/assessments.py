@@ -60,7 +60,7 @@ from app.schemas.assessment import (
 )
 from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, require_assessment_access
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, require_assessment_access, get_client_ip
 from app.models.user import User
 from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns
 
@@ -1124,7 +1124,7 @@ async def create_assessment(
                 "jd_number": jd_number,
                 "assessment_number": assessment_number,
             },
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -2016,7 +2016,7 @@ async def invite_candidate(
                     "used": quota_check.get('used', 0),
                     "limit": quota_check.get('limit', 0),
                 },
-                ip_address=http_request.client.host if http_request.client else None,
+                ip_address=get_client_ip(http_request),
                 units_consumed=0,
                 unit_type="AS",
                 auto_commit=True,
@@ -2083,7 +2083,7 @@ async def invite_candidate(
                 "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
                 "invitation_status": invitation.status.value if invitation.status else "pending",
             },
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )

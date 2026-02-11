@@ -12,6 +12,7 @@ from fastapi import Request
 
 from app.models.resume import ResumeUploadAttempt, UploadValidationStatus
 from app.utils.file_validation import FileValidationResult
+from app.dependencies import get_client_ip
 
 
 class UploadAuditService:
@@ -139,7 +140,7 @@ class UploadAuditService:
         ip_address = None
         user_agent = None
         if request:
-            ip_address = request.client.host if request.client else None
+            ip_address = get_client_ip(request)
             user_agent = request.headers.get("user-agent")
 
         # Build validation details
@@ -206,7 +207,7 @@ class UploadAuditService:
         ip_address = None
         user_agent = None
         if request:
-            ip_address = request.client.host if request.client else None
+            ip_address = get_client_ip(request)
             user_agent = request.headers.get("user-agent")
 
         return await self.log_upload_attempt(
@@ -266,7 +267,7 @@ class UploadAuditService:
         ip_address = None
         user_agent = None
         if request:
-            ip_address = request.client.host if request.client else None
+            ip_address = get_client_ip(request)
             user_agent = request.headers.get("user-agent")
 
         return await self.log_upload_attempt(
