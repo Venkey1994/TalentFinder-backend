@@ -1003,9 +1003,9 @@ async def upload_single_resume(
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
         )
 
-        # Track usage
+        # Track usage (use main_db for usage tracking in landlord database)
         await track_resume_upload(
-            db=db,
+            db=main_db,  # FIX: Use main_db instead of db (tenant db)
             tenant_id=current_user.tenant_id,
             resume_id=str(resume_id),
             user_id=current_user.id,
@@ -1018,9 +1018,8 @@ async def upload_single_resume(
             from app.database import get_db as _get_main_db
             from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
 
-            # Use the tenant db for consumption logging (unit_consumption_logs is in main db)
-            # We need to get a main_db session
-            pool_service = UnitPoolService(db)
+            # FIX: unit_consumption_logs is in landlord DB, so use main_db session
+            pool_service = UnitPoolService(main_db)
             await pool_service._log_consumption(
                 tenant_id=current_user.tenant_id,
                 unit_type="RU",
@@ -1817,7 +1816,7 @@ async def resolve_duplicate_and_upload(
             database_name=current_user.database_name,
         )
 
-    # Track usage
+    # Track usage (already using main_db - correct)
     await track_resume_upload(
         db=main_db,
         tenant_id=current_user.tenant_id,

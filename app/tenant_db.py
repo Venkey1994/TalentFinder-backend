@@ -2153,12 +2153,11 @@ class TenantDatabaseManager:
                     # This happens at the driver level, before SQLAlchemy can run any queries
                     await asyncpg_connection.execute(f'SET search_path TO "{schema_name}", public')
 
-                    print(f"[SCHEMA PERMANENT FIX] search_path set at connection level to: \"{schema_name}\", public")
-
-                    # Verify search_path is set
-                    result = await session.execute(text("SHOW search_path"))
-                    current_path = result.scalar()
-                    print(f"[SCHEMA] Verified search_path: {current_path}")
+                    # Only log in DEBUG mode to reduce log noise
+                    if settings.DEBUG:
+                        result = await session.execute(text("SHOW search_path"))
+                        current_path = result.scalar()
+                        print(f"[SCHEMA] search_path set to: {current_path}")
 
                     yield session
                 finally:

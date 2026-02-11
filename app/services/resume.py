@@ -1368,10 +1368,19 @@ class ResumeService:
 
                 # CRITICAL FIX: Find the ROOT resume (Version 1) to link all versions to
                 # Don't use existing_resume_id directly as it could be any version in the chain
+                # RECURSIVELY follow parent_resume_id until we find the root (parent=NULL)
                 existing = await self.get_resume_by_id(existing_resume_id, tenant_id)
-                root_resume_id = existing.parent_resume_id if existing.parent_resume_id else existing.id
 
+                # Traverse the parent chain until we find the root
+                current = existing
+                traversal_path = [f"v{current.version}({str(current.id)[:8]})"]
+                while current.parent_resume_id is not None:
+                    current = await self.get_resume_by_id(current.parent_resume_id, tenant_id)
+                    traversal_path.append(f"v{current.version}({str(current.id)[:8]})")
+
+                root_resume_id = current.id
                 print(f"[RESOLVE-VERSION] Root resume ID: {root_resume_id} (existing: {existing_resume_id}, version: {existing.version})")
+                print(f"[RESOLVE-VERSION] Traversal path: {' -> '.join(traversal_path)} -> ROOT")
 
                 resume = Resume(
                     tenant_id=UUID(version_info["tenant_id"]),
@@ -1556,28 +1565,29 @@ class ResumeService:
             return []
 
         # Determine the base resume ID (root of the version chain)
-        # If this resume has a parent, use the parent as base
-        # Otherwise, this resume itself is the base
-        base_resume_id = resume.parent_resume_id if resume.parent_resume_id else resume.id
+        # RECURSIVELY follow parent_resume_id until we find the root (parent=NULL)
+        current = resume
+        while current.parent_resume_id is not None:
+            current = await self.get_resume_by_id(current.parent_resume_id, tenant_id)
+        base_resume_id = current.id
 
-        # Find all versions in this version chain:
-        # - The base resume (parent_resume_id = NULL, id = base_resume_id)
-        # - All child versions (parent_resume_id = base_resume_id)
-        # This ensures we only get resumes that are truly versions of each other,
-        # not all resumes with the same email address
+        print(f"[GET-VERSIONS] Found root resume {base_resume_id} for resume {resume_id} (version {resume.version})")
+
+        # Find all versions by candidate_email
+        # This works even if the parent chain is broken (versions pointing to each other instead of root)
         result = await self.db.execute(
             select(Resume)
             .where(
                 Resume.tenant_id == tenant_id,
-                Resume.is_active == True,  # Only return active resumes
-                or_(
-                    Resume.id == base_resume_id,
-                    Resume.parent_resume_id == base_resume_id
-                )
+                Resume.is_active == True,
+                Resume.candidate_email == resume.candidate_email
             )
             .order_by(Resume.version.desc())
         )
-        return list(result.scalars().all())
+        versions = list(result.scalars().all())
+
+        print(f"[GET-VERSIONS] Found {len(versions)} versions for {resume.candidate_email}")
+        return versions
 
     async def delete_resume(
         self, resume_id: UUID, tenant_id: UUID, user_id: Optional[UUID] = None
