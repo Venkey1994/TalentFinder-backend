@@ -245,9 +245,41 @@ class AssessmentService:
                 if row[4] is not None:
                     avg_coding_scores[row[0]] = round(float(row[4]), 1)
 
+        # Sync versions with version history for all assessments
+        from app.models.assessment import AssessmentVersionHistory
+        version_history_max = {}
+        version_history_count = {}
+        if assessment_ids:
+            vh_result = await self.db.execute(
+                select(
+                    AssessmentVersionHistory.assessment_id,
+                    func.max(AssessmentVersionHistory.version).label('max_version'),
+                    func.count(AssessmentVersionHistory.id).label('version_count')
+                )
+                .where(AssessmentVersionHistory.assessment_id.in_(assessment_ids))
+                .group_by(AssessmentVersionHistory.assessment_id)
+            )
+            for row in vh_result.fetchall():
+                version_history_max[row[0]] = row[1]
+                version_history_count[row[0]] = row[2]
+
         # Build response with jd_title and actual counts
         assessment_list = []
         for a in assessments:
+            # Sync version with version history if needed
+            current_version = getattr(a, 'version', 1) or 1
+            max_version_in_history = version_history_max.get(a.id, 0)
+            if max_version_in_history > 0 and current_version < max_version_in_history:
+                print(f"[VERSION_SYNC] Syncing assessment {a.id} version from {current_version} to {max_version_in_history}")
+                a.version = max_version_in_history
+                current_version = max_version_in_history
+                # Note: We don't commit here to avoid performance issues,
+                # but the version will be correct in the response
+
+            # Get version count from history (or default to 1 if no history)
+            ver_count = version_history_count.get(a.id, 0)
+            if ver_count == 0:
+                ver_count = 1  # If no version history, current version is v1
             inv_count = invitations_counts.get(a.id, 0)
             comp_count = completed_counts.get(a.id, 0)
             pass_count = passed_counts.get(a.id, 0)
@@ -277,7 +309,8 @@ class AssessmentService:
                 "short_id": short_id,
                 "title": a.title,
                 "description": a.description,
-                "version": getattr(a, 'version', 1) or 1,
+                "version": current_version,
+                "version_count": ver_count,
                 "duration_minutes": a.duration_minutes,
                 "hr_enabled": a.hr_enabled,
                 "hr_percentage": a.hr_percentage,
@@ -554,16 +587,35 @@ class AssessmentService:
 
         # Track changes for version history
         from app.models.assessment import AssessmentVersionHistory
+        from sqlalchemy import func
+        import json
+
         changes = []
         for key, value in update_data.items():
-            if hasattr(assessment, key) and value is not None:
+            if hasattr(assessment, key):
                 old_value = getattr(assessment, key)
-                if old_value != value:
+
+                # Compare values (handle lists/dicts properly)
+                if isinstance(value, (list, dict)) and isinstance(old_value, (list, dict)):
+                    # For lists/dicts, compare JSON representations
+                    if json.dumps(value, sort_keys=True) != json.dumps(old_value or [], sort_keys=True):
+                        changes.append(f"{key}: {old_value or '[]'} → {value}")
+                elif old_value != value:
+                    # For simple types, direct comparison
                     changes.append(f"{key}: {old_value} → {value}")
+
+                # Always set the value (even if unchanged, to ensure consistency)
                 setattr(assessment, key, value)
 
-        # Increment version
-        current_version = getattr(assessment, 'version', 1) or 1
+        # Calculate new version from version history table (prevents duplicates)
+        latest_version_result = await self.db.execute(
+            select(func.max(AssessmentVersionHistory.version))
+            .where(AssessmentVersionHistory.assessment_id == assessment.id)
+        )
+        latest_version_in_history = latest_version_result.scalar() or 0
+
+        # Use the higher of: (latest version in history) or (current assessment version)
+        current_version = max(getattr(assessment, 'version', 1) or 1, latest_version_in_history)
         new_version = current_version + 1
         assessment.version = new_version
 
@@ -591,7 +643,10 @@ class AssessmentService:
         )
         self.db.add(version_record)
 
+        print(f"[VERSION] Assessment {assessment.id} updated from v{current_version} to v{new_version}")
+
         await self.db.commit()
+        await self.db.refresh(assessment)  # Refresh to get the committed version
         return assessment
 
     async def publish_assessment(
@@ -604,9 +659,10 @@ class AssessmentService:
         # AS-07: Pre-publish validation
         validation_errors = []
 
-        # 1. Check if already published
+        # 1. Check if already published - if so, return it (idempotent operation)
         if assessment.status == "published":
-            raise ValueError("Assessment is already published")
+            print(f"[PUBLISH] Assessment {assessment_id} is already published, returning as-is")
+            return assessment
 
         # 2. Check if title is set
         if not assessment.title or not assessment.title.strip():

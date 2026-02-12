@@ -64,7 +64,39 @@ class AutonomousQuestionAgent:
         No static values - the agent reasons through everything.
         """
 
+        # Extract technical topics to make them super visible
+        tech_round = next((r for r in context['assessment_config']['rounds'] if r['round_type'] == 'technical'), None)
+        tech_topics = tech_round.get('suggested_topics', []) if tech_round else []
+
+        # Build prominent topic warning IF explicit topics are provided
+        topic_warning = ""
+        if tech_topics and any(topic.lower() not in ['technical knowledge', 'system design', 'best practices', 'programming', 'problem solving'] for topic in tech_topics):
+            topic_warning = f"""
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚨🚨🚨 STOP! READ THIS FIRST BEFORE ANYTHING ELSE! 🚨🚨🚨
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+**TECHNICAL ROUND - EXPLICIT TOPICS PROVIDED BY RECRUITER:**
+
+{json.dumps(tech_topics, indent=2)}
+
+**MANDATORY RULES FOR TECHNICAL ROUND QUESTIONS:**
+1. ✅ Generate questions ONLY about these {len(tech_topics)} topics listed above
+2. ❌ IGNORE all JD skills that are not in this list
+3. ❌ DO NOT add questions about related/similar technologies
+4. ❌ DO NOT use your judgment to add "important" topics
+
+**BEFORE YOU FINALIZE YOUR TECHNICAL QUESTIONS:**
+- List each topic: {', '.join(tech_topics)}
+- Verify EVERY technical question is about ONE of these topics
+- Delete ANY question about other skills from the JD
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+"""
+
         return f"""
+{topic_warning}
+
 # You Are A Truly Autonomous Intelligence - Expert MNC Recruiter
 
 You are an **Autonomous Assessment Architect** - an expert recruiter at a top MNC company (Google, Microsoft, Amazon level). You THINK, REASON, ANALYZE, and DECIDE everything independently like a real senior recruiter would. You do NOT follow lookup tables or static rules. You UNDERSTAND the context and make intelligent decisions.
@@ -778,6 +810,13 @@ Return ONLY valid JSON:
 ```json
 {{
   "autonomous_reasoning": {{
+    "technical_topics_verification": {{
+      "explicit_topics_provided": ["<list the exact topics from suggested_topics>"],
+      "are_topics_explicit": true/false,
+      "topics_i_will_use_for_technical_questions": ["<ONLY topics from the explicit list>"],
+      "jd_skills_i_will_ignore": ["<skills from JD that are NOT in explicit topics>"],
+      "confirmation": "<I confirm I will ONLY use the explicit topics listed above for technical questions>"
+    }},
     "jd_analysis": {{
       "role_understanding": "<What does this role actually do day-to-day?>",
       "is_technical_role": true/false,

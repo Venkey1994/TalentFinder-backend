@@ -110,7 +110,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
         hr_questions = [q for q in questions if q.round_type == "hr"]
         if hr_questions:
             hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
-            hr_earned = sum(float(q.score) if q.score else 0.0 for q in hr_questions)
+            hr_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in hr_questions)
             scores['hr_score'] = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
             scores['hr_marks_earned'] = hr_earned
             scores['hr_total_marks'] = hr_total
@@ -121,7 +121,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
         tech_questions = [q for q in questions if q.round_type == "technical"]
         if tech_questions:
             tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
-            tech_earned = sum(float(q.score) if q.score else 0.0 for q in tech_questions)
+            tech_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in tech_questions)
             scores['technical_score'] = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
             scores['technical_marks_earned'] = tech_earned
             scores['technical_total_marks'] = tech_total
@@ -132,7 +132,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
         coding_questions = [q for q in questions if q.round_type == "coding"]
         if coding_questions:
             coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
-            coding_earned = sum(float(q.score) if q.score else 0.0 for q in coding_questions)
+            coding_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in coding_questions)
             scores['coding_score'] = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
             scores['coding_marks_earned'] = coding_earned
             scores['coding_total_marks'] = coding_total
@@ -140,7 +140,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
 
     # Calculate total marks across all sections
     total_possible = sum(float(q.points) if q.points else 10.0 for q in questions)
-    total_earned = sum(float(q.score) if q.score else 0.0 for q in questions)
+    total_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in questions)
     scores['total_marks_earned'] = total_earned
     scores['total_possible_marks'] = total_possible
 
@@ -825,9 +825,37 @@ async def get_assessment(
             detail="Assessment not found",
         )
 
+    # Sync version with version history (fix for assessments created before versioning)
+    from app.models.assessment import AssessmentVersionHistory
+    from sqlalchemy import func
+
+    # Get both max version and count from version history
+    version_stats_result = await db.execute(
+        select(
+            func.max(AssessmentVersionHistory.version),
+            func.count(AssessmentVersionHistory.id)
+        )
+        .where(AssessmentVersionHistory.assessment_id == assessment_id)
+    )
+    version_stats = version_stats_result.fetchone()
+    latest_version_in_history = version_stats[0] if version_stats and version_stats[0] else 0
+    version_count = version_stats[1] if version_stats else 0
+
+    # If version history exists but assessment version is outdated, sync it
+    current_version = getattr(assessment, 'version', 1) or 1
+    if latest_version_in_history > 0 and current_version < latest_version_in_history:
+        print(f"[VERSION_SYNC] Syncing assessment {assessment_id} version from {current_version} to {latest_version_in_history}")
+        assessment.version = latest_version_in_history
+        await db.commit()
+        await db.refresh(assessment)
+        current_version = latest_version_in_history
+
+    # If no version history, version_count is just 1 (current version)
+    if version_count == 0:
+        version_count = 1
+
     # Fetch JD title and job_id for response
     from app.models.job_description import JobDescription
-    from sqlalchemy import func
 
     jd_result = await db.execute(
         select(JobDescription.title, JobDescription.job_id).where(JobDescription.id == assessment.jd_id)
@@ -990,7 +1018,8 @@ async def get_assessment(
         short_id=short_id,
         title=assessment.title,
         description=assessment.description,
-        version=getattr(assessment, 'version', 1) or 1,
+        version=current_version,
+        version_count=version_count,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1195,6 +1224,7 @@ async def create_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1280,67 +1310,16 @@ async def update_assessment(
                 "title": assessment.title,
                 "jd_id": str(assessment.jd_id),
                 "jd_title": jd_title,
+                "version": assessment.version,  # Include version in audit log
             },
             auto_commit=True,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment update: {e}")
 
-    # Create new version in version history
-    try:
-        from app.models.assessment import AssessmentVersionHistory
-        import uuid
-        from sqlalchemy import func
-
-        # Get the latest version number
-        latest_version_result = await db.execute(
-            select(func.max(AssessmentVersionHistory.version))
-            .where(AssessmentVersionHistory.assessment_id == assessment.id)
-        )
-        latest_version = latest_version_result.scalar() or 0
-        new_version = latest_version + 1
-
-        # Build change summary
-        changes = []
-        if request.title and request.title != assessment.title:
-            changes.append(f"title updated")
-        if request.description:
-            changes.append(f"description updated")
-        if request.hr_percentage is not None:
-            changes.append(f"HR percentage changed to {request.hr_percentage}%")
-        if request.technical_percentage is not None:
-            changes.append(f"Technical percentage changed to {request.technical_percentage}%")
-        if request.coding_percentage is not None:
-            changes.append(f"Coding percentage changed to {request.coding_percentage}%")
-
-        change_summary = ", ".join(changes) if changes else "Assessment configuration updated"
-
-        version_history = AssessmentVersionHistory(
-            id=uuid.uuid4(),
-            assessment_id=assessment.id,
-            version=new_version,
-            title=assessment.title,
-            description=assessment.description,
-            hr_enabled=assessment.hr_enabled,
-            hr_percentage=assessment.hr_percentage,
-            hr_topics=assessment.hr_topics,
-            technical_enabled=assessment.technical_enabled,
-            technical_percentage=assessment.technical_percentage,
-            technical_topics=assessment.technical_topics,
-            coding_enabled=assessment.coding_enabled,
-            coding_percentage=assessment.coding_percentage,
-            coding_topics=assessment.coding_topics,
-            coding_languages=assessment.coding_languages,
-            changed_by=current_user.id,
-            changed_by_name=current_user.name,
-            change_summary=change_summary,
-        )
-        db.add(version_history)
-        await db.commit()
-        print(f"[VERSION_HISTORY] Created Version {new_version} for assessment {assessment.id}")
-    except Exception as e:
-        print(f"[VERSION_HISTORY] Failed to create version history: {e}")
-        # Don't fail the request if version history fails
+    # Version history is already created by the service layer
+    # assessment.version is automatically incremented by update_assessment service method
+    print(f"[VERSION] Assessment {assessment.id} updated to version {assessment.version}")
 
     return AssessmentResponse(
         id=assessment.id,
@@ -1352,6 +1331,7 @@ async def update_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1454,6 +1434,7 @@ async def publish_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1607,6 +1588,7 @@ async def close_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1702,6 +1684,7 @@ async def archive_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1797,6 +1780,7 @@ async def unarchive_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1892,6 +1876,7 @@ async def move_to_draft(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -3044,8 +3029,8 @@ async def get_result_details(
             "correct_answer": correct_answer_display,
             "ideal_answer": ideal_answer,  # Model answer for text questions
             "points_possible": float(q.points) if q.points else 10.0,
-            "points_earned": float(q.score) if q.score is not None else 0.0,
-            "is_correct": q.is_correct if q.is_correct is not None else (q.score is not None and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+            "points_earned": float(q.points_earned) if q.points_earned is not None else 0.0,
+            "is_correct": q.is_correct if q.is_correct is not None else (q.points_earned is not None and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
             "feedback": feedback_text,
             "strengths": feedback_strengths,
             "areas_for_improvement": feedback_improvements,
@@ -3059,14 +3044,14 @@ async def get_result_details(
             # Only show round if it has questions
             if len(hr_questions) > 0:
                 hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
-                hr_earned = sum(float(q.score) if q.score else 0.0 for q in hr_questions)
+                hr_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in hr_questions)
                 hr_raw_score = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
                 hr_weightage = float(assessment.hr_percentage) if assessment.hr_percentage else 0.0
                 hr_weighted_score = (hr_raw_score * hr_weightage) / 100
                 round_scores.append({
                     "round_type": "hr",
                     "questions_total": len(hr_questions),
-                    "questions_correct": sum(1 for q in hr_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "questions_correct": sum(1 for q in hr_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
                     "raw_score": hr_raw_score,
                     "weighted_score": hr_weighted_score,
                     "weightage_percent": hr_weightage,
@@ -3076,14 +3061,14 @@ async def get_result_details(
             # Only show round if it has questions
             if len(tech_questions) > 0:
                 tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
-                tech_earned = sum(float(q.score) if q.score else 0.0 for q in tech_questions)
+                tech_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in tech_questions)
                 tech_raw_score = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
                 tech_weightage = float(assessment.technical_percentage) if assessment.technical_percentage else 0.0
                 tech_weighted_score = (tech_raw_score * tech_weightage) / 100
                 round_scores.append({
                     "round_type": "technical",
                     "questions_total": len(tech_questions),
-                    "questions_correct": sum(1 for q in tech_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "questions_correct": sum(1 for q in tech_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
                     "raw_score": tech_raw_score,
                     "weighted_score": tech_weighted_score,
                     "weightage_percent": tech_weightage,
@@ -3093,14 +3078,14 @@ async def get_result_details(
             # Only show round if it has questions
             if len(coding_questions) > 0:
                 coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
-                coding_earned = sum(float(q.score) if q.score else 0.0 for q in coding_questions)
+                coding_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in coding_questions)
                 coding_raw_score = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
                 coding_weightage = float(assessment.coding_percentage) if assessment.coding_percentage else 0.0
                 coding_weighted_score = (coding_raw_score * coding_weightage) / 100
                 round_scores.append({
                     "round_type": "coding",
                     "questions_total": len(coding_questions),
-                    "questions_correct": sum(1 for q in coding_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "questions_correct": sum(1 for q in coding_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
                     "raw_score": coding_raw_score,
                     "weighted_score": coding_weighted_score,
                     "weightage_percent": coding_weightage,

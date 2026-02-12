@@ -399,14 +399,26 @@ async def get_dashboard(
                                 percentage_used=round(pct, 1),
                             )
 
+                    # Build max_seats with ACTUAL user count instead of quota tracking
+                    max_seats_quota = quotas.get("max_seats", {})
+                    max_seats_data = build_unit_from_quota(max_seats_quota)
+
+                    # Override the 'used' field with actual active user count
+                    max_seats_data.used = active_users
+
+                    # Recalculate percentage based on actual user count
+                    if not max_seats_data.is_unlimited and max_seats_data.limit > 0:
+                        max_seats_data.percentage_used = round((active_users / max_seats_data.limit) * 100, 1)
+                        max_seats_data.available = max(0, max_seats_data.limit - active_users)
+
                     subscription_units = SubscriptionUnits(
                         RU=build_unit_from_quota(quotas.get("RU", {})),
                         RS=build_unit_from_quota(quotas.get("RS", {})),
                         AS=build_unit_from_quota(quotas.get("AS", {})),
                         AIU=build_unit_from_quota(quotas.get("AIU", {})),
-                        max_seats=build_unit_from_quota(quotas.get("max_seats", {})),
+                        max_seats=max_seats_data,
                     )
-                    print(f"[DASHBOARD] Subscription units built successfully")
+                    print(f"[DASHBOARD] Subscription units built successfully (max_seats uses actual user count: {active_users})")
                 else:
                     print(f"[DASHBOARD] /quota-status returned {response.status_code}")
         else:

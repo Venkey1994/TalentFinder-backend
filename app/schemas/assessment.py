@@ -75,6 +75,7 @@ class AssessmentResponse(BaseModel):
     title: str
     description: Optional[str] = None
     version: int = 1  # Assessment version - increments on each edit/publish
+    version_count: Optional[int] = 1  # Total number of versions in history
     duration_minutes: int = 30
 
     hr_enabled: bool
