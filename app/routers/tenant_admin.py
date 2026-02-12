@@ -15,7 +15,7 @@ from pydantic import BaseModel
 from app.database import get_db
 from app.dependencies import (
     get_current_user, require_tenant_admin, get_tenant_db, CurrentUser,
-    ViewerPermissionExpansionBlockedException,
+    ViewerPermissionExpansionBlockedException, get_client_ip,
 )
 from app.services.tenant_admin import TenantAdminService, PLAN_FEATURES
 from app.services.audit import log_audit
@@ -164,7 +164,7 @@ async def get_consumption_metrics(
             entity_type="consumption_metrics",
             entity_id=None,
             details={"viewed_metrics": list(metrics.keys())},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -252,7 +252,7 @@ async def get_billing_info(
             entity_type="billing_info",
             entity_id=None,
             details={"plan_id": billing.get("plan_id"), "plan_name": billing.get("plan_name")},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -353,7 +353,7 @@ async def create_team(
                 entity_type="team",
                 entity_id=None,
                 details={"team_name": team_data.name, "reason": error_message},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -396,7 +396,7 @@ async def create_team(
                 entity_type="team",
                 entity_id=team_id,
                 details={"team_name": team_data.name},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -453,7 +453,7 @@ async def delete_team(
                 entity_type="team",
                 entity_id=team_id,
                 details={},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -556,7 +556,7 @@ async def assign_tenant_admin_role(
                 entity_type="user",
                 entity_id=user_id,
                 details={"assigned_by": str(current_user.id)},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -641,7 +641,7 @@ async def revoke_tenant_admin_role(
                 entity_type="user",
                 entity_id=user_id,
                 details={"new_role": new_role, "revoked_by": str(current_user.id)},
-                ip_address=req.client.host if req and req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent") if req else None,
             )
         except Exception:
@@ -788,7 +788,7 @@ async def update_user_permissions(
                             "attempted_permissions": granting_permissions,
                             "blocked_reason": "Viewer role cannot be granted additional feature-level permissions",
                         },
-                        ip_address=req.client.host if req.client else None,
+                        ip_address=get_client_ip(req),
                         user_agent=req.headers.get("user-agent"),
                     )
                 except Exception:
@@ -826,7 +826,7 @@ async def update_user_permissions(
                     "permissions_revoked": revoked,
                     "updated_by": str(current_user.id),
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception as e:
@@ -910,7 +910,7 @@ async def assign_billing_manager_role(
                     "assigned_by": str(current_user.id),
                     "default_permissions": default_billing_perms,
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1001,7 +1001,7 @@ async def assign_viewer_role(
                     "access_level": "read_only",
                     "note": "Read-only access to reports and dashboards only. No permission expansion allowed.",
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1093,7 +1093,7 @@ async def assign_standard_user_role(
                     "assigned_by": str(current_user.id),
                     "note": "Zero default permissions - all access requires explicit grant",
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1250,7 +1250,7 @@ async def get_user_feature_flags(
             entity_type="user",
             entity_id=user_id,
             details={"viewed_by": str(current_user.id)},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -1331,7 +1331,7 @@ async def assign_user_feature_flag(
                     "error": message,
                     **details,
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1361,7 +1361,7 @@ async def assign_user_feature_flag(
                 "acting_admin": str(current_user.id),
                 **details,
             },
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -1416,7 +1416,7 @@ async def bulk_assign_user_feature_flags(
                     "error": message,
                     **details,
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -1445,7 +1445,7 @@ async def bulk_assign_user_feature_flags(
                 "acting_admin": str(current_user.id),
                 **details,
             },
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -1657,7 +1657,7 @@ async def reset_user_feature_flags(
                     "user_role": user_role,
                     "reset_by": str(current_user.id),
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:

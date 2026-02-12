@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from typing import List, Optional
 from uuid import UUID
 
-from app.dependencies import get_current_user, CurrentUser, require_tenant_admin, require_rbac_permission, get_tenant_db
+from app.dependencies import get_current_user, CurrentUser, require_tenant_admin, require_rbac_permission, get_tenant_db, get_client_ip
 from app.services.rbac import RBACService
 from app.schemas.rbac import (
     PermissionResponse, PermissionListResponse,
@@ -139,7 +139,7 @@ async def create_role(
             current_user.id,
             current_user.name,
             tenant_id=current_user.tenant_id,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 
@@ -182,7 +182,7 @@ async def update_role(
         current_user.id,
         current_user.name,
         tenant_id=current_user.tenant_id,
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
 
@@ -243,7 +243,7 @@ async def delete_role(
             current_user.id,
             current_user.name,
             tenant_id=current_user.tenant_id,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
 
@@ -311,7 +311,7 @@ async def assign_user_roles(
         current_user.name,
         assignment.expires_at,
         tenant_id=current_user.tenant_id,
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
     )
 

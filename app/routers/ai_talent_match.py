@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.ai_talent_match import AITalentMatchService
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, get_client_ip
 from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -93,6 +93,8 @@ async def run_ai_talent_match(
     current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
+    import time as _time
+
     if not request.jd_id and not request.search_query:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -100,6 +102,7 @@ async def run_ai_talent_match(
         )
 
     ai_match_service = AITalentMatchService(db, embedding_model=request.embedding_model)
+    _start_time = _time.time()
 
     try:
         session = await ai_match_service.run_match(
@@ -115,6 +118,7 @@ async def run_ai_talent_match(
         print(f"[AI-MATCH] Returning {len(results)} results to client")
 
         # Log audit
+        _execution_time_ms = int((_time.time() - _start_time) * 1000)
         try:
             await log_audit(
                 db=db,
@@ -127,8 +131,11 @@ async def run_ai_talent_match(
                     "jd_id": str(request.jd_id) if request.jd_id else None,
                     "search_query": request.search_query,
                     "total_matches": session.total_matches or 0,
+                    "execution_time_ms": _execution_time_ms,
+                    "embedding_model": request.embedding_model,
+                    "min_similarity": request.min_similarity,
                 },
-                ip_address=http_request.client.host if http_request.client else None,
+                ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
             )
@@ -157,6 +164,30 @@ async def run_ai_talent_match(
         import traceback
         print(f"[AI-MATCH ERROR] {str(e)}")
         print(traceback.format_exc())
+
+        # Audit log: AI match failure
+        _execution_time_ms = int((_time.time() - _start_time) * 1000)
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.AI_MATCH_FAILED,
+                entity_type="ai_talent_match_session",
+                details={
+                    "jd_id": str(request.jd_id) if request.jd_id else None,
+                    "search_query": request.search_query,
+                    "error": str(e)[:200],
+                    "execution_time_ms": _execution_time_ms,
+                    "embedding_model": request.embedding_model,
+                },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Match failed: {str(e)}",

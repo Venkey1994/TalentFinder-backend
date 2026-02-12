@@ -43,6 +43,7 @@ from app.dependencies import (
     require_rbac_permission,
     require_any_permission,
     get_tenant_db,
+    get_client_ip,
     CurrentUser,
     enforce_read_only_check,
     block_billing_manager_operational,
@@ -194,26 +195,46 @@ async def list_resumes(
     if education:
         print(f"[EDUCATION-FILTER] Received education filter: '{education}'")
 
-    items, total = await resume_service.list_resumes(
-        tenant_id=current_user.tenant_id,
-        user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data
-        folder_id=folder_id,
-        search=search,
-        skills=skills_list,
-        experience_min=experience_min,
-        experience_max=experience_max,
-        location=location,
-        education=education,
-        current_company=current_company,
-        previous_company=previous_company,
-        notice_period=notice_period,
-        upload_date_from=upload_date_from,
-        upload_date_to=upload_date_to,
-        source_type=source_type,
-        sort_by=sort_by,
-        page=page,
-        page_size=page_size,
-    )
+    try:
+        items, total = await resume_service.list_resumes(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id if source == "my-resumes" else None,  # My Resumes = personal, Internal DB = all tenant data
+            folder_id=folder_id,
+            search=search,
+            skills=skills_list,
+            experience_min=experience_min,
+            experience_max=experience_max,
+            location=location,
+            education=education,
+            current_company=current_company,
+            previous_company=previous_company,
+            notice_period=notice_period,
+            upload_date_from=upload_date_from,
+            upload_date_to=upload_date_to,
+            source_type=source_type,
+            sort_by=sort_by,
+            page=page,
+            page_size=page_size,
+        )
+    except Exception as search_err:
+        # Audit log: search failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SEARCH_FAILED,
+                entity_type="resume",
+                details={
+                    "search_query": search,
+                    "source": source,
+                    "error": str(search_err)[:200],
+                },
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+        raise
 
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
 
@@ -739,7 +760,7 @@ async def upload_single_resume(
                     "error": validation_result.error.error_message if validation_result.error else "Validation failed",
                     "validation_type": validation_result.error.error_type if validation_result.error else None,
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=False,
@@ -788,7 +809,7 @@ async def upload_single_resume(
                     "balance_before": quota_check.get('remaining', 0),
                     "balance_after": quota_check.get('remaining', 0),
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
@@ -911,6 +932,29 @@ async def upload_single_resume(
                 except Exception as version_err:
                     print(f"[DUPLICATE-CHECK] Version count error (using default): {version_err}")
 
+                # Audit log: duplicate detected
+                try:
+                    await log_audit(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.DUPLICATE_DETECTED,
+                        entity_type="resume",
+                        entity_id=existing.id,
+                        details={
+                            "candidate_name": existing.candidate_name,
+                            "candidate_email": candidate_email,
+                            "existing_resume_id": str(existing.id),
+                            "new_file_name": file.filename,
+                            "existing_file_name": existing.file_name,
+                            "is_exact_duplicate": is_exact_duplicate,
+                        },
+                        ip_address=get_client_ip(request),
+                        auto_commit=True,
+                    )
+                except Exception as audit_err:
+                    logger.warning(f"[AUDIT] Failed to log duplicate detected: {audit_err}")
+
                 # Return 409 with existing resume details for frontend popup
                 print(f"[DUPLICATE-CHECK] RAISING 409 for: {existing.candidate_name}")
                 raise HTTPException(
@@ -960,14 +1004,44 @@ async def upload_single_resume(
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
         )
 
-        # Track usage
+        # Track usage (use main_db for usage tracking in landlord database)
         await track_resume_upload(
-            db=db,
+            db=main_db,  # FIX: Use main_db instead of db (tenant db)
             tenant_id=current_user.tenant_id,
             resume_id=str(resume_id),
             user_id=current_user.id,
             file_size_kb=len(file_content) // 1024,
         )
+
+        # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
+        try:
+            from app.services.unit_pool import UnitPoolService
+            from app.database import get_db as _get_main_db
+            from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
+
+            # FIX: unit_consumption_logs is in landlord DB, so use main_db session
+            pool_service = UnitPoolService(main_db)
+            await pool_service._log_consumption(
+                tenant_id=current_user.tenant_id,
+                unit_type="RU",
+                units_consumed=1,
+                status="SUCCESS",
+                user_id=current_user.id,
+                user_email=current_user.email,
+                user_name=current_user.name,
+                entity_type="resume",
+                entity_id=resume_id,
+                entity_name=resume_dict.get("candidate_name", file.filename),
+                balance_before=quota_check.get("remaining", None),
+                balance_after=max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
+                ip_address=get_client_ip(request),
+            )
+        except Exception as consumption_err:
+            print(f"[USAGE] Failed to log consumption record for resume upload: {consumption_err}")
+            try:
+                await db.rollback()
+            except Exception:
+                pass
 
         # Log activity to control plane (fire-and-forget)
         log_resume_uploaded(
@@ -996,7 +1070,7 @@ async def upload_single_resume(
                     "balance_before": quota_check.get("remaining", None),
                     "balance_after": max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=1,
                 unit_type="RU",
                 auto_commit=False,
@@ -1040,7 +1114,7 @@ async def upload_single_resume(
                     "file_name": file.filename,
                     "error": error_msg[:500],
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
@@ -1083,7 +1157,7 @@ async def upload_single_resume(
                     "file_name": file.filename,
                     "error": str(e)[:500],
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
                 auto_commit=True,
@@ -1189,6 +1263,25 @@ async def upload_bulk_resumes(
                 tenant_status="ACTIVE",
                 request=request,
             )
+
+            # Also log to main audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.RESUME_UPLOAD_FAILED,
+                    entity_type="resume",
+                    details={
+                        "file_name": result.file_name,
+                        "error_type": result.error.error_type if result.error else "unknown",
+                        "error_message": result.error.error_message if result.error else "Validation failed",
+                        "upload_type": "bulk",
+                    },
+                    ip_address=get_client_ip(request),
+                )
+            except Exception:
+                pass
 
     # Commit audit logs for rejected files
     if validation_errors:
@@ -1511,12 +1604,41 @@ async def resolve_duplicate(
     request: DuplicateResolutionRequest,
     current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
     db: AsyncSession = Depends(get_tenant_db),
+    main_db: AsyncSession = Depends(get_main_db),
 ):
     """
     Resolve a duplicate resume.
-    Actions: 'discard', 'overwrite', or 'version'
+    Actions:
+    - 'discard': Don't save new resume (NO unit deduction)
+    - 'overwrite': Replace existing resume (DEDUCTS 1 upload unit)
+    - 'version': Save as new version (DEDUCTS 1 upload unit)
     """
     print(f"[ENDPOINT-RESOLVE] Called with batch_item_id={request.batch_item_id}, action={request.action}, tenant={current_user.tenant_id}")
+
+    # For overwrite and version, check quota BEFORE processing
+    if request.action in ['overwrite', 'version']:
+        from app.services.usage_tracking import check_quota_external
+
+        quota_check = await check_quota_external(
+            tenant_id=str(current_user.tenant_id),
+            quota_type="RU",
+        )
+
+        if not quota_check.get("allowed"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "error": "QUOTA_EXHAUSTED",
+                    "quota_type": "RU",
+                    "quota_name": "Resume Upload",
+                    "message": f"Resume upload quota exhausted. You have used {quota_check.get('used', 0)} out of {quota_check.get('limit', 0)} available uploads.",
+                    "used": quota_check.get('used', 0),
+                    "limit": quota_check.get('limit', 0),
+                    "remaining": 0,
+                    "action_required": "upgrade_or_addon",
+                }
+            )
+
     resume_service = ResumeService(db)
     result = await resume_service.resolve_duplicate(
         batch_item_id=request.batch_item_id,
@@ -1527,7 +1649,7 @@ async def resolve_duplicate(
 
     # Discard action returns None (no resume created) - that's valid
     if request.action == "discard":
-        print(f"[ENDPOINT-RESOLVE] Returning discard response")
+        print(f"[ENDPOINT-RESOLVE] Returning discard response (no unit deduction)")
         return {"status": "discarded", "message": "Resume discarded successfully"}
 
     if not result:
@@ -1536,6 +1658,29 @@ async def resolve_duplicate(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid duplicate resolution request",
         )
+
+    # CRITICAL: Deduct units for overwrite and version actions
+    if request.action in ['overwrite', 'version']:
+        try:
+            from app.services.usage_tracking import track_usage_external
+
+            await track_usage_external(
+                api_key=str(current_user.tenant_id),
+                quota_type="RU",
+                amount=1,
+                operation_type=f"resume_upload_{request.action}",
+                resource_id=str(result.id),
+                tenant_id=str(current_user.tenant_id),
+                metadata={
+                    "file_name": result.file_name,
+                    "action": request.action,
+                    "batch_item_id": str(request.batch_item_id),
+                }
+            )
+            print(f"[ENDPOINT-RESOLVE] ✅ Unit deducted successfully for {request.action}")
+        except Exception as e:
+            print(f"[ENDPOINT-RESOLVE] ⚠️ Unit deduction failed: {e}")
+            # Don't fail the request if unit tracking fails
 
     print(f"[ENDPOINT-RESOLVE] Success: Returning resume {result.id if hasattr(result, 'id') else 'N/A'}")
     return result
@@ -1581,6 +1726,26 @@ async def resolve_duplicate_and_upload(
 
     # Handle discard action
     if action == 'discard':
+        # Audit log: duplicate resolved - discard
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.DUPLICATE_RESOLVED,
+                entity_type="resume",
+                entity_id=existing_resume_id,
+                details={
+                    "resolution": "discard",
+                    "candidate_name": existing.candidate_name,
+                    "candidate_email": existing.candidate_email,
+                    "existing_resume_id": str(existing_resume_id),
+                    "file_name": file.filename,
+                },
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            logger.warning(f"[AUDIT] Failed to log duplicate resolution (discard): {audit_err}")
         return existing
 
     # For overwrite and version, check quota
@@ -1656,7 +1821,7 @@ async def resolve_duplicate_and_upload(
             database_name=current_user.database_name,
         )
 
-    # Track usage
+    # Track usage (already using main_db - correct)
     await track_resume_upload(
         db=main_db,
         tenant_id=current_user.tenant_id,
@@ -1685,6 +1850,53 @@ async def resolve_duplicate_and_upload(
         )
     except Exception as e:
         print(f"[USAGE-RESUME] Usage tracking error: {e}")
+
+    # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
+    try:
+        from app.services.unit_pool import UnitPoolService
+        pool_service = UnitPoolService(main_db)
+        await pool_service._log_consumption(
+            tenant_id=current_user.tenant_id,
+            unit_type="RU",
+            units_consumed=1,
+            status="SUCCESS",
+            user_id=current_user.id,
+            user_email=current_user.email,
+            user_name=current_user.name,
+            entity_type="resume",
+            entity_id=resume_id,
+            entity_name=existing.candidate_name or file.filename,
+            balance_before=quota_check.get("remaining", None),
+            balance_after=max(0, (quota_check.get("remaining", 1) or 1) - 1) if quota_check.get("remaining") is not None and quota_check.get("remaining") != -1 else None,
+        )
+        await main_db.commit()
+    except Exception as consumption_err:
+        print(f"[USAGE-RESUME] Failed to log consumption record: {consumption_err}")
+
+    # Audit log: duplicate resolved - overwrite/version
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.DUPLICATE_RESOLVED,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "resolution": action,
+                "candidate_name": existing.candidate_name,
+                "candidate_email": existing.candidate_email,
+                "existing_resume_id": str(existing_resume_id),
+                "new_resume_id": str(resume_id),
+                "file_name": file.filename,
+                "file_size_kb": file_size_kb,
+            },
+            units_consumed=1,
+            unit_type="RU",
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.warning(f"[AUDIT] Failed to log duplicate resolution ({action}): {audit_err}")
 
     return resume_data
 
@@ -1721,10 +1933,48 @@ async def move_resume_to_folder(
     )
 
     if not success:
+        # Audit log: resume move failure
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_MOVE_FAILED,
+                entity_type="resume",
+                entity_id=resume_id,
+                details={
+                    "candidate_name": candidate_name,
+                    "target_folder_id": str(folder_id) if folder_id else None,
+                    "target_folder_name": folder_name,
+                    "error": "Could not move resume",
+                },
+                auto_commit=True,
+            )
+        except Exception:
+            pass
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Could not move resume",
         )
+
+    # Audit log: resume move success
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_MOVE,
+            entity_type="resume",
+            entity_id=resume_id,
+            details={
+                "candidate_name": candidate_name,
+                "target_folder_id": str(folder_id) if folder_id else None,
+                "target_folder_name": folder_name or "Root",
+            },
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.warning(f"[AUDIT] Failed to log resume move: {audit_err}")
 
     # Log activity to control plane
     log_resume_moved(
@@ -1828,7 +2078,7 @@ async def delete_resume(
             "deletion_type": "permanent",
             "warning_acknowledged": True,
         },
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
     )
 
     # Log activity (fire-and-forget, won't block or affect transaction)
@@ -2486,4 +2736,108 @@ async def share_resume(
     return {
         "success": True,
         "message": f"Resume shared successfully to {request.to_email}",
+    }
+
+
+@router.post("/fix-version-numbers")
+async def fix_resume_version_numbers(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Fix version numbers for all resumes.
+    Ensures all resumes without a parent have version=1.
+    """
+    from sqlalchemy import update as sql_update
+    
+    # Update all resumes without parent_resume_id to have version=1
+    await db.execute(
+        sql_update(ResumeModel)
+        .where(
+            ResumeModel.tenant_id == current_user.tenant_id,
+            ResumeModel.parent_resume_id == None,
+            or_(ResumeModel.version == None, ResumeModel.version == 0)
+        )
+        .values(version=1)
+    )
+    
+    await db.commit()
+    
+    return {"message": "Version numbers fixed successfully"}
+
+
+@router.post("/fix-broken-version-chains")
+async def fix_broken_version_chains(
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Fix broken version chains where multiple resumes for same candidate
+    have separate version chains. Merges them into a single chain.
+    """
+    from sqlalchemy import select, update as sql_update, func
+    from collections import defaultdict
+    
+    # Get all resumes grouped by email
+    result = await db.execute(
+        select(ResumeModel.candidate_email, func.array_agg(ResumeModel.id))
+        .where(
+            ResumeModel.tenant_id == current_user.tenant_id,
+            ResumeModel.is_active == True,
+            ResumeModel.candidate_email != None
+        )
+        .group_by(ResumeModel.candidate_email)
+        .having(func.count(ResumeModel.id) > 1)
+    )
+    
+    fixed_emails = []
+    
+    for email, resume_ids in result.fetchall():
+        # Get all resumes for this email
+        resumes_result = await db.execute(
+            select(ResumeModel)
+            .where(ResumeModel.id.in_(resume_ids))
+            .order_by(ResumeModel.created_at.asc())
+        )
+        resumes = list(resumes_result.scalars().all())
+        
+        if len(resumes) <= 1:
+            continue
+            
+        # Find the oldest resume - this will be Version 1 (root)
+        root_resume = resumes[0]
+        
+        # Check if we need to fix this chain
+        needs_fix = False
+        for resume in resumes:
+            if resume.id != root_resume.id and resume.parent_resume_id != root_resume.id:
+                needs_fix = True
+                break
+        
+        if not needs_fix:
+            continue
+            
+        # Fix the chain
+        root_resume.version = 1
+        root_resume.parent_resume_id = None
+        root_resume.is_latest_version = False
+        
+        # Update all other resumes to point to root
+        for idx, resume in enumerate(resumes[1:], start=2):
+            resume.version = idx
+            resume.parent_resume_id = root_resume.id
+            resume.is_latest_version = (idx == len(resumes))
+        
+        fixed_emails.append({
+            "email": email,
+            "candidate_name": root_resume.candidate_name,
+            "total_versions": len(resumes),
+            "root_version_id": str(root_resume.id)
+        })
+    
+    await db.commit()
+    
+    return {
+        "message": f"Fixed {len(fixed_emails)} candidates",
+        "fixed": fixed_emails
     }

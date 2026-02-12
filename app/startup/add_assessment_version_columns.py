@@ -41,6 +41,21 @@ async def add_coding_languages_column_to_tenant(
         engine = create_async_engine(tenant_url, pool_size=2, max_overflow=2)
 
         async with engine.begin() as conn:
+            # Check if table exists first
+            table_check_query = f"""
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = '{schema_name or "public"}'
+            AND table_name = 'assessment_version_history';
+            """
+
+            result = await conn.execute(text(table_check_query))
+            table_exists = result.scalar() is not None
+
+            if not table_exists:
+                print(f"[MIGRATION] {tenant_subdomain}: assessment_version_history table doesn't exist, skipping ⏭️")
+                return True
+
             # Check if column exists
             check_query = f"""
             SELECT column_name

@@ -11,6 +11,7 @@ import logging
 
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.dependencies import get_client_ip
 
 logger = logging.getLogger(__name__)
 
@@ -521,7 +522,7 @@ async def validate_tenant_admin_deactivation(
                     "action_attempted": "deactivate",
                     "reason": error_message,
                 },
-                ip_address=request.client.host if request and request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent") if request else None,
             )
         except Exception as e:
@@ -561,7 +562,7 @@ async def validate_tenant_admin_role_change(
                     "new_role": new_role,
                     "reason": error_message,
                 },
-                ip_address=request.client.host if request and request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent") if request else None,
             )
         except Exception as e:

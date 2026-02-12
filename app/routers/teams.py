@@ -9,7 +9,7 @@ from typing import List, Optional, Dict
 from uuid import UUID
 from datetime import datetime
 
-from app.dependencies import get_current_user, CurrentUser, get_tenant_db
+from app.dependencies import get_current_user, CurrentUser, get_tenant_db, get_client_ip
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from pydantic import BaseModel, Field
@@ -460,7 +460,7 @@ async def create_team(
                 "team_name": request.name,
                 "member_count": len(request.member_ids) if request.member_ids else 0,
             },
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -570,7 +570,7 @@ async def update_team(
             entity_type="team",
             entity_id=team_id,
             details={"team_name": request.name or row[2]},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -651,7 +651,7 @@ async def delete_team(
             entity_type="team",
             entity_id=team_id,
             details={"team_name": team_name},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -736,7 +736,7 @@ async def add_team_members(
                 "team_name": row[2],
                 "members_added": len(request.member_ids)
             },
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -831,7 +831,7 @@ async def remove_team_member(
             entity_type="team",
             entity_id=team_id,
             details={"team_name": team_name, "member_id": str(member_id)},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
