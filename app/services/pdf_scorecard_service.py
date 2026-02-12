@@ -632,7 +632,7 @@ class PDFScorecardService:
         return elements
 
     def _ai_insights(self, strengths, gaps, styles):
-        """AI-Powered Insights card with purple left border"""
+        """Strengths & Weaknesses card with purple left border"""
         elements = []
         W = self.W
         n = styles['base']['Normal']
@@ -641,7 +641,7 @@ class PDFScorecardService:
         # Icon + Title row
         ai_badge = RoundedBadge("AI", "#ffffff", "#7c3aed", font_size=10, padding_x=8, padding_y=5)
         title_para = Paragraph(
-            "<font face='Helvetica-Bold' size=13 color='#7c3aed'>AI-Powered Insights</font>", n
+            "<font face='Helvetica-Bold' size=13 color='#7c3aed'>Strengths &amp; Weaknesses</font>", n
         )
         title_row = Table([[ai_badge, title_para]], colWidths=[0.5 * inch, W - 0.95 * inch])
         title_row.setStyle(TableStyle([
@@ -650,24 +650,24 @@ class PDFScorecardService:
         ]))
 
         # Strengths column
-        s_header = '<font face="Helvetica-Bold" size=10 color="#16a34a">Key Strengths</font><br/><br/>'
+        s_header = '<font face="Helvetica-Bold" size=10 color="#16a34a">Strengths</font><br/><br/>'
         s_items = ""
         if strengths:
-            for s in strengths[:5]:
+            for s in strengths:
                 s_text = s if isinstance(s, str) else str(s)
                 s_items += f'<font face="Helvetica" size=9 color="#374151">\u2713 &nbsp;{esc(s_text)}</font><br/>'
         else:
             s_items = '<font face="Helvetica" size=9 color="#9ca3af">No specific strengths identified</font>'
 
-        # Gaps column
-        g_header = '<font face="Helvetica-Bold" size=10 color="#d97706">Areas to Explore</font><br/><br/>'
+        # Weaknesses column
+        g_header = '<font face="Helvetica-Bold" size=10 color="#dc2626">Weaknesses</font><br/><br/>'
         g_items = ""
         if gaps:
-            for g in gaps[:5]:
+            for g in gaps:
                 g_text = g if isinstance(g, str) else str(g)
-                g_items += f'<font face="Helvetica" size=9 color="#374151">\u26A0 &nbsp;{esc(g_text)}</font><br/>'
+                g_items += f'<font face="Helvetica" size=9 color="#374151">\u2717 &nbsp;{esc(g_text)}</font><br/>'
         else:
-            g_items = '<font face="Helvetica" size=9 color="#9ca3af">No significant gaps identified</font>'
+            g_items = '<font face="Helvetica" size=9 color="#9ca3af">No weaknesses identified</font>'
 
         col_w = (W - 0.6 * inch) / 2
         cols = Table([
