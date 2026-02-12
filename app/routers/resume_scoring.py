@@ -1276,6 +1276,7 @@ async def list_all_scored_resumes(
             Resume.phone,
             Resume.skills,
             Resume.experience,
+            Resume.experience_years,
             Resume.education,
             Resume.certifications,
             Resume.current_title,
@@ -1287,7 +1288,7 @@ async def list_all_scored_resumes(
         )
         .join(Resume, ResumeScore.resume_id == Resume.id)
         .join(JobDescription, ResumeScore.job_description_id == JobDescription.id)
-        .order_by(ResumeScore.created_at.desc())
+        .order_by(ResumeScore.overall_score.desc(), ResumeScore.created_at.desc())
     )
 
     # Apply filters
@@ -1459,6 +1460,7 @@ async def list_all_scored_resumes(
             "gaps": score.weaknesses or [],
             "skills": row.skills or [],
             "experience": row.experience,
+            "experience_years": float(row.experience_years) if row.experience_years else None,
             "education": row.education,
             "certifications": row.certifications or [],
             "scored_by": scored_by_id,
@@ -2257,16 +2259,18 @@ async def bulk_download_scorecards(
                 if num_essential == 0 and num_non_essential == 0:
                     calculated_overall = float(score.overall_score or 0)
 
-                # Get scored_by user name
+                # Get scored_by user name (users are in tenant schema, not main db)
                 scored_by_name = ""
                 if score.scored_by:
                     try:
-                        from app.models.user import User
-                        user_query = select(User).where(User.id == score.scored_by)
-                        user_result = await main_db.execute(user_query)
-                        scorer = user_result.scalar_one_or_none()
-                        if scorer:
-                            scored_by_name = scorer.full_name or scorer.email or ""
+                        from sqlalchemy import text as sa_text
+                        user_result = await db.execute(
+                            sa_text("SELECT full_name, email FROM users WHERE id = :uid"),
+                            {"uid": score.scored_by}
+                        )
+                        scorer_row = user_result.first()
+                        if scorer_row:
+                            scored_by_name = scorer_row.full_name or scorer_row.email or ""
                     except Exception:
                         scored_by_name = ""
 
@@ -2363,9 +2367,21 @@ async def bulk_download_scorecards(
                     scored_by_name=scored_by_name,
                 )
 
-                # Add PDF to ZIP with candidate name
-                safe_filename = resume.candidate_name.replace(' ', '_').replace('/', '_')
+                # Add PDF to ZIP with sanitized candidate name
+                import re as _re
+                raw_name = (resume.candidate_name or "Unknown_Candidate").strip() or "Unknown_Candidate"
+                # Remove characters not safe for all OS file systems
+                safe_filename = _re.sub(r'[^\w\s\-]', '', raw_name).strip().replace(' ', '_')
+                if not safe_filename:
+                    safe_filename = "Candidate"
+                # Avoid duplicate filenames in ZIP
                 pdf_filename = f"{safe_filename}_Screening_Report.pdf"
+                existing_names = set(zip_file.namelist())
+                if pdf_filename in existing_names:
+                    counter = 2
+                    while f"{safe_filename}_{counter}_Screening_Report.pdf" in existing_names:
+                        counter += 1
+                    pdf_filename = f"{safe_filename}_{counter}_Screening_Report.pdf"
                 zip_file.writestr(pdf_filename, pdf_bytes)
 
             except Exception as e:
@@ -2529,16 +2545,18 @@ async def download_scorecard_pdf(
     if num_essential == 0 and num_non_essential == 0:
         calculated_overall = float(score.overall_score or 0)
 
-    # Get scored_by user name
+    # Get scored_by user name (users are in tenant schema, not main db)
     scored_by_name = ""
     if score.scored_by:
         try:
-            from app.models.user import User
-            user_query = select(User).where(User.id == score.scored_by)
-            user_result = await main_db.execute(user_query)
-            scorer = user_result.scalar_one_or_none()
-            if scorer:
-                scored_by_name = scorer.full_name or scorer.email or ""
+            from sqlalchemy import text as sa_text
+            user_result = await db.execute(
+                sa_text("SELECT full_name, email FROM users WHERE id = :uid"),
+                {"uid": score.scored_by}
+            )
+            scorer_row = user_result.first()
+            if scorer_row:
+                scored_by_name = scorer_row.full_name or scorer_row.email or ""
         except Exception:
             scored_by_name = ""
 
@@ -2635,8 +2653,13 @@ async def download_scorecard_pdf(
         scored_by_name=scored_by_name,
     )
 
-    # Return PDF as download
-    filename = f"{resume.candidate_name.replace(' ', '_')}_Screening_Report.pdf"
+    # Return PDF as download with sanitized filename
+    import re as _re
+    raw_name = (resume.candidate_name or "Unknown_Candidate").strip() or "Unknown_Candidate"
+    safe_name = _re.sub(r'[^\w\s\-]', '', raw_name).strip().replace(' ', '_')
+    if not safe_name:
+        safe_name = "Candidate"
+    filename = f"{safe_name}_Screening_Report.pdf"
 
     return Response(
         content=pdf_bytes,
