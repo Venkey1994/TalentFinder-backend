@@ -1,21 +1,31 @@
 """
 PDF Scorecard Generation Service
-Creates JD-Based Screening Report matching the HirePro format
+Creates Screening Report matching the Figma design (2-page layout)
+Optimised for readability on both desktop and mobile PDF viewers.
 """
 from datetime import datetime
 from typing import Dict, List, Optional
+from xml.sax.saxutils import escape as xml_escape
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import letter, A4
+from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
-from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer, Image, Flowable
-from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT, TA_JUSTIFY
+from reportlab.platypus import (
+    SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer,
+    Flowable, PageBreak
+)
+from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
 from reportlab.pdfgen import canvas
+from reportlab.pdfbase.pdfmetrics import stringWidth
 from io import BytesIO
 
 
+# =============================================================================
+# Custom Flowables
+# =============================================================================
+
 class RoundedBadge(Flowable):
-    """A flowable that draws text with a rounded/pill-shaped background"""
+    """Draws text with a rounded pill-shaped background"""
 
     def __init__(self, text, text_color, bg_color, font_size=8, padding_x=8, padding_y=4):
         Flowable.__init__(self)
@@ -25,33 +35,42 @@ class RoundedBadge(Flowable):
         self.font_size = font_size
         self.padding_x = padding_x
         self.padding_y = padding_y
-
-        # Calculate dimensions
-        from reportlab.pdfbase.pdfmetrics import stringWidth
         self.text_width = stringWidth(text, 'Helvetica-Bold', font_size)
         self.width = self.text_width + (padding_x * 2)
         self.height = font_size + (padding_y * 2)
 
     def draw(self):
-        """Draw the rounded badge"""
-        # Draw rounded rectangle background
         self.canv.setFillColor(colors.HexColor(self.bg_color))
-        self.canv.setStrokeColor(colors.HexColor(self.bg_color))
-
-        # Draw pill shape (rounded rectangle with radius = height/2 for full oval ends)
         radius = self.height / 2
         self.canv.roundRect(0, 0, self.width, self.height, radius, fill=1, stroke=0)
-
-        # Draw text centered
         self.canv.setFillColor(colors.HexColor(self.text_color))
         self.canv.setFont('Helvetica-Bold', self.font_size)
-        text_x = self.padding_x
-        text_y = self.padding_y + 1  # Small adjustment for vertical centering
-        self.canv.drawString(text_x, text_y, self.text)
+        self.canv.drawString(self.padding_x, self.padding_y + 1, self.text)
+
+
+class CircleIcon(Flowable):
+    """Draws a filled circle with centered text (for checkmark / AI icons)"""
+
+    def __init__(self, bg_color, text, text_color="#ffffff", size=22):
+        Flowable.__init__(self)
+        self.bg_color = bg_color
+        self.text = text
+        self.text_color = text_color
+        self.size = size
+        self.width = size
+        self.height = size
+
+    def draw(self):
+        r = self.size / 2
+        self.canv.setFillColor(colors.HexColor(self.bg_color))
+        self.canv.circle(r, r, r, fill=1, stroke=0)
+        self.canv.setFillColor(colors.HexColor(self.text_color))
+        self.canv.setFont('Helvetica-Bold', self.size * 0.5)
+        self.canv.drawCentredString(r, r - self.size * 0.17, self.text)
 
 
 class NumberedCanvas(canvas.Canvas):
-    """Custom canvas that tracks page numbers for footer"""
+    """Custom canvas for page numbers in footer"""
 
     def __init__(self, *args, **kwargs):
         canvas.Canvas.__init__(self, *args, **kwargs)
@@ -62,7 +81,6 @@ class NumberedCanvas(canvas.Canvas):
         self._startPage()
 
     def save(self):
-        """Add page numbers to each page"""
         num_pages = len(self._saved_page_states)
         for state in self._saved_page_states:
             self.__dict__.update(state)
@@ -71,105 +89,65 @@ class NumberedCanvas(canvas.Canvas):
         canvas.Canvas.save(self)
 
     def _draw_page_footer(self, total_pages):
-        """Draw footer with page X/Y format"""
         self.saveState()
-
-        # Draw a line above footer
-        self.setStrokeColor(colors.HexColor('#e2e8f0'))
+        # Gradient line above footer
+        self.setStrokeColor(colors.HexColor('#3b82f6'))
+        self.setLineWidth(1.5)
+        self.line(50, 48, 562, 48)
+        self.setStrokeColor(colors.HexColor('#f59e0b'))
         self.setLineWidth(0.5)
-        self.line(50, 45, 562, 45)
+        self.line(50, 46, 562, 46)
 
-        # Footer text
         self.setFont('Helvetica', 8)
-        self.setFillColor(colors.HexColor('#374151'))
-
-        # Email (left)
-        self.drawString(50, 30, "Email: info@businessintegra.com")
-
-        # Page number (center)
-        page_text = f"Page: {self._pageNumber}/{total_pages}"
-        self.drawCentredString(306, 30, page_text)
-
-        # Phone (right)
-        self.drawRightString(562, 30, "Phone: 301-474-9600")
-
+        self.setFillColor(colors.HexColor('#6b7280'))
+        self.drawString(50, 32, "info@businessintegra.com")
+        page_text = f"Page {self._pageNumber} of {total_pages}"
+        self.drawCentredString(306, 32, page_text)
+        self.drawRightString(562, 32, "301-474-9600")
         self.restoreState()
 
 
+# =============================================================================
+# PDF Scorecard Service
+# =============================================================================
+
 class PDFScorecardService:
-    """Service to generate PDF scorecards in HirePro format"""
+    """Generates PDF scorecards matching the Figma design"""
+
+    # Content width inside margins
+    W = 6.8 * inch
 
     def __init__(self):
         pass
 
-    def _get_custom_styles(self):
-        """Get custom paragraph styles - Odoo-like fonts (compact for one page)"""
-        styles = getSampleStyleSheet()
+    @staticmethod
+    def _esc(text):
+        """Escape XML special characters for ReportLab Paragraph"""
+        if not text:
+            return text or ""
+        return xml_escape(str(text))
 
-        # Title style - compact
-        custom_title = ParagraphStyle(
-            name='PDFCustomTitle',
-            parent=styles['Heading1'],
-            fontSize=16,  # Smaller to save space
-            textColor=colors.HexColor('#2563eb'),
-            spaceAfter=4,
-            alignment=TA_LEFT,
-            fontName='Helvetica-Bold',
-            leading=18
-        )
-
-        # Section headers - compact
-        section_header = ParagraphStyle(
-            name='PDFSectionHeader',
-            parent=styles['Heading2'],
-            fontSize=11,  # Smaller for compactness
-            textColor=colors.HexColor('#2563eb'),
-            spaceAfter=3,
-            spaceBefore=4,
-            fontName='Helvetica-Bold',
-            leading=13
-        )
-
-        # Body text - compact with better spacing
-        body_text = ParagraphStyle(
-            name='PDFBodyText',
-            parent=styles['Normal'],
-            fontSize=9,  # Smaller like Odoo
-            leading=13,  # Increased line spacing for readability
-            alignment=TA_LEFT,
-            textColor=colors.HexColor('#000000'),
-            fontName='Helvetica',
-            wordSpace=0.5  # Better word spacing
-        )
-
-        # Small text
-        small_text = ParagraphStyle(
-            name='PDFSmallText',
-            parent=styles['Normal'],
-            fontSize=8,
-            leading=10,
-            textColor=colors.HexColor('#1f2937'),
-            fontName='Helvetica'
-        )
-
-        # Table text style
-        table_text = ParagraphStyle(
-            name='PDFTableText',
-            parent=styles['Normal'],
-            fontSize=8,  # Smaller for table compactness
-            leading=10,
-            textColor=colors.HexColor('#000000'),
-            fontName='Helvetica'
-        )
-
+    def _get_styles(self):
+        base = getSampleStyleSheet()
+        normal = base['Normal']
+        # Wrapping style for table cells – ensures long text wraps cleanly
+        wrap = ParagraphStyle('Wrap', parent=normal, fontSize=10, leading=14,
+                              fontName='Helvetica', wordWrap='CJK')
         return {
-            'base': styles,
-            'custom_title': custom_title,
-            'section_header': section_header,
-            'body_text': body_text,
-            'small_text': small_text,
-            'table_text': table_text
+            'base': base,
+            'normal': normal,
+            'wrap': wrap,
+            'body': ParagraphStyle('Body', parent=normal, fontSize=10, leading=14,
+                                   fontName='Helvetica', textColor=colors.HexColor('#000000'),
+                                   wordWrap='CJK'),
+            'small': ParagraphStyle('Small', parent=normal, fontSize=9, leading=12,
+                                    fontName='Helvetica', textColor=colors.HexColor('#374151'),
+                                    wordWrap='CJK'),
         }
+
+    # -------------------------------------------------------------------------
+    # Public API
+    # -------------------------------------------------------------------------
 
     def generate_scorecard(
         self,
@@ -184,215 +162,319 @@ class PDFScorecardService:
         gaps: List[str],
         jd_version: int = 1,
         required_score: float = 65.0,
-        preferred_score: float = 100.0
+        preferred_score: float = 100.0,
+        candidate_email: str = "",
+        candidate_phone: str = "",
+        candidate_title: str = "",
+        candidate_company: str = "",
+        candidate_location: str = "",
+        candidate_experience_years: Optional[float] = None,
+        jd_department: str = "",
+        jd_location: str = "",
+        jd_employment_type: str = "",
+        jd_experience_range: str = "",
+        jd_must_have_skills: str = "",
+        jd_education: str = "",
+        match_status: str = "",
+        scoring_timestamp: Optional[str] = None,
+        scored_by_name: str = "",
     ) -> bytes:
-        """
-        Generate PDF scorecard matching HirePro format
 
-        Args:
-            candidate_name: Candidate's full name
-            job_title: Job position title
-            job_id: Job ID/reference
-            jd_version: JD version number (e.g., 1 for v1, 2 for v2)
-            overall_score: Overall percentage score
-            criteria_scores: Dictionary of criteria with scores
-            score_breakdown: List of scoring breakdown items
-            ai_summary: AI evaluation summary text
-            strengths: List of candidate strengths
-            gaps: List of candidate gaps
-            required_score: Minimum required score (default 65%)
-            preferred_score: Preferred score (default 100%)
-
-        Returns:
-            PDF file as bytes
-        """
-        # Get styles
-        styles = self._get_custom_styles()
+        styles = self._get_styles()
+        W = self.W
+        esc = self._esc
 
         buffer = BytesIO()
         doc = SimpleDocTemplate(
-            buffer,
-            pagesize=letter,
-            rightMargin=50,
-            leftMargin=50,
-            topMargin=50,
-            bottomMargin=50
+            buffer, pagesize=letter,
+            rightMargin=50, leftMargin=50,
+            topMargin=40, bottomMargin=55
         )
 
         story = []
 
-        # Header Section
-        story.extend(self._create_header(candidate_name, job_title, job_id, jd_version, overall_score, required_score, preferred_score, styles))
+        # ===================== PAGE 1 =====================
 
-        # Screening Criteria Table header - compact
-        section_header_data = [[
-            Paragraph("<font face='Helvetica-Bold' size=11 color='#2563eb'>Job Description Screening Criteria</font>", styles['base']['Normal'])
-        ]]
-        section_header_table = Table(section_header_data, colWidths=[6.8*inch])
-        section_header_table.setStyle(TableStyle([
-            ('ALIGN', (0, 0), (0, 0), 'LEFT'),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-        ]))
-        story.append(section_header_table)
-        story.append(Spacer(1, 0.05 * inch))
-        story.extend(self._create_criteria_table(score_breakdown, styles))
+        # --- Header ---
+        story.extend(self._page1_header(styles))
 
-        # Total Score Box - removed since overall score now in header
-        # Screening Recommendation
-        story.append(Spacer(1, 0.1 * inch))
-        story.extend(self._create_recommendation_section(candidate_name, overall_score, required_score, styles))
+        # --- Blue Candidate Info Card (2×2) ---
+        story.extend(self._candidate_card(
+            esc(candidate_name), esc(job_title),
+            esc(str(job_id)), jd_version, styles
+        ))
 
-        # AI Resume Evaluation - compact spacing
-        story.append(Spacer(1, 0.1 * inch))
-        story.extend(self._create_ai_evaluation_section(ai_summary, styles))
+        # --- Match Analysis ---
+        story.extend(self._match_analysis(overall_score, required_score, preferred_score, styles))
 
-        # Build PDF with custom canvas for dynamic page numbering
+        # --- Candidate & Job Information (2 cols × 4 rows) ---
+        exp_str = f"{candidate_experience_years:.1f} years" if candidate_experience_years else "N/A"
+        story.extend(self._candidate_job_info(
+            esc(candidate_name), esc(candidate_email), esc(candidate_phone), exp_str,
+            esc(job_title), esc(jd_employment_type), esc(jd_experience_range), esc(jd_education),
+            styles
+        ))
+
+        # --- Screening Criteria Evaluation ---
+        story.extend(self._criteria_section(score_breakdown, styles))
+
+        # ===================== PAGE 2 =====================
+        story.append(PageBreak())
+
+        # --- Page 2 Header ---
+        story.extend(self._page2_header(esc(candidate_name), esc(job_title), styles))
+
+        # --- Hiring Recommendation ---
+        story.extend(self._hiring_recommendation(
+            esc(candidate_name), overall_score, esc(ai_summary), styles
+        ))
+
+        # --- AI-Powered Insights (Strengths & Gaps) ---
+        story.extend(self._ai_insights(strengths, gaps, styles))
+
+        # --- Scoring Metadata ---
+        story.extend(self._scoring_metadata(esc(scoring_timestamp or ""), esc(scored_by_name), styles))
+
         doc.build(story, canvasmaker=NumberedCanvas)
-
         pdf_data = buffer.getvalue()
         buffer.close()
-
         return pdf_data
 
-    def _create_header(self, candidate_name, job_title, job_id, jd_version, overall_score, required_score, preferred_score, styles):
-        """Create header section with 3-column layout - no borders"""
+    # -------------------------------------------------------------------------
+    # PAGE 1 Sections
+    # -------------------------------------------------------------------------
+
+    def _page1_header(self, styles):
+        """Talentflow + Screening Report + Report Date"""
         elements = []
-
-        # Talentflow logo/header - compact
-        elements.append(Paragraph("<font face='Helvetica-Bold' size=16 color='#2563eb'>Talentflow</font>", styles['base']['Normal']))
-
-        # Orange underline
-        line_table = Table([['']], colWidths=[6.8*inch])
-        line_table.setStyle(TableStyle([
-            ('LINEBELOW', (0, 0), (-1, -1), 2, colors.HexColor('#f59e0b')),
-        ]))
-        elements.append(line_table)
-        elements.append(Spacer(1, 0.08 * inch))
-
-        # Blue header box - compact
+        W = self.W
+        n = styles['base']['Normal']
         date_str = datetime.now().strftime("%d-%m-%Y")
+
         header_data = [[
-            Paragraph("<font face='Helvetica-Bold' size=10 color='#ffffff'>JD-Based Screening Report</font>", styles['base']['Normal']),
-            Paragraph(f"<font face='Helvetica-Bold' size=10 color='#ffffff'>Date: {date_str}</font>", styles['base']['Normal'])
+            Paragraph("<font face='Helvetica-Bold' size=18 color='#2563eb'>Talentflow</font><br/>"
+                       "<font face='Helvetica' size=10 color='#3b82f6'>Screening Report</font>", n),
+            Paragraph(f"<font face='Helvetica' size=9 color='#6b7280'>Report Date</font><br/>"
+                       f"<font face='Helvetica-Bold' size=12 color='#1e3a5f'>{date_str}</font>", n),
         ]]
-        header_table = Table(header_data, colWidths=[4.8*inch, 2*inch])
-        header_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#3b82f6')),
-            ('ALIGN', (0, 0), (0, 0), 'LEFT'),
+        t = Table(header_data, colWidths=[W - 1.5 * inch, 1.5 * inch])
+        t.setStyle(TableStyle([
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
-            ('TOPPADDING', (0, 0), (-1, -1), 6),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-            ('LEFTPADDING', (0, 0), (-1, -1), 12),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 12),
-            ('ROUNDEDCORNERS', [5, 5, 5, 5]),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
         ]))
-        elements.append(header_table)
-        elements.append(Spacer(1, 0.08 * inch))
+        elements.append(t)
 
-        # 3-column layout: Column 1 (Candidate info with labels), Column 2 (Scores with labels), Column 3 (Overall Score)
-
-        # Column 1: Candidate info with labels, Job-ID/Version/Position combined
-        col1_data = [
-            [
-                Paragraph(f"<font face='Helvetica-Bold' size=9 color='#000000'>Name</font>", styles['base']['Normal']),
-                Paragraph(f"<font face='Helvetica' size=9 color='#000000'>: &nbsp; {candidate_name}</font>", styles['base']['Normal'])
-            ],
-            [
-                Paragraph(f"<font face='Helvetica-Bold' size=9 color='#000000'>Job-ID / Version / Position</font>", styles['base']['Normal']),
-                Paragraph(f"<font face='Helvetica' size=9 color='#000000'>: &nbsp; {job_id} / v{jd_version} / {job_title}</font>", styles['base']['Normal'])
-            ]
-        ]
-        col1_table = Table(col1_data, colWidths=[1.8*inch, 2.5*inch])
-        col1_table.setStyle(TableStyle([
-            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-            ('TOPPADDING', (0, 0), (-1, -1), 3),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-            ('LEFTPADDING', (0, 0), (-1, -1), 0),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-        ]))
-
-        # Column 2: Required and Preferred scores with labels
-        col2_data = [
-            [
-                Paragraph(f"<font face='Helvetica-Bold' size=9 color='#000000'>Required Score</font>", styles['base']['Normal']),
-                Paragraph(f"<font face='Helvetica' size=9 color='#000000'>: &nbsp; {int(required_score)}%</font>", styles['base']['Normal'])
-            ],
-            [
-                Paragraph(f"<font face='Helvetica-Bold' size=9 color='#000000'>Preferred Score</font>", styles['base']['Normal']),
-                Paragraph(f"<font face='Helvetica' size=9 color='#000000'>: &nbsp; {int(preferred_score)}%</font>", styles['base']['Normal'])
-            ]
-        ]
-        col2_table = Table(col2_data, colWidths=[1.3*inch, 0.7*inch])
-        col2_table.setStyle(TableStyle([
-            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-            ('TOPPADDING', (0, 0), (-1, -1), 3),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-            ('LEFTPADDING', (0, 0), (-1, -1), 0),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-        ]))
-
-        # Column 3: Overall Score (merged across all rows)
-        col3_content = Paragraph(f"<font face='Helvetica-Bold' size=24 color='#2563eb'>{int(overall_score)}%</font>", styles['base']['Normal'])
-
-        # Combine all 3 columns - Column 3 spans all rows
-        main_data = [[col1_table, col2_table, col3_content]]
-        main_table = Table(main_data, colWidths=[3.8*inch, 2*inch, 1*inch])
-        main_table.setStyle(TableStyle([
-            ('VALIGN', (0, 0), (1, 0), 'TOP'),
-            ('VALIGN', (2, 0), (2, 0), 'MIDDLE'),
-            ('ALIGN', (2, 0), (2, 0), 'RIGHT'),
-            ('TOPPADDING', (0, 0), (-1, -1), 0),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
-            ('LEFTPADDING', (0, 0), (-1, -1), 0),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-        ]))
-        elements.append(main_table)
-        elements.append(Spacer(1, 0.1 * inch))
-
+        # Orange accent line
+        line = Table([['']], colWidths=[W])
+        line.setStyle(TableStyle([('LINEBELOW', (0, 0), (-1, -1), 2, colors.HexColor('#f59e0b'))]))
+        elements.append(line)
+        elements.append(Spacer(1, 0.12 * inch))
         return elements
 
-    def _create_criteria_table(self, score_breakdown, styles):
-        """Create the scoring criteria table"""
+    def _candidate_card(self, candidate_name, job_title, job_id, jd_version, styles):
+        """Blue rounded card – 2 columns × 2 rows for mobile readability"""
         elements = []
+        W = self.W
+        n = styles['base']['Normal']
 
-        # Table header - compact
+        lbl = '<font face="Helvetica-Bold" size=9 color="#2563eb">{}</font>'
+        val = '<font face="Helvetica" size=10 color="#000000">{}</font>'
+        cw = W / 2
+
+        card_data = [
+            [
+                Paragraph(lbl.format("Candidate") + "<br/>" + val.format(candidate_name), n),
+                Paragraph(lbl.format("Position") + "<br/>" + val.format(job_title), n),
+            ],
+            [
+                Paragraph(lbl.format("Job Reference") + "<br/>" + val.format(f"{job_id} / v{jd_version}"), n),
+                Paragraph(lbl.format("Report Type") + "<br/>" + val.format("Screening"), n),
+            ],
+        ]
+        t = Table(card_data, colWidths=[cw, cw])
+        t.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#eff6ff')),
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#bfdbfe')),
+            ('ROUNDEDCORNERS', [6, 6, 6, 6]),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
+            ('LEFTPADDING', (0, 0), (-1, -1), 12),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 12),
+            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#bfdbfe')),
+        ]))
+        elements.append(t)
+        elements.append(Spacer(1, 0.12 * inch))
+        return elements
+
+    def _match_analysis(self, overall, required, preferred, styles):
+        """Match Analysis row: label + 3 score columns"""
+        elements = []
+        W = self.W
+        n = styles['base']['Normal']
+
+        def _score_cell(label, value):
+            """Build a sub-table with label on top, large number below"""
+            cell = Table(
+                [
+                    [Paragraph(f'<font face="Helvetica-Oblique" size=9 color="#2563eb">{label}</font>', n)],
+                    [Paragraph(f'<font face="Helvetica-Bold" size=16 color="#1e3a5f">{value}</font>', n)],
+                ],
+                colWidths=[1.6 * inch]
+            )
+            cell.setStyle(TableStyle([
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('TOPPADDING', (0, 0), (-1, -1), 0),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+                ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+            ]))
+            return cell
+
+        label_w = 1.4 * inch
+        score_w = (W - label_w) / 3
+
+        data = [[
+            Paragraph('<font face="Helvetica-Bold" size=11 color="#1e3a5f">Match<br/>Analysis:</font>', n),
+            _score_cell("Overall Match", f"{int(overall)}%"),
+            _score_cell("Required Criteria", f"{int(required)}%"),
+            _score_cell("Preferred Criteria", f"{int(preferred)}%"),
+        ]]
+        t = Table(data, colWidths=[label_w, score_w, score_w, score_w])
+        t.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f8fafc')),
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e2e8f0')),
+            ('ROUNDEDCORNERS', [4, 4, 4, 4]),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('ALIGN', (1, 0), (-1, -1), 'CENTER'),
+            ('TOPPADDING', (0, 0), (-1, -1), 10),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
+            ('LEFTPADDING', (0, 0), (-1, -1), 12),
+            ('LINEBEFORE', (1, 0), (1, 0), 0.5, colors.HexColor('#e2e8f0')),
+            ('LINEBEFORE', (2, 0), (2, 0), 0.5, colors.HexColor('#e2e8f0')),
+            ('LINEBEFORE', (3, 0), (3, 0), 0.5, colors.HexColor('#e2e8f0')),
+        ]))
+        elements.append(t)
+        elements.append(Spacer(1, 0.15 * inch))
+        return elements
+
+    def _candidate_job_info(self, name, email, phone, experience,
+                            position, emp_type, exp_required, education, styles):
+        """Candidate & Job Information – 2 cols × 4 rows for mobile readability"""
+        elements = []
+        W = self.W
+        n = styles['base']['Normal']
+
+        # Section header bar
+        hdr = Table([[Paragraph(
+            "<font face='Helvetica-Bold' size=11 color='#ffffff'>Candidate &amp; Job Information</font>", n
+        )]], colWidths=[W])
+        hdr.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#1e3a5f')),
+            ('ROUNDEDCORNERS', [6, 6, 0, 0]),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+            ('LEFTPADDING', (0, 0), (-1, -1), 12),
+        ]))
+        elements.append(hdr)
+
+        lbl = '<font face="Helvetica-Bold" size=9 color="#6b7280">{}</font>'
+        val = '<font face="Helvetica" size=10 color="#000000">{}</font>'
+        cw = W / 2
+
+        rows = [
+            [
+                Paragraph(lbl.format("Name") + "<br/>" + val.format(name or "N/A"), n),
+                Paragraph(lbl.format("Email") + "<br/>" + val.format(email or "N/A"), n),
+            ],
+            [
+                Paragraph(lbl.format("Phone") + "<br/>" + val.format(phone or "N/A"), n),
+                Paragraph(lbl.format("Experience") + "<br/>" + val.format(experience or "N/A"), n),
+            ],
+            [
+                Paragraph(lbl.format("Position") + "<br/>" + val.format(position or "N/A"), n),
+                Paragraph(lbl.format("Employment Type / Mode") + "<br/>" + val.format(emp_type or "N/A"), n),
+            ],
+            [
+                Paragraph(lbl.format("Experience Required") + "<br/>" + val.format(exp_required or "N/A"), n),
+                Paragraph(lbl.format("Education") + "<br/>" + val.format(education or "N/A"), n),
+            ],
+        ]
+
+        body = Table(rows, colWidths=[cw, cw])
+        body.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#ffffff')),
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e2e8f0')),
+            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e2e8f0')),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+            ('LEFTPADDING', (0, 0), (-1, -1), 12),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+        ]))
+        elements.append(body)
+        elements.append(Spacer(1, 0.15 * inch))
+        return elements
+
+    def _criteria_section(self, score_breakdown, styles):
+        """Screening Criteria Evaluation – 3 columns: Category | Score | Reasoning"""
+        elements = []
+        W = self.W
+        n = styles['base']['Normal']
+        esc = self._esc
+
+        # Section header bar
+        hdr = Table([[Paragraph(
+            "<font face='Helvetica-Bold' size=11 color='#ffffff'>Screening Criteria Evaluation</font>", n
+        )]], colWidths=[W])
+        hdr.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#1e3a5f')),
+            ('ROUNDEDCORNERS', [6, 6, 0, 0]),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+            ('LEFTPADDING', (0, 0), (-1, -1), 12),
+        ]))
+        elements.append(hdr)
+
+        # 3 columns: Category (with badge) | Rating + Score | Reasoning
+        cat_w = 1.6 * inch
+        score_w = 1.1 * inch
+        reason_w = W - cat_w - score_w
+
         table_data = [[
-            Paragraph("<font face='Helvetica-Bold' size=8 color='#1e3a8a'>Evaluation<br/>Category</font>", styles['base']['Normal']),
-            Paragraph("<font face='Helvetica-Bold' size=8 color='#1e3a8a'>Rating<br/>Range</font>", styles['base']['Normal']),
-            Paragraph("<font face='Helvetica-Bold' size=8 color='#1e3a8a'>Score Reasoning</font>", styles['base']['Normal']),
-            Paragraph("<font face='Helvetica-Bold' size=8 color='#1e3a8a'>Total<br/>Score</font>", styles['base']['Normal'])
+            Paragraph("<font face='Helvetica-Bold' size=9 color='#1e3a5f'>Category</font>", n),
+            Paragraph("<font face='Helvetica-Bold' size=9 color='#1e3a5f'>Score</font>", n),
+            Paragraph("<font face='Helvetica-Bold' size=9 color='#1e3a5f'>Reasoning</font>", n),
         ]]
 
-        # Add each criterion
+        wrap_style = ParagraphStyle('CriteriaWrap', parent=n, fontSize=9, leading=13,
+                                    wordWrap='CJK')
+
         for item in score_breakdown:
             category = item.get('category', 'N/A')
-            score = item.get('score', 0)
             rating = item.get('rating', 0)
+            score = item.get('score', 0)
             reasoning = item.get('reasoning', 'No reasoning provided')
             requirement = item.get('requirement', 'Required')
 
-            # Calculate rating from score if rating is not provided
-            # Score is a percentage (0-100), rating should be out of 10
             if rating == 0 and score > 0:
                 rating = min(10, round(score / 10))
 
-            # Determine rating label and colors (text color + background color)
-            rating_label, rating_text_color, rating_bg_color = self._get_rating_label_and_colors(rating)
+            rating_label, rt_color, rt_bg = self._get_rating_colors(rating)
 
-            # Get requirement badge colors - matching reference
+            # Requirement badge
             if requirement == "Required":
-                req_text_color = "#dc2626"  # Red text
-                req_bg_color = "#fee2e2"    # Light red background
+                req_tc, req_bg = "#dc2626", "#fee2e2"
             else:
-                req_text_color = "#7c3aed"  # Purple text
-                req_bg_color = "#f3e8ff"    # Light purple background
+                req_tc, req_bg = "#7c3aed", "#f3e8ff"
 
-            # Category cell with rounded requirement badge
-            category_text = Paragraph(f"<font face='Helvetica-Bold' size=8 color='#000000'>{category}</font>", styles['base']['Normal'])
-            req_badge = RoundedBadge(requirement, req_text_color, req_bg_color, font_size=7, padding_x=6, padding_y=3)
-            category_cell = Table([[category_text], [req_badge]], colWidths=[1.1*inch])
-            category_cell.setStyle(TableStyle([
-                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+            cat_text = Paragraph(f"<font face='Helvetica-Bold' size=9>{esc(category)}</font>", n)
+            req_badge = RoundedBadge(requirement, req_tc, req_bg, font_size=7, padding_x=5, padding_y=2)
+            rating_badge = RoundedBadge(rating_label, rt_color, rt_bg, font_size=7, padding_x=5, padding_y=2)
+
+            cat_cell = Table([[cat_text], [Spacer(1, 2)], [req_badge]], colWidths=[cat_w - 0.2 * inch])
+            cat_cell.setStyle(TableStyle([
                 ('VALIGN', (0, 0), (-1, -1), 'TOP'),
                 ('TOPPADDING', (0, 0), (-1, -1), 0),
                 ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
@@ -400,181 +482,276 @@ class PDFScorecardService:
                 ('RIGHTPADDING', (0, 0), (-1, -1), 0),
             ]))
 
-            # Rating cell with rounded colored badge
-            rating_badge = RoundedBadge(rating_label, rating_text_color, rating_bg_color, font_size=8, padding_x=8, padding_y=4)
+            score_cell = Table([
+                [Paragraph(f"<font face='Helvetica-Bold' size=10>{rating}/10</font>", n)],
+                [Spacer(1, 2)],
+                [rating_badge],
+            ], colWidths=[score_w - 0.2 * inch])
+            score_cell.setStyle(TableStyle([
+                ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                ('TOPPADDING', (0, 0), (-1, -1), 0),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
+                ('LEFTPADDING', (0, 0), (-1, -1), 0),
+                ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+            ]))
 
             table_data.append([
-                category_cell,
-                rating_badge,
-                Paragraph(f'<font face="Helvetica" size=8 color="#000000">{reasoning}</font>', styles['base']['Normal']),
-                Paragraph(f"<font face='Helvetica-Bold' size=8 color='#000000'>{rating}/10</font>", styles['base']['Normal'])
+                cat_cell,
+                score_cell,
+                Paragraph(f'<font face="Helvetica" size=9 color="#374151">{esc(reasoning)}</font>',
+                          wrap_style),
             ])
 
-        # Create table
-        criteria_table = Table(
-            table_data,
-            colWidths=[1.2*inch, 1.1*inch, 3.8*inch, 0.7*inch]
-        )
-
-        # Style the table - compact for one page
-        style = [
+        criteria_table = Table(table_data, colWidths=[cat_w, score_w, reason_w])
+        style_cmds = [
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#dbeafe')),
-            ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
-            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 0), (-1, 0), 8),
-            ('BOTTOMPADDING', (0, 0), (-1, 0), 4),
-            ('TOPPADDING', (0, 0), (-1, 0), 4),
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#3b82f6')),
-            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#cbd5e1')),
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#bfdbfe')),
+            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e2e8f0')),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-            ('LEFTPADDING', (0, 0), (-1, -1), 5),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 5),
-            ('TOPPADDING', (0, 1), (-1, -1), 4),
-            ('BOTTOMPADDING', (0, 1), (-1, -1), 4),
+            ('TOPPADDING', (0, 0), (-1, 0), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
+            ('LEFTPADDING', (0, 0), (-1, -1), 8),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 8),
+            ('TOPPADDING', (0, 1), (-1, -1), 6),
+            ('BOTTOMPADDING', (0, 1), (-1, -1), 6),
         ]
-
-        # White background for all data rows - matching reference
         for i in range(1, len(table_data)):
-            style.append(('BACKGROUND', (0, i), (-1, i), colors.white))
-
-        criteria_table.setStyle(TableStyle(style))
+            style_cmds.append(('BACKGROUND', (0, i), (-1, i), colors.white))
+        criteria_table.setStyle(TableStyle(style_cmds))
         elements.append(criteria_table)
-
         return elements
 
-    def _get_rating_label_and_colors(self, rating):
-        """Get rating label and colors - matching reference exactly"""
-        if rating >= 9:
-            # Excellent - Green (matching reference)
-            return "Excellent", "#15803d", "#dcfce7"  # Green text, light green bg
-        elif rating >= 7:
-            # Average - Yellow/Amber (matching reference)
-            return "Average", "#b45309", "#fef3c7"  # Amber text, light yellow bg
-        elif rating >= 5:
-            # Good - Blue
-            return "Good", "#1d4ed8", "#dbeafe"  # Blue text, light blue bg
-        elif rating >= 3:
-            # Below Average - Pink/Orange (matching reference)
-            return "Below Average", "#c2410c", "#fed7aa"  # Orange text, light orange bg
-        else:
-            # Poor - Red
-            return "Poor", "#991b1b", "#fee2e2"  # Red text, light red bg
+    # -------------------------------------------------------------------------
+    # PAGE 2 Sections
+    # -------------------------------------------------------------------------
 
-    def _create_recommendation_section(self, candidate_name, overall_score, required_score, styles):
-        """Create screening recommendation section - matching reference exactly"""
+    def _page2_header(self, candidate_name, job_title, styles):
+        """Mini header for page 2: Talentflow ... Candidate + Position (right)"""
         elements = []
+        W = self.W
+        n = styles['base']['Normal']
 
-        # Determine eligibility dynamically based on overall score
-        if overall_score >= 50:  # Passing grade threshold
+        right_style = ParagraphStyle('p2right', parent=n, alignment=TA_RIGHT)
+        data = [[
+            Paragraph("<font face='Helvetica-Bold' size=14 color='#2563eb'>Talentflow</font>", n),
+            Paragraph(
+                f"<font face='Helvetica-Bold' size=10 color='#1e3a5f'>{candidate_name}</font><br/>"
+                f"<font face='Helvetica' size=9 color='#6b7280'>{job_title}</font>",
+                right_style
+            ),
+        ]]
+        t = Table(data, colWidths=[W - 2.5 * inch, 2.5 * inch])
+        t.setStyle(TableStyle([
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('ALIGN', (1, 0), (1, 0), 'RIGHT'),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+        ]))
+        elements.append(t)
+
+        # Blue + orange accent line
+        line = Table([['']], colWidths=[W])
+        line.setStyle(TableStyle([('LINEBELOW', (0, 0), (-1, -1), 2, colors.HexColor('#3b82f6'))]))
+        elements.append(line)
+        elements.append(Spacer(1, 0.2 * inch))
+        return elements
+
+    def _hiring_recommendation(self, candidate_name, overall_score, ai_summary, styles):
+        """Hiring Recommendation card with green left border"""
+        elements = []
+        W = self.W
+        n = styles['base']['Normal']
+
+        # Determine status
+        if overall_score >= 50:
             status = "Eligible"
-            status_color = "#16a34a"  # Green
+            status_color = "#16a34a"
+            icon_bg = "#16a34a"
         else:
             status = "Not Eligible"
-            status_color = "#dc2626"  # Red
+            status_color = "#dc2626"
+            icon_bg = "#dc2626"
 
-        # Section header - compact
-        elements.append(Paragraph("<font face='Helvetica-Bold' size=11 color='#2563eb'>Screening Recommendation</font>", styles['section_header']))
-        elements.append(Spacer(1, 0.05 * inch))
+        # Icon + Title row
+        icon = CircleIcon(icon_bg, "\u2713", "#ffffff", size=24)
+        title_para = Paragraph(
+            f"<font face='Helvetica-Bold' size=13 color='{status_color}'>Hiring Recommendation</font><br/>"
+            f"<font face='Helvetica-Bold' size=10 color='{status_color}'>Status: {status}</font>",
+            n
+        )
+        title_row = Table([[icon, title_para]], colWidths=[0.45 * inch, W - 0.85 * inch])
+        title_row.setStyle(TableStyle([
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('LEFTPADDING', (0, 0), (-1, -1), 0),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+        ]))
 
-        # Recommendation text - better readability with word spacing
-        recommendation_text = (
-            f"<font face='Helvetica' size=9 color='#000000'>"
-            f"According to the JD screening criteria, candidate "
-            f"<b>{candidate_name}</b> achieved an overall score of "
-            f"<b>{int(overall_score)}%</b> and is considered as "
-            f"<b><font color='{status_color}'>{status}</font></b>."
-            f"</font>"
+        # Recommendation text
+        rec_text = (
+            f"Based on comprehensive JD-based screening criteria, candidate "
+            f"<b>{candidate_name}</b> has achieved an overall score of <b>{int(overall_score)}%</b>, "
+        )
+        if overall_score >= 50:
+            rec_text += (
+                "successfully meeting all required and preferred qualification thresholds. "
+                "The candidate demonstrates strong alignment with the position requirements and is "
+                "recommended to proceed to the next stage of the hiring process."
+            )
+        else:
+            rec_text += (
+                "which is below the required qualification thresholds. "
+                "The candidate may need further evaluation or may not be suitable for this position at this time."
+            )
+
+        rec_para = Paragraph(
+            f'<font face="Helvetica" size=10 color="#374151">{rec_text}</font>',
+            ParagraphStyle('rec', parent=n, leading=15, wordWrap='CJK')
         )
 
-        # Recommendation box - better spacing
-        rec_paragraph = Paragraph(recommendation_text, styles['body_text'])
-        rec_table = Table([[rec_paragraph]], colWidths=[6.8*inch])
-        rec_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#eff6ff')),
-            ('LINEBEFORE', (0, 0), (0, -1), 3, colors.HexColor('#3b82f6')),
-            ('TOPPADDING', (0, 0), (-1, -1), 8),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
-            ('LEFTPADDING', (0, 0), (-1, -1), 12),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 12),
+        # Outer card with green left border
+        inner = Table([[title_row], [Spacer(1, 4)], [rec_para]], colWidths=[W - 0.5 * inch])
+        inner.setStyle(TableStyle([
+            ('LEFTPADDING', (0, 0), (-1, -1), 0),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+            ('TOPPADDING', (0, 0), (-1, -1), 2),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
         ]))
-        elements.append(rec_table)
 
+        card = Table([[inner]], colWidths=[W])
+        card.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f0fdf4')),
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#bbf7d0')),
+            ('LINEBEFORE', (0, 0), (0, -1), 4, colors.HexColor('#16a34a')),
+            ('ROUNDEDCORNERS', [6, 6, 6, 6]),
+            ('TOPPADDING', (0, 0), (-1, -1), 14),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 14),
+            ('LEFTPADDING', (0, 0), (-1, -1), 16),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 14),
+        ]))
+        elements.append(card)
+        elements.append(Spacer(1, 0.2 * inch))
         return elements
 
-    def _create_strengths_gaps_section(self, strengths, gaps, styles):
-        """Create strengths and gaps section"""
+    def _ai_insights(self, strengths, gaps, styles):
+        """Strengths & Weaknesses card with purple left border"""
         elements = []
+        W = self.W
+        n = styles['base']['Normal']
+        esc = self._esc
 
-        # Create two-column layout for strengths and gaps - lighter colors
-        col_data = []
+        # Icon + Title row
+        ai_badge = RoundedBadge("AI", "#ffffff", "#7c3aed", font_size=10, padding_x=8, padding_y=5)
+        title_para = Paragraph(
+            "<font face='Helvetica-Bold' size=13 color='#7c3aed'>Strengths &amp; Weaknesses</font>", n
+        )
+        title_row = Table([[ai_badge, title_para]], colWidths=[0.5 * inch, W - 0.95 * inch])
+        title_row.setStyle(TableStyle([
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ]))
 
-        # Strengths column - softer green
-        strengths_content = '<font size=9 color="#059669"><b>✓ Key Strengths</b></font><br/><br/>'
+        # Strengths column
+        s_header = '<font face="Helvetica-Bold" size=10 color="#16a34a">Strengths</font><br/><br/>'
+        s_items = ""
         if strengths:
-            for strength in strengths[:5]:  # Limit to 5 items
-                strengths_content += f'<font size=8 color="#374151">• {strength}</font><br/>'
+            for s in strengths:
+                s_text = s if isinstance(s, str) else str(s)
+                s_items += f'<font face="Helvetica" size=9 color="#374151">\u2713 &nbsp;{esc(s_text)}</font><br/>'
         else:
-            strengths_content += '<font size=8 color="#9ca3af">No specific strengths identified</font>'
+            s_items = '<font face="Helvetica" size=9 color="#9ca3af">No specific strengths identified</font>'
 
-        # Gaps column - softer amber/orange
-        gaps_content = '<font size=9 color="#d97706"><b>⚠ Areas for Improvement</b></font><br/><br/>'
+        # Weaknesses column
+        g_header = '<font face="Helvetica-Bold" size=10 color="#dc2626">Weaknesses</font><br/><br/>'
+        g_items = ""
         if gaps:
-            for gap in gaps[:5]:  # Limit to 5 items
-                gaps_content += f'<font size=8 color="#374151">• {gap}</font><br/>'
+            for g in gaps:
+                g_text = g if isinstance(g, str) else str(g)
+                g_items += f'<font face="Helvetica" size=9 color="#374151">\u2717 &nbsp;{esc(g_text)}</font><br/>'
         else:
-            gaps_content += '<font size=8 color="#9ca3af">No significant gaps identified</font>'
+            g_items = '<font face="Helvetica" size=9 color="#9ca3af">No weaknesses identified</font>'
 
-        col_data = [[
-            Paragraph(strengths_content, styles['body_text']),
-            Paragraph(gaps_content, styles['body_text'])
-        ]]
-
-        col_table = Table(col_data, colWidths=[3.4*inch, 3.4*inch])
-        col_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (0, 0), colors.HexColor('#f0fdf4')),  # Very light green
-            ('BACKGROUND', (1, 0), (1, 0), colors.HexColor('#fffbeb')),  # Very light amber
-            ('BOX', (0, 0), (0, 0), 1, colors.HexColor('#86efac')),  # Light green border
-            ('BOX', (1, 0), (1, 0), 1, colors.HexColor('#fcd34d')),  # Light amber border
+        col_w = (W - 0.6 * inch) / 2
+        cols = Table([
+            [
+                Paragraph(s_header + s_items, ParagraphStyle('s', parent=n, leading=15, wordWrap='CJK')),
+                Paragraph(g_header + g_items, ParagraphStyle('g', parent=n, leading=15, wordWrap='CJK')),
+            ]
+        ], colWidths=[col_w, col_w])
+        cols.setStyle(TableStyle([
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-            ('TOPPADDING', (0, 0), (-1, -1), 10),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
-            ('LEFTPADDING', (0, 0), (-1, -1), 10),
+            ('LEFTPADDING', (0, 0), (-1, -1), 0),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 4),
+        ]))
+
+        # Outer card with purple left border
+        inner = Table([[title_row], [Spacer(1, 6)], [cols]], colWidths=[W - 0.5 * inch])
+        inner.setStyle(TableStyle([
+            ('LEFTPADDING', (0, 0), (-1, -1), 0),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+            ('TOPPADDING', (0, 0), (-1, -1), 2),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
+        ]))
+
+        card = Table([[inner]], colWidths=[W])
+        card.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#faf5ff')),
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e9d5ff')),
+            ('LINEBEFORE', (0, 0), (0, -1), 4, colors.HexColor('#7c3aed')),
+            ('ROUNDEDCORNERS', [6, 6, 6, 6]),
+            ('TOPPADDING', (0, 0), (-1, -1), 14),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 14),
+            ('LEFTPADDING', (0, 0), (-1, -1), 16),
+            ('RIGHTPADDING', (0, 0), (-1, -1), 14),
+        ]))
+        elements.append(card)
+        elements.append(Spacer(1, 0.25 * inch))
+        return elements
+
+    def _scoring_metadata(self, scoring_timestamp, scored_by_name, styles):
+        """Scored On / Scored By box at bottom of page 2"""
+        elements = []
+        W = self.W
+        n = styles['base']['Normal']
+
+        if not scoring_timestamp and not scored_by_name:
+            return elements
+
+        lbl = '<font face="Helvetica" size=9 color="#6b7280">{}</font>'
+        val = '<font face="Helvetica-Bold" size=11 color="#1e3a5f">{}</font>'
+
+        data = [[
+            Paragraph(lbl.format("Scored On") + "<br/>" + val.format(scoring_timestamp or "N/A"), n),
+            Paragraph(lbl.format("Scored By") + "<br/>" + val.format(scored_by_name or "N/A"), n),
+        ]]
+        t = Table(data, colWidths=[W / 2, W / 2])
+        t.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e2e8f0')),
+            ('LINEBEFORE', (1, 0), (1, 0), 0.5, colors.HexColor('#e2e8f0')),
+            ('ROUNDEDCORNERS', [6, 6, 6, 6]),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 12),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
+            ('LEFTPADDING', (0, 0), (-1, -1), 14),
             ('RIGHTPADDING', (0, 0), (-1, -1), 10),
         ]))
-        elements.append(col_table)
-
+        elements.append(t)
         return elements
 
-    def _create_ai_evaluation_section(self, ai_summary, styles):
-        """Create AI Resume Evaluation section - matching reference"""
-        elements = []
+    # -------------------------------------------------------------------------
+    # Helpers
+    # -------------------------------------------------------------------------
 
-        # Section header - compact
-        elements.append(Paragraph("<font face='Helvetica-Bold' size=11 color='#2563eb'>AI Resume Evaluation</font>", styles['section_header']))
-        elements.append(Spacer(1, 0.05 * inch))
-
-        # Format AI summary with better spacing
-        if ai_summary and ai_summary != "No evaluation available":
-            paragraphs = ai_summary.split('\n')
-            formatted_text = '<br/><br/>'.join([p.strip() for p in paragraphs if p.strip()])
+    def _get_rating_colors(self, rating):
+        """Return (label, text_color, bg_color) for rating badges"""
+        if rating >= 9:
+            return "Excellent", "#15803d", "#dcfce7"
+        elif rating >= 7:
+            return "Average", "#b45309", "#fef3c7"
+        elif rating >= 5:
+            return "Good", "#1d4ed8", "#dbeafe"
+        elif rating >= 3:
+            return "Below Average", "#c2410c", "#fed7aa"
         else:
-            formatted_text = "AI evaluation is being processed. Please check back later for detailed insights."
-
-        # AI evaluation box - better spacing
-        ai_content = f'<font face="Helvetica" size=9 color="#000000">{formatted_text}</font>'
-
-        ai_table = Table([[Paragraph(ai_content, styles['body_text'])]], colWidths=[6.8*inch])
-        ai_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#eff6ff')),
-            ('LINEBEFORE', (0, 0), (0, -1), 3, colors.HexColor('#3b82f6')),
-            ('TOPPADDING', (0, 0), (-1, -1), 8),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
-            ('LEFTPADDING', (0, 0), (-1, -1), 12),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 12),
-        ]))
-        elements.append(ai_table)
-
-        return elements
+            return "Poor", "#991b1b", "#fee2e2"
 
 
 # Singleton instance

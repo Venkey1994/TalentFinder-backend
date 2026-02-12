@@ -3315,6 +3315,35 @@ async def update_user(
     except Exception as e:
         print(f"[AUDIT] Failed to log user update: {e}")
 
+    # Log role change separately if role was changed
+    if is_role_changing:
+        try:
+            old_role = existing_user.get("role", "")
+            new_role = user.get("role", "")
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_ROLE_CHANGE,
+                entity_type="user",
+                entity_id=user_id,
+                details={
+                    "target_user_email": user.get("email"),
+                    "target_user_name": user.get("full_name"),
+                    "old_role": old_role,
+                    "new_role": new_role,
+                    "changed_by_id": str(current_user.id),
+                    "changed_by_email": current_user.email,
+                    "changed_by_name": current_user.name or current_user.email,
+                },
+                ip_address=get_client_ip(req),
+                user_agent=req.headers.get("user-agent"),
+                auto_commit=True,
+            )
+            print(f"[AUDIT] ✅ Logged role change: {old_role} → {new_role} for user {user.get('email')}")
+        except Exception as e:
+            print(f"[AUDIT] Failed to log role change: {e}")
+
     # Log activity (fire-and-forget, won't block or affect transaction)
     log_user_updated(
         tenant_id=current_user.tenant_id,
@@ -3404,7 +3433,16 @@ async def deactivate_user_post(
             action=AuditAction.USER_DEACTIVATE,
             entity_type="user",
             entity_id=user_id,
-            details={"email": user_info.get("email") if user_info else None},
+            details={
+                "target_user_email": user_info.get("email") if user_info else None,
+                "target_user_name": user_info.get("full_name") if user_info else None,
+                "target_user_role": user_info.get("role") if user_info else None,
+                "old_status": "active",
+                "new_status": "inactive",
+                "deactivated_by_id": str(current_user.id),
+                "deactivated_by_email": current_user.email,
+                "deactivated_by_name": current_user.name or current_user.email,
+            },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
@@ -3484,7 +3522,16 @@ async def deactivate_user(
             action=AuditAction.USER_DEACTIVATE,
             entity_type="user",
             entity_id=user_id,
-            details={"email": user_info.get("email") if user_info else None},
+            details={
+                "target_user_email": user_info.get("email") if user_info else None,
+                "target_user_name": user_info.get("full_name") if user_info else None,
+                "target_user_role": user_info.get("role") if user_info else None,
+                "old_status": "active",
+                "new_status": "inactive",
+                "deactivated_by_id": str(current_user.id),
+                "deactivated_by_email": current_user.email,
+                "deactivated_by_name": current_user.name or current_user.email,
+            },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
@@ -3547,7 +3594,16 @@ async def activate_user(
             action=AuditAction.USER_ACTIVATE,
             entity_type="user",
             entity_id=user_id,
-            details={"email": user_info.get("email") if user_info else None},
+            details={
+                "target_user_email": user_info.get("email") if user_info else None,
+                "target_user_name": user_info.get("full_name") if user_info else None,
+                "target_user_role": user_info.get("role") if user_info else None,
+                "old_status": "inactive",
+                "new_status": "active",
+                "activated_by_id": str(current_user.id),
+                "activated_by_email": current_user.email,
+                "activated_by_name": current_user.name or current_user.email,
+            },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )

@@ -5,6 +5,7 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.responses import Response
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from contextlib import asynccontextmanager
 import traceback
 import asyncio
@@ -335,6 +336,14 @@ app.add_middleware(
     expose_headers=["*"],
 )
 
+# ---------------------------
+# PROXY HEADERS MIDDLEWARE
+# ---------------------------
+# Trusts X-Forwarded-For and X-Forwarded-Proto from reverse proxy (Nginx)
+# This makes request.client.host return the real client IP instead of 127.0.0.1
+print("[STARTUP] Applying ProxyHeadersMiddleware (trusted_hosts=['*'])")
+app.add_middleware(ProxyHeadersMiddleware, trusted_hosts="*")
+
 
 # ---------------------------
 # CORS RESPONSE HELPER
@@ -514,5 +523,7 @@ if __name__ == "__main__":
         "app.main:app",
         host="0.0.0.0",
         port=8000,
-        reload=True
+        reload=True,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
     )
