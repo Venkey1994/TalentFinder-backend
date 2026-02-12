@@ -526,6 +526,7 @@ async def get_current_user(
         allowed_paths_for_inactive = [
             "/subscription/",      # All subscription endpoints (select-plan, queued-upgrades, etc.)
             "/addons/",            # Plan settings, free trial info
+            "/settings/company-settings",  # Get expired plan details for renewal
             "/auth/me",            # User info needed for renewal
             "/auth/logout",        # Allow logout
         ]
