@@ -17,6 +17,8 @@ import json
 import logging
 
 from app.config import settings
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 logger = logging.getLogger(__name__)
 
@@ -631,28 +633,20 @@ class PlanDowngradeService:
                 "read_only_enforced": read_only_enforced,
                 "violations": violations,
                 "downgrade_timestamp": datetime.utcnow().isoformat(),
+                "downgraded_by_id": str(downgraded_by) if downgraded_by else None,
             }
 
-            await self.db.execute(
-                text("""
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action,
-                        entity_type, entity_id, details, created_at
-                    ) VALUES (
-                        :id, :tenant_id, :user_id, 'plan_downgrade',
-                        'subscription', :entity_id, :details, :created_at
-                    )
-                """),
-                {
-                    "id": uuid4(),
-                    "tenant_id": tenant_id,
-                    "user_id": downgraded_by,
-                    "entity_id": tenant_id,
-                    "details": json.dumps(audit_details),
-                    "created_at": datetime.utcnow(),
-                }
+            await log_audit(
+                db=self.db,
+                tenant_id=tenant_id,
+                user_id=downgraded_by,
+                action=AuditAction.PLAN_DOWNGRADE,
+                entity_type="subscription",
+                entity_id=tenant_id,
+                details=audit_details,
+                auto_commit=True,
             )
-            await self.db.commit()
+            logger.info(f"[PS06] Logged plan downgrade audit: {previous_plan_name} -> {new_plan_name}")
 
         except Exception as e:
             logger.error(f"[PS06] Failed to log downgrade audit: {e}")
@@ -676,26 +670,16 @@ class PlanDowngradeService:
                 "timestamp": datetime.utcnow().isoformat(),
             }
 
-            await self.db.execute(
-                text("""
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action,
-                        entity_type, entity_id, details, created_at
-                    ) VALUES (
-                        :id, :tenant_id, :user_id, 'read_only_mode_enabled',
-                        'tenant', :entity_id, :details, :created_at
-                    )
-                """),
-                {
-                    "id": uuid4(),
-                    "tenant_id": tenant_id,
-                    "user_id": downgraded_by,
-                    "entity_id": tenant_id,
-                    "details": json.dumps(audit_details),
-                    "created_at": datetime.utcnow(),
-                }
+            await log_audit(
+                db=self.db,
+                tenant_id=tenant_id,
+                user_id=downgraded_by,
+                action=AuditAction.READ_ONLY_MODE_ENABLED,
+                entity_type="tenant",
+                entity_id=tenant_id,
+                details=audit_details,
+                auto_commit=True,
             )
-            await self.db.commit()
             logger.warning(f"[PS06] Read-only mode enabled for tenant {tenant_id}")
 
         except Exception as e:
@@ -712,28 +696,19 @@ class PlanDowngradeService:
                 "event": "compliance_restored",
                 "message": "Usage is now within plan limits. Read-only mode disabled.",
                 "timestamp": datetime.utcnow().isoformat(),
+                "restored_by_id": str(restored_by) if restored_by else None,
             }
 
-            await self.db.execute(
-                text("""
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action,
-                        entity_type, entity_id, details, created_at
-                    ) VALUES (
-                        :id, :tenant_id, :user_id, 'compliance_restored',
-                        'tenant', :entity_id, :details, :created_at
-                    )
-                """),
-                {
-                    "id": uuid4(),
-                    "tenant_id": tenant_id,
-                    "user_id": restored_by,
-                    "entity_id": tenant_id,
-                    "details": json.dumps(audit_details),
-                    "created_at": datetime.utcnow(),
-                }
+            await log_audit(
+                db=self.db,
+                tenant_id=tenant_id,
+                user_id=restored_by,
+                action=AuditAction.COMPLIANCE_RESTORED,
+                entity_type="tenant",
+                entity_id=tenant_id,
+                details=audit_details,
+                auto_commit=True,
             )
-            await self.db.commit()
             logger.info(f"[PS06] Compliance restored for tenant {tenant_id}")
 
         except Exception as e:
@@ -762,26 +737,16 @@ async def log_blocked_action_audit(
             "reason": "Account is in read-only mode due to usage exceeding plan limits.",
         }
 
-        await db.execute(
-            text("""
-                INSERT INTO audit_logs (
-                    id, tenant_id, user_id, action,
-                    entity_type, entity_id, details, created_at
-                ) VALUES (
-                    :id, :tenant_id, :user_id, 'action_blocked_read_only',
-                    'tenant', :entity_id, :details, :created_at
-                )
-            """),
-            {
-                "id": uuid4(),
-                "tenant_id": tenant_id,
-                "user_id": user_id,
-                "entity_id": tenant_id,
-                "details": json.dumps(audit_details),
-                "created_at": datetime.utcnow(),
-            }
+        await log_audit(
+            db=db,
+            tenant_id=tenant_id,
+            user_id=user_id,
+            action=AuditAction.ACTION_BLOCKED_READ_ONLY,
+            entity_type="tenant",
+            entity_id=tenant_id,
+            details=audit_details,
+            auto_commit=True,
         )
-        await db.commit()
         logger.warning(f"[PS06] Blocked action logged: tenant={tenant_id}, action={action_attempted}")
 
     except Exception as e:
