@@ -33,6 +33,7 @@ from app.schemas.assessment import (
     CandidateAssessmentStart,
     AssessmentProgressResponse,
     CandidateAnswerSubmit,
+    CandidateAnswerDraftSave,
     # New schemas for 6 APIs
     AssessmentStatsResponse,
     AssessmentCloneRequest,
@@ -824,14 +825,16 @@ async def get_assessment(
             detail="Assessment not found",
         )
 
-    # Fetch JD title for response
+    # Fetch JD title and job_id for response
     from app.models.job_description import JobDescription
     from sqlalchemy import func
 
     jd_result = await db.execute(
-        select(JobDescription.title).where(JobDescription.id == assessment.jd_id)
+        select(JobDescription.title, JobDescription.job_id).where(JobDescription.id == assessment.jd_id)
     )
-    jd_title = jd_result.scalar() or "Unknown"
+    jd_row = jd_result.fetchone()
+    jd_title = jd_row[0] if jd_row else "Unknown"
+    jd_short_id = jd_row[1] if jd_row else None  # job_id is the JD's short ID (e.g., JD-001)
 
     # Count invitations for this assessment
     invitations_count_result = await db.execute(
@@ -962,13 +965,29 @@ async def get_assessment(
     avg_coding_score = round(sum(coding_scores) / len(coding_scores), 1) if coding_scores else None
     avg_time_seconds = round(sum(time_taken_list) / len(time_taken_list)) if time_taken_list else None
 
+    # Generate short_id from sequence_number
+    seq_num = getattr(assessment, 'sequence_number', None)
+    short_id = f"AS-{str(seq_num).zfill(3)}" if seq_num else None
+
+    # Fetch creator name
+    from app.models.user import User
+    user_result = await db.execute(
+        select(User.email).where(User.id == assessment.created_by)
+    )
+    user_email = user_result.scalar()
+    created_by_name = user_email.split('@')[0] if user_email else "System"
+
     return AssessmentResponse(
         id=assessment.id,
         tenant_id=assessment.tenant_id,
         jd_id=assessment.jd_id,
         jd_title=jd_title,
+        jd_short_id=jd_short_id,
+        jd_version=getattr(assessment, 'jd_version', None),
         created_by=assessment.created_by,
-        created_by_name=None,
+        created_by_name=created_by_name,
+        sequence_number=seq_num,
+        short_id=short_id,
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
@@ -3623,14 +3642,46 @@ async def start_candidate_assessment(
     return progress
 
 
+@router.post("/candidate/answer/draft")
+async def save_candidate_answer_draft(
+    request: CandidateAnswerDraftSave,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Save answer as draft (not locked, can be edited).
+    This allows candidates to save progress without final submission.
+    Auto-saves happen periodically or when user makes changes.
+    """
+    assessment_service = AssessmentService(db)
+    result = await assessment_service.save_answer_draft(
+        question_id=request.question_id,
+        answer_text=request.answer_text,
+        selected_options=request.selected_options,
+        code_submission=request.code_submission,
+        code_language=request.code_language,
+    )
+
+    if not result:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not save answer draft",
+        )
+
+    return {
+        "success": True,
+        "message": "Draft saved successfully",
+        "auto_saved_at": result.updated_at.isoformat() if result.updated_at else None,
+    }
+
+
 @router.post("/candidate/answer")
 async def submit_candidate_answer(
     request: CandidateAnswerSubmit,
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Submit answer for a question.
-    Auto-saves progress.
+    Submit final answer for a question (locked, cannot be edited).
+    This is called when user clicks "Submit" button.
     """
     assessment_service = AssessmentService(db)
     result = await assessment_service.submit_answer(

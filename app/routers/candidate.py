@@ -4,7 +4,7 @@ Candidate Assessment Router
 Public endpoints for candidates taking assessments.
 Authentication is token-based (invitation_token), not JWT.
 """
-from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks
+from fastapi import APIRouter, HTTPException, Request, Depends, BackgroundTasks, status
 from pydantic import BaseModel, EmailStr
 from typing import Optional, List, Dict, Any
 from uuid import UUID
@@ -12,6 +12,7 @@ import uuid as uuid_module
 from datetime import datetime, timedelta
 from sqlalchemy import select, update, or_, delete
 from sqlalchemy.orm import joinedload
+from sqlalchemy.ext.asyncio import AsyncSession
 import asyncio
 
 from app.models.assessment import (
@@ -26,6 +27,7 @@ from app.models.assessment import (
 )
 from app.models.job_description import JobDescription
 from app.tenant_db import TenantDatabaseManager
+from app.database import get_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_client_ip
@@ -44,6 +46,62 @@ from app.agents.scoring_agent import (
 )
 
 router = APIRouter(tags=["Candidate Assessment"])
+
+
+# ==================== COMPILER AVAILABILITY ====================
+# NOTE: LANGUAGE_VERSIONS is defined later in this file (around line 4915)
+# It contains the actual list of languages with Piston compiler support
+
+def get_languages_with_compilers() -> List[str]:
+    """
+    Returns list of languages that have compilers available.
+    Uses the LANGUAGE_VERSIONS dictionary which contains the actual Piston compiler mappings.
+
+    Languages WITHOUT compilers (code review only):
+    - agno, langchain, tensorflow, pytorch, react, angular, etc.
+    """
+    # This will be populated from LANGUAGE_VERSIONS later in the file
+    # For now, return the keys that we know exist in LANGUAGE_VERSIONS
+    return [
+        "python", "python3",
+        "javascript", "js",
+        "java",
+        "typescript", "ts",
+        "cpp", "c++", "c",
+        "csharp", "cs",
+        "go",
+        "rust",
+        "ruby",
+        "php",
+        "kotlin",
+        "swift",
+        "sql"
+    ]
+
+
+def has_any_compiler_available(coding_languages: List[str]) -> bool:
+    """
+    Check if ANY of the provided languages have compilers available.
+    Returns True if at least one language has a compiler, False otherwise.
+
+    This function checks against the actual LANGUAGE_VERSIONS dictionary
+    used by the Piston API executor.
+    """
+    if not coding_languages:
+        return False
+
+    compiler_languages = get_languages_with_compilers()
+
+    # Check if any language (case-insensitive) has a compiler
+    for lang in coding_languages:
+        lang_lower = lang.lower().strip()
+        if lang_lower in compiler_languages:
+            print(f"[COMPILER-CHECK] ✅ Language '{lang}' HAS compiler available (Piston API)")
+            return True
+
+    print(f"[COMPILER-CHECK] ❌ NO compilers available for languages: {coding_languages}")
+    print(f"[COMPILER-CHECK] ℹ️  Available compilers: {', '.join(compiler_languages[:10])}...")
+    return False
 
 
 # ==================== AS-20: SCOPE & PERMISSIONS ENFORCEMENT ====================
@@ -227,6 +285,10 @@ class QuestionResponse(BaseModel):
     sample_input: Optional[str] = None
     sample_output: Optional[str] = None
     starter_code: Optional[Dict[str, str]] = None
+
+    # Compiler configuration (for language filtering)
+    coding_enabled: Optional[bool] = None  # True if compiler is configured for this assessment
+    coding_languages: Optional[List[str]] = None  # Assigned languages for this assessment
 
     # Tags
     tags: List[str] = []
@@ -844,6 +906,89 @@ async def find_invitation_tenant(token: str):
     return None
 
 
+# Pydantic models for identity verification
+class IdentityVerificationRequest(BaseModel):
+    candidate_email: str
+
+
+class IdentityVerificationResponse(BaseModel):
+    verified: bool
+    message: str
+
+
+@router.post("/assessment/{token}/verify-identity", response_model=IdentityVerificationResponse)
+async def verify_candidate_identity(
+    token: str,
+    verification: IdentityVerificationRequest,
+    request: Request,
+    _: None = Depends(block_authenticated_admin_recruiter)
+):
+    """
+    Verify candidate identity before allowing access to assessment.
+    Compares provided email with invitation data.
+
+    Security feature to ensure only the invited candidate can access the assessment link.
+    """
+    # Find tenant for this invitation token
+    tenant_info = await find_invitation_tenant(token)
+    if not tenant_info:
+        raise HTTPException(
+            status_code=404,
+            detail="Invalid or expired invitation token"
+        )
+
+    tenant_db_name, tenant_schema, tenant_host, tenant_port = tenant_info
+    isolation_type = "SCHEMA" if tenant_schema else "DATABASE"
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant_db_name,
+            tenant_schema,
+            tenant_host,
+            int(tenant_port) if tenant_port else None,
+            isolation_type,
+        ) as db:
+            # Find invitation by token
+            result = await db.execute(
+                select(AssessmentInvitation)
+                .where(AssessmentInvitation.invitation_token == token)
+            )
+            invitation = result.scalar_one_or_none()
+
+            if not invitation:
+                return IdentityVerificationResponse(
+                    verified=False,
+                    message="Invalid or expired invitation token"
+                )
+
+            # Normalize inputs for comparison (case-insensitive, trimmed)
+            provided_email = verification.candidate_email.strip().lower()
+            stored_email = invitation.candidate_email.strip().lower()
+
+            # Verify email matches
+            if provided_email == stored_email:
+                print(f"[IDENTITY] ✅ Verification successful for {mask_email(invitation.candidate_email)}")
+                return IdentityVerificationResponse(
+                    verified=True,
+                    message="Identity verified successfully"
+                )
+            else:
+                # Log failed attempt (security audit)
+                print(f"[IDENTITY] ❌ Verification failed for token {token[:8]}... (email mismatch)")
+
+                return IdentityVerificationResponse(
+                    verified=False,
+                    message="The email you entered does not match our records. Please check your invitation email and try again."
+                )
+
+    except Exception as e:
+        print(f"[IDENTITY] Error during verification: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail="An error occurred during identity verification. Please try again."
+        )
+
+
 @router.get("/assessment/{token}", response_model=AssessmentInfoResponse)
 async def get_assessment_info(token: str, request: Request, _: None = Depends(block_authenticated_admin_recruiter)):
     """
@@ -1064,6 +1209,15 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             else:
                 message = "Assessment is available."
 
+            # ==================== COMPILER AVAILABILITY CHECK ====================
+            # Only show coding round if coding_enabled AND at least one language has a compiler
+            has_coding_with_compiler = False
+            if assessment.coding_enabled and assessment.coding_languages:
+                has_coding_with_compiler = has_any_compiler_available(assessment.coding_languages)
+                if not has_coding_with_compiler:
+                    print(f"[COMPILER-CHECK] ⚠️ coding_enabled=True but NO compilers available for {assessment.coding_languages}")
+                    print(f"[COMPILER-CHECK] ⚠️ Coding round will be hidden - only languages with compilers can execute code")
+
             return AssessmentInfoResponse(
                 assessment_id=str(assessment.id),
                 assessment_title=assessment.title,  # Renamed from 'title'
@@ -1072,7 +1226,7 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 duration_minutes=assessment.duration_minutes,
                 has_hr_round=assessment.hr_enabled,  # Renamed from hr_enabled
                 has_technical_round=assessment.technical_enabled,  # Renamed
-                has_coding_round=assessment.coding_enabled,  # Renamed
+                has_coding_round=has_coding_with_compiler,  # Only True if compiler available
                 hr_percentage=assessment.hr_percentage,
                 technical_percentage=assessment.technical_percentage,
                 coding_percentage=assessment.coding_percentage,
@@ -2194,6 +2348,8 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         sample_input=first_q.sample_input,
                         sample_output=first_q.sample_output,
                         starter_code=first_q.starter_code,
+                        coding_enabled=invitation.assessment.coding_enabled,  # For language filtering
+                        coding_languages=invitation.assessment.coding_languages,  # For language filtering
                         tags=first_q.tags or [],
                         round_progress=RoundProgress(
                             current=1,
@@ -2301,6 +2457,8 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                             sample_input=current_q.sample_input,
                             sample_output=current_q.sample_output,
                             starter_code=current_q.starter_code,
+                            coding_enabled=invitation.assessment.coding_enabled,  # For language filtering
+                            coding_languages=invitation.assessment.coding_languages,  # For language filtering
                             tags=current_q.tags or [],
                             round_progress=RoundProgress(
                                 current=current_q.question_order,
@@ -2532,6 +2690,8 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                     sample_input=first_q.sample_input,
                     sample_output=first_q.sample_output,
                     starter_code=first_q.starter_code,
+                    coding_enabled=invitation.assessment.coding_enabled,  # For language filtering
+                    coding_languages=invitation.assessment.coding_languages,  # For language filtering
                     tags=first_q.tags or [],
                     round_progress=RoundProgress(
                         current=1,
@@ -2766,6 +2926,8 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                 sample_input=question.sample_input,
                 sample_output=question.sample_output,
                 starter_code=question.starter_code,
+                coding_enabled=invitation.assessment.coding_enabled,  # For language filtering
+                coding_languages=invitation.assessment.coding_languages,  # For language filtering
                 tags=question.tags or [],
                 round_progress=RoundProgress(
                     current=question.question_order,
@@ -3034,6 +3196,8 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     sample_input=next_question.sample_input,
                     sample_output=next_question.sample_output,
                     starter_code=next_question.starter_code,
+                    coding_enabled=invitation.assessment.coding_enabled,  # For language filtering
+                    coding_languages=invitation.assessment.coding_languages,  # For language filtering
                     tags=next_question.tags or [],
                     round_progress=RoundProgress(
                         current=next_question.question_order,
@@ -4779,7 +4943,61 @@ LANGUAGE_VERSIONS = {
     "kotlin": {"language": "kotlin", "version": "1.8.20"},
     "swift": {"language": "swift", "version": "5.3.3"},
     "sql": {"language": "sqlite3", "version": "3.36.0"},  # SQL uses SQLite for execution
+    # Note: agno and langchain are not execution languages, so they won't be in this list
 }
+
+
+@router.post("/assessment/filter-languages")
+async def filter_available_languages(request: Request):
+    """
+    Filter a list of assigned languages against available compilers.
+    This is a utility endpoint that doesn't require database access.
+
+    Frontend should pass the assessment's coding_languages array.
+
+    Request body:
+    {
+        "assigned_languages": ["python", "agno", "langchain", "java"]
+    }
+
+    Response:
+    {
+        "available_languages": [...],
+        "unavailable_languages": [...],
+        "total_assigned": 4,
+        "total_available": 2
+    }
+    """
+    body = await request.json()
+    assigned_languages = body.get("assigned_languages", [])
+
+    # Filter to only include languages that exist in LANGUAGE_VERSIONS
+    available_languages = []
+    unavailable_languages = []
+
+    for lang in assigned_languages:
+        lang_lower = lang.lower().strip()
+        if lang_lower in LANGUAGE_VERSIONS:
+            available_languages.append({
+                "code": lang,
+                "display_name": lang.capitalize(),
+                "compiler_info": LANGUAGE_VERSIONS[lang_lower],
+                "available": True
+            })
+        else:
+            unavailable_languages.append({
+                "code": lang,
+                "display_name": lang.capitalize(),
+                "available": False,
+                "reason": "No compiler available"
+            })
+
+    return {
+        "available_languages": available_languages,
+        "unavailable_languages": unavailable_languages,
+        "total_assigned": len(assigned_languages),
+        "total_available": len(available_languages)
+    }
 
 
 @router.post("/code/run")

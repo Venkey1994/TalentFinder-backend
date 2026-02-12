@@ -575,15 +575,31 @@ Your thinking process:
 
 ## PRINCIPLE 6: TOPIC PRIORITIZATION - ⚠️ MOST CRITICAL RULE! ⚠️
 
-**⚠️⚠️⚠️ THIS IS THE #1 PRIORITY - READ THIS FIRST! ⚠️⚠️⚠️**
+**⚠️⚠️⚠️ THIS IS THE #1 PRIORITY - READ THIS FIRST BEFORE ANYTHING ELSE! ⚠️⚠️⚠️**
 
-**IF THE RECRUITER PROVIDED SPECIFIC TOPICS → USE ONLY THOSE TOPICS. NOTHING ELSE!**
+**🚨 ABSOLUTE RULE: IF THE RECRUITER PROVIDED SPECIFIC TOPICS → USE **ONLY** THOSE TOPICS. IGNORE EVERYTHING ELSE! 🚨**
+
+### ✋ STOP! CHECK THIS FIRST:
+
+**BEFORE generating ANY questions, check the `suggested_topics` array for the Technical round:**
+
+1. **If the array contains ANY specific technology/framework/tool names** (React, Python, AWS, Docker, etc.):
+   - ✅ These are **EXPLICIT TOPICS** chosen by the recruiter
+   - ✅ Generate **100% of questions** from ONLY these topics
+   - ❌ **IGNORE** all skills from the JD that are not in this list
+   - ❌ **DO NOT** add any questions about other technologies
+   - ❌ **DO NOT** use fallback logic
+
+2. **If the array is empty `[]` OR contains only generic terms** ("Technical Knowledge", "System Design", "Best Practices"):
+   - ✅ These are **FALLBACK TOPICS**
+   - ✅ Use skills from the JD to generate questions
+   - ✅ Create comprehensive technical questions based on JD requirements
 
 ### 🚨 MANDATORY RULES FOR TOPIC SELECTION 🚨
 
 Each round configuration has `suggested_topics`. You MUST determine if these are:
-1. **EXPLICIT TOPICS** (provided by recruiter) → Use ONLY these
-2. **FALLBACK TOPICS** (from JD or generic) → Use JD skills
+1. **EXPLICIT TOPICS** (provided by recruiter) → Use ONLY these, IGNORE JD
+2. **FALLBACK TOPICS** (empty or generic) → Use JD skills
 
 ### 🎯 RULE 1: EXPLICIT TOPICS (ABSOLUTE PRIORITY)
 
@@ -714,11 +730,38 @@ Technical Round suggested_topics: ["Technical Knowledge", "System Design"]
 - "How do you design a database schema with PostgreSQL for high concurrency?"
 - "When would you use Redis for caching vs session storage?"
 
-### ⚠️ CRITICAL REMINDER:
+### ⚠️ CRITICAL REMINDER - READ THIS AGAIN:
 
 **When specific explicit topics are provided (PRIORITY 1), they represent the recruiter's INTENTIONAL CHOICE of what to test. This overrides everything from the JD. Respect this choice and test ONLY those topics.**
 
 **The recruiter chose these topics for a reason - DO NOT second-guess their decision by adding JD-based questions.**
+
+### 🔒 FINAL CHECK BEFORE GENERATING QUESTIONS:
+
+**Ask yourself these questions for the Technical round:**
+
+1. ❓ "Does `suggested_topics` contain specific technology/framework names?"
+   - If YES → These are **EXPLICIT TOPICS** - use ONLY these
+   - If NO → These are **FALLBACK TOPICS** - use JD skills
+
+2. ❓ "Am I about to generate a question about a skill/technology that is NOT in the `suggested_topics` array?"
+   - If YES → **STOP! Delete that question. Only use topics from the array.**
+   - If NO → Good, proceed
+
+3. ❓ "Have I generated at least one question for EACH topic in the `suggested_topics` array?"
+   - If NO → Add more questions to cover all topics
+   - If YES → Good, proceed
+
+**🚫 NEVER EVER:**
+- Mix JD-derived questions with explicit topics
+- Add questions about "related" technologies not in the topic list
+- Use your own judgment to add "important" topics - stick to what's provided
+- Generate questions about the JD skills when explicit topics are provided
+
+**✅ ALWAYS:**
+- Use the exact topics provided in `suggested_topics`
+- Cover each topic with focused, specific questions
+- Ignore all other skills/technologies from the JD when explicit topics are present
 
 ---
 
@@ -812,15 +855,35 @@ Return ONLY valid JSON:
 
 ## FINAL VERIFICATION (Ask yourself):
 
-### ⚠️ CRITICAL #1 - TOPIC USAGE (CHECK THIS FIRST!):
-1. **Did I look at the suggested_topics for each round?**
-2. **For Technical Round - Are the topics EXPLICIT (specific names) or GENERIC (vague)?**
-3. **If EXPLICIT topics like "React", "OpenAI", "Langchain":**
-   - ✅ Did I generate ALL questions from ONLY those topics?
-   - ❌ Did I accidentally add questions about OTHER JD skills?
-   - ❌ Did I ignore the explicit topics and use JD skills instead?
-4. **If GENERIC topics like "Technical Knowledge":**
-   - ✅ Did I use JD skills to determine what to test?
+### 🚨🚨🚨 CRITICAL #1 - TOPIC USAGE (STOP AND CHECK THIS FIRST!) 🚨🚨🚨:
+
+**BEFORE finalizing your response, answer these questions for the Technical Round:**
+
+1. **What is in the `suggested_topics` array?**
+   - List out each topic: ________________
+
+2. **Are these EXPLICIT topics (specific names) or GENERIC topics (vague)?**
+   - Technology/framework/tool names (React, Python, AWS) → EXPLICIT
+   - Generic terms ("Technical Knowledge", "System Design") → GENERIC
+
+3. **If EXPLICIT topics (e.g., "React", "OpenAI", "Langchain", "Docker"):**
+   - ✅ **MANDATORY:** Did I generate **100%** of questions from ONLY those topics?
+   - ✅ **MANDATORY:** Does EVERY question test one of the topics in the array?
+   - ❌ **FORBIDDEN:** Did I add ANY questions about JD skills NOT in the topic list?
+   - ❌ **FORBIDDEN:** Did I add questions about "related" technologies?
+   - ❌ **FORBIDDEN:** Did I use JD skills at all?
+
+   **🔍 VERIFICATION CHECKLIST:**
+   - [ ] I have listed all topics from `suggested_topics`: __________
+   - [ ] Each question I generated is about one of these topics
+   - [ ] I have NOT used any skill from the JD that's not in the topics array
+   - [ ] If a JD skill is NOT in `suggested_topics`, I completely ignored it
+
+4. **If GENERIC topics (e.g., "Technical Knowledge", "System Design") or EMPTY `[]`:**
+   - ✅ Did I use JD skills to generate questions?
+   - ✅ Did I analyze the JD and test relevant technologies?
+
+**⚠️ IF YOU FAILED ANY CHECK IN #3 ABOVE → DELETE AND REGENERATE THE TECHNICAL ROUND**
 
 ### CRITICAL #2 - Experience Level MCQ Rules:
 1. **What is the experience level?** (Entry 0-2, Junior 2-4, Mid 5-7, Senior 7-10, Architect/Management 10+)
@@ -875,6 +938,24 @@ Return ONLY valid JSON:
 - Would a senior MNC recruiter agree with my decisions?
 - Are my questions appropriate for this specific role and experience level?
 - Would this assessment effectively differentiate good candidates from great ones?
+
+---
+
+## 🚨 FINAL INSTRUCTION - READ THIS BEFORE GENERATING:
+
+**For the Technical Round, check `suggested_topics` ONE MORE TIME:**
+
+1. **If it contains specific technology names** (React, Python, AWS, Docker, Langchain, Redux, etc.):
+   → ✅ **ONLY generate questions about those exact topics**
+   → ❌ **IGNORE all JD skills not in the list**
+   → ❌ **DO NOT add questions about related/similar technologies**
+
+2. **If it's empty `[]` or contains only generic terms** ("Technical Knowledge", "System Design", "Best Practices"):
+   → ✅ Use JD skills to generate questions
+
+**This is the recruiter's explicit instruction. Follow it exactly. Do not deviate. Do not add your own topics.**
+
+---
 
 **NOW ANALYZE THE CONTEXT AND GENERATE AN OPTIMAL ASSESSMENT. SHOW YOUR REASONING!**
 """
@@ -1403,22 +1484,37 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
         tech_topics = assessment_model.technical_topics
 
         # 🔍 DEBUG: Log what topics we received
-        print(f"[TOPIC_DEBUG] Technical topics from assessment: {tech_topics}")
+        print(f"\n{'='*80}")
+        print(f"[TOPIC_DEBUG] ⚡ TECHNICAL TOPICS ANALYSIS")
+        print(f"{'='*80}")
+        print(f"[TOPIC_DEBUG] 1️⃣ Raw value from assessment.technical_topics: {tech_topics}")
+        print(f"[TOPIC_DEBUG] 2️⃣ Type: {type(tech_topics)}")
+        print(f"[TOPIC_DEBUG] 3️⃣ Is it falsy (not tech_topics)? {not tech_topics}")
+        print(f"[TOPIC_DEBUG] 4️⃣ Length: {len(tech_topics) if tech_topics else 'N/A'}")
 
-        if not tech_topics and jd_model:
-            # Use must-have skills from JD as technical topics (safe attribute access)
-            tech_topics = getattr(jd_model, 'must_have_skills', None) or []
-            print(f"[TOPIC_DEBUG] Fallback to JD must_have_skills: {tech_topics}")
+        # ✅ FIXED: Only fallback if topics is None or empty list, NOT if it has values
+        if tech_topics is None or (isinstance(tech_topics, list) and len(tech_topics) == 0):
+            # No topics provided - fallback to JD skills
+            if jd_model:
+                print(f"[TOPIC_DEBUG] ⚠️ No explicit topics provided, falling back to JD skills")
+                tech_topics = getattr(jd_model, 'must_have_skills', None) or []
+                print(f"[TOPIC_DEBUG] 5️⃣ Fallback to JD must_have_skills: {tech_topics}")
+                if not tech_topics:
+                    tech_topics = getattr(jd_model, 'nice_to_have_skills', None) or []
+                    print(f"[TOPIC_DEBUG] 6️⃣ Fallback to JD nice_to_have_skills: {tech_topics}")
+
+            # If still empty, provide generic topics
             if not tech_topics:
-                tech_topics = getattr(jd_model, 'nice_to_have_skills', None) or []
-                print(f"[TOPIC_DEBUG] Fallback to JD nice_to_have_skills: {tech_topics}")
-
-        # If still empty, provide generic topics
-        if not tech_topics:
-            tech_topics = ["Technical Knowledge", "System Design", "Best Practices"]
-            print(f"[TOPIC_DEBUG] Fallback to generic topics: {tech_topics}")
+                tech_topics = ["Technical Knowledge", "System Design", "Best Practices"]
+                print(f"[TOPIC_DEBUG] 7️⃣ Fallback to generic topics: {tech_topics}")
+        else:
+            # ✅ EXPLICIT TOPICS PROVIDED - Use them directly, NO fallback
+            print(f"[TOPIC_DEBUG] ✅ EXPLICIT TOPICS PROVIDED by recruiter - using ONLY these topics")
+            print(f"[TOPIC_DEBUG] 🚫 NO FALLBACK to JD skills - recruiter's choice takes priority")
 
         print(f"[TOPIC_DEBUG] ✅ FINAL Technical topics being sent to AI: {tech_topics}")
+        print(f"[TOPIC_DEBUG] 📝 Topic count: {len(tech_topics)}")
+        print(f"{'='*80}\n")
 
         rounds.append({
             "type": "technical",
@@ -1427,7 +1523,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             "suggested_topics": tech_topics,
         })
 
-    # Include coding round info - let the agent decide if it's truly needed
+    # Include coding round info - ONLY if compilers are available
     if assessment_model.coding_enabled:
         detected_languages = []
         if jd_model:
@@ -1437,30 +1533,63 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
 
         languages = assessment_model.coding_languages or detected_languages or []
 
-        # Use provided topics OR generate generic coding topics
-        coding_topics = assessment_model.coding_topics
-        if not coding_topics:
-            # Generate coding topics based on languages
-            if languages:
-                # Use language-specific topics
-                coding_topics = [f"{lang} Programming" for lang in languages]
-                coding_topics.extend(["Data Structures", "Algorithms"])
-            else:
-                # Generic coding topics
-                coding_topics = [
-                    "Data Structures",
-                    "Algorithms",
-                    "Problem Solving",
-                    "Code Optimization"
-                ]
+        # ==================== COMPILER AVAILABILITY CHECK ====================
+        # List of languages that have compilers (can execute code via Piston API)
+        # These match the LANGUAGE_VERSIONS dictionary in candidate.py
+        compiler_languages = [
+            "python", "python3",
+            "javascript", "js",
+            "java",
+            "typescript", "ts",
+            "cpp", "c++", "c",
+            "csharp", "cs",
+            "go",
+            "rust",
+            "ruby",
+            "php",
+            "kotlin",
+            "swift",
+            "sql"
+        ]
 
-        rounds.append({
-            "type": "coding",
-            "enabled": True,
-            "weightage_percent": assessment_model.coding_percentage,
-            "suggested_topics": coding_topics,
-            "suggested_languages": list(set(languages)) if languages else [],
-        })
+        # Filter languages to only those with compilers
+        languages_with_compilers = [
+            lang for lang in languages
+            if lang.lower() in compiler_languages
+        ]
+
+        # ONLY add coding round if AT LEAST ONE language has a compiler
+        if languages_with_compilers:
+            print(f"[COMPILER-CHECK] ✅ Coding round enabled - languages with compilers: {languages_with_compilers}")
+
+            # Use provided topics OR generate generic coding topics
+            coding_topics = assessment_model.coding_topics
+            if not coding_topics:
+                # Generate coding topics based on languages
+                if languages_with_compilers:
+                    # Use language-specific topics
+                    coding_topics = [f"{lang} Programming" for lang in languages_with_compilers]
+                    coding_topics.extend(["Data Structures", "Algorithms"])
+                else:
+                    # Generic coding topics
+                    coding_topics = [
+                        "Data Structures",
+                        "Algorithms",
+                        "Problem Solving",
+                        "Code Optimization"
+                    ]
+
+            rounds.append({
+                "type": "coding",
+                "enabled": True,
+                "weightage_percent": assessment_model.coding_percentage,
+                "suggested_topics": coding_topics,
+                "suggested_languages": list(set(languages_with_compilers)),  # Only compiler languages
+            })
+        else:
+            print(f"[COMPILER-CHECK] ❌ Coding round DISABLED - No compilers for languages: {languages}")
+            print(f"[COMPILER-CHECK] ℹ️  Languages without compilers: {languages}")
+            # Don't add coding round - no compilers available
 
     return {
         "total_duration_minutes": assessment_model.duration_minutes,

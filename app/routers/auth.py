@@ -1010,8 +1010,10 @@ async def get_current_user_info(
             can_view_usage_granular=getattr(current_user, 'can_view_usage_granular', False),
             can_manage_usage=getattr(current_user, 'can_manage_usage', False),
             # Feature flags permissions
+            can_view_scoring=getattr(current_user, 'can_view_scoring', False),
             can_run_scoring=getattr(current_user, 'can_run_scoring', False),
             can_run_ai_interviews=getattr(current_user, 'can_run_ai_interviews', False),
+            can_view_ai_match=getattr(current_user, 'can_view_ai_match', False),
             can_run_ai_match=getattr(current_user, 'can_run_ai_match', False),
             can_bulk_operations=getattr(current_user, 'can_bulk_operations', False),
             can_export=getattr(current_user, 'can_export', False),
@@ -1044,19 +1046,24 @@ async def get_permission_version(
     from sqlalchemy import text
 
     try:
-        # Get the latest update timestamp from user_roles table
-        # This will change whenever permissions are assigned/revoked
+        # Get the latest update timestamp from BOTH user_roles AND users table
+        # This catches both role changes and direct permission updates
         result = await tenant_db.execute(
             text("""
-                SELECT EXTRACT(EPOCH FROM MAX(assigned_at))::INTEGER as version
-                FROM user_roles
-                WHERE user_id = CAST(:user_id AS UUID) AND is_active = true
+                SELECT GREATEST(
+                    COALESCE(EXTRACT(EPOCH FROM MAX(ur.assigned_at))::INTEGER, 0),
+                    COALESCE(EXTRACT(EPOCH FROM u.updated_at)::INTEGER, 0)
+                ) as version
+                FROM users u
+                LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
+                WHERE u.id = CAST(:user_id AS UUID)
+                GROUP BY u.updated_at
             """),
             {"user_id": str(current_user.id)}
         )
         row = result.fetchone()
 
-        # Use epoch timestamp as version number (changes when permissions change)
+        # Use epoch timestamp as version number (changes when permissions or user updated)
         version = row[0] if row and row[0] else 0
 
         return {"permission_version": version}

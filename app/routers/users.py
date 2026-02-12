@@ -657,7 +657,7 @@ async def check_user_limit(
 
 
 def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
-    """Convert user dict to UserResponse-compatible dict - reads from boolean columns"""
+    """Convert user dict to UserResponse-compatible dict - reads from permissions JSONB column"""
 
     # Get role (no normalization - keep as-is)
     role_str = (user.get("role") or "recruiter").lower()
@@ -666,8 +666,22 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
     from app.utils.role_utils import get_role_display_name
     role_display = get_role_display_name(role_str)
 
-    # Helper function to safely get boolean value
+    # Get permissions from JSONB column OR fallback to boolean columns
+    permissions_json = user.get("permissions", {})
+    if isinstance(permissions_json, str):
+        import json
+        try:
+            permissions_json = json.loads(permissions_json)
+        except:
+            permissions_json = {}
+
+    # Helper function to safely get boolean value - check JSONB first, then column
     def get_bool(key: str) -> bool:
+        # First check permissions JSONB column
+        if key in permissions_json:
+            val = permissions_json[key]
+            return bool(val) if val is not None else False
+        # Fallback to boolean column
         val = user.get(key)
         return bool(val) if val is not None else False
 
@@ -763,12 +777,15 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             # Legacy field for backward compatibility
             "can_access_internal_db": get_bool('can_view_internal_db'),
 
-            # Feature Flags - these should be role-based or separate
-            "can_run_scoring": False,
-            "can_run_ai_interviews": False,
-            "can_run_ai_match": False,
-            "can_bulk_operations": False,
-            "can_export": False,
+            # Feature Flags - from boolean columns
+            "can_view_scoring": get_bool('can_view_scoring'),
+            "can_run_scoring": get_bool('can_run_scoring'),
+            "can_run_ai_interviews": get_bool('can_run_ai_interviews'),
+            "can_view_ai_match": get_bool('can_view_ai_match'),
+            "can_run_ai_match": get_bool('can_run_ai_match'),
+            "can_bulk_operations": get_bool('can_bulk_operations'),
+            "can_export": get_bool('can_export'),
+            "can_api_access": get_bool('can_api_access'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -1545,8 +1562,10 @@ async def list_users(
         "invoices:delete": "can_delete_invoices",
         "usage:read": "can_view_usage_granular",
         "usage:manage": "can_manage_usage",
+        "scoring:read": "can_view_scoring",
         "scoring:score": "can_run_scoring",
         "ai_interviews:run": "can_run_ai_interviews",
+        "ai_match:read": "can_view_ai_match",
         "ai_match:run": "can_run_ai_match",
         "bulk_operations:execute": "can_bulk_operations",
         "export:execute": "can_export",
@@ -1761,6 +1780,16 @@ async def get_user(
                 "roles:read": "can_view_roles",
                 "roles:update": "can_update_roles",
                 "roles:delete": "can_delete_roles",
+                "usage:read": "can_view_usage_granular",
+                "usage:manage": "can_manage_usage",
+                "scoring:read": "can_view_scoring",
+                "scoring:score": "can_run_scoring",
+                "ai_interviews:run": "can_run_ai_interviews",
+                "ai_match:read": "can_view_ai_match",
+                "ai_match:run": "can_run_ai_match",
+                "bulk_operations:execute": "can_bulk_operations",
+                "export:execute": "can_export",
+                "api:access": "can_api_access",
             }
 
             # Update permissions object based on actual permission_ids
@@ -2250,6 +2279,28 @@ async def create_user(
                 request.can_view_usage = True
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
+
+            # ========== Resume Scoring ==========
+            elif perm_code == 'scoring:read':
+                request.can_view_scoring = True
+            elif perm_code == 'scoring:score':
+                request.can_run_scoring = True
+
+            # ========== AI Talent Match ==========
+            elif perm_code == 'ai_match:read':
+                request.can_view_ai_match = True
+            elif perm_code == 'ai_match:run':
+                request.can_run_ai_match = True
+
+            # ========== Other Features ==========
+            elif perm_code == 'ai_interviews:run':
+                request.can_run_ai_interviews = True
+            elif perm_code == 'bulk_operations:execute':
+                request.can_bulk_operations = True
+            elif perm_code == 'export:execute':
+                request.can_export = True
+            elif perm_code == 'api:access':
+                request.can_api_access = True
 
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
@@ -3016,6 +3067,28 @@ async def update_user(
                 request.can_view_usage = True
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
+
+            # ========== Resume Scoring ==========
+            elif perm_code == 'scoring:read':
+                request.can_view_scoring = True
+            elif perm_code == 'scoring:score':
+                request.can_run_scoring = True
+
+            # ========== AI Talent Match ==========
+            elif perm_code == 'ai_match:read':
+                request.can_view_ai_match = True
+            elif perm_code == 'ai_match:run':
+                request.can_run_ai_match = True
+
+            # ========== Other Features ==========
+            elif perm_code == 'ai_interviews:run':
+                request.can_run_ai_interviews = True
+            elif perm_code == 'bulk_operations:execute':
+                request.can_bulk_operations = True
+            elif perm_code == 'export:execute':
+                request.can_export = True
+            elif perm_code == 'api:access':
+                request.can_api_access = True
 
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations

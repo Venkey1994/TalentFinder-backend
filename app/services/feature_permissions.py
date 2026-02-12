@@ -17,14 +17,16 @@ class FeatureFlag(str, Enum):
     RESUME_UPLOAD = "resume_upload"
     RESUME_DATABASE_ACCESS = "resume_database_access"
     RESUME_SCORING = "resume_scoring"
+    VIEW_SCORING = "view_scoring"  # View resume scoring results
     ASSESSMENT = "assessment"
     AI_INTERVIEW = "ai_interview"
+    AI_TALENT_MATCH = "ai_talent_match"
+    VIEW_AI_MATCH = "view_ai_match"  # View AI talent match results
     API_ACCESS = "api_access"
     REPORTING = "reporting"
     # Additional granular features
     JD_CREATE = "jd_create"
     JD_MANAGE = "jd_manage"
-    AI_TALENT_MATCH = "ai_talent_match"
     BULK_OPERATIONS = "bulk_operations"
     EXPORT_DATA = "export_data"
 
@@ -34,6 +36,7 @@ FEATURE_TO_PERMISSION_MAP = {
     FeatureFlag.RESUME_UPLOAD: "can_upload_resumes",
     FeatureFlag.RESUME_DATABASE_ACCESS: "can_access_internal_db",
     FeatureFlag.RESUME_SCORING: "can_run_scoring",
+    FeatureFlag.VIEW_SCORING: "can_view_scoring",
     FeatureFlag.ASSESSMENT: "can_create_assessments",
     FeatureFlag.AI_INTERVIEW: "can_run_ai_interviews",
     FeatureFlag.API_ACCESS: "can_api_access",
@@ -41,6 +44,7 @@ FEATURE_TO_PERMISSION_MAP = {
     FeatureFlag.JD_CREATE: "can_create_jd",
     FeatureFlag.JD_MANAGE: "can_manage_jd",
     FeatureFlag.AI_TALENT_MATCH: "can_run_ai_match",
+    FeatureFlag.VIEW_AI_MATCH: "can_view_ai_match",
     FeatureFlag.BULK_OPERATIONS: "can_bulk_operations",
     FeatureFlag.EXPORT_DATA: "can_export",
 }
@@ -72,6 +76,7 @@ PLAN_FEATURES = {
             FeatureFlag.RESUME_UPLOAD,
             FeatureFlag.RESUME_DATABASE_ACCESS,
             FeatureFlag.RESUME_SCORING,
+            FeatureFlag.VIEW_SCORING,
             FeatureFlag.ASSESSMENT,
             FeatureFlag.JD_CREATE,
             FeatureFlag.JD_MANAGE,
@@ -91,11 +96,13 @@ PLAN_FEATURES = {
             FeatureFlag.RESUME_UPLOAD,
             FeatureFlag.RESUME_DATABASE_ACCESS,
             FeatureFlag.RESUME_SCORING,
+            FeatureFlag.VIEW_SCORING,
             FeatureFlag.ASSESSMENT,
             FeatureFlag.AI_INTERVIEW,
             FeatureFlag.JD_CREATE,
             FeatureFlag.JD_MANAGE,
             FeatureFlag.AI_TALENT_MATCH,
+            FeatureFlag.VIEW_AI_MATCH,
             FeatureFlag.REPORTING,
             FeatureFlag.EXPORT_DATA,
             FeatureFlag.BULK_OPERATIONS,
@@ -114,12 +121,14 @@ PLAN_FEATURES = {
             FeatureFlag.RESUME_UPLOAD,
             FeatureFlag.RESUME_DATABASE_ACCESS,
             FeatureFlag.RESUME_SCORING,
+            FeatureFlag.VIEW_SCORING,
             FeatureFlag.ASSESSMENT,
             FeatureFlag.AI_INTERVIEW,
             FeatureFlag.API_ACCESS,
             FeatureFlag.JD_CREATE,
             FeatureFlag.JD_MANAGE,
             FeatureFlag.AI_TALENT_MATCH,
+            FeatureFlag.VIEW_AI_MATCH,
             FeatureFlag.REPORTING,
             FeatureFlag.EXPORT_DATA,
             FeatureFlag.BULK_OPERATIONS,
@@ -149,10 +158,16 @@ FEATURE_METADATA = {
         "icon": "database",
     },
     FeatureFlag.RESUME_SCORING: {
-        "name": "Resume Scoring",
-        "description": "AI-powered resume scoring against job descriptions",
+        "name": "Run Resume Scoring",
+        "description": "Execute AI-powered resume scoring operations",
         "category": "AI Features",
         "icon": "score",
+    },
+    FeatureFlag.VIEW_SCORING: {
+        "name": "View Resume Scoring",
+        "description": "View resume scoring results and reports",
+        "category": "AI Features",
+        "icon": "eye",
     },
     FeatureFlag.ASSESSMENT: {
         "name": "Assessment",
@@ -191,10 +206,16 @@ FEATURE_METADATA = {
         "icon": "edit",
     },
     FeatureFlag.AI_TALENT_MATCH: {
-        "name": "AI Talent Match",
-        "description": "AI-powered candidate matching",
+        "name": "Run AI Talent Match",
+        "description": "Execute AI-powered candidate matching operations",
         "category": "AI Features",
         "icon": "match",
+    },
+    FeatureFlag.VIEW_AI_MATCH: {
+        "name": "View AI Talent Match",
+        "description": "View AI talent matching results and reports",
+        "category": "AI Features",
+        "icon": "eye",
     },
     FeatureFlag.BULK_OPERATIONS: {
         "name": "Bulk Operations",

@@ -170,7 +170,7 @@ async def check_existing_scores(
                 "candidate_email": candidate_email or "",
                 "overall_score": overall,
                 "match_status": match_status,
-                "scored_at": score.created_at.isoformat() if score.created_at else None,
+                "scored_at": score.created_at.isoformat() + 'Z' if score.created_at else None,  # Add 'Z' to mark as UTC
             })
 
     # Get JD title for display
@@ -339,6 +339,68 @@ async def score_resume(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Job description not found"
+            )
+
+        # Check if resume is a duplicate - duplicates cannot be scored
+        resume_query = select(Resume).where(
+            Resume.id == request.resume_id,
+            Resume.tenant_id == current_user.tenant_id
+        )
+        resume_result = await db.execute(resume_query)
+        resume = resume_result.scalar_one_or_none()
+
+        if not resume:
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message="Resume not found",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Resume not found"
+            )
+
+        if resume.is_duplicate:
+            # Duplicate resumes cannot be scored
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="BLOCKED",
+                unit_consumed=False,
+                error_message="Duplicate resumes cannot be scored",
+            )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "duplicate_resume",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": "Duplicate resumes cannot be scored",
+                    },
+                    ip_address=get_client_ip(http_request),
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Duplicate resumes cannot be scored. Please resolve the duplicate first."
             )
 
         # Use ResumeScoringService which saves to database
@@ -978,7 +1040,7 @@ async def score_resume(
         "unit_consumed": unit_actually_consumed,
         "remaining_units": remaining_units if unit_actually_consumed else available_units,
         "external_tracking_warning": external_tracking_warning,
-        "created_at": score_created_at.isoformat() if score_created_at else None,
+        "created_at": score_created_at.isoformat() + 'Z' if score_created_at else None,  # Add 'Z' to mark as UTC
         # Scorecard PDF download URL - available immediately after scoring
         "scorecard_download_url": scorecard_download_url,
         "scorecard_ready": True,
@@ -1306,24 +1368,8 @@ async def list_all_scored_resumes(
         for user_row in user_result.all():
             user_names[str(user_row.id)] = user_row.full_name
 
-    # Get current/latest version for each candidate email
-    # This shows the current version of the resume, not the version that was scored
-    current_versions = {}
-    candidate_emails = list(set(row.candidate_email for row in rows if row.candidate_email))
-    if candidate_emails:
-        try:
-            from sqlalchemy import func as sql_func
-            version_query = select(
-                Resume.candidate_email,
-                sql_func.max(Resume.version).label("max_version")
-            ).where(
-                Resume.candidate_email.in_(candidate_emails),
-                Resume.is_active == True
-            ).group_by(Resume.candidate_email)
-            version_result = await db.execute(version_query)
-            current_versions = {row[0]: row[1] for row in version_result.fetchall()}
-        except Exception as e:
-            print(f"[SCORING] Error fetching current versions: {e}")
+    # REMOVED: Don't fetch current/latest version - show the version that was actually scored
+    # This was causing confusion where scoring v4 but displaying v6 if newer version exists
 
     # Format response
     items = []
@@ -1407,7 +1453,7 @@ async def list_all_scored_resumes(
             "essential_capped": essential_capped,
             "non_essential_capped": non_essential_capped,
             "match_status": computed_match_status,
-            "resume_version": current_versions.get(row.candidate_email, row.resume_version) or 1,
+            "resume_version": row.resume_version or 1,  # Show the version that was actually scored, not the latest
             "ai_summary": score.ai_summary,
             "strengths": score.strengths or [],
             "gaps": score.weaknesses or [],
@@ -1417,7 +1463,7 @@ async def list_all_scored_resumes(
             "certifications": row.certifications or [],
             "scored_by": scored_by_id,
             "scored_by_name": scored_by_name,
-            "created_at": score.created_at.isoformat() if score.created_at else None,
+            "created_at": score.created_at.isoformat() + 'Z' if score.created_at else None,  # Add 'Z' to mark as UTC
         })
 
     # Count by match status (global)
@@ -1658,7 +1704,7 @@ async def get_score_detail(
         "score_breakdown": breakdown,
         "criteria_scores": score.scoring_details,
         "unit_consumed": True,
-        "created_at": score.created_at.isoformat() if score.created_at else None,
+        "created_at": score.created_at.isoformat() + 'Z' if score.created_at else None,  # Add 'Z' to mark as UTC
     }
 
 
