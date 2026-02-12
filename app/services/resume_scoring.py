@@ -874,8 +874,8 @@ class ScoringService:
                         "devrms_formula": "Required (capped at 60%) + Preferred (capped at 40%) = Final (max 100%)",
                     }
                 },
-                "created_at": score.created_at.isoformat() if score.created_at else None,
-                "updated_at": score.updated_at.isoformat() if score.updated_at else None,
+                "created_at": score.created_at.isoformat() + 'Z' if score.created_at else None,
+                "updated_at": score.updated_at.isoformat() + 'Z' if score.updated_at else None,
                 # Scored by user name - lookup from User table
                 "scored_by": None,  # Will be populated below
                 "scored_by_id": str(score.scored_by) if score.scored_by else None,
