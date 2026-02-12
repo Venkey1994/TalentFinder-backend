@@ -66,6 +66,7 @@ class AssessmentResponse(BaseModel):
     jd_id: UUID
     jd_title: str
     jd_short_id: Optional[str] = None  # JD's short ID like "JD-001"
+    jd_version: Optional[int] = None  # JD version number when assessment was created
     created_by: UUID
     created_by_name: Optional[str] = None
     sequence_number: Optional[int] = None  # Per-tenant sequence number
@@ -230,6 +231,15 @@ class QuestionResponse(BaseModel):
 class CandidateAnswerSubmit(BaseModel):
     question_id: UUID
     answer: str  # Text answer or MCQ option ID or code
+
+
+class CandidateAnswerDraftSave(BaseModel):
+    """Save answer as draft (not locked, can be edited)"""
+    question_id: UUID
+    answer_text: Optional[str] = None  # Text answer for HR/Technical questions
+    selected_options: Optional[List[str]] = None  # Selected options for MCQ: ["a"] or ["a", "c"]
+    code_submission: Optional[str] = None  # Code for coding questions
+    code_language: Optional[str] = None  # Language used: python, java, etc.
 
 
 class AssessmentProgressResponse(BaseModel):

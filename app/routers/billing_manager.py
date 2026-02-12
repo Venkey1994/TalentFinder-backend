@@ -16,7 +16,7 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from app.database import get_db
-from app.dependencies import get_current_user, get_tenant_db, require_rbac_permission, CurrentUser
+from app.dependencies import get_current_user, get_client_ip, get_tenant_db, require_rbac_permission, CurrentUser
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 
@@ -149,7 +149,7 @@ async def log_billing_access(
                 "user_role": "billing_manager",
                 **(details or {}),
             },
-            ip_address=request.client.host if request and request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent") if request else None,
         )
     except Exception as e:
@@ -573,7 +573,7 @@ async def log_blocked_operation(
                 "user_role": "billing_manager",
                 "reason": "Billing Manager does not have operational access",
             },
-            ip_address=request.client.host if request and request.client else None,
+            ip_address=get_client_ip(request),
             user_agent=request.headers.get("user-agent") if request else None,
         )
     except Exception as e:

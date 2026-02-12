@@ -10,7 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel
 import asyncio
 
-from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, get_client_ip
 from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
@@ -170,7 +170,7 @@ async def check_existing_scores(
                 "candidate_email": candidate_email or "",
                 "overall_score": overall,
                 "match_status": match_status,
-                "scored_at": score.created_at.isoformat() if score.created_at else None,
+                "scored_at": score.created_at.isoformat() + 'Z' if score.created_at else None,  # Add 'Z' to mark as UTC
             })
 
     # Get JD title for display
@@ -249,7 +249,7 @@ async def score_resume(
                     "jd_id": str(request.jd_id),
                     "error": str(validation_error)[:500],
                 },
-                ip_address=http_request.client.host if http_request.client else None,
+                ip_address=get_client_ip(http_request),
                 units_consumed=0,
                 unit_type="RS",
                 auto_commit=True,
@@ -329,7 +329,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": "Job description not found",
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -339,6 +339,68 @@ async def score_resume(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Job description not found"
+            )
+
+        # Check if resume is a duplicate - duplicates cannot be scored
+        resume_query = select(Resume).where(
+            Resume.id == request.resume_id,
+            Resume.tenant_id == current_user.tenant_id
+        )
+        resume_result = await db.execute(resume_query)
+        resume = resume_result.scalar_one_or_none()
+
+        if not resume:
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="FAILED",
+                unit_consumed=False,
+                error_message="Resume not found",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Resume not found"
+            )
+
+        if resume.is_duplicate:
+            # Duplicate resumes cannot be scored
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="BLOCKED",
+                unit_consumed=False,
+                error_message="Duplicate resumes cannot be scored",
+            )
+            # Log to tenant audit trail
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "reason": "duplicate_resume",
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": "Duplicate resumes cannot be scored",
+                    },
+                    ip_address=get_client_ip(http_request),
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Duplicate resumes cannot be scored. Please resolve the duplicate first."
             )
 
         # Use ResumeScoringService which saves to database
@@ -431,7 +493,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": f"AI scoring timeout ({SCORING_TIMEOUT_SECONDS}s)",
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -469,7 +531,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": str(e)[:500],
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -522,7 +584,7 @@ async def score_resume(
                         "jd_id": str(request.jd_id),
                         "error": str(e)[:500],
                     },
-                    ip_address=http_request.client.host if http_request.client else None,
+                    ip_address=get_client_ip(http_request),
                     units_consumed=0,
                     unit_type="RS",
                     auto_commit=True,
@@ -603,6 +665,7 @@ async def score_resume(
     # Track usage to external admin API (quota decrease) - for new scoring only
     # Always call external API when a NEW score is created (not for existing/idempotent scores)
     external_tracking_warning = None
+    unit_actually_consumed = unit_consumed  # Track if unit was consumed (locally or externally)
     if unit_consumed or not existing_score:
         try:
             from app.services.usage_tracking import track_usage_external
@@ -628,6 +691,35 @@ async def score_resume(
             if result.get("status") == "error" or not result.get("recorded", False):
                 external_tracking_warning = f"Warning: External API tracking failed - {result.get('error', 'Unknown error')}"
                 print(f"[SCORING] WARNING: {external_tracking_warning}")
+            else:
+                # External API confirmed unit deduction
+                unit_actually_consumed = True
+
+                # Log SUCCESS consumption record if local pool consumption failed
+                # This ensures the dispute page shows the correct unit deduction
+                if not unit_consumed:
+                    try:
+                        from app.services.unit_pool import UnitPoolService
+                        pool_service = UnitPoolService(main_db)
+                        await pool_service._log_consumption(
+                            tenant_id=current_user.tenant_id,
+                            unit_type="RS",
+                            units_consumed=1,
+                            status="SUCCESS",
+                            user_id=current_user.id,
+                            user_email=current_user.email,
+                            user_name=current_user.name,
+                            entity_type="resume_score",
+                            entity_id=score_id,
+                            entity_name=f"Resume {request.resume_id}",
+                            job_description_id=request.jd_id,
+                            balance_before=available_units if available_units is not None else 0,
+                            balance_after=max(0, (available_units or 0) - 1),
+                        )
+                        await main_db.commit()
+                        print(f"[SCORING] Logged SUCCESS consumption record after external API deduction")
+                    except Exception as log_err:
+                        print(f"[SCORING] Warning: Failed to log consumption record: {log_err}")
         except Exception as e:
             # Log error but don't fail the scoring operation
             external_tracking_warning = f"Warning: External API unreachable - {str(e)}"
@@ -650,11 +742,11 @@ async def score_resume(
                 "candidate_name": resume_candidate_name,
                 "jd_title": jd_title,
                 "balance_before": available_units if available_units is not None and available_units != -1 else None,
-                "balance_after": max(0, (available_units or 1) - 1) if unit_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),
+                "balance_after": max(0, (available_units or 1) - 1) if unit_actually_consumed and available_units is not None and available_units != -1 else (available_units if available_units is not None and available_units != -1 else None),
             },
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
-            units_consumed=1 if unit_consumed else 0,
+            units_consumed=1 if unit_actually_consumed else 0,
             unit_type="RS",
             auto_commit=True,  # Creates its own transaction
         )
@@ -945,10 +1037,10 @@ async def score_resume(
             }
         },
         # UN03: Unit consumption tracking
-        "unit_consumed": unit_consumed,
-        "remaining_units": remaining_units if unit_consumed else available_units,
+        "unit_consumed": unit_actually_consumed,
+        "remaining_units": remaining_units if unit_actually_consumed else available_units,
         "external_tracking_warning": external_tracking_warning,
-        "created_at": score_created_at.isoformat() if score_created_at else None,
+        "created_at": score_created_at.isoformat() + 'Z' if score_created_at else None,  # Add 'Z' to mark as UTC
         # Scorecard PDF download URL - available immediately after scoring
         "scorecard_download_url": scorecard_download_url,
         "scorecard_ready": True,
@@ -1045,6 +1137,7 @@ async def bulk_score_resumes(
     # Track usage for each scored resume in tenant database AND external API
     from app.services.usage_tracking import track_usage_external
 
+    total_units_consumed = 0
     for resume_id in request.resume_ids:
         # Track locally
         await track_resume_scoring(
@@ -1056,8 +1149,9 @@ async def bulk_score_resumes(
         )
 
         # Track to Admin API
+        unit_tracked = False
         try:
-            await track_usage_external(
+            ext_result = await track_usage_external(
                 api_key=str(current_user.tenant_id),
                 quota_type="RS",  # Resume Scoring quota
                 amount=1,
@@ -1069,8 +1163,54 @@ async def bulk_score_resumes(
                 }
             )
             print(f"[USAGE-SCORING] Tracked RS usage to Admin API for resume {resume_id}")
+            if ext_result.get("recorded", False):
+                unit_tracked = True
+                total_units_consumed += 1
+
+                # Log SUCCESS consumption record for dispute/history visibility
+                try:
+                    from app.services.unit_pool import UnitPoolService
+                    pool_service = UnitPoolService(main_db)
+                    await pool_service._log_consumption(
+                        tenant_id=current_user.tenant_id,
+                        unit_type="RS",
+                        units_consumed=1,
+                        status="SUCCESS",
+                        user_id=current_user.id,
+                        user_email=current_user.email,
+                        user_name=current_user.name,
+                        entity_type="resume_score",
+                        entity_name=f"Resume {resume_id}",
+                        job_description_id=request.jd_id,
+                        balance_before=remaining - total_units_consumed + 1,
+                        balance_after=remaining - total_units_consumed,
+                    )
+                    await main_db.commit()
+                except Exception as log_err:
+                    print(f"[USAGE-SCORING] Failed to log consumption record: {log_err}")
         except Exception as e:
             print(f"[USAGE-SCORING] Failed to track to Admin API: {e}")
+
+        # Audit log: scoring complete for each resume in bulk
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.SCORING_COMPLETE,
+                entity_type="resume_score",
+                details={
+                    "resume_id": str(resume_id),
+                    "jd_id": str(request.jd_id),
+                    "jd_title": jd.title,
+                    "scoring_type": "bulk",
+                },
+                units_consumed=1 if unit_tracked else 0,
+                unit_type="RS",
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[AUDIT] Failed to log bulk scoring: {audit_err}")
 
     return result
 
@@ -1228,24 +1368,8 @@ async def list_all_scored_resumes(
         for user_row in user_result.all():
             user_names[str(user_row.id)] = user_row.full_name
 
-    # Get current/latest version for each candidate email
-    # This shows the current version of the resume, not the version that was scored
-    current_versions = {}
-    candidate_emails = list(set(row.candidate_email for row in rows if row.candidate_email))
-    if candidate_emails:
-        try:
-            from sqlalchemy import func as sql_func
-            version_query = select(
-                Resume.candidate_email,
-                sql_func.max(Resume.version).label("max_version")
-            ).where(
-                Resume.candidate_email.in_(candidate_emails),
-                Resume.is_active == True
-            ).group_by(Resume.candidate_email)
-            version_result = await db.execute(version_query)
-            current_versions = {row[0]: row[1] for row in version_result.fetchall()}
-        except Exception as e:
-            print(f"[SCORING] Error fetching current versions: {e}")
+    # REMOVED: Don't fetch current/latest version - show the version that was actually scored
+    # This was causing confusion where scoring v4 but displaying v6 if newer version exists
 
     # Format response
     items = []
@@ -1329,7 +1453,7 @@ async def list_all_scored_resumes(
             "essential_capped": essential_capped,
             "non_essential_capped": non_essential_capped,
             "match_status": computed_match_status,
-            "resume_version": current_versions.get(row.candidate_email, row.resume_version) or 1,
+            "resume_version": row.resume_version or 1,  # Show the version that was actually scored, not the latest
             "ai_summary": score.ai_summary,
             "strengths": score.strengths or [],
             "gaps": score.weaknesses or [],
@@ -1339,7 +1463,7 @@ async def list_all_scored_resumes(
             "certifications": row.certifications or [],
             "scored_by": scored_by_id,
             "scored_by_name": scored_by_name,
-            "created_at": score.created_at.isoformat() if score.created_at else None,
+            "created_at": score.created_at.isoformat() + 'Z' if score.created_at else None,  # Add 'Z' to mark as UTC
         })
 
     # Count by match status (global)
@@ -1580,7 +1704,7 @@ async def get_score_detail(
         "score_breakdown": breakdown,
         "criteria_scores": score.scoring_details,
         "unit_consumed": True,
-        "created_at": score.created_at.isoformat() if score.created_at else None,
+        "created_at": score.created_at.isoformat() + 'Z' if score.created_at else None,  # Add 'Z' to mark as UTC
     }
 
 
@@ -1836,6 +1960,30 @@ async def score_resume_enhanced(
                 overall_score=float(score.overall_score) if score.overall_score else 0,
             )
 
+            # Audit log: enhanced scoring complete
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_COMPLETE,
+                    entity_type="resume_score",
+                    entity_id=score.id,
+                    details={
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "overall_score": float(score.overall_score) if score.overall_score else 0,
+                        "scoring_type": "enhanced_10_criteria",
+                        "balance_before": available_units if available_units is not None and available_units != -1 else None,
+                        "balance_after": max(0, (available_units or 1) - 1) if available_units is not None and available_units != -1 else None,
+                    },
+                    units_consumed=1,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                print(f"[AUDIT] Failed to log enhanced scoring: {audit_err}")
+
         except Exception as e:
             # Log failed attempt
             await log_scoring_attempt(
@@ -1848,6 +1996,28 @@ async def score_resume_enhanced(
                 unit_consumed=False,
                 error_message=str(e),
             )
+
+            # Audit log: enhanced scoring failed
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.SCORING_FAILED,
+                    entity_type="resume_score",
+                    details={
+                        "resume_id": str(request.resume_id),
+                        "jd_id": str(request.jd_id),
+                        "error": str(e)[:200],
+                        "scoring_type": "enhanced_10_criteria",
+                    },
+                    units_consumed=0,
+                    unit_type="RS",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Scoring failed: {str(e)}"
@@ -2087,6 +2257,80 @@ async def bulk_download_scorecards(
                 if num_essential == 0 and num_non_essential == 0:
                     calculated_overall = float(score.overall_score or 0)
 
+                # Get scored_by user name
+                scored_by_name = ""
+                if score.scored_by:
+                    try:
+                        from app.models.user import User
+                        user_query = select(User).where(User.id == score.scored_by)
+                        user_result = await main_db.execute(user_query)
+                        scorer = user_result.scalar_one_or_none()
+                        if scorer:
+                            scored_by_name = scorer.full_name or scorer.email or ""
+                    except Exception:
+                        scored_by_name = ""
+
+                # Format scoring timestamp
+                scoring_timestamp = ""
+                if score.created_at:
+                    try:
+                        scoring_timestamp = score.created_at.strftime("%d-%m-%Y %H:%M:%S")
+                    except Exception:
+                        scoring_timestamp = str(score.created_at)
+
+                # Compute match status
+                if calculated_overall >= 70:
+                    match_status_label = "Exact Match"
+                elif calculated_overall >= 50:
+                    match_status_label = "Partial Match"
+                else:
+                    match_status_label = "No Match"
+
+                # Build JD experience range
+                jd_experience_range = ""
+                if jd.experience_min is not None or jd.experience_max is not None:
+                    exp_min = jd.experience_min if jd.experience_min is not None else 0
+                    exp_max = jd.experience_max if jd.experience_max is not None else ""
+                    if exp_max:
+                        jd_experience_range = f"{exp_min}-{exp_max} years"
+                    else:
+                        jd_experience_range = f"{exp_min}+ years"
+
+                # Build must-have skills string (JSONB can be list of strings or list of dicts)
+                jd_must_have_skills = ""
+                if jd.must_have_skills:
+                    if isinstance(jd.must_have_skills, list):
+                        skill_names = []
+                        for s in jd.must_have_skills:
+                            if isinstance(s, dict):
+                                skill_names.append(s.get("skill", s.get("name", str(s))))
+                            else:
+                                skill_names.append(str(s))
+                        jd_must_have_skills = ", ".join(skill_names)
+                    else:
+                        jd_must_have_skills = str(jd.must_have_skills)
+
+                # Build education string (JSONB can be dict, list, or string)
+                jd_education = ""
+                if jd.education_requirements:
+                    if isinstance(jd.education_requirements, dict):
+                        parts = []
+                        if jd.education_requirements.get("degree"):
+                            parts.append(str(jd.education_requirements["degree"]))
+                        if jd.education_requirements.get("field"):
+                            parts.append(f"in {jd.education_requirements['field']}")
+                        jd_education = " ".join(parts) if parts else str(jd.education_requirements)
+                    elif isinstance(jd.education_requirements, list):
+                        edu_items = []
+                        for e in jd.education_requirements:
+                            if isinstance(e, dict):
+                                edu_items.append(e.get("degree", e.get("name", str(e))))
+                            else:
+                                edu_items.append(str(e))
+                        jd_education = ", ".join(edu_items)
+                    else:
+                        jd_education = str(jd.education_requirements)
+
                 # Generate PDF
                 pdf_bytes = pdf_scorecard_service.generate_scorecard(
                     candidate_name=resume.candidate_name or "Unknown Candidate",
@@ -2100,7 +2344,23 @@ async def bulk_download_scorecards(
                     strengths=score.strengths or [],
                     gaps=score.weaknesses or [],
                     required_score=required_percentage,
-                    preferred_score=preferred_percentage
+                    preferred_score=preferred_percentage,
+                    # Enhanced scorecard data
+                    candidate_email=resume.candidate_email or "",
+                    candidate_phone=resume.phone or "",
+                    candidate_title=resume.current_title or "",
+                    candidate_company=resume.current_company or "",
+                    candidate_location=resume.location or "",
+                    candidate_experience_years=float(resume.experience_years) if resume.experience_years else None,
+                    jd_department=jd.department or "",
+                    jd_location=jd.location or "",
+                    jd_employment_type=" / ".join(filter(None, [jd.employment_type, getattr(jd, 'remote_type', '')])) or "",
+                    jd_experience_range=jd_experience_range,
+                    jd_must_have_skills=jd_must_have_skills,
+                    jd_education=jd_education,
+                    match_status=match_status_label,
+                    scoring_timestamp=scoring_timestamp,
+                    scored_by_name=scored_by_name,
                 )
 
                 # Add PDF to ZIP with candidate name
@@ -2269,12 +2529,86 @@ async def download_scorecard_pdf(
     if num_essential == 0 and num_non_essential == 0:
         calculated_overall = float(score.overall_score or 0)
 
+    # Get scored_by user name
+    scored_by_name = ""
+    if score.scored_by:
+        try:
+            from app.models.user import User
+            user_query = select(User).where(User.id == score.scored_by)
+            user_result = await main_db.execute(user_query)
+            scorer = user_result.scalar_one_or_none()
+            if scorer:
+                scored_by_name = scorer.full_name or scorer.email or ""
+        except Exception:
+            scored_by_name = ""
+
+    # Format scoring timestamp
+    scoring_timestamp = ""
+    if score.created_at:
+        try:
+            scoring_timestamp = score.created_at.strftime("%d-%m-%Y %H:%M:%S")
+        except Exception:
+            scoring_timestamp = str(score.created_at)
+
+    # Compute match status
+    if calculated_overall >= 70:
+        match_status_label = "Exact Match"
+    elif calculated_overall >= 50:
+        match_status_label = "Partial Match"
+    else:
+        match_status_label = "No Match"
+
+    # Build JD experience range
+    jd_experience_range = ""
+    if jd.experience_min is not None or jd.experience_max is not None:
+        exp_min = jd.experience_min if jd.experience_min is not None else 0
+        exp_max = jd.experience_max if jd.experience_max is not None else ""
+        if exp_max:
+            jd_experience_range = f"{exp_min}-{exp_max} years"
+        else:
+            jd_experience_range = f"{exp_min}+ years"
+
+    # Build must-have skills string (JSONB can be list of strings or list of dicts)
+    jd_must_have_skills = ""
+    if jd.must_have_skills:
+        if isinstance(jd.must_have_skills, list):
+            skill_names = []
+            for s in jd.must_have_skills:
+                if isinstance(s, dict):
+                    skill_names.append(s.get("skill", s.get("name", str(s))))
+                else:
+                    skill_names.append(str(s))
+            jd_must_have_skills = ", ".join(skill_names)
+        else:
+            jd_must_have_skills = str(jd.must_have_skills)
+
+    # Build education string (JSONB can be dict, list, or string)
+    jd_education = ""
+    if jd.education_requirements:
+        if isinstance(jd.education_requirements, dict):
+            parts = []
+            if jd.education_requirements.get("degree"):
+                parts.append(str(jd.education_requirements["degree"]))
+            if jd.education_requirements.get("field"):
+                parts.append(f"in {jd.education_requirements['field']}")
+            jd_education = " ".join(parts) if parts else str(jd.education_requirements)
+        elif isinstance(jd.education_requirements, list):
+            edu_items = []
+            for e in jd.education_requirements:
+                if isinstance(e, dict):
+                    edu_items.append(e.get("degree", e.get("name", str(e))))
+                else:
+                    edu_items.append(str(e))
+            jd_education = ", ".join(edu_items)
+        else:
+            jd_education = str(jd.education_requirements)
+
     # Generate PDF
     pdf_bytes = pdf_scorecard_service.generate_scorecard(
         candidate_name=resume.candidate_name or "Unknown Candidate",
         job_title=jd.title,
-        job_id=jd.job_id or str(jd.id),  # Use human-readable job_id (e.g., JD-001) or fallback to UUID
-        jd_version=jd.current_version or 1,  # Pass JD version number
+        job_id=jd.job_id or str(jd.id),
+        jd_version=jd.current_version or 1,
         overall_score=calculated_overall,
         criteria_scores=criteria_scores,
         score_breakdown=breakdown,
@@ -2282,7 +2616,23 @@ async def download_scorecard_pdf(
         strengths=score.strengths or [],
         gaps=score.weaknesses or [],
         required_score=required_percentage,
-        preferred_score=preferred_percentage
+        preferred_score=preferred_percentage,
+        # Enhanced scorecard data
+        candidate_email=resume.candidate_email or "",
+        candidate_phone=resume.phone or "",
+        candidate_title=resume.current_title or "",
+        candidate_company=resume.current_company or "",
+        candidate_location=resume.location or "",
+        candidate_experience_years=float(resume.experience_years) if resume.experience_years else None,
+        jd_department=jd.department or "",
+        jd_location=jd.location or "",
+        jd_employment_type=" / ".join(filter(None, [jd.employment_type, getattr(jd, 'remote_type', '')])) or "",
+        jd_experience_range=jd_experience_range,
+        jd_must_have_skills=jd_must_have_skills,
+        jd_education=jd_education,
+        match_status=match_status_label,
+        scoring_timestamp=scoring_timestamp,
+        scored_by_name=scored_by_name,
     )
 
     # Return PDF as download

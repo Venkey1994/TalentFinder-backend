@@ -21,7 +21,8 @@ from app.dependencies import (
     require_rbac_permission,
     get_tenant_db,
     CurrentUser,
-    ViewerPermissionExpansionBlockedException
+    ViewerPermissionExpansionBlockedException,
+    get_client_ip,
 )
 from app.models.user import User, UserRole
 from app.config import settings
@@ -581,7 +582,7 @@ async def check_user_limit(
                     "balance_before": limits.get("remaining", 0),
                     "balance_after": limits.get("remaining", 0),
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
                 units_consumed=0,
                 unit_type="max_seats",
@@ -635,7 +636,7 @@ async def check_user_limit(
                     "percentage_used": percentage_used,
                     "remaining_seats": max_users - current_count,
                 },
-                ip_address=request.client.host if request.client else None,
+                ip_address=get_client_ip(request),
                 user_agent=request.headers.get("user-agent"),
             )
 
@@ -656,7 +657,7 @@ async def check_user_limit(
 
 
 def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
-    """Convert user dict to UserResponse-compatible dict - reads from boolean columns"""
+    """Convert user dict to UserResponse-compatible dict - reads from permissions JSONB column"""
 
     # Get role (no normalization - keep as-is)
     role_str = (user.get("role") or "recruiter").lower()
@@ -665,8 +666,22 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
     from app.utils.role_utils import get_role_display_name
     role_display = get_role_display_name(role_str)
 
-    # Helper function to safely get boolean value
+    # Get permissions from JSONB column OR fallback to boolean columns
+    permissions_json = user.get("permissions", {})
+    if isinstance(permissions_json, str):
+        import json
+        try:
+            permissions_json = json.loads(permissions_json)
+        except:
+            permissions_json = {}
+
+    # Helper function to safely get boolean value - check JSONB first, then column
     def get_bool(key: str) -> bool:
+        # First check permissions JSONB column
+        if key in permissions_json:
+            val = permissions_json[key]
+            return bool(val) if val is not None else False
+        # Fallback to boolean column
         val = user.get(key)
         return bool(val) if val is not None else False
 
@@ -762,12 +777,15 @@ def dict_to_response(user: Dict[str, Any], tenant_id: UUID) -> Dict[str, Any]:
             # Legacy field for backward compatibility
             "can_access_internal_db": get_bool('can_view_internal_db'),
 
-            # Feature Flags - these should be role-based or separate
-            "can_run_scoring": False,
-            "can_run_ai_interviews": False,
-            "can_run_ai_match": False,
-            "can_bulk_operations": False,
-            "can_export": False,
+            # Feature Flags - from boolean columns
+            "can_view_scoring": get_bool('can_view_scoring'),
+            "can_run_scoring": get_bool('can_run_scoring'),
+            "can_run_ai_interviews": get_bool('can_run_ai_interviews'),
+            "can_view_ai_match": get_bool('can_view_ai_match'),
+            "can_run_ai_match": get_bool('can_run_ai_match'),
+            "can_bulk_operations": get_bool('can_bulk_operations'),
+            "can_export": get_bool('can_export'),
+            "can_api_access": get_bool('can_api_access'),
         },
         "last_login": user.get("last_login"),
         "created_at": user.get("created_at"),
@@ -1092,7 +1110,7 @@ async def get_user_limits_status(
                 "max_users": limits["max"],
                 "percentage_used": percentage_used,
             },
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -1544,8 +1562,10 @@ async def list_users(
         "invoices:delete": "can_delete_invoices",
         "usage:read": "can_view_usage_granular",
         "usage:manage": "can_manage_usage",
+        "scoring:read": "can_view_scoring",
         "scoring:score": "can_run_scoring",
         "ai_interviews:run": "can_run_ai_interviews",
+        "ai_match:read": "can_view_ai_match",
         "ai_match:run": "can_run_ai_match",
         "bulk_operations:execute": "can_bulk_operations",
         "export:execute": "can_export",
@@ -1760,6 +1780,16 @@ async def get_user(
                 "roles:read": "can_view_roles",
                 "roles:update": "can_update_roles",
                 "roles:delete": "can_delete_roles",
+                "usage:read": "can_view_usage_granular",
+                "usage:manage": "can_manage_usage",
+                "scoring:read": "can_view_scoring",
+                "scoring:score": "can_run_scoring",
+                "ai_interviews:run": "can_run_ai_interviews",
+                "ai_match:read": "can_view_ai_match",
+                "ai_match:run": "can_run_ai_match",
+                "bulk_operations:execute": "can_bulk_operations",
+                "export:execute": "can_export",
+                "api:access": "can_api_access",
             }
 
             # Update permissions object based on actual permission_ids
@@ -2250,6 +2280,28 @@ async def create_user(
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
 
+            # ========== Resume Scoring ==========
+            elif perm_code == 'scoring:read':
+                request.can_view_scoring = True
+            elif perm_code == 'scoring:score':
+                request.can_run_scoring = True
+
+            # ========== AI Talent Match ==========
+            elif perm_code == 'ai_match:read':
+                request.can_view_ai_match = True
+            elif perm_code == 'ai_match:run':
+                request.can_run_ai_match = True
+
+            # ========== Other Features ==========
+            elif perm_code == 'ai_interviews:run':
+                request.can_run_ai_interviews = True
+            elif perm_code == 'bulk_operations:execute':
+                request.can_bulk_operations = True
+            elif perm_code == 'export:execute':
+                request.can_export = True
+            elif perm_code == 'api:access':
+                request.can_api_access = True
+
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
         # This ensures granular control - partial permissions don't grant "manage" access
@@ -2391,7 +2443,7 @@ async def create_user(
             entity_type="user",
             entity_id=user.get("id"),
             details={"email": request.email, "name": request.name, "role": request.role.value if request.role else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception as e:
@@ -2428,7 +2480,7 @@ async def create_user(
                 "balance_before": user_limits_info.get("remaining", None) if user_limits_info and not user_limits_info.get("is_unlimited") else None,
                 "balance_after": max(0, (user_limits_info.get("remaining", 1) or 1) - 1) if user_limits_info and not user_limits_info.get("is_unlimited") and user_limits_info.get("remaining") is not None else None,
             },
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             units_consumed=1,
             unit_type="max_seats",
@@ -3016,6 +3068,28 @@ async def update_user(
             elif perm_code == 'usage:manage':
                 request.can_manage_usage = True
 
+            # ========== Resume Scoring ==========
+            elif perm_code == 'scoring:read':
+                request.can_view_scoring = True
+            elif perm_code == 'scoring:score':
+                request.can_run_scoring = True
+
+            # ========== AI Talent Match ==========
+            elif perm_code == 'ai_match:read':
+                request.can_view_ai_match = True
+            elif perm_code == 'ai_match:run':
+                request.can_run_ai_match = True
+
+            # ========== Other Features ==========
+            elif perm_code == 'ai_interviews:run':
+                request.can_run_ai_interviews = True
+            elif perm_code == 'bulk_operations:execute':
+                request.can_bulk_operations = True
+            elif perm_code == 'export:execute':
+                request.can_export = True
+            elif perm_code == 'api:access':
+                request.can_api_access = True
+
         # ========== LEGACY PERMISSION CONSOLIDATION ==========
         # Only set legacy "manage" permissions to True if user has ALL CRUD operations
         # This ensures granular control - partial permissions don't grant "manage" access
@@ -3234,7 +3308,7 @@ async def update_user(
             entity_type="user",
             entity_id=user_id,
             details={"updated_fields": list(update_data.keys()), "email": user.get("email")},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -3331,7 +3405,7 @@ async def deactivate_user_post(
             entity_type="user",
             entity_id=user_id,
             details={"email": user_info.get("email") if user_info else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -3411,7 +3485,7 @@ async def deactivate_user(
             entity_type="user",
             entity_id=user_id,
             details={"email": user_info.get("email") if user_info else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -3474,7 +3548,7 @@ async def activate_user(
             entity_type="user",
             entity_id=user_id,
             details={"email": user_info.get("email") if user_info else None},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:

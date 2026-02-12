@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 15  # Bumped to 15 for JD embedding columns (AI Talent Match optimization)
+SCHEMA_VERSION = 16  # Bumped to 16 for view permission columns (can_view_scoring, can_view_ai_match)
 
 
 class TenantDatabaseManager:
@@ -820,6 +820,9 @@ class TenantDatabaseManager:
             "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS system_check_results JSONB DEFAULT '{}'",
             "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP",
             "ALTER TABLE assessment_attempts ADD COLUMN IF NOT EXISTS questions_generated_at TIMESTAMP",
+            # users table - view permission columns for granular RBAC
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS can_view_scoring BOOLEAN DEFAULT FALSE",
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS can_view_ai_match BOOLEAN DEFAULT FALSE",
         ]
 
         # Fix source column type if it's enum (convert to varchar)
@@ -983,6 +986,60 @@ class TenantDatabaseManager:
                         print(f"[AUTO-MIGRATION] Populated sequence_number for {len(assessments_without_seq)} existing Assessments")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] Assessment sequence_number population warning: {e}")
+
+                # DATA MIGRATION: Grant view permissions to tenant admins and users with RUN permissions
+                try:
+                    # Check if users table and columns exist
+                    has_users_table = await conn.execute(text("""
+                        SELECT EXISTS (
+                            SELECT FROM information_schema.tables
+                            WHERE table_name = 'users'
+                        )
+                    """))
+                    if has_users_table.scalar():
+                        # Grant view permissions to tenant admins
+                        result = await conn.execute(text("""
+                            UPDATE users
+                            SET can_view_scoring = true, can_view_ai_match = true
+                            WHERE role = 'tenant_admin'
+                            AND (can_view_scoring = false OR can_view_ai_match = false)
+                        """))
+                        admin_count = result.rowcount
+
+                        # Grant view_scoring to users with run_scoring
+                        result = await conn.execute(text("""
+                            UPDATE users
+                            SET can_view_scoring = true
+                            WHERE can_run_scoring = true AND can_view_scoring = false
+                        """))
+                        scoring_count = result.rowcount
+
+                        # Grant view_ai_match to users with run_ai_match
+                        result = await conn.execute(text("""
+                            UPDATE users
+                            SET can_view_ai_match = true
+                            WHERE can_run_ai_match = true AND can_view_ai_match = false
+                        """))
+                        match_count = result.rowcount
+
+                        # CRITICAL: Sync boolean columns to JSONB permissions column
+                        result = await conn.execute(text("""
+                            UPDATE users
+                            SET permissions = permissions ||
+                                jsonb_build_object(
+                                    'can_view_scoring', can_view_scoring,
+                                    'can_view_ai_match', can_view_ai_match
+                                )
+                            WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
+                        """))
+                        jsonb_count = result.rowcount
+
+                        if admin_count > 0 or scoring_count > 0 or match_count > 0:
+                            print(f"[AUTO-MIGRATION] Granted view permissions: {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
+                        if jsonb_count > 0:
+                            print(f"[AUTO-MIGRATION] Synced JSONB for {jsonb_count} users")
+                except Exception as e:
+                    print(f"[AUTO-MIGRATION] Permission grant warning (non-fatal): {e}")
 
                 # DATA MIGRATION: Fix any duplicate sequence_numbers in assessments
                 try:
@@ -1960,6 +2017,9 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_aiu INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_seats INTEGER DEFAULT 0',
             f'ALTER TABLE "{schema_name}".company_settings ADD COLUMN IF NOT EXISTS addon_credits_jobs INTEGER DEFAULT 0',
+            # users table - view permission columns for granular RBAC
+            f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_scoring BOOLEAN DEFAULT FALSE',
+            f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_ai_match BOOLEAN DEFAULT FALSE',
         ]
         
         try:
@@ -1996,6 +2056,60 @@ class TenantDatabaseManager:
 
                 if alter_success > 0:
                     print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
+
+                # DATA MIGRATION: Grant view permissions to tenant admins and users with RUN permissions
+                try:
+                    # Check if users table exists in this schema
+                    has_users_table = await conn.execute(text(f"""
+                        SELECT EXISTS (
+                            SELECT FROM information_schema.tables
+                            WHERE table_schema = '{schema_name}' AND table_name = 'users'
+                        )
+                    """))
+                    if has_users_table.scalar():
+                        # Grant view permissions to tenant admins
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET can_view_scoring = true, can_view_ai_match = true
+                            WHERE role = 'tenant_admin'
+                            AND (can_view_scoring = false OR can_view_ai_match = false)
+                        """))
+                        admin_count = result.rowcount
+
+                        # Grant view_scoring to users with run_scoring
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET can_view_scoring = true
+                            WHERE can_run_scoring = true AND can_view_scoring = false
+                        """))
+                        scoring_count = result.rowcount
+
+                        # Grant view_ai_match to users with run_ai_match
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET can_view_ai_match = true
+                            WHERE can_run_ai_match = true AND can_view_ai_match = false
+                        """))
+                        match_count = result.rowcount
+
+                        # CRITICAL: Sync boolean columns to JSONB permissions column
+                        result = await conn.execute(text(f"""
+                            UPDATE "{schema_name}".users
+                            SET permissions = permissions ||
+                                jsonb_build_object(
+                                    'can_view_scoring', can_view_scoring,
+                                    'can_view_ai_match', can_view_ai_match
+                                )
+                            WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
+                        """))
+                        jsonb_count = result.rowcount
+
+                        if admin_count > 0 or scoring_count > 0 or match_count > 0:
+                            print(f"[AUTO-MIGRATION] Schema {schema_name}: Granted view permissions to {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
+                        if jsonb_count > 0:
+                            print(f"[AUTO-MIGRATION] Schema {schema_name}: Synced JSONB for {jsonb_count} users")
+                except Exception as e:
+                    print(f"[AUTO-MIGRATION] Permission grant warning for {schema_name} (non-fatal): {e}")
 
                 # CRITICAL: Drop ALL problematic FK constraints for SCHEMA isolation
                 # These FKs fail because they may reference wrong schema's tables
@@ -2153,12 +2267,11 @@ class TenantDatabaseManager:
                     # This happens at the driver level, before SQLAlchemy can run any queries
                     await asyncpg_connection.execute(f'SET search_path TO "{schema_name}", public')
 
-                    print(f"[SCHEMA PERMANENT FIX] search_path set at connection level to: \"{schema_name}\", public")
-
-                    # Verify search_path is set
-                    result = await session.execute(text("SHOW search_path"))
-                    current_path = result.scalar()
-                    print(f"[SCHEMA] Verified search_path: {current_path}")
+                    # Only log in DEBUG mode to reduce log noise
+                    if settings.DEBUG:
+                        result = await session.execute(text("SHOW search_path"))
+                        current_path = result.scalar()
+                        print(f"[SCHEMA] search_path set to: {current_path}")
 
                     yield session
                 finally:

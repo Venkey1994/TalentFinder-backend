@@ -123,9 +123,11 @@ class User(Base):
     # ========================================================================
     # FEATURE FLAGS - Control access to advanced features
     # ========================================================================
-    can_run_scoring = Column(Boolean, default=False)
+    can_view_scoring = Column(Boolean, default=False)  # View resume scoring page/results
+    can_run_scoring = Column(Boolean, default=False)   # Run scoring operations
     can_run_ai_interviews = Column(Boolean, default=False)
-    can_run_ai_match = Column(Boolean, default=False)
+    can_view_ai_match = Column(Boolean, default=False)  # View AI talent match page/results
+    can_run_ai_match = Column(Boolean, default=False)   # Run AI match operations
     can_bulk_operations = Column(Boolean, default=False)
     can_export = Column(Boolean, default=False)
     can_api_access = Column(Boolean, default=False)
@@ -218,8 +220,10 @@ class User(Base):
             'can_manage_usage': self.can_manage_usage,
 
             # ========== Feature Flags ==========
+            'can_view_scoring': self.can_view_scoring,
             'can_run_scoring': self.can_run_scoring,
             'can_run_ai_interviews': self.can_run_ai_interviews,
+            'can_view_ai_match': self.can_view_ai_match,
             'can_run_ai_match': self.can_run_ai_match,
             'can_bulk_operations': self.can_bulk_operations,
             'can_export': self.can_export,
@@ -316,8 +320,10 @@ class User(Base):
             self.can_manage_usage = True
 
             # Feature Flags - ALL TRUE for tenant admin
+            self.can_view_scoring = True
             self.can_run_scoring = True
             self.can_run_ai_interviews = True
+            self.can_view_ai_match = True
             self.can_run_ai_match = True
             self.can_bulk_operations = True
             self.can_export = True
@@ -412,8 +418,10 @@ class User(Base):
         self.can_manage_usage = False
 
         # ========== Feature Flags ==========
+        self.can_view_scoring = False
         self.can_run_scoring = False
         self.can_run_ai_interviews = False
+        self.can_view_ai_match = False
         self.can_run_ai_match = False
         self.can_bulk_operations = False
         self.can_export = False

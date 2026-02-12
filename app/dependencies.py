@@ -22,27 +22,41 @@ from app.models.tenant import TenantStatus
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login/form")
 
 
+def normalize_ip(ip: str) -> str:
+    """
+    Normalize an IP address by stripping IPv6-mapped IPv4 prefix.
+    e.g. '::ffff:192.168.1.1' -> '192.168.1.1'
+         '::ffff:127.0.0.1'   -> '127.0.0.1'
+    """
+    if ip and ip.startswith("::ffff:"):
+        return ip[7:]  # Strip '::ffff:' prefix (7 chars)
+    return ip
+
+
 def get_client_ip(request: Request) -> str:
     """
     Get the real client IP address, considering proxy headers.
     Use this consistently across all audit/activity logging.
+    Normalizes IPv6-mapped IPv4 addresses to plain IPv4.
     """
+    ip = None
+
     # Check for X-Forwarded-For header (common when behind proxy/load balancer)
     forwarded_for = request.headers.get("x-forwarded-for")
     if forwarded_for:
         # X-Forwarded-For can contain multiple IPs, first one is the client
-        return forwarded_for.split(",")[0].strip()
+        ip = forwarded_for.split(",")[0].strip()
+    elif request.headers.get("x-real-ip"):
+        # Check for X-Real-IP header
+        ip = request.headers.get("x-real-ip").strip()
+    elif request.client:
+        # Fall back to direct client IP
+        ip = request.client.host
 
-    # Check for X-Real-IP header
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip:
-        return real_ip.strip()
+    if not ip:
+        return "unknown"
 
-    # Fall back to direct client IP
-    if request.client:
-        return request.client.host
-
-    return "unknown"
+    return normalize_ip(ip)
 
 
 @dataclass
@@ -131,10 +145,12 @@ class CurrentUser:
     # Granular permissions - Usage
     can_view_usage_granular: bool = False
     can_manage_usage: bool = False
-    # Feature flags permissions
-    can_run_scoring: bool = False
+    # Feature flags permissions - GRANULAR (VIEW + RUN)
+    can_view_scoring: bool = False  # NEW: View resume scoring page/results
+    can_run_scoring: bool = False   # Run scoring operations
     can_run_ai_interviews: bool = False
-    can_run_ai_match: bool = False
+    can_view_ai_match: bool = False  # NEW: View AI talent match page/results
+    can_run_ai_match: bool = False   # Run AI match operations
     can_bulk_operations: bool = False
     can_export: bool = False
     can_api_access: bool = False
@@ -748,9 +764,11 @@ async def get_current_user(
             # Granular permissions - Usage
             can_view_usage_granular=True,
             can_manage_usage=True,
-            # Feature flags
+            # Feature flags - GRANULAR (VIEW + RUN)
+            can_view_scoring=True,  # NEW: View resume scoring
             can_run_scoring=True,
             can_run_ai_interviews=True,
+            can_view_ai_match=True,  # NEW: View AI talent match
             can_run_ai_match=True,
             can_bulk_operations=True,
             can_export=True,
@@ -933,9 +951,11 @@ async def get_current_user(
             # Granular permissions - Usage - tenant_admin gets ALL
             can_view_usage_granular=get_permission('can_view_usage_granular'),
             can_manage_usage=get_permission('can_manage_usage'),
-            # Feature flags permissions - tenant_admin gets ALL
+            # Feature flags permissions - tenant_admin gets ALL - GRANULAR (VIEW + RUN)
+            can_view_scoring=get_permission('can_view_scoring'),  # NEW: View resume scoring
             can_run_scoring=get_permission('can_run_scoring'),
             can_run_ai_interviews=get_permission('can_run_ai_interviews'),
+            can_view_ai_match=get_permission('can_view_ai_match'),  # NEW: View AI talent match
             can_run_ai_match=get_permission('can_run_ai_match'),
             can_bulk_operations=get_permission('can_bulk_operations'),
             can_export=get_permission('can_export'),
@@ -1359,6 +1379,33 @@ def block_viewer_operation(operation: str, operation_type: str = "operational"):
         current_user: CurrentUser = Depends(get_current_user),
     ) -> CurrentUser:
         if is_viewer(current_user):
+            # Audit log: permission denied (viewer blocked)
+            try:
+                if current_user.database_name:
+                    from app.services.audit import log_audit
+                    from app.models.audit import AuditAction
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=current_user.database_name,
+                        database_host=current_user.database_host,
+                        database_port=current_user.database_port,
+                        schema_name=getattr(current_user, 'schema_name', None),
+                    ) as audit_db:
+                        await log_audit(
+                            db=audit_db,
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.id,
+                            action=AuditAction.VIEWER_ACTION_BLOCKED,
+                            entity_type=operation,
+                            details={
+                                "action_attempted": operation,
+                                "action_type": operation_type,
+                                "role": "viewer",
+                                "reason": "Viewer role does not have permission",
+                            },
+                            auto_commit=True,
+                        )
+            except Exception:
+                pass  # Don't block the error response if audit fails
             raise ViewerActionBlockedException(
                 action=operation,
                 action_type=operation_type
@@ -1388,6 +1435,32 @@ def block_viewer_download(export_type: str = "data"):
             permissions = getattr(current_user, 'permissions', {})
             if isinstance(permissions, dict) and permissions.get('can_export', False):
                 return current_user  # Policy allows export
+            # Audit log: viewer download blocked
+            try:
+                if current_user.database_name:
+                    from app.services.audit import log_audit
+                    from app.models.audit import AuditAction
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=current_user.database_name,
+                        database_host=current_user.database_host,
+                        database_port=current_user.database_port,
+                        schema_name=getattr(current_user, 'schema_name', None),
+                    ) as audit_db:
+                        await log_audit(
+                            db=audit_db,
+                            tenant_id=current_user.tenant_id,
+                            user_id=current_user.id,
+                            action=AuditAction.VIEWER_DOWNLOAD_BLOCKED,
+                            entity_type="export",
+                            details={
+                                "export_type": export_type,
+                                "role": "viewer",
+                                "reason": "Viewer role cannot export data",
+                            },
+                            auto_commit=True,
+                        )
+            except Exception:
+                pass
             raise ViewerDownloadBlockedException(export_type=export_type)
         return current_user
 
@@ -1859,6 +1932,36 @@ async def check_read_only_mode(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
+            # Check if is_read_only column exists first
+            column_check = await tenant_db.execute(
+                text("""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_name = 'company_settings' AND column_name = 'is_read_only'
+                """)
+            )
+            has_readonly_column = column_check.fetchone() is not None
+
+            if not has_readonly_column:
+                # Column doesn't exist yet - not in read-only mode
+                return False
+
+            # Check if columns exist first
+            schema = current_user.schema_name if current_user.isolation_type == "SCHEMA" else "public"
+            check_result = await tenant_db.execute(
+                text("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = :schema AND table_name = 'company_settings'
+                    AND column_name = 'is_read_only'
+                """),
+                {"schema": schema}
+            )
+            column_exists = check_result.scalar() is not None
+
+            if not column_exists:
+                # Columns don't exist yet, return False (not in read-only mode)
+                return False
+
             result = await tenant_db.execute(
                 text("""
                     SELECT is_read_only, read_only_reason, read_only_violations
@@ -1907,6 +2010,36 @@ async def enforce_read_only_check(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "DATABASE",
         ) as tenant_db:
+            # Check if is_read_only column exists first
+            column_check = await tenant_db.execute(
+                text("""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_name = 'company_settings' AND column_name = 'is_read_only'
+                """)
+            )
+            has_readonly_column = column_check.fetchone() is not None
+
+            if not has_readonly_column:
+                # Column doesn't exist yet - skip read-only enforcement
+                return
+
+            # Check if columns exist first
+            schema = current_user.schema_name if current_user.isolation_type == "SCHEMA" else "public"
+            check_result = await tenant_db.execute(
+                text("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_schema = :schema AND table_name = 'company_settings'
+                    AND column_name = 'is_read_only'
+                """),
+                {"schema": schema}
+            )
+            column_exists = check_result.scalar() is not None
+
+            if not column_exists:
+                # Columns don't exist yet, skip check
+                return
+
             result = await tenant_db.execute(
                 text("""
                     SELECT is_read_only, read_only_reason, read_only_violations

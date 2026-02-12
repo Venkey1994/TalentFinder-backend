@@ -124,6 +124,20 @@ class AuthService:
             Maximum version across all active user_roles for this user (default 1 if no roles)
         """
         try:
+            # Check if version column exists first
+            column_check = await tenant_db.execute(
+                text("""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_name = 'user_roles' AND column_name = 'version'
+                """)
+            )
+            has_version_column = column_check.fetchone() is not None
+
+            if not has_version_column:
+                # Version column doesn't exist yet - return default
+                return 1
+
             # Get max version from all active roles for this user
             result = await tenant_db.execute(
                 text("""
@@ -135,11 +149,10 @@ class AuthService:
             )
             row = result.fetchone()
             version = row[0] if row else 1
-            print(f"[AUTH] Permission version for user {user_id}: {version}")
             return version
         except Exception as e:
             print(f"[AUTH] Error getting permission version: {e}")
-            return 1  # Default to 1 if error (version column might not exist yet)
+            return 1  # Default to 1 if error
 
     async def get_tenant_by_admin_email(self, email: str) -> Optional[Tenant]:
         """Get tenant by admin_email for tenant login.

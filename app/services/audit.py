@@ -12,6 +12,7 @@ import logging
 
 from app.models.audit import AuditLog, AuditAction
 from app.models.user import User
+from app.dependencies import normalize_ip
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +74,17 @@ PYTHON_TO_PG_ACTION_MAP = {
     "scoring_submit": "RESOURCE_CREATED",
     "scoring_complete": "RESOURCE_UPDATED",
     "scoring_failed": "RESOURCE_UPDATED",
+    "duplicate_detected": "RESOURCE_VIEWED",
+    "duplicate_resolved": "RESOURCE_UPDATED",
     "resume_upload_failed": "RESOURCE_CREATED",
+    "resume_move_failed": "RESOURCE_UPDATED",
+    "search_failed": "RESOURCE_VIEWED",
+    "folder_create_failed": "RESOURCE_CREATED",
+    "folder_update_failed": "RESOURCE_UPDATED",
+    "folder_delete_failed": "RESOURCE_DELETED",
     "quota_exhausted": "RESOURCE_VIEWED",
     "ai_match_run": "RESOURCE_CREATED",
+    "ai_match_failed": "RESOURCE_CREATED",
     "master_create": "RESOURCE_CREATED",
     "master_update": "RESOURCE_UPDATED",
     "master_delete": "RESOURCE_DELETED",
@@ -376,6 +385,10 @@ class AuditService:
         import uuid as uuid_module
         from sqlalchemy import text
 
+        # Normalize IPv6-mapped IPv4 addresses (e.g. ::ffff:192.168.1.1 -> 192.168.1.1)
+        if ip_address:
+            ip_address = normalize_ip(ip_address)
+
         audit_id = uuid_module.uuid4()
         details_json = json.dumps(details or {})
 
@@ -401,10 +414,19 @@ class AuditService:
             print(f"[AUDIT-DEBUG] Inserting audit log into tenant database using existing session")
 
             # Insert audit log using raw SQL for schema compatibility
+            # Determine category based on action type
+            # Valid values: SYSTEM_OPERATIONS, DATA_ACCESS, AUTHENTICATION
+            if "usage" in action_str.lower() or unit_type:
+                category = "SYSTEM_OPERATIONS"  # Usage tracking is a system operation
+            elif "login" in action_str.lower() or "auth" in action_str.lower():
+                category = "AUTHENTICATION"
+            else:
+                category = "DATA_ACCESS"
+
             sql = text("""
                 INSERT INTO audit_logs (
                     id, tenant_id, user_id, action, entity_type, entity_id,
-                    details, ip_address, user_agent, units_consumed, unit_type, created_at
+                    details, ip_address, user_agent, units_consumed, unit_type, category, created_at
                 ) VALUES (
                     CAST(:audit_id AS uuid),
                     CAST(:tenant_id AS uuid),
@@ -417,6 +439,7 @@ class AuditService:
                     :user_agent,
                     :units_consumed,
                     :unit_type,
+                    :category,
                     CURRENT_TIMESTAMP
                 )
             """)
@@ -435,6 +458,7 @@ class AuditService:
                     "user_agent": user_agent,
                     "units_consumed": units_consumed or 0,
                     "unit_type": unit_type,
+                    "category": category,
                 }
             )
             print(f"[AUDIT-DEBUG] Insert executed for action={action_str}")
@@ -554,12 +578,16 @@ class AuditService:
         params["limit"] = page_size
         params["offset"] = offset
 
-        # Check if unit_consumption_logs table exists before attempting JOIN
-        # (avoids transaction abort from failed query)
-        ucl_check = await self.db.execute(text(
-            "SELECT EXISTS (SELECT FROM information_schema.tables "
-            "WHERE table_name = 'unit_consumption_logs')"
-        ))
+        # Check if unit_consumption_logs table exists AND is in current search_path
+        # (avoids transaction abort from cross-schema JOIN)
+        # NOTE: unit_consumption_logs is in main DB public schema, not accessible from tenant schemas
+        ucl_check = await self.db.execute(text("""
+            SELECT EXISTS (
+                SELECT FROM information_schema.tables
+                WHERE table_name = 'unit_consumption_logs'
+                AND table_schema = ANY(current_schemas(false))
+            )
+        """))
         has_ucl_table = ucl_check.scalar()
 
         if has_ucl_table:

@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from app.dependencies import (
     get_current_user,
     get_tenant_db,
+    get_client_ip,
     CurrentUser,
     require_viewer_access,
     is_viewer,
@@ -269,7 +270,7 @@ async def get_dashboard_summary(
             user_id=current_user.id,
             resource_type="dashboard",
             action="viewed_summary",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return DashboardSummary(
@@ -356,7 +357,7 @@ async def get_recruitment_metrics(
             user_id=current_user.id,
             resource_type="analytics",
             action="viewed_recruitment_metrics",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return RecruitmentMetrics(
@@ -406,7 +407,7 @@ async def get_jd_list(
             user_id=current_user.id,
             resource_type="report",
             action="viewed_jd_list",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return [
@@ -474,7 +475,7 @@ async def get_hiring_pipeline_report(
             user_id=current_user.id,
             resource_type="report",
             action="viewed_hiring_pipeline",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return ReportData(
@@ -556,7 +557,7 @@ async def get_assessment_summary_report(
             user_id=current_user.id,
             resource_type="report",
             action="viewed_assessment_summary",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return ReportData(
@@ -596,7 +597,7 @@ async def blocked_export(
             user_id=current_user.id,
             action_attempted="export_data",
             action_type="export",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
         raise ViewerDownloadBlockedException(export_type="data export")
 
@@ -622,7 +623,7 @@ async def blocked_create(
             user_id=current_user.id,
             action_attempted="create_resource",
             action_type="create",
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
         raise ViewerActionBlockedException(action="create resource", action_type="create")
 
