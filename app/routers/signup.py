@@ -859,6 +859,36 @@ async def complete_registration(
                                             auto_commit=True,
                                         )
                                         logger.info(f"[SIGNUP] Logged tenant_signup audit for paid signup")
+
+                                        # Create welcome notification for paid signup
+                                        try:
+                                            from app.services.notification import NotificationService
+                                            notification_service = NotificationService(tenant_db)
+                                            notification_id = await notification_service.create_notification(
+                                                tenant_id=tenant_uuid,
+                                                user_id=user_id,
+                                                title="Welcome to TalentFlow!",
+                                                message=f"Your account has been created. Complete payment to activate your {plan_data.get('plan_name', 'selected')} plan.",
+                                                type="info",
+                                                category="billing",
+                                                action_label="Complete Payment",
+                                                action_url="/subscription/current-plan",
+                                            )
+                                            logger.info(f"[SIGNUP] Created paid signup notification for user {user_id}")
+
+                                            # Broadcast via WebSocket for real-time update
+                                            await ws_manager.broadcast_notification(
+                                                user_id=str(user_id),
+                                                notification_data={
+                                                    "id": str(notification_id),
+                                                    "title": "Welcome to TalentFlow!",
+                                                    "message": f"Your account has been created. Complete payment to activate your {plan_data.get('plan_name', 'selected')} plan.",
+                                                    "type": "info",
+                                                    "category": "billing",
+                                                }
+                                            )
+                                        except Exception as notif_err:
+                                            logger.warning(f"[SIGNUP] Failed to create paid signup notification: {notif_err}")
                                 except Exception as audit_err:
                                     logger.warning(f"[SIGNUP] Paid signup audit log failed (non-fatal): {audit_err}")
 
