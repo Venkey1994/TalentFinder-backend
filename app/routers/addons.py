@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.dependencies import get_current_user, CurrentUser, get_tenant_db
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.notification import notify_addon_purchase
 from app.config import settings
 
 router = APIRouter()
@@ -330,6 +331,20 @@ async def purchase_addon(
                 except Exception as audit_err:
                     print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
 
+                # Send in-app notification for successful add-on purchase
+                try:
+                    await notify_addon_purchase(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        addon_name=addon["name"],
+                        credits_added=total_credits,
+                        credit_type=addon["credit_type"],
+                    )
+                    print(f"[ADDON-PURCHASE] Sent notification to user {current_user.id}")
+                except Exception as notif_err:
+                    print(f"[ADDON-PURCHASE] Notification failed (non-fatal): {notif_err}")
+
                 return {
                     "status": "success",
                     "message": f"Successfully purchased {total_credits} {addon['name']} credits",
@@ -630,6 +645,20 @@ async def purchase_seats(
                     )
                 except Exception as audit_err:
                     print(f"[SEAT-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+
+                # Send in-app notification for successful seat purchase
+                try:
+                    await notify_addon_purchase(
+                        db=db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        addon_name="User Seats",
+                        credits_added=request.quantity,
+                        credit_type="max_seats",
+                    )
+                    print(f"[SEAT-PURCHASE] Sent notification to user {current_user.id}")
+                except Exception as notif_err:
+                    print(f"[SEAT-PURCHASE] Notification failed (non-fatal): {notif_err}")
 
                 return {
                     "status": "success",

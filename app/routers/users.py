@@ -583,7 +583,7 @@ async def check_user_limit(
         # Log audit for limit exceeded
         try:
             await log_audit(
-                db=main_db,
+                db=tenant_db,
                 tenant_id=tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_LIMIT_EXCEEDED,
@@ -639,7 +639,7 @@ async def check_user_limit(
         try:
             # Log approaching limit
             await log_audit(
-                db=main_db,
+                db=tenant_db,
                 tenant_id=tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_LIMIT_APPROACHING,
@@ -1114,7 +1114,7 @@ async def get_user_limits_status(
     # Log audit for checking user count
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_COUNT_CHECK,
@@ -2451,7 +2451,7 @@ async def create_user(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_CREATE,
@@ -2460,6 +2460,7 @@ async def create_user(
             details={"email": request.email, "name": request.name, "role": request.role.value if request.role else None},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception as e:
         print(f"[DEBUG] Failed to log audit for user_create: {e}")
@@ -3442,7 +3443,7 @@ async def deactivate_user_post(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_DEACTIVATE,
@@ -3460,6 +3461,7 @@ async def deactivate_user_post(
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception:
         pass
@@ -3531,7 +3533,7 @@ async def deactivate_user(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_DEACTIVATE,
@@ -3549,6 +3551,7 @@ async def deactivate_user(
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception:
         pass
@@ -3603,7 +3606,7 @@ async def activate_user(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_ACTIVATE,
@@ -3621,6 +3624,7 @@ async def activate_user(
             },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception:
         pass

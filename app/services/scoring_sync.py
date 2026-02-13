@@ -107,11 +107,12 @@ def score_resume_sync(
         overall_score_val = score_data.get("overall_score")
         overall_score = float(overall_score_val) if overall_score_val is not None else 0.0
 
-        # If overall not calculated by AI, calculate from criteria
+        # If overall not calculated by AI, calculate from criteria using average formula
         if overall_score == 0:
             essential_score = score_data.get("essential_score", 0) or 0
             non_essential_score = score_data.get("non_essential_score", 0) or 0
-            overall_score = round((essential_score * 0.6) + (non_essential_score * 0.4), 2)
+            # NEW FORMULA: Average of required and preferred percentages
+            overall_score = round((essential_score + non_essential_score) / 2, 2)
 
         # Determine recommendation based on match status
         match_status = score_data.get("match_status", "no_match")

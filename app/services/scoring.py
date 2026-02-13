@@ -705,8 +705,8 @@ Respond ONLY with valid JSON, no markdown or explanation."""
         non_essential_sum = nice_to_have_skills_score + nice_to_have_comments_score + industry_score + location_score
         non_essential_score = round((non_essential_sum / 40) * 100, 2)
 
-        # Overall: 60% essential + 40% non-essential
-        overall_score = round((essential_score * 0.6) + (non_essential_score * 0.4), 2)
+        # NEW FORMULA: Average of required and preferred percentages
+        overall_score = round((essential_score + non_essential_score) / 2, 2)
 
         # Determine match status (using 6 essential criteria)
         # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match

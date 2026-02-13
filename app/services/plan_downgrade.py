@@ -19,6 +19,7 @@ import logging
 from app.config import settings
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.notification import notify_plan_downgrade
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +157,7 @@ class PlanDowngradeService:
                 new_limits=new_limits,
                 read_only_enforced=read_only_required,
                 violations=violations,
+                db=tenant_db_session,
             )
 
             # Step 8: If read-only mode enforced, log it separately
@@ -166,6 +168,7 @@ class PlanDowngradeService:
                     violations=violations,
                     current_usage=current_usage,
                     new_limits=new_limits,
+                    db=tenant_db_session,
                 )
 
             # Step 9: Trigger auto-migration for plan change (apply schema updates, RBAC sync)
@@ -237,6 +240,21 @@ class PlanDowngradeService:
             message = f"Plan downgraded to {new_plan_name}"
             if read_only_required:
                 message += f". READ-ONLY MODE ENFORCED due to {len(violations)} usage violation(s). Please reduce usage to restore full access."
+
+            # Send in-app notification for downgrade
+            if tenant_db_session and downgraded_by:
+                try:
+                    await notify_plan_downgrade(
+                        db=tenant_db_session,
+                        tenant_id=tenant_id,
+                        user_id=downgraded_by,
+                        previous_plan=previous_plan_name,
+                        new_plan=new_plan_name,
+                        read_only_mode=read_only_required,
+                    )
+                    logger.info(f"[PS06] Sent downgrade notification to user {downgraded_by}")
+                except Exception as notif_err:
+                    logger.error(f"[PS06] Failed to send downgrade notification: {notif_err}")
 
             return True, message, downgrade_details
 
@@ -344,6 +362,7 @@ class PlanDowngradeService:
             await self._log_compliance_restored_audit(
                 tenant_id=tenant_id,
                 restored_by=restored_by,
+                db=tenant_db_session,
             )
 
             logger.info(f"[PS06] Full access restored for tenant {tenant_id}")
@@ -615,6 +634,7 @@ class PlanDowngradeService:
         new_limits: Dict[str, int],
         read_only_enforced: bool,
         violations: Dict[str, Any],
+        db = None,
     ) -> None:
         """Log plan downgrade audit."""
         try:
@@ -637,7 +657,7 @@ class PlanDowngradeService:
             }
 
             await log_audit(
-                db=self.db,
+                db=db or self.db,
                 tenant_id=tenant_id,
                 user_id=downgraded_by,
                 action=AuditAction.PLAN_DOWNGRADE,
@@ -658,6 +678,7 @@ class PlanDowngradeService:
         violations: Dict[str, Any],
         current_usage: Dict[str, Any],
         new_limits: Dict[str, int],
+        db = None,
     ) -> None:
         """Log read-only mode enabled audit."""
         try:
@@ -671,7 +692,7 @@ class PlanDowngradeService:
             }
 
             await log_audit(
-                db=self.db,
+                db=db or self.db,
                 tenant_id=tenant_id,
                 user_id=downgraded_by,
                 action=AuditAction.READ_ONLY_MODE_ENABLED,
@@ -689,6 +710,7 @@ class PlanDowngradeService:
         self,
         tenant_id: UUID,
         restored_by: UUID = None,
+        db = None,
     ) -> None:
         """Log compliance restored audit."""
         try:
@@ -700,7 +722,7 @@ class PlanDowngradeService:
             }
 
             await log_audit(
-                db=self.db,
+                db=db or self.db,
                 tenant_id=tenant_id,
                 user_id=restored_by,
                 action=AuditAction.COMPLIANCE_RESTORED,

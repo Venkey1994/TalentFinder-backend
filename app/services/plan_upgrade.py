@@ -22,6 +22,7 @@ from app.config import settings
 from app.services.unit_pool import UnitPoolService
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
+from app.services.notification import notify_plan_upgrade
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +214,7 @@ class PlanUpgradeService:
                 new_limits=new_limits,
                 payment_intent_id=payment_intent_id,
                 invoice_number=invoice_number,
+                db=tenant_db_session,
             )
 
             # Step 7: Log resource limits increase (separate audit for clarity)
@@ -221,6 +223,7 @@ class PlanUpgradeService:
                 upgraded_by=upgraded_by,
                 previous_limits=previous_limits,
                 new_limits=new_limits,
+                db=tenant_db_session,
             )
 
             # Step 8: Trigger auto-migration for plan change (apply schema updates, RBAC sync)
@@ -286,6 +289,21 @@ class PlanUpgradeService:
                 "upgraded_by": str(upgraded_by) if upgraded_by else None,
             }
 
+            # Send in-app notification for successful upgrade
+            if tenant_db_session and upgraded_by:
+                try:
+                    await notify_plan_upgrade(
+                        db=tenant_db_session,
+                        tenant_id=tenant_id,
+                        user_id=upgraded_by,
+                        previous_plan=previous_plan_name,
+                        new_plan=new_plan_name,
+                        new_limits=new_limits,
+                    )
+                    logger.info(f"[PS05] Sent upgrade notification to user {upgraded_by}")
+                except Exception as notif_err:
+                    logger.error(f"[PS05] Failed to send upgrade notification: {notif_err}")
+
             return True, f"Plan upgraded successfully to {new_plan_name}", upgrade_details
 
         except Exception as e:
@@ -297,6 +315,7 @@ class PlanUpgradeService:
                 upgraded_by=upgraded_by,
                 new_plan_id=new_plan_id,
                 error_message=str(e),
+                db=tenant_db_session,
             )
 
             return False, f"Plan upgrade failed: {str(e)}", {}
@@ -465,6 +484,7 @@ class PlanUpgradeService:
         new_limits: Dict[str, int],
         payment_intent_id: str = None,
         invoice_number: str = None,
+        db = None,
     ) -> None:
         """
         Log plan upgrade audit with before/after comparison (PS05 Requirement).
@@ -489,7 +509,7 @@ class PlanUpgradeService:
             }
 
             await log_audit(
-                db=self.db,
+                db=db or self.db,
                 tenant_id=tenant_id,
                 user_id=upgraded_by,
                 action=AuditAction.PLAN_UPGRADE,
@@ -509,6 +529,7 @@ class PlanUpgradeService:
         upgraded_by: UUID,
         previous_limits: Dict[str, int],
         new_limits: Dict[str, int],
+        db = None,
     ) -> None:
         """
         Log resource limits increase audit (PS05 Requirement).
@@ -535,7 +556,7 @@ class PlanUpgradeService:
             }
 
             await log_audit(
-                db=self.db,
+                db=db or self.db,
                 tenant_id=tenant_id,
                 user_id=upgraded_by,
                 action=AuditAction.RESOURCE_LIMITS_INCREASED,
@@ -555,6 +576,7 @@ class PlanUpgradeService:
         upgraded_by: UUID,
         new_plan_id: int,
         error_message: str,
+        db = None,
     ) -> None:
         """
         Log upgrade failure audit (PS05 Requirement).
@@ -568,7 +590,7 @@ class PlanUpgradeService:
             }
 
             await log_audit(
-                db=self.db,
+                db=db or self.db,
                 tenant_id=tenant_id,
                 user_id=upgraded_by,
                 action=AuditAction.PLAN_UPGRADE_FAILED,

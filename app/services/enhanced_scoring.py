@@ -988,7 +988,8 @@ Return JSON:
         essential_score = (sum(essential_scores) / len(essential_scores)) * 10 if essential_scores else 0
         non_essential_score = (sum(preferred_scores) / len(preferred_scores)) * 10 if preferred_scores else 0
 
-        overall_score = (essential_score * 0.6) + (non_essential_score * 0.4)
+        # NEW FORMULA: Average of required and preferred percentages
+        overall_score = (essential_score + non_essential_score) / 2
 
         return round(essential_score, 2), round(non_essential_score, 2), round(overall_score, 2)
 
