@@ -587,7 +587,6 @@ class AssessmentService:
 
         # Track changes for version history
         from app.models.assessment import AssessmentVersionHistory
-        from sqlalchemy import func
         import json
 
         changes = []
