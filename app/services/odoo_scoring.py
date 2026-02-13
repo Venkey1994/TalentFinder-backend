@@ -374,22 +374,32 @@ class OdooScoringService:
 
         # NEW FORMULA: Overall Score = (Required % + Preferred %) / 2
         # Calculate average of required and preferred percentages
+        print(f"[ODOO-SCORING] ========== FORMULA CALCULATION START ==========")
+        print(f"[ODOO-SCORING] num_essential={num_essential}, num_non_essential={num_non_essential}")
+        print(f"[ODOO-SCORING] essential_score_pct={essential_score_pct}%, non_essential_score_pct={non_essential_score_pct}%")
+
         if num_essential > 0 and num_non_essential > 0:
             # Both required and preferred criteria exist
             overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
+            print(f"[ODOO-SCORING] USING AVERAGE FORMULA: ({essential_score_pct} + {non_essential_score_pct}) / 2 = {overall_score}")
         elif num_essential > 0:
             # Only required criteria exist
             overall_score = round(essential_score_pct, 2)
+            print(f"[ODOO-SCORING] USING ESSENTIAL ONLY: {essential_score_pct} = {overall_score}")
         elif num_non_essential > 0:
             # Only preferred criteria exist
             overall_score = round(non_essential_score_pct, 2)
+            print(f"[ODOO-SCORING] USING PREFERRED ONLY: {non_essential_score_pct} = {overall_score}")
         else:
             # No criteria
             overall_score = 0
+            print(f"[ODOO-SCORING] NO CRITERIA: overall_score = 0")
 
+        print(f"[ODOO-SCORING] ========== FINAL CALCULATION ==========")
         print(f"[ODOO-SCORING] Essential (Required): raw={essential_raw_total}/{required_max} = {essential_score_pct}%")
         print(f"[ODOO-SCORING] Non-Essential (Preferred): raw={non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}%")
-        print(f"[ODOO-SCORING] Overall Score: ({essential_score_pct}% + {non_essential_score_pct}%) / 2 = {overall_score}%")
+        print(f"[ODOO-SCORING] Overall Score RESULT: {overall_score}%")
+        print(f"[ODOO-SCORING] ==========================================")
 
         # ============================================================
         # Determine match status based on overall score (proportional scoring)
