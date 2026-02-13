@@ -287,7 +287,25 @@ async def lifespan(app: FastAPI):
                 import traceback
                 traceback.print_exc()
 
-        # ✅ AUTO-SYNC: Fix role tags for all tenants automatically
+        # Step 4.6: Validate all active tenant schemas (non-blocking)
+        if not settings.SKIP_TENANT_MIGRATIONS:
+            print("[STARTUP] Step 4.6: Validating tenant schemas...")
+            try:
+                from app.utils.schema_validator import validate_all_tenants
+                validation_results = await validate_all_tenants()
+                unhealthy = {sub: v for sub, v in validation_results.items() if not v.is_valid}
+                if unhealthy:
+                    print(f"[STARTUP] WARNING: {len(unhealthy)} tenant(s) have incomplete schemas:")
+                    for sub, v in unhealthy.items():
+                        print(f"[STARTUP]   {sub}: missing {len(v.missing_tables)} tables: {sorted(v.missing_tables)[:5]}{'...' if len(v.missing_tables) > 5 else ''}")
+                else:
+                    print(f"[STARTUP] All {len(validation_results)} active tenant(s) have complete schemas")
+            except Exception as e:
+                print(f"[STARTUP] Warning: Schema validation failed: {e}")
+        else:
+            print("[STARTUP] Step 4.6: Skipped schema validation (SKIP_TENANT_MIGRATIONS=true)")
+
+        # AUTO-SYNC: Fix role tags for all tenants automatically
         # This ensures all users have correct role tags without manual intervention
         # TEMP DISABLED: await sync_role_tags_for_all_tenants()
 
