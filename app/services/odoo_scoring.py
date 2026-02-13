@@ -266,28 +266,27 @@ class OdooScoringService:
         print(f"[ODOO-SCORING] Non-essential (Preferred) criteria: {non_essential_criteria}")
 
         # ============================================================
-        # DEVRMS SCORING FORMULA (EXACT REPLICA - PASS/FAIL WEIGHTED)
+        # AVERAGE-BASED SCORING FORMULA
         # ============================================================
-        # Step 1: Calculate percentage allocation per criterion
-        #         - Essential: 60% total / num_essential = % per criterion
-        #         - Non-Essential: 40% total / num_non_essential = % per criterion
-        # Step 2: For each criterion:
-        #         - Score >= 7 = PASS = gets full percentage allocation
-        #         - Score < 7 = FAIL = gets 0%
-        # Step 3: Sum up all passed percentages
-        # Step 4: Final = essential_result + non_essential_result
-        #         (non-essential only added if essential >= 60%)
+        # Step 1: Calculate raw scores for each criterion (0-10 scale)
+        # Step 2: Calculate Required % = (sum of required scores / max) × 100
+        # Step 3: Calculate Preferred % = (sum of preferred scores / max) × 100
+        # Step 4: Final Score = (Required % + Preferred %) / 2
+        # ============================================================
+        # Note: Legacy weighted calculations (60/40 split) are kept for
+        #       backward compatibility with older code but NOT used for
+        #       final score calculation
         # ============================================================
 
-        # Calculate percentage allocation per criterion (60/40 split)
-        percentage_for_one_essential = round(60.0 / num_essential, 2) if num_essential > 0 else 0
-        percentage_for_one_non_essential = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
-
-        # Track raw scores (for display) and pass/fail results (for final score)
+        # Track raw scores (used for final calculation)
         essential_raw_total = 0
         non_essential_raw_total = 0
-        essential_result = 0.0  # Pass/fail weighted score
-        non_essential_result = 0.0  # Pass/fail weighted score
+
+        # Legacy weighted scores (kept for compatibility, not used in final score)
+        percentage_for_one_essential = round(60.0 / num_essential, 2) if num_essential > 0 else 0
+        percentage_for_one_non_essential = round(40.0 / num_non_essential, 2) if num_non_essential > 0 else 0
+        essential_result = 0.0
+        non_essential_result = 0.0
 
         for i, result in enumerate(results):
             criterion_key = criterion_names[i]
@@ -365,7 +364,7 @@ class OdooScoringService:
         essential_result = min(round(essential_result, 2), 60.0)
         non_essential_result = min(round(non_essential_result, 2), 40.0)
 
-        # Raw score percentages (for display, not for final calculation)
+        # Raw score percentages - used for final calculation
         essential_score_pct = round(
             (essential_raw_total / required_max) * 100, 2
         ) if required_max > 0 else 0
@@ -373,12 +372,24 @@ class OdooScoringService:
             (non_essential_raw_total / preferred_max) * 100, 2
         ) if preferred_max > 0 else 0
 
-        # Final score: Always add essential + non-essential (no threshold requirement)
-        overall_score = round(essential_result + non_essential_result, 2)
+        # NEW FORMULA: Overall Score = (Required % + Preferred %) / 2
+        # Calculate average of required and preferred percentages
+        if num_essential > 0 and num_non_essential > 0:
+            # Both required and preferred criteria exist
+            overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
+        elif num_essential > 0:
+            # Only required criteria exist
+            overall_score = round(essential_score_pct, 2)
+        elif num_non_essential > 0:
+            # Only preferred criteria exist
+            overall_score = round(non_essential_score_pct, 2)
+        else:
+            # No criteria
+            overall_score = 0
 
-        print(f"[ODOO-SCORING] Essential: raw={essential_raw_total}/{required_max}, proportional weighted={essential_result:.2f}/60")
-        print(f"[ODOO-SCORING] Non-Essential: raw={non_essential_raw_total}/{preferred_max}, proportional weighted={non_essential_result:.2f}/40")
-        print(f"[ODOO-SCORING] Overall Score: {essential_result:.2f} + {non_essential_result:.2f} = {overall_score}%")
+        print(f"[ODOO-SCORING] Essential (Required): raw={essential_raw_total}/{required_max} = {essential_score_pct}%")
+        print(f"[ODOO-SCORING] Non-Essential (Preferred): raw={non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}%")
+        print(f"[ODOO-SCORING] Overall Score: ({essential_score_pct}% + {non_essential_score_pct}%) / 2 = {overall_score}%")
 
         # ============================================================
         # Determine match status based on overall score (proportional scoring)
@@ -421,28 +432,17 @@ class OdooScoringService:
         if "location" in criterion_names:
             preferred_breakdown.append({"name": "Location", "score": criteria_scores.get("location", {}).get("score", 0), "max": 10})
 
-        # Build evaluation reasoning string (DevRMS pass/fail weighted style)
-        # Count passed criteria
-        essential_passed = sum(1 for k in essential_criteria if criteria_scores.get(k, {}).get("eligible", False))
-        non_essential_passed = sum(1 for k in non_essential_criteria if criteria_scores.get(k, {}).get("eligible", False))
-
+        # Build evaluation reasoning string (Average method)
         if num_essential > 0 and num_non_essential > 0:
-            if essential_result >= 60.0:
-                eval_reasoning = (
-                    f"Essential: {essential_passed}/{num_essential} passed (score≥7) = {essential_result:.0f}/60 | "
-                    f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 | "
-                    f"Final = {essential_result:.0f} + {non_essential_result:.0f} = {overall_score:.0f}%"
-                )
-            else:
-                eval_reasoning = (
-                    f"Essential: {essential_passed}/{num_essential} passed (score≥7) = {essential_result:.0f}/60 | "
-                    f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 (NOT ADDED - essential<60%) | "
-                    f"Final = {essential_result:.0f}%"
-                )
+            eval_reasoning = (
+                f"Required: {essential_raw_total}/{required_max} = {essential_score_pct:.0f}% | "
+                f"Preferred: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct:.0f}% | "
+                f"Final = ({essential_score_pct:.0f}% + {non_essential_score_pct:.0f}%) / 2 = {overall_score:.0f}%"
+            )
         elif num_essential > 0:
-            eval_reasoning = f"Essential: {essential_passed}/{num_essential} passed = {essential_result:.0f}/60 = {overall_score:.0f}% (No non-essential criteria)"
+            eval_reasoning = f"Required: {essential_raw_total}/{required_max} = {essential_score_pct:.0f}% = {overall_score:.0f}% (No preferred criteria)"
         elif num_non_essential > 0:
-            eval_reasoning = f"Non-Essential: {non_essential_passed}/{num_non_essential} passed = {non_essential_result:.0f}/40 = {overall_score:.0f}% (No essential criteria)"
+            eval_reasoning = f"Preferred: {non_essential_raw_total}/{preferred_max} = {non_essential_score_pct:.0f}% = {overall_score:.0f}% (No required criteria)"
         else:
             eval_reasoning = "No criteria provided to evaluate"
 

@@ -821,6 +821,47 @@ async def complete_registration(
                                     await tenant_db.commit()
                                     print(f"[SIGNUP] Updated company_settings with selected plan (payment pending)")
 
+                                # Log audit entry for paid signup (payment pending)
+                                try:
+                                    # Get admin user ID for audit log
+                                    user_result = await tenant_db.execute(
+                                        text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                                        {"email": admin_email}
+                                    )
+                                    user_row = user_result.fetchone()
+
+                                    if user_row:
+                                        user_id = user_row[0]
+                                        from app.services.audit import log_audit
+                                        from app.models.audit import AuditAction
+                                        await log_audit(
+                                            db=tenant_db,
+                                            tenant_id=tenant_uuid,
+                                            user_id=user_id,
+                                            action=AuditAction.TENANT_SIGNUP,
+                                            entity_type="subscription",
+                                            entity_id=tenant_uuid,
+                                            details={
+                                                "event": "tenant_signup",
+                                                "signup_type": "paid",
+                                                "plan_id": selected_plan_id,
+                                                "plan_name": plan_data.get("plan_name", "Unknown"),
+                                                "plan_tier": plan_data.get("plan_tier", "STANDARD"),
+                                                "billing_interval": billing_interval,
+                                                "plan_price": total_amount,
+                                                "currency": plan_data.get("currency", "INR"),
+                                                "payment_status": "pending",
+                                                "admin_email": admin_email,
+                                                "admin_name": admin_name,
+                                                "company_name": actual_company_name,
+                                                "source": "complete_registration",
+                                            },
+                                            auto_commit=True,
+                                        )
+                                        logger.info(f"[SIGNUP] Logged tenant_signup audit for paid signup")
+                                except Exception as audit_err:
+                                    logger.warning(f"[SIGNUP] Paid signup audit log failed (non-fatal): {audit_err}")
+
                                 logger.info(f"Plan selection stored for tenant {tenant_id_str}, awaiting payment")
                                 print(f"[SIGNUP] Plan selection stored, awaiting payment")
                             else:
@@ -900,34 +941,28 @@ async def complete_registration(
 
                         # Log audit entry for trial signup (Usage & Billing visibility)
                         try:
-                            import uuid as audit_uuid
-                            audit_details = {
-                                "event": "tenant_signup",
-                                "plan_id": selected_plan_id,
-                                "plan_name": "Free Trial",
-                                "signup_type": "trial",
-                                "source": "complete_registration",
-                            }
-                            await tenant_db.execute(
-                                text("""
-                                    INSERT INTO audit_logs (
-                                        id, tenant_id, user_id, action, entity_type, entity_id,
-                                        details, units_consumed, unit_type, created_at
-                                    ) VALUES (
-                                        :id, :tenant_id, :user_id, 'tenant_signup',
-                                        'subscription', :entity_id, :details, 0, NULL, :created_at
-                                    )
-                                """),
-                                {
-                                    "id": audit_uuid.uuid4(),
-                                    "tenant_id": str(tenant_uuid),
-                                    "user_id": str(user_id),
-                                    "entity_id": str(tenant_uuid),
-                                    "details": json.dumps(audit_details),
-                                    "created_at": datetime.utcnow(),
-                                }
+                            from app.services.audit import log_audit
+                            from app.models.audit import AuditAction
+                            await log_audit(
+                                db=tenant_db,
+                                tenant_id=tenant_uuid,
+                                user_id=user_id,
+                                action=AuditAction.TENANT_SIGNUP,
+                                entity_type="subscription",
+                                entity_id=tenant_uuid,
+                                details={
+                                    "event": "tenant_signup",
+                                    "signup_type": "trial",
+                                    "plan_id": selected_plan_id,
+                                    "plan_name": "Free Trial",
+                                    "plan_tier": "FREE",
+                                    "admin_email": admin_email,
+                                    "admin_name": admin_name,
+                                    "company_name": actual_company_name,
+                                    "source": "complete_registration",
+                                },
+                                auto_commit=True,
                             )
-                            await tenant_db.commit()
                             logger.info(f"[SIGNUP] Logged tenant_signup audit for trial")
                         except Exception as audit_err:
                             logger.warning(f"[SIGNUP] Audit log failed (non-fatal): {audit_err}")
