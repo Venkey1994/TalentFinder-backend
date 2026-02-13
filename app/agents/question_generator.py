@@ -65,8 +65,28 @@ class AutonomousQuestionAgent:
         """
 
         # Extract technical topics to make them super visible
-        tech_round = next((r for r in context['assessment_config']['rounds'] if r['round_type'] == 'technical'), None)
-        tech_topics = tech_round.get('suggested_topics', []) if tech_round else []
+        # Handle both tuple format: ('technical', 70) and dict format: {'type': 'technical', ...}
+        rounds = context['assessment_config']['rounds']
+        tech_round = None
+        for r in rounds:
+            if isinstance(r, tuple):
+                # Tuple format: (round_type, weightage)
+                if r[0] == 'technical':
+                    tech_round = r
+                    break
+            elif isinstance(r, dict):
+                # Dict format: {'type': 'technical', ...} or {'round_type': 'technical', ...}
+                round_type = r.get('type') or r.get('round_type')
+                if round_type == 'technical':
+                    tech_round = r
+                    break
+
+        # Extract topics based on format
+        tech_topics = []
+        if tech_round:
+            if isinstance(tech_round, dict):
+                tech_topics = tech_round.get('suggested_topics', [])
+            # Tuples don't contain topics, will fallback to empty list
 
         # Build prominent topic warning IF explicit topics are provided
         topic_warning = ""
@@ -1151,41 +1171,21 @@ Return ONLY valid JSON:
             return "junior_2_4"
         return "entry_0_2"
 
-    def _validate_and_fix_questions(self, result: Dict[str, Any], max_retries: int = 2) -> Dict[str, Any]:
-        """Validate and fix questions - ensure MCQ questions have options with retry logic."""
+    def _validate_and_fix_questions(self, result: Dict[str, Any], max_retries: int = 0) -> Dict[str, Any]:
+        """Validate questions - NO FALLBACK, must work on first attempt."""
         for round_data in result.get("rounds", []):
             for i, question in enumerate(round_data.get("questions", [])):
                 q_type = question.get("question_type", "")
 
-                # If it's an MCQ type but has no options, try to regenerate
+                # If it's an MCQ type but has no options - FAIL with clear error
                 if q_type in ["single_choice", "multiple_choice"]:
                     if not question.get("options") or len(question.get("options", [])) == 0:
-                        print(f"[AUTONOMOUS_AGENT] WARNING: MCQ question without options detected, attempting retry...")
-
-                        # Try to regenerate the MCQ question with options
-                        regenerated = self._regenerate_mcq_with_options(
-                            question_text=question.get("question_text", ""),
-                            round_type=round_data.get("round_type", "technical"),
-                            difficulty=question.get("difficulty", "medium"),
-                            max_retries=max_retries
-                        )
-
-                        if regenerated and regenerated.get("options"):
-                            # Successfully regenerated - update the question
-                            print(f"[AUTONOMOUS_AGENT] SUCCESS: MCQ question regenerated with {len(regenerated['options'])} options")
-                            question["options"] = regenerated["options"]
-                            question["correct_answer"] = regenerated.get("correct_answer", ["a"])
-                            if regenerated.get("explanation"):
-                                question["explanation"] = regenerated["explanation"]
-                        else:
-                            # Retry failed - fall back to short_answer
-                            print(f"[AUTONOMOUS_AGENT] FALLBACK: Converting MCQ to short_answer after {max_retries} retries")
-                            question["question_type"] = "short_answer"
-                            question["expected_answer_points"] = question.get("expected_answer_points", ["Provide a detailed answer"])
-                            # Remove MCQ-specific fields
-                            question.pop("options", None)
-                            question.pop("correct_answer", None)
-                            question.pop("explanation", None)
+                        error_msg = f"[AUTONOMOUS_AGENT] FATAL ERROR: MCQ question generated WITHOUT options! This should NEVER happen."
+                        error_msg += f"\nQuestion: {question.get('question_text', 'N/A')}"
+                        error_msg += f"\nRound: {round_data.get('round_type', 'N/A')}"
+                        error_msg += "\nThe AI agent must ALWAYS generate options for MCQ questions on FIRST attempt!"
+                        print(error_msg)
+                        raise ValueError(error_msg)
                     else:
                         # Validate options have id and text
                         valid_options = []
@@ -1194,11 +1194,19 @@ Return ONLY valid JSON:
                                 if not opt.get("id"):
                                     opt["id"] = chr(97 + idx)  # a, b, c, d...
                                 valid_options.append(opt)
+
+                        if not valid_options:
+                            error_msg = f"[AUTONOMOUS_AGENT] FATAL ERROR: MCQ question has invalid options format!"
+                            error_msg += f"\nQuestion: {question.get('question_text', 'N/A')}"
+                            error_msg += f"\nOptions: {question.get('options', [])}"
+                            print(error_msg)
+                            raise ValueError(error_msg)
+
                         question["options"] = valid_options
 
                         # Ensure correct_answer exists
                         if not question.get("correct_answer"):
-                            question["correct_answer"] = [valid_options[0]["id"]] if valid_options else ["a"]
+                            question["correct_answer"] = [valid_options[0]["id"]]
 
         return result
 

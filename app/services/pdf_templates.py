@@ -383,7 +383,12 @@ class AssessmentPDFTemplate:
             # Questions and answers
             questions = section.get('questions', [])
             for q_idx, question in enumerate(questions, 1):
-                q_text = f"<b>Q{q_idx}:</b> {question.get('question_text', 'N/A')}"
+                # Get score information
+                points_earned = question.get('points_earned', 0)
+                points_possible = question.get('points_possible', 10)
+                score_text = f" [Score: {points_earned:.1f} / {points_possible:.1f}]"
+
+                q_text = f"<b>Q{q_idx}:</b> {question.get('question_text', 'N/A')}{score_text}"
                 elements.append(Paragraph(q_text, self.body_style))
 
                 if question.get('question_type') == 'mcq' or question.get('question_type') == 'single_choice':
