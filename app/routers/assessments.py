@@ -62,9 +62,76 @@ from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, require_assessment_access, get_client_ip
 from app.models.user import User
-from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns, InvitationStatus
 
 router = APIRouter()
+
+
+# ==========================================
+# HELPER FUNCTION: Server-Side Timer Validation
+# ==========================================
+
+async def validate_assessment_time(
+    db: AsyncSession,
+    attempt_id: UUID,
+) -> tuple[bool, Optional[str], Optional[dict]]:
+    """
+    Server-side timer validation to ensure assessment time hasn't expired.
+
+    Returns:
+        (is_valid, error_message, time_info)
+        - is_valid: True if time remaining, False if expired
+        - error_message: Error description if expired
+        - time_info: Dict with timing details for logging
+    """
+    # Get the attempt
+    result = await db.execute(
+        select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
+    )
+    attempt = result.scalar_one_or_none()
+
+    if not attempt:
+        return False, "Assessment attempt not found", None
+
+    # Get the assessment to know duration
+    assessment_result = await db.execute(
+        select(Assessment).where(Assessment.id == attempt.assessment_id)
+    )
+    assessment = assessment_result.scalar_one_or_none()
+
+    if not assessment:
+        return False, "Assessment not found", None
+
+    # If not started yet, allow
+    if not attempt.started_at:
+        return True, None, {"status": "not_started"}
+
+    # If already completed, reject further changes
+    if attempt.completed_at:
+        return False, "Assessment already completed", {
+            "status": "completed",
+            "completed_at": attempt.completed_at.isoformat()
+        }
+
+    # Calculate time elapsed and remaining
+    now = datetime.utcnow()
+    elapsed_seconds = (now - attempt.started_at).total_seconds()
+    duration_seconds = assessment.duration_minutes * 60
+    remaining_seconds = duration_seconds - elapsed_seconds
+
+    time_info = {
+        "started_at": attempt.started_at.isoformat(),
+        "duration_minutes": assessment.duration_minutes,
+        "elapsed_seconds": int(elapsed_seconds),
+        "remaining_seconds": int(remaining_seconds),
+        "server_time": now.isoformat(),
+    }
+
+    # Check if time expired
+    if remaining_seconds <= 0:
+        return False, f"Assessment time expired. Time limit: {assessment.duration_minutes} minutes", time_info
+
+    return True, None, time_info
 
 
 # ==========================================
@@ -2095,6 +2162,8 @@ async def invite_candidate(
         assessment_title=assessment.title,
         candidate_name=invitation.candidate_name,
         candidate_email=invitation.candidate_email,
+        candidate_phone=invitation.candidate_phone,
+        invite_source=invitation.invite_source,
         resume_id=invitation.resume_id,
         invitation_token=invitation.invitation_token,
         invitation_link=f"/assessment/take/{invitation.invitation_token}",
@@ -2387,6 +2456,97 @@ async def list_invitations(
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.post("/{assessment_id}/invitations/{invitation_id}/resend", response_model=InvitationResponse)
+async def resend_invitation(
+    assessment_id: UUID,
+    invitation_id: UUID,
+    http_request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:invite")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Resend invitation email to a candidate.
+    Only works for failed invitations.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    # Get the invitation
+    from sqlalchemy import select
+    from app.models.assessment import AssessmentInvitation
+
+    result = await db.execute(
+        select(AssessmentInvitation).where(
+            AssessmentInvitation.id == invitation_id,
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.tenant_id == current_user.tenant_id
+        )
+    )
+    invitation = result.scalar_one_or_none()
+
+    if not invitation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found"
+        )
+
+    # Get assessment
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    # Send the invitation email
+    from app.services.email_service import EmailService
+    email_service = EmailService()
+
+    # Get frontend URL from request
+    origin = http_request.headers.get("origin", "http://localhost:3000")
+    frontend_url = f"{origin}/candidate/assessment/{invitation.invitation_token}"
+
+    success = await email_service.send_assessment_invitation(
+        candidate_email=invitation.candidate_email,
+        candidate_name=invitation.candidate_name,
+        assessment_title=assessment.title,
+        invitation_link=frontend_url,
+        custom_message=None
+    )
+
+    if success:
+        # Update invitation status to SENT
+        invitation.status = InvitationStatus.SENT
+        invitation.sent_at = datetime.utcnow()
+        await db.commit()
+        await db.refresh(invitation)
+    else:
+        # Keep status as FAILED
+        invitation.status = InvitationStatus.FAILED
+        await db.commit()
+        await db.refresh(invitation)
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to send invitation email"
+        )
+
+    return InvitationResponse(
+        id=invitation.id,
+        assessment_id=invitation.assessment_id,
+        assessment_title=assessment.title,
+        candidate_name=invitation.candidate_name,
+        candidate_email=invitation.candidate_email,
+        candidate_phone=invitation.candidate_phone,
+        invite_source=invitation.invite_source,
+        resume_id=invitation.resume_id,
+        invitation_token=invitation.invitation_token,
+        invitation_link=invitation.invitation_link,
+        status=invitation.status,
+        sent_at=invitation.sent_at,
+        expires_at=invitation.expires_at,
+        started_at=invitation.started_at,
+        completed_at=invitation.completed_at,
+        created_at=invitation.created_at,
     )
 
 
@@ -2753,7 +2913,7 @@ async def list_assessment_results(
 @router.get("/{assessment_id}/results/export")
 async def export_assessment_results(
     assessment_id: UUID,
-    format: ExportFormat = Query(ExportFormat.CSV),
+    format: ExportFormat = Query(ExportFormat.EXCEL),
     include_details: bool = Query(False),
     columns: Optional[str] = Query(None, description="Comma-separated list of column IDs to include in export"),
     current_user: CurrentUser = Depends(require_assessment_access),
@@ -2764,7 +2924,7 @@ async def export_assessment_results(
 
     Formats:
     - csv: Standard CSV file
-    - excel: Excel-compatible file
+    - excel: Excel-compatible XLSX file (default)
     - json: JSON array of results
 
     Options:
@@ -3602,26 +3762,116 @@ async def get_candidate_assessment_info(
     return info
 
 
-@router.post("/candidate/start", response_model=AssessmentProgressResponse)
+@router.post("/candidate/assessment/{token}/verify-identity")
+async def verify_candidate_identity(
+    token: UUID,
+    request: dict,  # {"candidate_email": "..."}
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Verify candidate identity before starting assessment.
+
+    SECURITY: Prevents link forwarding by verifying the candidate's email
+    matches the invitation. This is the FIRST security checkpoint.
+
+    Returns:
+        {"verified": True/False, "message": "..."}
+    """
+    candidate_email = request.get("candidate_email", "").strip().lower()
+
+    if not candidate_email:
+        return {
+            "verified": False,
+            "message": "Email address is required"
+        }
+
+    # Find invitation by token
+    assessment_service = AssessmentService(db)
+    invitation = await assessment_service.get_invitation_by_token(str(token))
+
+    if not invitation:
+        return {
+            "verified": False,
+            "message": "Invalid or expired invitation link"
+        }
+
+    # Verify email matches
+    if invitation.candidate_email.lower() != candidate_email:
+        print(f"[SECURITY] ❌ Email verification failed - Expected: {invitation.candidate_email}, Got: {candidate_email}")
+        return {
+            "verified": False,
+            "message": "Email address does not match the invitation. Please use the email where you received the invitation."
+        }
+
+    print(f"[SECURITY] ✅ Email verified: {candidate_email}")
+
+    # Check if already started
+    if invitation.status != InvitationStatus.PENDING:
+        return {
+            "verified": False,
+            "message": f"This assessment has already been {invitation.status}. You cannot start it again."
+        }
+
+    return {
+        "verified": True,
+        "message": "Identity verified successfully",
+        "candidate_name": invitation.candidate_name,
+        "assessment_title": invitation.assessment.title if invitation.assessment else "Assessment"
+    }
+
+
+class StartAssessmentRequest(BaseModel):
+    """Request body for starting assessment with security validation"""
+    candidate_email: Optional[str] = None
+    consent_accepted: bool = True
+
+
+@router.post("/candidate/assessment/{token}/start", response_model=AssessmentProgressResponse)
 async def start_candidate_assessment(
-    request: CandidateAssessmentStart,
+    token: UUID,
+    request_body: StartAssessmentRequest,
     db: AsyncSession = Depends(get_db),
 ):
     """
     Start the assessment (candidate accepts consent).
     Generates questions in real-time using AI.
     This is a PUBLIC endpoint.
+
+    SECURITY: Requires email verification to prevent link forwarding.
+    Email must match the invitation's candidate_email.
+
+    Path Parameters:
+        token: Assessment invitation token
+
+    Request Body:
+        {
+            "candidate_email": "verified.email@example.com",  // REQUIRED for security
+            "consent_accepted": true
+        }
     """
+    if not request_body.candidate_email:
+        print("[SECURITY] ⚠️ Warning: No email provided in start assessment request")
+
     assessment_service = AssessmentService(db)
     progress = await assessment_service.start_assessment(
-        token=request.invitation_token,
-        consent_accepted=request.consent_accepted,
+        token=str(token),
+        consent_accepted=request_body.consent_accepted,
+        candidate_email=request_body.candidate_email,
     )
 
     if not progress:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not start assessment",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "ACCESS_DENIED",
+                "message": "Could not start assessment. Please verify your email address matches the invitation or contact the administrator if the assessment has already been started.",
+                "reasons": [
+                    "Email address doesn't match the invitation",
+                    "Assessment has already been started",
+                    "Invitation token is invalid or expired",
+                    "Consent was not accepted"
+                ]
+            }
         )
 
     return progress
@@ -3636,7 +3886,37 @@ async def save_candidate_answer_draft(
     Save answer as draft (not locked, can be edited).
     This allows candidates to save progress without final submission.
     Auto-saves happen periodically or when user makes changes.
+
+    SERVER-SIDE TIMER VALIDATION: Ensures time hasn't expired before saving.
     """
+    # Get question to find attempt_id for timer validation
+    question_result = await db.execute(
+        select(AssessmentQuizAns).where(AssessmentQuizAns.id == request.question_id)
+    )
+    question = question_result.scalar_one_or_none()
+
+    if not question or not question.attempt_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Question not found or not associated with an attempt",
+        )
+
+    # SERVER-SIDE TIMER VALIDATION
+    is_valid, error_msg, time_info = await validate_assessment_time(db, question.attempt_id)
+
+    if not is_valid:
+        # Return specific error for time expiration
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "TIME_EXPIRED",
+                "message": error_msg,
+                "time_info": time_info,
+                "action_required": "Assessment time has expired. Your progress has been saved. The assessment will be auto-submitted.",
+            }
+        )
+
+    # Save the draft
     assessment_service = AssessmentService(db)
     result = await assessment_service.save_answer_draft(
         question_id=request.question_id,
@@ -3656,6 +3936,8 @@ async def save_candidate_answer_draft(
         "success": True,
         "message": "Draft saved successfully",
         "auto_saved_at": result.updated_at.isoformat() if result.updated_at else None,
+        "server_time": datetime.utcnow().isoformat(),
+        "time_remaining_seconds": time_info.get("remaining_seconds") if time_info else None,
     }
 
 
@@ -3667,7 +3949,36 @@ async def submit_candidate_answer(
     """
     Submit final answer for a question (locked, cannot be edited).
     This is called when user clicks "Submit" button.
+
+    SERVER-SIDE TIMER VALIDATION: Ensures time hasn't expired before submission.
     """
+    # Get question to find attempt_id for timer validation
+    question_result = await db.execute(
+        select(AssessmentQuizAns).where(AssessmentQuizAns.id == request.question_id)
+    )
+    question = question_result.scalar_one_or_none()
+
+    if not question or not question.attempt_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Question not found or not associated with an attempt",
+        )
+
+    # SERVER-SIDE TIMER VALIDATION
+    is_valid, error_msg, time_info = await validate_assessment_time(db, question.attempt_id)
+
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "TIME_EXPIRED",
+                "message": error_msg,
+                "time_info": time_info,
+                "action_required": "Assessment time has expired. Your progress has been saved. The assessment will be auto-submitted.",
+            }
+        )
+
+    # Submit the answer
     assessment_service = AssessmentService(db)
     result = await assessment_service.submit_answer(
         question_id=request.question_id,

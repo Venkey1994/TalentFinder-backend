@@ -133,6 +133,8 @@ class AssessmentListResponse(BaseModel):
 class InvitationCreate(BaseModel):
     candidate_name: str = Field(..., min_length=1, max_length=255)
     candidate_email: EmailStr
+    candidate_phone: Optional[str] = None  # Optional phone number
+    invite_source: Optional[str] = None  # Source of invitation: "Resume Scoring", "JD", "Assessment", "Internal DB", "Manual"
     resume_id: Optional[UUID] = None
     custom_message: Optional[str] = None  # Custom email message from user
     expiry_days: Optional[int] = Field(default=7, ge=0, le=365)  # Link expiry in days (0 = no expiry)
@@ -152,6 +154,8 @@ class InvitationResponse(BaseModel):
     assessment_title: str
     candidate_name: str
     candidate_email: str
+    candidate_phone: Optional[str] = None  # Phone number
+    invite_source: Optional[str] = None  # Source of invitation
     resume_id: Optional[UUID] = None
 
     invitation_token: UUID
@@ -213,9 +217,15 @@ class CandidateAssessmentInfo(BaseModel):
 
 
 class CandidateAssessmentStart(BaseModel):
-    """Candidate accepts consent and starts"""
+    """
+    Candidate accepts consent and starts assessment.
+
+    SECURITY: Requires email verification to prevent link forwarding.
+    The email must match the invitation's candidate_email.
+    """
     invitation_token: UUID
     consent_accepted: bool = True
+    candidate_email: EmailStr  # SECURITY: Email verification to prevent unauthorized access
 
 
 class QuestionResponse(BaseModel):

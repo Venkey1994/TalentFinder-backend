@@ -557,7 +557,22 @@ async def check_user_limit(
     if limits["is_unlimited"]:
         return limits
 
-    current_count = limits["current"]
+    # For activate/deactivate actions, ALWAYS use local DB count (source of truth)
+    # The Admin API count might be stale due to async updates or network issues
+    if action in ["activate", "deactivate"]:
+        try:
+            result = await tenant_db.execute(
+                text("SELECT COUNT(*) FROM users WHERE is_active = true")
+            )
+            local_active_count = result.scalar() or 0
+            print(f"[USER-LIMITS] Using LOCAL count for {action}: {local_active_count} active users")
+            current_count = local_active_count
+        except Exception as e:
+            print(f"[USER-LIMITS] Error getting local count, falling back to API count: {e}")
+            current_count = limits["current"]
+    else:
+        current_count = limits["current"]
+
     max_users = limits["max"]
 
     # Calculate percentage used

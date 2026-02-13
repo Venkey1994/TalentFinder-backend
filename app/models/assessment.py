@@ -146,7 +146,9 @@ class Assessment(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # No FK - tenants table is in landlord DB
     sequence_number = Column(Integer, nullable=True)  # Per-tenant sequence number for short_id (AS-001, AS-002, etc.)
-    jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="CASCADE"), nullable=False)
+    # DATA RETENTION: JD and Assessment are independent - SET NULL instead of CASCADE
+    # This preserves assessments even when JD is deleted (compliance requirement)
+    jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="SET NULL"), nullable=True)
     jd_version = Column(Integer, default=1)  # Tracks which JD version was used when assessment was created
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
 
@@ -194,7 +196,9 @@ class Assessment(Base):
     # Relationships
     # tenant relationship removed for multi-db
     job_description = relationship("JobDescription", back_populates="assessments")
-    invitations = relationship("AssessmentInvitation", back_populates="assessment", cascade="all, delete-orphan")
+    # DATA RETENTION: Preserve historical data (invitations, attempts, results) when assessment is deleted
+    # This ensures compliance with data retention policies and audit trail requirements
+    invitations = relationship("AssessmentInvitation", back_populates="assessment")
     version_history = relationship("AssessmentVersionHistory", back_populates="assessment", cascade="all, delete-orphan")
 
 
@@ -237,7 +241,8 @@ class AssessmentInvitation(Base):
     __tablename__ = "assessment_invitations"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
+    # DATA RETENTION: Preserve invitations even when assessment is deleted (SET NULL)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="SET NULL"), nullable=True)
     tenant_id = Column(UUID(as_uuid=True), nullable=True, index=True)  # No FK - tenants table is in landlord DB
     invited_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
 
@@ -287,15 +292,17 @@ class AssessmentInvitation(Base):
 
     # Relationships
     assessment = relationship("Assessment", back_populates="invitations")
-    attempts = relationship("AssessmentAttempt", back_populates="invitation", cascade="all, delete-orphan")
+    # DATA RETENTION: Preserve attempts (historical results) even when invitation is deleted
+    attempts = relationship("AssessmentAttempt", back_populates="invitation")
 
 
 class AssessmentAttempt(Base):
     __tablename__ = "assessment_attempts"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    invitation_id = Column(UUID(as_uuid=True), ForeignKey("assessment_invitations.id", ondelete="CASCADE"), nullable=False)
-    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
+    # DATA RETENTION: Preserve attempts even when invitation/assessment is deleted (SET NULL)
+    invitation_id = Column(UUID(as_uuid=True), ForeignKey("assessment_invitations.id", ondelete="SET NULL"), nullable=True)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="SET NULL"), nullable=True)
 
     # Generated Questions (AI generates at start) - Legacy, now using assessment_quiz_ans
     questions = Column(JSONB, default=[])
@@ -379,7 +386,8 @@ class AssessmentAttempt(Base):
 
     # Relationships
     invitation = relationship("AssessmentInvitation", back_populates="attempts")
-    quiz_answers = relationship("AssessmentQuizAns", back_populates="attempt", cascade="all, delete-orphan")
+    # DATA RETENTION: Preserve quiz answers (historical results) even when attempt is deleted
+    quiz_answers = relationship("AssessmentQuizAns", back_populates="attempt")
     result = relationship("AssessmentResult", back_populates="attempt", uselist=False)
 
 
@@ -391,8 +399,9 @@ class AssessmentQuizAns(Base):
     __tablename__ = "assessment_quiz_ans"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="CASCADE"), nullable=False)
-    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False)
+    # DATA RETENTION: Preserve quiz answers even when assessment/attempt is deleted (SET NULL)
+    assessment_id = Column(UUID(as_uuid=True), ForeignKey("assessments.id", ondelete="SET NULL"), nullable=True)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="SET NULL"), nullable=True)
 
     # ========== QUESTION INFO (Populated by Question Generation Agent) ==========
     round_type = Column(String(20), nullable=False)  # hr, technical, coding
@@ -466,7 +475,8 @@ class AssessmentResult(Base):
     __tablename__ = "assessment_results"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="CASCADE"), nullable=False, unique=True)
+    # DATA RETENTION: Preserve results even when attempt is deleted (SET NULL)
+    attempt_id = Column(UUID(as_uuid=True), ForeignKey("assessment_attempts.id", ondelete="SET NULL"), nullable=True, unique=True)
 
     # ========== SCORES ==========
     overall_score = Column(DECIMAL(5, 2), nullable=False)

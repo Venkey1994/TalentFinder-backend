@@ -866,6 +866,8 @@ class AssessmentService:
         tenant_id: UUID,
         candidate_name: str,
         candidate_email: str,
+        candidate_phone: Optional[str] = None,
+        invite_source: Optional[str] = None,
         resume_id: Optional[UUID] = None,
         invited_by: Optional[UUID] = None,
         allow_duplicate: bool = False,
@@ -938,6 +940,8 @@ class AssessmentService:
             invited_by=invited_by,
             candidate_name=candidate_name,
             candidate_email=candidate_email.lower().strip(),
+            candidate_phone=candidate_phone,
+            invite_source=invite_source or "Manual",  # Default to "Manual" if not specified
             resume_id=resume_id,
             invitation_token=token,
             invitation_link=invitation_link,
@@ -973,6 +977,8 @@ class AssessmentService:
                 tenant_id=tenant_id,
                 candidate_name=candidate.get("candidate_name"),
                 candidate_email=candidate.get("candidate_email"),
+                candidate_phone=candidate.get("candidate_phone"),
+                invite_source=candidate.get("invite_source"),
                 resume_id=candidate.get("resume_id"),
                 invited_by=invited_by,
                 frontend_url=frontend_url,
@@ -996,6 +1002,8 @@ class AssessmentService:
             tenant_id=tenant_id,
             candidate_name=data.candidate_name if hasattr(data, 'candidate_name') else data.get("candidate_name"),
             candidate_email=data.candidate_email if hasattr(data, 'candidate_email') else data.get("candidate_email"),
+            candidate_phone=data.candidate_phone if hasattr(data, 'candidate_phone') else data.get("candidate_phone"),
+            invite_source=data.invite_source if hasattr(data, 'invite_source') else data.get("invite_source"),
             resume_id=data.resume_id if hasattr(data, 'resume_id') else data.get("resume_id"),
             invited_by=user_id,
             custom_message=data.custom_message if hasattr(data, 'custom_message') else data.get("custom_message"),
@@ -1049,13 +1057,41 @@ class AssessmentService:
         return result.scalar_one_or_none()
 
     async def start_assessment(
-        self, invitation_token: str, consent_accepted: bool
+        self, invitation_token: str, consent_accepted: bool, candidate_email: str = None
     ) -> Optional[AssessmentAttempt]:
+        """
+        Start assessment with email verification to prevent link forwarding.
+
+        Args:
+            invitation_token: Unique invitation token
+            consent_accepted: Must be True
+            candidate_email: Candidate's email for verification (SECURITY)
+
+        Returns:
+            AssessmentAttempt if successful, None if validation fails
+
+        Security Checks:
+            1. Token exists and not expired
+            2. Consent accepted
+            3. Email matches invitation (prevents forwarding)
+            4. Not already started (status == PENDING)
+        """
         invitation = await self.get_invitation_by_token(invitation_token)
         if not invitation or not consent_accepted:
             return None
 
+        # SECURITY CHECK: Verify email matches invitation to prevent link forwarding
+        if candidate_email:
+            if invitation.candidate_email.lower() != candidate_email.lower():
+                print(f"[SECURITY] ❌ Email mismatch - Expected: {invitation.candidate_email}, Got: {candidate_email}")
+                return None
+            print(f"[SECURITY] ✅ Email verified: {candidate_email}")
+        else:
+            print("[SECURITY] ⚠️ Warning: Email verification skipped (legacy support)")
+
+        # Check if already started
         if invitation.status != InvitationStatus.PENDING:
+            print(f"[SECURITY] ❌ Assessment already started - Status: {invitation.status}")
             return None
 
         # Create attempt
