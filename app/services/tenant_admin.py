@@ -252,10 +252,11 @@ class TenantAdminService:
     async def get_plan_features(self, tenant_id: UUID = None) -> Dict[str, Any]:
         """
         Get features available for the tenant's current plan.
-        Uses plan_id if known (1-5), otherwise matches by plan_name.
+        Uses plan_tier from main DB plans table to determine team permissions.
         """
         plan_id = 1  # Default to Free Trial
         plan_name = None
+        plan_tier = None
 
         # Try to get plan from company_settings first
         try:
@@ -284,20 +285,42 @@ class TenantAdminService:
                 except Exception as e2:
                     logger.debug(f"Error getting plan from tenants: {e2}")
 
+        # Get plan_tier from main DB plans table
+        if self.main_db and plan_id:
+            try:
+                result = await self.main_db.execute(
+                    text("SELECT plan_tier FROM plans WHERE id = :plan_id LIMIT 1"),
+                    {"plan_id": plan_id}
+                )
+                tier_row = result.fetchone()
+                if tier_row and tier_row[0]:
+                    plan_tier = tier_row[0]
+                    logger.debug(f"Retrieved plan_tier from plans table: {plan_tier}")
+            except Exception as e:
+                logger.debug(f"Error getting plan_tier from plans table: {e}")
+
         # If plan_id is in known range (1-5), use PLAN_FEATURES
         if plan_id in PLAN_FEATURES:
             logger.debug(f"Using PLAN_FEATURES for plan_id: {plan_id}")
             return PLAN_FEATURES[plan_id]
 
-        # For unknown plan_id (e.g., from Admin API like plan_id 62),
-        # try to match by plan_name
+        # For unknown plan_id, use plan_tier to determine features
+        if plan_tier:
+            plan_tier_upper = plan_tier.upper()
+            # Only allow teams for PROFESSIONAL and ENTERPRISE tiers
+            if plan_tier_upper in ["PROFESSIONAL", "ENTERPRISE"]:
+                features = PLAN_FEATURES_BY_NAME.get(plan_tier.lower(), DEFAULT_PAID_PLAN)
+                logger.info(f"Matched plan by tier: plan_id={plan_id}, plan_tier='{plan_tier}', teams_enabled={features.get('teams_enabled')}")
+                return features
+
+        # Fallback to plan_name matching if tier not available
         if plan_name:
             features = get_plan_features_by_name(plan_name)
             logger.info(f"Matched plan by name: plan_id={plan_id}, plan_name='{plan_name}', teams_enabled={features.get('teams_enabled')}")
             return features
 
-        # Last fallback - unknown plan without name
-        logger.info(f"Using DEFAULT_PAID_PLAN for unknown plan_id: {plan_id} (no plan_name)")
+        # Last fallback - unknown plan without tier or name (disable teams)
+        logger.info(f"Using DEFAULT_PAID_PLAN for unknown plan_id: {plan_id} (no plan_tier or plan_name)")
         return DEFAULT_PAID_PLAN
 
     async def is_feature_available(self, feature: str, tenant_id: UUID = None) -> bool:

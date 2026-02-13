@@ -867,13 +867,17 @@ async def score_resume(
     essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
     non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
-    # Step 3: Cap at 60% (essential) and 40% (non-essential)
-    essential_capped = min(essential_score_pct, 60.0)
-    non_essential_capped = min(non_essential_score_pct, 40.0)
+    # Round to integers for display consistency
+    essential_score = round(essential_score_pct)
+    non_essential_score = round(non_essential_score_pct)
 
-    # For backward compatibility with UI
-    essential_score = essential_score_pct
-    non_essential_score = non_essential_score_pct
+    # Recalculate overall from rounded values so math is consistent
+    if num_essential > 0 and num_non_essential > 0:
+        overall = round((essential_score + non_essential_score) / 2)
+    elif num_essential > 0:
+        overall = essential_score
+    elif num_non_essential > 0:
+        overall = non_essential_score
 
     # Build required/preferred criteria lists for score table display
     required_criteria_list = []
@@ -942,64 +946,58 @@ async def score_resume(
         # Scoring results
         "scored_by": str(score_scored_by) if score_scored_by else None,
         "overall_score": overall,
-        # Raw score percentages (for display)
+        # Score percentages (for display)
         "essential_score": essential_score,
         "non_essential_score": non_essential_score,
-        # DevRMS capped scores (60/40 caps)
-        "essential_capped": essential_capped,
-        "non_essential_capped": non_essential_capped,
-        # Clearer names for UI display
-        "required_percentage": essential_capped,  # Required % for UI (DevRMS capped)
-        "preferred_percentage": non_essential_capped,  # Preferred % for UI (DevRMS capped)
-        # DevRMS formula explanation
-        "score_formula": f"Essential: {essential_raw_total}/{num_essential*10} = {essential_score_pct:.0f}% → capped {essential_capped:.0f}/60 + Non-Essential: {non_essential_raw_total}/{num_non_essential*10} = {non_essential_score_pct:.0f}% → capped {non_essential_capped:.0f}/40 = {overall:.0f}%",
+        # For UI display
+        "required_percentage": essential_score,
+        "preferred_percentage": non_essential_score,
+        # Formula explanation
+        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
         "match_status": match_status,
         "match_reasoning": stored_match_reasoning,
         "ai_summary": score_ai_summary,
         "strengths": score_strengths or [],
         "gaps": score_weaknesses or [],
-        # Score breakdown with summary rows (DevRMS capped scoring)
+        # Score breakdown with summary rows
         "score_breakdown": breakdown + [
-            # Required Total summary row (DevRMS: cap at 60%)
             {
                 "category": "Required Total",
                 "key": "required_total",
-                "score": essential_capped,  # DevRMS capped score (max 60)
-                "rating": essential_raw_total,  # Raw sum for reference
-                "max_rating": 60,  # DevRMS max for essential
-                "reasoning": f"DevRMS: {essential_raw_total}/{num_essential*10} = {essential_score_pct:.0f}% → capped at {essential_capped:.0f}/60",
+                "score": essential_score,
+                "rating": essential_raw_total,
+                "max_rating": num_essential * 10,
+                "reasoning": f"{essential_raw_total}/{num_essential*10} = {essential_score:.0f}%",
                 "is_essential": True,
                 "requirement": "Required",
-                "eligible": essential_score_pct >= 70,  # Raw percentage >= 70% is good
+                "eligible": essential_score >= 70,
                 "match_status": "summary",
                 "is_summary": True,
-                "percentage": essential_capped,
-                "raw_percentage": essential_score,  # Raw score % for reference
+                "percentage": essential_score,
+                "raw_percentage": essential_score,
             },
-            # Preferred Total summary row (DevRMS: cap at 40%)
             {
                 "category": "Preferred Total",
                 "key": "preferred_total",
-                "score": non_essential_capped,  # DevRMS capped score (max 40)
-                "rating": non_essential_raw_total,  # Raw sum for reference
-                "max_rating": 40,  # DevRMS max for non-essential
-                "reasoning": f"DevRMS: {non_essential_raw_total}/{num_non_essential*10} = {non_essential_score_pct:.0f}% → capped at {non_essential_capped:.0f}/40",
+                "score": non_essential_score,
+                "rating": non_essential_raw_total,
+                "max_rating": num_non_essential * 10,
+                "reasoning": f"{non_essential_raw_total}/{num_non_essential*10} = {non_essential_score:.0f}%",
                 "is_essential": False,
                 "requirement": "Preferred",
-                "eligible": non_essential_score_pct >= 70,  # Raw percentage >= 70% is good
+                "eligible": non_essential_score >= 70,
                 "match_status": "summary",
                 "is_summary": True,
-                "percentage": non_essential_capped,
-                "raw_percentage": non_essential_score,  # Raw score % for reference
+                "percentage": non_essential_score,
+                "raw_percentage": non_essential_score,
             },
-            # Final Score summary row (DevRMS formula: sum of capped scores)
             {
                 "category": "Final Score",
                 "key": "final_score",
                 "score": overall,
                 "rating": overall / 10,
                 "max_rating": 100,
-                "reasoning": f"DevRMS: {essential_capped:.0f}/60 + {non_essential_capped:.0f}/40 = {overall:.0f}%",
+                "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
                 "is_essential": True,
                 "requirement": "Final",
                 "eligible": overall >= 70,
@@ -1009,31 +1007,28 @@ async def score_resume(
             },
         ],
         "criteria_scores": score_scoring_details,
-        # Score table data with Required/Preferred grouping (DevRMS capped)
+        # Score table data with Required/Preferred grouping
         "score_table": {
             "required": {
-                "label": "Required (max 60%)",
+                "label": "Required",
                 "criteria": required_criteria_list,
-                "total_score": essential_capped,  # DevRMS capped
-                "max_score": 60,  # DevRMS max
-                "percentage": essential_capped,
-                "raw_total": essential_raw_total,  # Raw sum for reference
-                "raw_percentage": essential_score,  # Raw % for reference
+                "total_score": essential_raw_total,
+                "max_score": num_essential * 10,
+                "percentage": essential_score,
+                "raw_percentage": essential_score,
             },
             "preferred": {
-                "label": "Preferred (max 40%)",
+                "label": "Preferred",
                 "criteria": preferred_criteria_list,
-                "total_score": non_essential_capped,  # DevRMS capped
-                "max_score": 40,  # DevRMS max
-                "percentage": non_essential_capped,
-                "raw_total": non_essential_raw_total,  # Raw sum for reference
-                "raw_percentage": non_essential_score,  # Raw % for reference
+                "total_score": non_essential_raw_total,
+                "max_score": num_non_essential * 10,
+                "percentage": non_essential_score,
+                "raw_percentage": non_essential_score,
             },
             "final": {
                 "label": "Final Score",
-                "formula": f"{essential_capped:.0f}/60 + {non_essential_capped:.0f}/40 = {overall:.0f}%",
+                "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
                 "percentage": overall,
-                "devrms_formula": "Essential (capped at 60%) + Non-Essential (capped at 40%) = Final (max 100%)",
             }
         },
         # UN03: Unit consumption tracking
@@ -1412,15 +1407,18 @@ async def list_all_scored_resumes(
         essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
         non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
-        # DevRMS weighted formula: Required contributes up to 60%, Preferred up to 40%
-        essential_capped = min(essential_score_pct * 0.6, 60.0)
-        non_essential_capped = min(non_essential_score_pct * 0.4, 40.0)
+        # Round to integers for display consistency
+        essential_score_pct = round(essential_score_pct)
+        non_essential_score_pct = round(non_essential_score_pct)
 
-        # Final score = sum of weighted contributions (max 100%)
-        overall = round(essential_capped + non_essential_capped, 2)
-
-        # Fallback to stored value if no criteria data
-        if num_essential == 0 and num_non_essential == 0:
+        # Overall = (Required% + Preferred%) / 2
+        if num_essential > 0 and num_non_essential > 0:
+            overall = round((essential_score_pct + non_essential_score_pct) / 2)
+        elif num_essential > 0:
+            overall = essential_score_pct
+        elif num_non_essential > 0:
+            overall = non_essential_score_pct
+        else:
             overall = float(score.overall_score) if score.overall_score else 0
 
         # Use AI-determined match status from model property (reads from scoring_details first)
@@ -1451,8 +1449,6 @@ async def list_all_scored_resumes(
             "overall_score": overall,
             "essential_score": essential_score_pct,
             "non_essential_score": non_essential_score_pct,
-            "essential_capped": essential_capped,
-            "non_essential_capped": non_essential_capped,
             "match_status": computed_match_status,
             "resume_version": row.resume_version or 1,  # Show the version that was actually scored, not the latest
             "ai_summary": score.ai_summary,
@@ -1662,13 +1658,17 @@ async def get_score_detail(
     essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
     non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
-    # Cap at 60/40
-    essential_capped = min(essential_score_pct, 60.0)
-    non_essential_capped = min(non_essential_score_pct, 40.0)
+    # Round to integers for display consistency
+    essential_score = round(essential_score_pct)
+    non_essential_score = round(non_essential_score_pct)
 
-    # For backward compatibility
-    essential_score = essential_score_pct
-    non_essential_score = non_essential_score_pct
+    # Recalculate overall from rounded values
+    if num_essential > 0 and num_non_essential > 0:
+        overall = round((essential_score + non_essential_score) / 2)
+    elif num_essential > 0:
+        overall = essential_score
+    elif num_non_essential > 0:
+        overall = non_essential_score
 
     # Resume Scoring Usage Logging: Audit log for VIEW access
     from app.middleware.unit_validation import log_scoring_log_access
@@ -1689,16 +1689,13 @@ async def get_score_detail(
         "candidate_email": resume.candidate_email if resume else None,
         "scored_by": str(score.scored_by) if score.scored_by else None,
         "overall_score": overall,
-        # Raw score percentages
+        # Score percentages
         "essential_score": essential_score,
         "non_essential_score": non_essential_score,
-        # DevRMS capped scores
-        "essential_capped": essential_capped,
-        "non_essential_capped": non_essential_capped,
-        # Clearer names for UI display (DevRMS capped)
-        "required_percentage": essential_capped,
-        "preferred_percentage": non_essential_capped,
-        "score_formula": f"Essential: {essential_raw_total}/{num_essential*10} = {essential_score_pct:.0f}% → capped {essential_capped:.0f}/60 + Non-Essential: → capped {non_essential_capped:.0f}/40 = {overall:.0f}%",
+        # For UI display
+        "required_percentage": essential_score,
+        "preferred_percentage": non_essential_score,
+        "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall:.0f}%",
         "match_status": match_status,
         "ai_summary": score.ai_summary,
         "strengths": score.strengths or [],
@@ -2250,14 +2247,19 @@ async def bulk_download_scorecards(
                 essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
                 non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
-                # DevRMS weighted formula: Required contributes up to 60%, Preferred up to 40%
-                required_percentage = min(essential_score_pct * 0.6, 60.0)
-                preferred_percentage = min(non_essential_score_pct * 0.4, 40.0)
+                # Round to integers for display consistency
+                required_percentage = round(essential_score_pct)
+                preferred_percentage = round(non_essential_score_pct)
 
-                # Recalculate overall score using DevRMS formula (same as list API)
-                calculated_overall = round(required_percentage + preferred_percentage, 2)
-                if num_essential == 0 and num_non_essential == 0:
-                    calculated_overall = float(score.overall_score or 0)
+                # Overall = (Required + Preferred) / 2
+                if num_essential > 0 and num_non_essential > 0:
+                    calculated_overall = round((required_percentage + preferred_percentage) / 2)
+                elif num_essential > 0:
+                    calculated_overall = required_percentage
+                elif num_non_essential > 0:
+                    calculated_overall = preferred_percentage
+                else:
+                    calculated_overall = round(float(score.overall_score or 0))
 
                 # Get scored_by user name (users are in tenant schema, not main db)
                 scored_by_name = ""
@@ -2535,15 +2537,19 @@ async def download_scorecard_pdf(
     essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
     non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
 
-    # DevRMS weighted formula: Required contributes up to 60%, Preferred up to 40%
-    required_percentage = min(essential_score_pct * 0.6, 60.0)
-    preferred_percentage = min(non_essential_score_pct * 0.4, 40.0)
+    # Round to integers for display consistency
+    required_percentage = round(essential_score_pct)
+    preferred_percentage = round(non_essential_score_pct)
 
-    # Recalculate overall score using DevRMS formula (same as list API)
-    calculated_overall = round(required_percentage + preferred_percentage, 2)
-    # Fallback to stored value if no criteria data
-    if num_essential == 0 and num_non_essential == 0:
-        calculated_overall = float(score.overall_score or 0)
+    # Overall = (Required + Preferred) / 2
+    if num_essential > 0 and num_non_essential > 0:
+        calculated_overall = round((required_percentage + preferred_percentage) / 2)
+    elif num_essential > 0:
+        calculated_overall = required_percentage
+    elif num_non_essential > 0:
+        calculated_overall = preferred_percentage
+    else:
+        calculated_overall = round(float(score.overall_score or 0))
 
     # Get scored_by user name (users are in tenant schema, not main db)
     scored_by_name = ""

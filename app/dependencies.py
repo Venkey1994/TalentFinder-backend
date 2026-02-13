@@ -527,6 +527,7 @@ async def get_current_user(
             "/subscription/",      # All subscription endpoints (select-plan, queued-upgrades, etc.)
             "/addons/",            # Plan settings, free trial info
             "/settings/company-settings",  # Get expired plan details for renewal
+            "/usage/quota-status", # Show plan details and expiration date for expired users
             "/auth/me",            # User info needed for renewal
             "/auth/logout",        # Allow logout
         ]

@@ -142,7 +142,7 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
 
             await conn.execute(text("""
                 INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-                SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, FALSE, 50, id
+                SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', TRUE, FALSE, 50, id
                 FROM roles WHERE code = 'viewer'
                 ON CONFLICT (code) DO NOTHING
             """))

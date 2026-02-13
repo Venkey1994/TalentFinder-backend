@@ -20,6 +20,9 @@ import logging
 
 from app.config import settings
 from app.services.unit_pool import UnitPoolService
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+from app.services.notification import notify_plan_upgrade
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +214,7 @@ class PlanUpgradeService:
                 new_limits=new_limits,
                 payment_intent_id=payment_intent_id,
                 invoice_number=invoice_number,
+                db=tenant_db_session,
             )
 
             # Step 7: Log resource limits increase (separate audit for clarity)
@@ -219,6 +223,7 @@ class PlanUpgradeService:
                 upgraded_by=upgraded_by,
                 previous_limits=previous_limits,
                 new_limits=new_limits,
+                db=tenant_db_session,
             )
 
             # Step 8: Trigger auto-migration for plan change (apply schema updates, RBAC sync)
@@ -284,6 +289,21 @@ class PlanUpgradeService:
                 "upgraded_by": str(upgraded_by) if upgraded_by else None,
             }
 
+            # Send in-app notification for successful upgrade
+            if tenant_db_session and upgraded_by:
+                try:
+                    await notify_plan_upgrade(
+                        db=tenant_db_session,
+                        tenant_id=tenant_id,
+                        user_id=upgraded_by,
+                        previous_plan=previous_plan_name,
+                        new_plan=new_plan_name,
+                        new_limits=new_limits,
+                    )
+                    logger.info(f"[PS05] Sent upgrade notification to user {upgraded_by}")
+                except Exception as notif_err:
+                    logger.error(f"[PS05] Failed to send upgrade notification: {notif_err}")
+
             return True, f"Plan upgraded successfully to {new_plan_name}", upgrade_details
 
         except Exception as e:
@@ -295,6 +315,7 @@ class PlanUpgradeService:
                 upgraded_by=upgraded_by,
                 new_plan_id=new_plan_id,
                 error_message=str(e),
+                db=tenant_db_session,
             )
 
             return False, f"Plan upgrade failed: {str(e)}", {}
@@ -463,6 +484,7 @@ class PlanUpgradeService:
         new_limits: Dict[str, int],
         payment_intent_id: str = None,
         invoice_number: str = None,
+        db = None,
     ) -> None:
         """
         Log plan upgrade audit with before/after comparison (PS05 Requirement).
@@ -483,28 +505,19 @@ class PlanUpgradeService:
                 "payment_intent_id": payment_intent_id,
                 "invoice_number": invoice_number,
                 "upgrade_timestamp": datetime.utcnow().isoformat(),
+                "upgraded_by_id": str(upgraded_by) if upgraded_by else None,
             }
 
-            await self.db.execute(
-                text("""
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action,
-                        entity_type, entity_id, details, created_at
-                    ) VALUES (
-                        :id, :tenant_id, :user_id, 'plan_upgrade',
-                        'subscription', :entity_id, :details, :created_at
-                    )
-                """),
-                {
-                    "id": uuid4(),
-                    "tenant_id": tenant_id,
-                    "user_id": upgraded_by,
-                    "entity_id": tenant_id,
-                    "details": json.dumps(audit_details),
-                    "created_at": datetime.utcnow(),
-                }
+            await log_audit(
+                db=db or self.db,
+                tenant_id=tenant_id,
+                user_id=upgraded_by,
+                action=AuditAction.PLAN_UPGRADE,
+                entity_type="subscription",
+                entity_id=tenant_id,
+                details=audit_details,
+                auto_commit=True,
             )
-            await self.db.commit()
             logger.info(f"[PS05] Logged plan upgrade audit: {previous_plan_name} -> {new_plan_name}")
 
         except Exception as e:
@@ -516,6 +529,7 @@ class PlanUpgradeService:
         upgraded_by: UUID,
         previous_limits: Dict[str, int],
         new_limits: Dict[str, int],
+        db = None,
     ) -> None:
         """
         Log resource limits increase audit (PS05 Requirement).
@@ -541,26 +555,16 @@ class PlanUpgradeService:
                 "timestamp": datetime.utcnow().isoformat(),
             }
 
-            await self.db.execute(
-                text("""
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action,
-                        entity_type, entity_id, details, created_at
-                    ) VALUES (
-                        :id, :tenant_id, :user_id, 'resource_limits_increased',
-                        'tenant', :entity_id, :details, :created_at
-                    )
-                """),
-                {
-                    "id": uuid4(),
-                    "tenant_id": tenant_id,
-                    "user_id": upgraded_by,
-                    "entity_id": tenant_id,
-                    "details": json.dumps(audit_details),
-                    "created_at": datetime.utcnow(),
-                }
+            await log_audit(
+                db=db or self.db,
+                tenant_id=tenant_id,
+                user_id=upgraded_by,
+                action=AuditAction.RESOURCE_LIMITS_INCREASED,
+                entity_type="tenant",
+                entity_id=tenant_id,
+                details=audit_details,
+                auto_commit=True,
             )
-            await self.db.commit()
             logger.info(f"[PS05] Logged resource increase audit for tenant {tenant_id}")
 
         except Exception as e:
@@ -572,6 +576,7 @@ class PlanUpgradeService:
         upgraded_by: UUID,
         new_plan_id: int,
         error_message: str,
+        db = None,
     ) -> None:
         """
         Log upgrade failure audit (PS05 Requirement).
@@ -584,26 +589,16 @@ class PlanUpgradeService:
                 "failure_timestamp": datetime.utcnow().isoformat(),
             }
 
-            await self.db.execute(
-                text("""
-                    INSERT INTO audit_logs (
-                        id, tenant_id, user_id, action,
-                        entity_type, entity_id, details, created_at
-                    ) VALUES (
-                        :id, :tenant_id, :user_id, 'plan_upgrade_failed',
-                        'subscription', :entity_id, :details, :created_at
-                    )
-                """),
-                {
-                    "id": uuid4(),
-                    "tenant_id": tenant_id,
-                    "user_id": upgraded_by,
-                    "entity_id": tenant_id,
-                    "details": json.dumps(audit_details),
-                    "created_at": datetime.utcnow(),
-                }
+            await log_audit(
+                db=db or self.db,
+                tenant_id=tenant_id,
+                user_id=upgraded_by,
+                action=AuditAction.PLAN_UPGRADE_FAILED,
+                entity_type="subscription",
+                entity_id=tenant_id,
+                details=audit_details,
+                auto_commit=True,
             )
-            await self.db.commit()
             logger.error(f"[PS05] Logged upgrade failure audit for tenant {tenant_id}")
 
         except Exception as e:

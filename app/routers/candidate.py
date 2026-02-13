@@ -1658,8 +1658,27 @@ async def _generate_questions_background(
                     question_order_counter += 1
 
                     # Extract sample_input/sample_output from test_cases if not provided directly
-                    sample_input = question.get("sample_input")
-                    sample_output = question.get("sample_output")
+                    import json
+
+                    # Get raw values
+                    raw_sample_input = question.get("sample_input")
+                    raw_sample_output = question.get("sample_output")
+
+                    # Convert to JSON strings if they're lists/dicts (database expects VARCHAR)
+                    sample_input = None
+                    if raw_sample_input is not None:
+                        if isinstance(raw_sample_input, (list, dict)):
+                            sample_input = json.dumps(raw_sample_input)
+                        else:
+                            sample_input = str(raw_sample_input) if raw_sample_input else None
+
+                    sample_output = None
+                    if raw_sample_output is not None:
+                        if isinstance(raw_sample_output, (list, dict)):
+                            sample_output = json.dumps(raw_sample_output)
+                        else:
+                            sample_output = str(raw_sample_output) if raw_sample_output else None
+
                     test_cases = question.get("test_cases")
 
                     # For coding questions: extract from first visible test case if needed
@@ -1672,9 +1691,19 @@ async def _generate_questions_background(
                             )
                             if visible_test and isinstance(visible_test, dict):
                                 if not sample_input:
-                                    sample_input = visible_test.get("input", "")
+                                    raw_input = visible_test.get("input", "")
+                                    # Convert to JSON string if it's a list/dict (database expects VARCHAR)
+                                    if isinstance(raw_input, (list, dict)):
+                                        sample_input = json.dumps(raw_input)
+                                    else:
+                                        sample_input = str(raw_input) if raw_input else ""
                                 if not sample_output:
-                                    sample_output = visible_test.get("expected_output", "")
+                                    raw_output = visible_test.get("expected_output", "")
+                                    # Convert to JSON string if it's a list/dict (database expects VARCHAR)
+                                    if isinstance(raw_output, (list, dict)):
+                                        sample_output = json.dumps(raw_output)
+                                    else:
+                                        sample_output = str(raw_output) if raw_output else ""
                         except Exception as tc_error:
                             print(f"[BACKGROUND] Warning: Failed to extract test case data: {tc_error}")
 
@@ -2563,8 +2592,27 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         question_order_counter += 1
 
                         # Extract sample_input/sample_output from test_cases if not provided directly
-                        sample_input = question.get("sample_input")
-                        sample_output = question.get("sample_output")
+                        import json
+
+                        # Get raw values
+                        raw_sample_input = question.get("sample_input")
+                        raw_sample_output = question.get("sample_output")
+
+                        # Convert to JSON strings if they're lists/dicts (database expects VARCHAR)
+                        sample_input = None
+                        if raw_sample_input is not None:
+                            if isinstance(raw_sample_input, (list, dict)):
+                                sample_input = json.dumps(raw_sample_input)
+                            else:
+                                sample_input = str(raw_sample_input) if raw_sample_input else None
+
+                        sample_output = None
+                        if raw_sample_output is not None:
+                            if isinstance(raw_sample_output, (list, dict)):
+                                sample_output = json.dumps(raw_sample_output)
+                            else:
+                                sample_output = str(raw_sample_output) if raw_sample_output else None
+
                         test_cases = question.get("test_cases")
 
                         # For coding questions: extract from first visible test case if needed
@@ -2577,9 +2625,19 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                                 )
                                 if visible_test and isinstance(visible_test, dict):
                                     if not sample_input:
-                                        sample_input = visible_test.get("input", "")
+                                        raw_input = visible_test.get("input", "")
+                                        # Convert to JSON string if it's a list/dict (database expects VARCHAR)
+                                        if isinstance(raw_input, (list, dict)):
+                                            sample_input = json.dumps(raw_input)
+                                        else:
+                                            sample_input = str(raw_input) if raw_input else ""
                                     if not sample_output:
-                                        sample_output = visible_test.get("expected_output", "")
+                                        raw_output = visible_test.get("expected_output", "")
+                                        # Convert to JSON string if it's a list/dict (database expects VARCHAR)
+                                        if isinstance(raw_output, (list, dict)):
+                                            sample_output = json.dumps(raw_output)
+                                        else:
+                                            sample_output = str(raw_output) if raw_output else ""
                             except Exception as tc_error:
                                 print(f"[CANDIDATE] Warning: Failed to extract test case data: {tc_error}")
 

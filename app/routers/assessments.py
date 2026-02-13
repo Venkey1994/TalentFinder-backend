@@ -62,9 +62,76 @@ from app.services.assessment import AssessmentService
 from app.services.usage_tracking import track_assessment
 from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, require_assessment_access, get_client_ip
 from app.models.user import User
-from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns
+from app.models.assessment import AssessmentStatus, Assessment, AssessmentAttempt, AssessmentInvitation, AssessmentResult, RefundStatus, ProctoringEvent, AssessmentQuizAns, InvitationStatus
 
 router = APIRouter()
+
+
+# ==========================================
+# HELPER FUNCTION: Server-Side Timer Validation
+# ==========================================
+
+async def validate_assessment_time(
+    db: AsyncSession,
+    attempt_id: UUID,
+) -> tuple[bool, Optional[str], Optional[dict]]:
+    """
+    Server-side timer validation to ensure assessment time hasn't expired.
+
+    Returns:
+        (is_valid, error_message, time_info)
+        - is_valid: True if time remaining, False if expired
+        - error_message: Error description if expired
+        - time_info: Dict with timing details for logging
+    """
+    # Get the attempt
+    result = await db.execute(
+        select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
+    )
+    attempt = result.scalar_one_or_none()
+
+    if not attempt:
+        return False, "Assessment attempt not found", None
+
+    # Get the assessment to know duration
+    assessment_result = await db.execute(
+        select(Assessment).where(Assessment.id == attempt.assessment_id)
+    )
+    assessment = assessment_result.scalar_one_or_none()
+
+    if not assessment:
+        return False, "Assessment not found", None
+
+    # If not started yet, allow
+    if not attempt.started_at:
+        return True, None, {"status": "not_started"}
+
+    # If already completed, reject further changes
+    if attempt.completed_at:
+        return False, "Assessment already completed", {
+            "status": "completed",
+            "completed_at": attempt.completed_at.isoformat()
+        }
+
+    # Calculate time elapsed and remaining
+    now = datetime.utcnow()
+    elapsed_seconds = (now - attempt.started_at).total_seconds()
+    duration_seconds = assessment.duration_minutes * 60
+    remaining_seconds = duration_seconds - elapsed_seconds
+
+    time_info = {
+        "started_at": attempt.started_at.isoformat(),
+        "duration_minutes": assessment.duration_minutes,
+        "elapsed_seconds": int(elapsed_seconds),
+        "remaining_seconds": int(remaining_seconds),
+        "server_time": now.isoformat(),
+    }
+
+    # Check if time expired
+    if remaining_seconds <= 0:
+        return False, f"Assessment time expired. Time limit: {assessment.duration_minutes} minutes", time_info
+
+    return True, None, time_info
 
 
 # ==========================================
@@ -110,7 +177,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
         hr_questions = [q for q in questions if q.round_type == "hr"]
         if hr_questions:
             hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
-            hr_earned = sum(float(q.score) if q.score else 0.0 for q in hr_questions)
+            hr_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in hr_questions)
             scores['hr_score'] = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
             scores['hr_marks_earned'] = hr_earned
             scores['hr_total_marks'] = hr_total
@@ -121,7 +188,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
         tech_questions = [q for q in questions if q.round_type == "technical"]
         if tech_questions:
             tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
-            tech_earned = sum(float(q.score) if q.score else 0.0 for q in tech_questions)
+            tech_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in tech_questions)
             scores['technical_score'] = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
             scores['technical_marks_earned'] = tech_earned
             scores['technical_total_marks'] = tech_total
@@ -132,7 +199,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
         coding_questions = [q for q in questions if q.round_type == "coding"]
         if coding_questions:
             coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
-            coding_earned = sum(float(q.score) if q.score else 0.0 for q in coding_questions)
+            coding_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in coding_questions)
             scores['coding_score'] = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
             scores['coding_marks_earned'] = coding_earned
             scores['coding_total_marks'] = coding_total
@@ -140,7 +207,7 @@ async def calculate_scores_from_questions(db: AsyncSession, attempt_id: UUID, as
 
     # Calculate total marks across all sections
     total_possible = sum(float(q.points) if q.points else 10.0 for q in questions)
-    total_earned = sum(float(q.score) if q.score else 0.0 for q in questions)
+    total_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in questions)
     scores['total_marks_earned'] = total_earned
     scores['total_possible_marks'] = total_possible
 
@@ -825,9 +892,37 @@ async def get_assessment(
             detail="Assessment not found",
         )
 
+    # Sync version with version history (fix for assessments created before versioning)
+    from app.models.assessment import AssessmentVersionHistory
+    from sqlalchemy import func
+
+    # Get both max version and count from version history
+    version_stats_result = await db.execute(
+        select(
+            func.max(AssessmentVersionHistory.version),
+            func.count(AssessmentVersionHistory.id)
+        )
+        .where(AssessmentVersionHistory.assessment_id == assessment_id)
+    )
+    version_stats = version_stats_result.fetchone()
+    latest_version_in_history = version_stats[0] if version_stats and version_stats[0] else 0
+    version_count = version_stats[1] if version_stats else 0
+
+    # If version history exists but assessment version is outdated, sync it
+    current_version = getattr(assessment, 'version', 1) or 1
+    if latest_version_in_history > 0 and current_version < latest_version_in_history:
+        print(f"[VERSION_SYNC] Syncing assessment {assessment_id} version from {current_version} to {latest_version_in_history}")
+        assessment.version = latest_version_in_history
+        await db.commit()
+        await db.refresh(assessment)
+        current_version = latest_version_in_history
+
+    # If no version history, version_count is just 1 (current version)
+    if version_count == 0:
+        version_count = 1
+
     # Fetch JD title and job_id for response
     from app.models.job_description import JobDescription
-    from sqlalchemy import func
 
     jd_result = await db.execute(
         select(JobDescription.title, JobDescription.job_id).where(JobDescription.id == assessment.jd_id)
@@ -990,7 +1085,8 @@ async def get_assessment(
         short_id=short_id,
         title=assessment.title,
         description=assessment.description,
-        version=getattr(assessment, 'version', 1) or 1,
+        version=current_version,
+        version_count=version_count,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1195,6 +1291,7 @@ async def create_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1280,67 +1377,16 @@ async def update_assessment(
                 "title": assessment.title,
                 "jd_id": str(assessment.jd_id),
                 "jd_title": jd_title,
+                "version": assessment.version,  # Include version in audit log
             },
             auto_commit=True,
         )
     except Exception as e:
         print(f"[AUDIT] Failed to log assessment update: {e}")
 
-    # Create new version in version history
-    try:
-        from app.models.assessment import AssessmentVersionHistory
-        import uuid
-        from sqlalchemy import func
-
-        # Get the latest version number
-        latest_version_result = await db.execute(
-            select(func.max(AssessmentVersionHistory.version))
-            .where(AssessmentVersionHistory.assessment_id == assessment.id)
-        )
-        latest_version = latest_version_result.scalar() or 0
-        new_version = latest_version + 1
-
-        # Build change summary
-        changes = []
-        if request.title and request.title != assessment.title:
-            changes.append(f"title updated")
-        if request.description:
-            changes.append(f"description updated")
-        if request.hr_percentage is not None:
-            changes.append(f"HR percentage changed to {request.hr_percentage}%")
-        if request.technical_percentage is not None:
-            changes.append(f"Technical percentage changed to {request.technical_percentage}%")
-        if request.coding_percentage is not None:
-            changes.append(f"Coding percentage changed to {request.coding_percentage}%")
-
-        change_summary = ", ".join(changes) if changes else "Assessment configuration updated"
-
-        version_history = AssessmentVersionHistory(
-            id=uuid.uuid4(),
-            assessment_id=assessment.id,
-            version=new_version,
-            title=assessment.title,
-            description=assessment.description,
-            hr_enabled=assessment.hr_enabled,
-            hr_percentage=assessment.hr_percentage,
-            hr_topics=assessment.hr_topics,
-            technical_enabled=assessment.technical_enabled,
-            technical_percentage=assessment.technical_percentage,
-            technical_topics=assessment.technical_topics,
-            coding_enabled=assessment.coding_enabled,
-            coding_percentage=assessment.coding_percentage,
-            coding_topics=assessment.coding_topics,
-            coding_languages=assessment.coding_languages,
-            changed_by=current_user.id,
-            changed_by_name=current_user.name,
-            change_summary=change_summary,
-        )
-        db.add(version_history)
-        await db.commit()
-        print(f"[VERSION_HISTORY] Created Version {new_version} for assessment {assessment.id}")
-    except Exception as e:
-        print(f"[VERSION_HISTORY] Failed to create version history: {e}")
-        # Don't fail the request if version history fails
+    # Version history is already created by the service layer
+    # assessment.version is automatically incremented by update_assessment service method
+    print(f"[VERSION] Assessment {assessment.id} updated to version {assessment.version}")
 
     return AssessmentResponse(
         id=assessment.id,
@@ -1352,6 +1398,7 @@ async def update_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1454,6 +1501,7 @@ async def publish_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1607,6 +1655,7 @@ async def close_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1702,6 +1751,7 @@ async def archive_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1797,6 +1847,7 @@ async def unarchive_assessment(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -1892,6 +1943,7 @@ async def move_to_draft(
         title=assessment.title,
         description=assessment.description,
         version=getattr(assessment, 'version', 1) or 1,
+        version_count=1,
         duration_minutes=assessment.duration_minutes,
         hr_enabled=assessment.hr_enabled,
         hr_percentage=assessment.hr_percentage,
@@ -2110,6 +2162,8 @@ async def invite_candidate(
         assessment_title=assessment.title,
         candidate_name=invitation.candidate_name,
         candidate_email=invitation.candidate_email,
+        candidate_phone=invitation.candidate_phone,
+        invite_source=invitation.invite_source,
         resume_id=invitation.resume_id,
         invitation_token=invitation.invitation_token,
         invitation_link=f"/assessment/take/{invitation.invitation_token}",
@@ -2402,6 +2456,97 @@ async def list_invitations(
         total=total,
         page=page,
         page_size=page_size,
+    )
+
+
+@router.post("/{assessment_id}/invitations/{invitation_id}/resend", response_model=InvitationResponse)
+async def resend_invitation(
+    assessment_id: UUID,
+    invitation_id: UUID,
+    http_request: Request,
+    current_user: CurrentUser = Depends(require_rbac_permission("assessments:invite")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Resend invitation email to a candidate.
+    Only works for failed invitations.
+    """
+    assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
+
+    # Get the invitation
+    from sqlalchemy import select
+    from app.models.assessment import AssessmentInvitation
+
+    result = await db.execute(
+        select(AssessmentInvitation).where(
+            AssessmentInvitation.id == invitation_id,
+            AssessmentInvitation.assessment_id == assessment_id,
+            AssessmentInvitation.tenant_id == current_user.tenant_id
+        )
+    )
+    invitation = result.scalar_one_or_none()
+
+    if not invitation:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Invitation not found"
+        )
+
+    # Get assessment
+    assessment = await assessment_service.get_assessment_by_id(assessment_id, current_user.tenant_id)
+    if not assessment:
+        raise HTTPException(status_code=404, detail="Assessment not found")
+
+    # Send the invitation email
+    from app.services.email_service import EmailService
+    email_service = EmailService()
+
+    # Get frontend URL from request
+    origin = http_request.headers.get("origin", "http://localhost:3000")
+    frontend_url = f"{origin}/candidate/assessment/{invitation.invitation_token}"
+
+    success = await email_service.send_assessment_invitation(
+        candidate_email=invitation.candidate_email,
+        candidate_name=invitation.candidate_name,
+        assessment_title=assessment.title,
+        invitation_link=frontend_url,
+        custom_message=None
+    )
+
+    if success:
+        # Update invitation status to SENT
+        invitation.status = InvitationStatus.SENT
+        invitation.sent_at = datetime.utcnow()
+        await db.commit()
+        await db.refresh(invitation)
+    else:
+        # Keep status as FAILED
+        invitation.status = InvitationStatus.FAILED
+        await db.commit()
+        await db.refresh(invitation)
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to send invitation email"
+        )
+
+    return InvitationResponse(
+        id=invitation.id,
+        assessment_id=invitation.assessment_id,
+        assessment_title=assessment.title,
+        candidate_name=invitation.candidate_name,
+        candidate_email=invitation.candidate_email,
+        candidate_phone=invitation.candidate_phone,
+        invite_source=invitation.invite_source,
+        resume_id=invitation.resume_id,
+        invitation_token=invitation.invitation_token,
+        invitation_link=invitation.invitation_link,
+        status=invitation.status,
+        sent_at=invitation.sent_at,
+        expires_at=invitation.expires_at,
+        started_at=invitation.started_at,
+        completed_at=invitation.completed_at,
+        created_at=invitation.created_at,
     )
 
 
@@ -2768,7 +2913,7 @@ async def list_assessment_results(
 @router.get("/{assessment_id}/results/export")
 async def export_assessment_results(
     assessment_id: UUID,
-    format: ExportFormat = Query(ExportFormat.CSV),
+    format: ExportFormat = Query(ExportFormat.EXCEL),
     include_details: bool = Query(False),
     columns: Optional[str] = Query(None, description="Comma-separated list of column IDs to include in export"),
     current_user: CurrentUser = Depends(require_assessment_access),
@@ -2779,7 +2924,7 @@ async def export_assessment_results(
 
     Formats:
     - csv: Standard CSV file
-    - excel: Excel-compatible file
+    - excel: Excel-compatible XLSX file (default)
     - json: JSON array of results
 
     Options:
@@ -3044,8 +3189,8 @@ async def get_result_details(
             "correct_answer": correct_answer_display,
             "ideal_answer": ideal_answer,  # Model answer for text questions
             "points_possible": float(q.points) if q.points else 10.0,
-            "points_earned": float(q.score) if q.score is not None else 0.0,
-            "is_correct": q.is_correct if q.is_correct is not None else (q.score is not None and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+            "points_earned": float(q.points_earned) if q.points_earned is not None else 0.0,
+            "is_correct": q.is_correct if q.is_correct is not None else (q.points_earned is not None and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
             "feedback": feedback_text,
             "strengths": feedback_strengths,
             "areas_for_improvement": feedback_improvements,
@@ -3059,14 +3204,14 @@ async def get_result_details(
             # Only show round if it has questions
             if len(hr_questions) > 0:
                 hr_total = sum(float(q.points) if q.points else 10.0 for q in hr_questions)
-                hr_earned = sum(float(q.score) if q.score else 0.0 for q in hr_questions)
+                hr_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in hr_questions)
                 hr_raw_score = (hr_earned / hr_total * 100) if hr_total > 0 else 0.0
                 hr_weightage = float(assessment.hr_percentage) if assessment.hr_percentage else 0.0
                 hr_weighted_score = (hr_raw_score * hr_weightage) / 100
                 round_scores.append({
                     "round_type": "hr",
                     "questions_total": len(hr_questions),
-                    "questions_correct": sum(1 for q in hr_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "questions_correct": sum(1 for q in hr_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
                     "raw_score": hr_raw_score,
                     "weighted_score": hr_weighted_score,
                     "weightage_percent": hr_weightage,
@@ -3076,14 +3221,14 @@ async def get_result_details(
             # Only show round if it has questions
             if len(tech_questions) > 0:
                 tech_total = sum(float(q.points) if q.points else 10.0 for q in tech_questions)
-                tech_earned = sum(float(q.score) if q.score else 0.0 for q in tech_questions)
+                tech_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in tech_questions)
                 tech_raw_score = (tech_earned / tech_total * 100) if tech_total > 0 else 0.0
                 tech_weightage = float(assessment.technical_percentage) if assessment.technical_percentage else 0.0
                 tech_weighted_score = (tech_raw_score * tech_weightage) / 100
                 round_scores.append({
                     "round_type": "technical",
                     "questions_total": len(tech_questions),
-                    "questions_correct": sum(1 for q in tech_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "questions_correct": sum(1 for q in tech_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
                     "raw_score": tech_raw_score,
                     "weighted_score": tech_weighted_score,
                     "weightage_percent": tech_weightage,
@@ -3093,14 +3238,14 @@ async def get_result_details(
             # Only show round if it has questions
             if len(coding_questions) > 0:
                 coding_total = sum(float(q.points) if q.points else 10.0 for q in coding_questions)
-                coding_earned = sum(float(q.score) if q.score else 0.0 for q in coding_questions)
+                coding_earned = sum(float(q.points_earned) if q.points_earned else 0.0 for q in coding_questions)
                 coding_raw_score = (coding_earned / coding_total * 100) if coding_total > 0 else 0.0
                 coding_weightage = float(assessment.coding_percentage) if assessment.coding_percentage else 0.0
                 coding_weighted_score = (coding_raw_score * coding_weightage) / 100
                 round_scores.append({
                     "round_type": "coding",
                     "questions_total": len(coding_questions),
-                    "questions_correct": sum(1 for q in coding_questions if q.score and float(q.score) >= (float(q.points) if q.points else 10.0) * 0.7),
+                    "questions_correct": sum(1 for q in coding_questions if q.points_earned and float(q.points_earned) >= (float(q.points) if q.points else 10.0) * 0.7),
                     "raw_score": coding_raw_score,
                     "weighted_score": coding_weighted_score,
                     "weightage_percent": coding_weightage,
@@ -3617,26 +3762,116 @@ async def get_candidate_assessment_info(
     return info
 
 
-@router.post("/candidate/start", response_model=AssessmentProgressResponse)
+@router.post("/candidate/assessment/{token}/verify-identity")
+async def verify_candidate_identity(
+    token: UUID,
+    request: dict,  # {"candidate_email": "..."}
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Verify candidate identity before starting assessment.
+
+    SECURITY: Prevents link forwarding by verifying the candidate's email
+    matches the invitation. This is the FIRST security checkpoint.
+
+    Returns:
+        {"verified": True/False, "message": "..."}
+    """
+    candidate_email = request.get("candidate_email", "").strip().lower()
+
+    if not candidate_email:
+        return {
+            "verified": False,
+            "message": "Email address is required"
+        }
+
+    # Find invitation by token
+    assessment_service = AssessmentService(db)
+    invitation = await assessment_service.get_invitation_by_token(str(token))
+
+    if not invitation:
+        return {
+            "verified": False,
+            "message": "Invalid or expired invitation link"
+        }
+
+    # Verify email matches
+    if invitation.candidate_email.lower() != candidate_email:
+        print(f"[SECURITY] ❌ Email verification failed - Expected: {invitation.candidate_email}, Got: {candidate_email}")
+        return {
+            "verified": False,
+            "message": "Email address does not match the invitation. Please use the email where you received the invitation."
+        }
+
+    print(f"[SECURITY] ✅ Email verified: {candidate_email}")
+
+    # Check if already started
+    if invitation.status != InvitationStatus.PENDING:
+        return {
+            "verified": False,
+            "message": f"This assessment has already been {invitation.status}. You cannot start it again."
+        }
+
+    return {
+        "verified": True,
+        "message": "Identity verified successfully",
+        "candidate_name": invitation.candidate_name,
+        "assessment_title": invitation.assessment.title if invitation.assessment else "Assessment"
+    }
+
+
+class StartAssessmentRequest(BaseModel):
+    """Request body for starting assessment with security validation"""
+    candidate_email: Optional[str] = None
+    consent_accepted: bool = True
+
+
+@router.post("/candidate/assessment/{token}/start", response_model=AssessmentProgressResponse)
 async def start_candidate_assessment(
-    request: CandidateAssessmentStart,
+    token: UUID,
+    request_body: StartAssessmentRequest,
     db: AsyncSession = Depends(get_db),
 ):
     """
     Start the assessment (candidate accepts consent).
     Generates questions in real-time using AI.
     This is a PUBLIC endpoint.
+
+    SECURITY: Requires email verification to prevent link forwarding.
+    Email must match the invitation's candidate_email.
+
+    Path Parameters:
+        token: Assessment invitation token
+
+    Request Body:
+        {
+            "candidate_email": "verified.email@example.com",  // REQUIRED for security
+            "consent_accepted": true
+        }
     """
+    if not request_body.candidate_email:
+        print("[SECURITY] ⚠️ Warning: No email provided in start assessment request")
+
     assessment_service = AssessmentService(db)
     progress = await assessment_service.start_assessment(
-        token=request.invitation_token,
-        consent_accepted=request.consent_accepted,
+        token=str(token),
+        consent_accepted=request_body.consent_accepted,
+        candidate_email=request_body.candidate_email,
     )
 
     if not progress:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Could not start assessment",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "ACCESS_DENIED",
+                "message": "Could not start assessment. Please verify your email address matches the invitation or contact the administrator if the assessment has already been started.",
+                "reasons": [
+                    "Email address doesn't match the invitation",
+                    "Assessment has already been started",
+                    "Invitation token is invalid or expired",
+                    "Consent was not accepted"
+                ]
+            }
         )
 
     return progress
@@ -3651,7 +3886,37 @@ async def save_candidate_answer_draft(
     Save answer as draft (not locked, can be edited).
     This allows candidates to save progress without final submission.
     Auto-saves happen periodically or when user makes changes.
+
+    SERVER-SIDE TIMER VALIDATION: Ensures time hasn't expired before saving.
     """
+    # Get question to find attempt_id for timer validation
+    question_result = await db.execute(
+        select(AssessmentQuizAns).where(AssessmentQuizAns.id == request.question_id)
+    )
+    question = question_result.scalar_one_or_none()
+
+    if not question or not question.attempt_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Question not found or not associated with an attempt",
+        )
+
+    # SERVER-SIDE TIMER VALIDATION
+    is_valid, error_msg, time_info = await validate_assessment_time(db, question.attempt_id)
+
+    if not is_valid:
+        # Return specific error for time expiration
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "TIME_EXPIRED",
+                "message": error_msg,
+                "time_info": time_info,
+                "action_required": "Assessment time has expired. Your progress has been saved. The assessment will be auto-submitted.",
+            }
+        )
+
+    # Save the draft
     assessment_service = AssessmentService(db)
     result = await assessment_service.save_answer_draft(
         question_id=request.question_id,
@@ -3671,6 +3936,8 @@ async def save_candidate_answer_draft(
         "success": True,
         "message": "Draft saved successfully",
         "auto_saved_at": result.updated_at.isoformat() if result.updated_at else None,
+        "server_time": datetime.utcnow().isoformat(),
+        "time_remaining_seconds": time_info.get("remaining_seconds") if time_info else None,
     }
 
 
@@ -3682,7 +3949,36 @@ async def submit_candidate_answer(
     """
     Submit final answer for a question (locked, cannot be edited).
     This is called when user clicks "Submit" button.
+
+    SERVER-SIDE TIMER VALIDATION: Ensures time hasn't expired before submission.
     """
+    # Get question to find attempt_id for timer validation
+    question_result = await db.execute(
+        select(AssessmentQuizAns).where(AssessmentQuizAns.id == request.question_id)
+    )
+    question = question_result.scalar_one_or_none()
+
+    if not question or not question.attempt_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Question not found or not associated with an attempt",
+        )
+
+    # SERVER-SIDE TIMER VALIDATION
+    is_valid, error_msg, time_info = await validate_assessment_time(db, question.attempt_id)
+
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "TIME_EXPIRED",
+                "message": error_msg,
+                "time_info": time_info,
+                "action_required": "Assessment time has expired. Your progress has been saved. The assessment will be auto-submitted.",
+            }
+        )
+
+    # Submit the answer
     assessment_service = AssessmentService(db)
     result = await assessment_service.submit_answer(
         question_id=request.question_id,

@@ -763,12 +763,10 @@ async def upload_single_resume(
                 ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
-                auto_commit=False,
+                auto_commit=True,
             )
         except Exception:
             pass
-
-        await db.commit()
 
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -833,6 +831,28 @@ async def upload_single_resume(
     file_content = await file.read()
 
     if not file_content or len(file_content) == 0:
+        # Log empty file to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "empty_file",
+                    "file_name": file.filename,
+                    "error": "Empty file - no content to process",
+                },
+                ip_address=get_client_ip(request),
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -857,6 +877,29 @@ async def upload_single_resume(
         # ==========================================
         if not parsed_data.is_valid_resume:
             print(f"[RESUME-VALIDATION] REJECTED: Not a valid resume - {file.filename}")
+
+            # Log invalid resume to audit trail
+            from app.models.audit import AuditAction
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.RESUME_UPLOAD_FAILED,
+                    entity_type="resume",
+                    details={
+                        "reason": "invalid_resume",
+                        "file_name": file.filename,
+                        "error": "The uploaded file does not appear to be a valid resume",
+                    },
+                    ip_address=get_client_ip(request),
+                    units_consumed=0,
+                    unit_type="RU",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -874,6 +917,30 @@ async def upload_single_resume(
 
         if not candidate_email:
             print(f"[RESUME-VALIDATION] REJECTED: No email found in resume")
+
+            # Log missing email to audit trail
+            from app.models.audit import AuditAction
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.RESUME_UPLOAD_FAILED,
+                    entity_type="resume",
+                    details={
+                        "reason": "missing_email",
+                        "file_name": file.filename,
+                        "candidate_name": parsed_data.candidate_name,
+                        "error": "Resume must contain a valid email address",
+                    },
+                    ip_address=get_client_ip(request),
+                    units_consumed=0,
+                    unit_type="RU",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -1073,12 +1140,10 @@ async def upload_single_resume(
                 ip_address=get_client_ip(request),
                 units_consumed=1,
                 unit_type="RU",
-                auto_commit=False,
+                auto_commit=True,
             )
         except Exception as e:
             print(f"[AUDIT] Failed to log resume upload: {e}")
-
-        await db.commit()
 
         # Return batch-like response with completed status (no polling needed)
         return {
@@ -1279,13 +1344,12 @@ async def upload_bulk_resumes(
                         "upload_type": "bulk",
                     },
                     ip_address=get_client_ip(request),
+                    units_consumed=0,
+                    unit_type="RU",
+                    auto_commit=True,
                 )
             except Exception:
                 pass
-
-    # Commit audit logs for rejected files
-    if validation_errors:
-        await db.commit()
 
     # AC5: If NO valid files, return clear error with all validation failures
     if not valid_files:
@@ -1441,6 +1505,32 @@ async def upload_bulk_resumes(
                 tenant_status="ACTIVE",
                 request=request,
             )
+
+    # Log bulk upload batch creation to audit trail
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_UPLOAD,
+            entity_type="resume_batch",
+            entity_id=batch.id,
+            details={
+                "upload_type": "bulk",
+                "batch_id": str(batch.id),
+                "total_files": len(files),
+                "valid_files": len(valid_files),
+                "rejected_files": len(validation_errors),
+                "batch_name": f"Bulk Upload - {len(valid_files)} files",
+            },
+            ip_address=get_client_ip(request),
+            units_consumed=len(valid_files),
+            unit_type="RU",
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log bulk upload: {e}")
 
     await db.commit()
 
