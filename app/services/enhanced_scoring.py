@@ -980,7 +980,7 @@ Return JSON:
 
         Essential Score = Average of criteria 0-7 (essential)
         Non-Essential Score = Average of criteria 8-9 (preferred)
-        Overall Score = (Essential * 0.6) + (Non-Essential * 0.4)
+        Overall Score = (Essential + Non-Essential) / 2
         """
         essential_scores = [e["score"] for e in evaluations if e["type"] == "essential"]
         preferred_scores = [e["score"] for e in evaluations if e["type"] == "preferred"]
@@ -988,10 +988,12 @@ Return JSON:
         essential_score = (sum(essential_scores) / len(essential_scores)) * 10 if essential_scores else 0
         non_essential_score = (sum(preferred_scores) / len(preferred_scores)) * 10 if preferred_scores else 0
 
-        # NEW FORMULA: Average of required and preferred percentages
-        overall_score = (essential_score + non_essential_score) / 2
+        # Round to integers, then average for display consistency
+        essential_score = round(essential_score)
+        non_essential_score = round(non_essential_score)
+        overall_score = round((essential_score + non_essential_score) / 2)
 
-        return round(essential_score, 2), round(non_essential_score, 2), round(overall_score, 2)
+        return essential_score, non_essential_score, overall_score
 
     def _determine_match_status(self, essential_score: float, evaluations: List[Dict]) -> str:
         """Determine match status based on essential criteria"""

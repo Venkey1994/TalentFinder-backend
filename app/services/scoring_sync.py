@@ -111,8 +111,10 @@ def score_resume_sync(
         if overall_score == 0:
             essential_score = score_data.get("essential_score", 0) or 0
             non_essential_score = score_data.get("non_essential_score", 0) or 0
-            # NEW FORMULA: Average of required and preferred percentages
-            overall_score = round((essential_score + non_essential_score) / 2, 2)
+            # Round to integers, then average for display consistency
+            essential_score = round(essential_score)
+            non_essential_score = round(non_essential_score)
+            overall_score = round((essential_score + non_essential_score) / 2)
 
         # Determine recommendation based on match status
         match_status = score_data.get("match_status", "no_match")
@@ -309,7 +311,7 @@ Return in this exact JSON format:
 SCORING CALCULATION:
 1. Essential Score = (job_title + experience + must_have_skills + must_have_comments + education + job_hopping) / 60 * 100
 2. Non-Essential Score = (nice_to_have_skills + nice_to_have_comments + industry + location) / 40 * 100
-3. Overall Score = (Essential Score * 0.6) + (Non-Essential Score * 0.4)
+3. Overall Score = (Essential Score + Non-Essential Score) / 2
 4. Match Status:
    - "exact_match" if essential_score >= 70 AND at least 4/6 essential criteria >= 7
    - "partial_match" if essential_score >= 50 OR at least 2/6 essential criteria >= 7

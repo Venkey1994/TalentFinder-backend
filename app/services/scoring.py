@@ -516,7 +516,7 @@ Return in this exact JSON format:
 SCORING CALCULATION:
 1. Essential Score = (job_title + experience_level + must_have_skills + must_have_comments + education + job_hopping) / 60 * 100
 2. Non-Essential Score = (nice_to_have_skills + nice_to_have_comments + industry_domain + location) / 40 * 100
-3. Overall Score = (Essential Score * 0.6) + (Non-Essential Score * 0.4)
+3. Overall Score = (Essential Score + Non-Essential Score) / 2
 4. Match Status:
    - "exact_match" if essential_score >= 70 AND at least 4/6 essential criteria >= 7
    - "partial_match" if essential_score >= 50 OR at least 2/6 essential criteria >= 7
@@ -705,8 +705,10 @@ Respond ONLY with valid JSON, no markdown or explanation."""
         non_essential_sum = nice_to_have_skills_score + nice_to_have_comments_score + industry_score + location_score
         non_essential_score = round((non_essential_sum / 40) * 100, 2)
 
-        # NEW FORMULA: Average of required and preferred percentages
-        overall_score = round((essential_score + non_essential_score) / 2, 2)
+        # Round to integers, then average for display consistency
+        essential_score = round(essential_score)
+        non_essential_score = round(non_essential_score)
+        overall_score = round((essential_score + non_essential_score) / 2)
 
         # Determine match status (using 6 essential criteria)
         # IMPORTANT: must_have_skills is a HARD requirement - if it fails, ALWAYS no_match
