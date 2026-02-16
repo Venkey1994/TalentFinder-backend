@@ -1376,6 +1376,577 @@ MIGRATION_TABLES = {
             expires_at TIMESTAMP WITH TIME ZONE
         )
     """,
+
+    # ============================================================
+    # TABLES ADDED (Feb 2026) - Previously missing from provisioning
+    # ============================================================
+
+    # JD Versions - version history of job descriptions
+    "jd_versions": """
+        CREATE TABLE IF NOT EXISTS jd_versions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            jd_id UUID NOT NULL,
+            tenant_id UUID NOT NULL,
+            version_number INTEGER NOT NULL,
+            published_by UUID NOT NULL,
+            published_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            title VARCHAR(255) NOT NULL,
+            description TEXT NOT NULL,
+            department VARCHAR(100),
+            location VARCHAR(255),
+            employment_type VARCHAR(50),
+            remote_type VARCHAR(50),
+            must_have_skills JSONB DEFAULT '[]',
+            nice_to_have_skills JSONB DEFAULT '[]',
+            education_requirements JSONB DEFAULT '{}',
+            certifications JSONB DEFAULT '[]',
+            experience_min INTEGER,
+            experience_max INTEGER,
+            domain_keywords JSONB DEFAULT '[]',
+            job_level VARCHAR(50),
+            industry_type VARCHAR(100),
+            salary_min DECIMAL(12,2),
+            salary_max DECIMAL(12,2),
+            salary_currency VARCHAR(10) DEFAULT 'USD',
+            compensation_type VARCHAR(20),
+            assessment_guidance TEXT,
+            internal_comments TEXT,
+            must_have_comments JSONB DEFAULT '[]',
+            nice_to_have_comments JSONB DEFAULT '[]',
+            coding_required BOOLEAN DEFAULT FALSE,
+            supported_languages JSONB DEFAULT '[]',
+            allow_overqualified BOOLEAN DEFAULT TRUE,
+            locations_snapshot JSONB DEFAULT '[]',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Assessment Version History
+    "assessment_version_history": """
+        CREATE TABLE IF NOT EXISTS assessment_version_history (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            assessment_id UUID NOT NULL,
+            version INTEGER NOT NULL,
+            title VARCHAR(255),
+            description TEXT,
+            hr_enabled BOOLEAN,
+            hr_percentage INTEGER,
+            hr_topics JSONB,
+            technical_enabled BOOLEAN,
+            technical_percentage INTEGER,
+            technical_topics JSONB,
+            coding_enabled BOOLEAN,
+            coding_percentage INTEGER,
+            coding_topics JSONB,
+            coding_languages JSONB,
+            changed_by UUID NOT NULL,
+            changed_by_name VARCHAR(255),
+            change_summary TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Proctoring Settings - tenant-level proctoring configuration
+    "proctoring_settings": """
+        CREATE TABLE IF NOT EXISTS proctoring_settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL UNIQUE,
+            proctoring_enabled BOOLEAN DEFAULT TRUE,
+            webcam_monitoring BOOLEAN DEFAULT TRUE,
+            screen_recording BOOLEAN DEFAULT TRUE,
+            tab_switch_detection BOOLEAN DEFAULT TRUE,
+            copy_paste_blocking BOOLEAN DEFAULT TRUE,
+            browser_lockdown BOOLEAN DEFAULT FALSE,
+            ai_cheating_prevention BOOLEAN DEFAULT TRUE,
+            max_tab_switches INTEGER DEFAULT 3,
+            max_violations_before_flag INTEGER DEFAULT 5,
+            recording_retention_days INTEGER DEFAULT 90,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Resume Upload Attempts - upload tracking and validation
+    "resume_upload_attempts": """
+        CREATE TABLE IF NOT EXISTS resume_upload_attempts (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            user_id UUID NOT NULL,
+            user_email VARCHAR(255),
+            user_name VARCHAR(255),
+            upload_type VARCHAR(20) NOT NULL,
+            batch_id UUID,
+            file_name VARCHAR(255) NOT NULL,
+            file_size INTEGER NOT NULL,
+            file_type VARCHAR(20),
+            content_type VARCHAR(100),
+            validation_status VARCHAR(30) NOT NULL,
+            rejection_reason TEXT,
+            validation_details JSONB,
+            resume_id UUID,
+            ip_address VARCHAR(50),
+            user_agent VARCHAR(500),
+            tenant_status VARCHAR(20),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # User Sessions - login session tracking
+    "user_sessions": """
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL,
+            refresh_token VARCHAR(512) NOT NULL,
+            is_valid BOOLEAN DEFAULT TRUE,
+            device_info TEXT,
+            ip_address VARCHAR(50),
+            expires_at TIMESTAMP NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # User Column Preferences - UI column visibility preferences
+    "user_column_preferences": """
+        CREATE TABLE IF NOT EXISTS user_column_preferences (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL,
+            tenant_id UUID NOT NULL,
+            module VARCHAR(50) NOT NULL,
+            column_key VARCHAR(100) NOT NULL,
+            column_label VARCHAR(200) NOT NULL,
+            visible BOOLEAN DEFAULT TRUE NOT NULL,
+            display_order INTEGER,
+            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
+            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
+            UNIQUE(user_id, module, column_key)
+        )
+    """,
+
+    # Tenant Unit Pools - unit balance tracking
+    "tenant_unit_pools": """
+        CREATE TABLE IF NOT EXISTS tenant_unit_pools (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            unit_type VARCHAR(10) NOT NULL,
+            total_allocated NUMERIC(10,2) NOT NULL DEFAULT 0,
+            total_consumed NUMERIC(10,2) NOT NULL DEFAULT 0,
+            total_adjusted NUMERIC(10,2) NOT NULL DEFAULT 0,
+            addon_units_allocated NUMERIC(10,2) NOT NULL DEFAULT 0,
+            addon_units_consumed NUMERIC(10,2) NOT NULL DEFAULT 0,
+            addon_units_expired NUMERIC(10,2) NOT NULL DEFAULT 0,
+            available_units NUMERIC(10,2) NOT NULL DEFAULT 0,
+            plan_id UUID,
+            billing_cycle_start TIMESTAMP,
+            billing_cycle_end TIMESTAMP,
+            subscription_type VARCHAR(20) DEFAULT 'MONTHLY',
+            allocation_type VARCHAR(20),
+            expiry_date TIMESTAMP,
+            rollover_allowed BOOLEAN DEFAULT FALSE,
+            last_reset_at TIMESTAMP,
+            last_consumption_at TIMESTAMP,
+            last_adjustment_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            CONSTRAINT ck_available_units_non_negative CHECK (available_units >= 0)
+        )
+    """,
+
+    # Unit Consumption Logs - usage logging
+    "unit_consumption_logs": """
+        CREATE TABLE IF NOT EXISTS unit_consumption_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            unit_type VARCHAR(10) NOT NULL,
+            units_consumed NUMERIC(10,2) NOT NULL DEFAULT 1.0,
+            status VARCHAR(30) NOT NULL,
+            user_id UUID NOT NULL,
+            user_email VARCHAR(255),
+            user_name VARCHAR(255),
+            team_id UUID,
+            team_name VARCHAR(255),
+            entity_type VARCHAR(50),
+            entity_id UUID,
+            entity_name VARCHAR(255),
+            job_description_id UUID,
+            candidate_id UUID,
+            balance_before NUMERIC(10,2),
+            balance_after NUMERIC(10,2),
+            ip_address VARCHAR(50),
+            user_agent VARCHAR(500),
+            request_id VARCHAR(100),
+            failure_reason TEXT,
+            overall_score NUMERIC(5,2),
+            audit_log_id UUID,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Unit Adjustment Logs - admin adjustments
+    "unit_adjustment_logs": """
+        CREATE TABLE IF NOT EXISTS unit_adjustment_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            unit_type VARCHAR(10) NOT NULL,
+            action_type VARCHAR(20) NOT NULL,
+            units_amount NUMERIC(10,2) NOT NULL,
+            balance_before NUMERIC(10,2) NOT NULL,
+            balance_after NUMERIC(10,2) NOT NULL,
+            actor_type VARCHAR(20) NOT NULL,
+            actor_id UUID,
+            actor_email VARCHAR(255),
+            actor_name VARCHAR(255),
+            reason VARCHAR(100) NOT NULL,
+            notes TEXT,
+            reference_type VARCHAR(50),
+            reference_id VARCHAR(100),
+            ip_address VARCHAR(50),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Unit Pool Summaries - aggregated daily summary
+    "unit_pool_summaries": """
+        CREATE TABLE IF NOT EXISTS unit_pool_summaries (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            unit_type VARCHAR(10) NOT NULL,
+            summary_date TIMESTAMP NOT NULL,
+            units_consumed INTEGER DEFAULT 0,
+            units_adjusted INTEGER DEFAULT 0,
+            consumption_count INTEGER DEFAULT 0,
+            blocked_attempts INTEGER DEFAULT 0,
+            closing_balance INTEGER DEFAULT 0,
+            top_users JSONB,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Unit Addons - addon purchases
+    "unit_addons": """
+        CREATE TABLE IF NOT EXISTS unit_addons (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            unit_type VARCHAR(10) NOT NULL,
+            requested_units NUMERIC(10,2) NOT NULL,
+            approved_units NUMERIC(10,2),
+            status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+            unit_price NUMERIC(10,2),
+            total_amount NUMERIC(10,2),
+            valid_from TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            valid_until TIMESTAMP NOT NULL,
+            expired_at TIMESTAMP,
+            requested_by UUID NOT NULL,
+            requested_by_email VARCHAR(255),
+            requested_by_name VARCHAR(255),
+            request_reason TEXT,
+            approved_by UUID,
+            approved_by_email VARCHAR(255),
+            approved_by_name VARCHAR(255),
+            approval_notes TEXT,
+            approved_at TIMESTAMP,
+            rejected_at TIMESTAMP,
+            applied_to_pool BOOLEAN DEFAULT FALSE,
+            applied_at TIMESTAMP,
+            adjustment_log_id UUID,
+            payment_reference VARCHAR(100),
+            invoice_id VARCHAR(100),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Manual Refund Logs - refund tracking
+    "manual_refund_logs": """
+        CREATE TABLE IF NOT EXISTS manual_refund_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            unit_type VARCHAR(10) NOT NULL,
+            units_refunded NUMERIC(10,2) NOT NULL,
+            reason TEXT NOT NULL,
+            bi_staff_id UUID NOT NULL,
+            bi_staff_email VARCHAR(255) NOT NULL,
+            bi_staff_name VARCHAR(255),
+            balance_before NUMERIC(10,2) NOT NULL,
+            balance_after NUMERIC(10,2) NOT NULL,
+            acknowledgement_status VARCHAR(30) NOT NULL DEFAULT 'PENDING_ACKNOWLEDGEMENT',
+            acknowledgement_reference VARCHAR(100),
+            acknowledged_at TIMESTAMP,
+            acknowledged_by_user_id UUID,
+            acknowledged_by_email VARCHAR(255),
+            acknowledged_by_name VARCHAR(255),
+            acknowledgement_notes TEXT,
+            adjustment_log_id UUID,
+            is_correction BOOLEAN DEFAULT FALSE,
+            corrects_refund_id UUID,
+            correction_reason TEXT,
+            request_ip VARCHAR(50),
+            request_id VARCHAR(100),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Support Tickets
+    "support_tickets": """
+        CREATE TABLE IF NOT EXISTS support_tickets (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            ticket_number VARCHAR(20) UNIQUE NOT NULL,
+            tenant_id UUID NOT NULL,
+            user_id UUID NOT NULL,
+            title VARCHAR(255) NOT NULL,
+            description TEXT NOT NULL,
+            category VARCHAR(50) NOT NULL DEFAULT 'technical',
+            priority VARCHAR(20) NOT NULL DEFAULT 'medium',
+            status VARCHAR(20) NOT NULL DEFAULT 'open',
+            assigned_agent VARCHAR(100),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Ticket Responses
+    "ticket_responses": """
+        CREATE TABLE IF NOT EXISTS ticket_responses (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            ticket_id UUID NOT NULL,
+            from_type VARCHAR(20) NOT NULL,
+            message TEXT NOT NULL,
+            agent_name VARCHAR(100),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Ticket Attachments
+    "ticket_attachments": """
+        CREATE TABLE IF NOT EXISTS ticket_attachments (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            ticket_id UUID NOT NULL,
+            file_name VARCHAR(255) NOT NULL,
+            file_size VARCHAR(50),
+            file_url VARCHAR(500),
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Tenant Agreement Logs - agreement acceptance tracking
+    "tenant_agreement_logs": """
+        CREATE TABLE IF NOT EXISTS tenant_agreement_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            pending_registration_id UUID,
+            user_id UUID,
+            user_email VARCHAR(255) NOT NULL,
+            user_name VARCHAR(255),
+            agreement_type VARCHAR(50) NOT NULL,
+            agreement_version VARCHAR(50) NOT NULL,
+            agreement_status VARCHAR(20) NOT NULL,
+            agreement_action VARCHAR(20) NOT NULL,
+            agreement_document_id UUID,
+            agreement_document_url TEXT,
+            agreement_hash VARCHAR(64),
+            context_type VARCHAR(50),
+            context_reference_id UUID,
+            context_reference_type VARCHAR(50),
+            ip_address VARCHAR(50) NOT NULL,
+            user_agent TEXT,
+            device_type VARCHAR(50),
+            browser_name VARCHAR(50),
+            browser_version VARCHAR(50),
+            os_name VARCHAR(50),
+            os_version VARCHAR(50),
+            screen_resolution VARCHAR(50),
+            device_fingerprint VARCHAR(255),
+            session_id VARCHAR(255),
+            request_id VARCHAR(100),
+            audit_log_id UUID,
+            agreement_text_snapshot TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Agreement Audit Logs
+    "agreement_audit_logs": """
+        CREATE TABLE IF NOT EXISTS agreement_audit_logs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            action VARCHAR(50) NOT NULL,
+            agreement_log_id UUID,
+            actor_type VARCHAR(50) NOT NULL,
+            actor_id UUID,
+            actor_email VARCHAR(255),
+            actor_name VARCHAR(255),
+            actor_role VARCHAR(50),
+            agreement_type VARCHAR(50),
+            agreement_version VARCHAR(50),
+            ip_address VARCHAR(50),
+            user_agent TEXT,
+            details JSONB DEFAULT '{}',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Agreement Versions
+    "agreement_versions": """
+        CREATE TABLE IF NOT EXISTS agreement_versions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            agreement_type VARCHAR(50) NOT NULL,
+            version VARCHAR(50) NOT NULL,
+            title VARCHAR(255) NOT NULL,
+            summary TEXT,
+            content TEXT,
+            content_hash VARCHAR(64),
+            document_url TEXT,
+            is_active BOOLEAN DEFAULT TRUE,
+            effective_date TIMESTAMP NOT NULL,
+            supersedes_version VARCHAR(50),
+            created_by UUID,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # API Keys
+    "api_keys": """
+        CREATE TABLE IF NOT EXISTS api_keys (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            name VARCHAR(255) NOT NULL,
+            key_hash VARCHAR(255) NOT NULL,
+            key_prefix VARCHAR(20) NOT NULL,
+            status VARCHAR(20) DEFAULT 'active',
+            last_used_at TIMESTAMP,
+            created_by UUID,
+            expires_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Integrations - third-party integration configurations
+    "integrations": """
+        CREATE TABLE IF NOT EXISTS integrations (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            integration_type VARCHAR(50) NOT NULL,
+            name VARCHAR(100) NOT NULL,
+            description TEXT,
+            icon VARCHAR(50),
+            category VARCHAR(50),
+            is_connected BOOLEAN DEFAULT FALSE,
+            config JSONB DEFAULT '{}',
+            connected_at TIMESTAMP,
+            connected_by UUID,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Internal Support Tickets
+    "internal_support_tickets": """
+        CREATE TABLE IF NOT EXISTS internal_support_tickets (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            ticket_number VARCHAR(20) UNIQUE NOT NULL,
+            tenant_id UUID NOT NULL,
+            created_by_id UUID NOT NULL,
+            created_by_name VARCHAR(255),
+            created_by_email VARCHAR(255),
+            assigned_to_id UUID,
+            assigned_to_name VARCHAR(255),
+            title VARCHAR(255) NOT NULL,
+            description TEXT NOT NULL,
+            category VARCHAR(50) NOT NULL DEFAULT 'general-inquiry',
+            priority VARCHAR(20) NOT NULL DEFAULT 'medium',
+            status VARCHAR(20) NOT NULL DEFAULT 'open',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Internal Ticket Responses
+    "internal_ticket_responses": """
+        CREATE TABLE IF NOT EXISTS internal_ticket_responses (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            ticket_id UUID NOT NULL,
+            user_id UUID NOT NULL,
+            user_name VARCHAR(255),
+            user_role VARCHAR(50),
+            message TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    # Bulk Scoring Jobs
+    "bulk_scoring_jobs": """
+        CREATE TABLE IF NOT EXISTS bulk_scoring_jobs (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID,
+            jd_id UUID NOT NULL,
+            initiated_by UUID NOT NULL,
+            total_resumes INTEGER NOT NULL,
+            completed INTEGER DEFAULT 0,
+            failed INTEGER DEFAULT 0,
+            status VARCHAR(20) DEFAULT 'queued',
+            estimated_completion TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            completed_at TIMESTAMP
+        )
+    """,
+
+    # Bulk Scoring Items
+    "bulk_scoring_items": """
+        CREATE TABLE IF NOT EXISTS bulk_scoring_items (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            job_id UUID NOT NULL,
+            resume_id UUID NOT NULL,
+            score_id UUID,
+            status VARCHAR(20) DEFAULT 'queued',
+            error_message TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            processed_at TIMESTAMP
+        )
+    """,
+
+    # User Settings - user-specific preferences
+    "user_settings": """
+        CREATE TABLE IF NOT EXISTS user_settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL UNIQUE,
+            email_new_applicant BOOLEAN DEFAULT TRUE,
+            email_assessment_complete BOOLEAN DEFAULT TRUE,
+            email_interview_scheduled BOOLEAN DEFAULT TRUE,
+            email_candidate_message BOOLEAN DEFAULT FALSE,
+            email_job_expiring BOOLEAN DEFAULT TRUE,
+            push_new_applicant BOOLEAN DEFAULT TRUE,
+            push_assessment_complete BOOLEAN DEFAULT FALSE,
+            push_interview_reminder BOOLEAN DEFAULT TRUE,
+            push_candidate_viewed BOOLEAN DEFAULT FALSE,
+            weekly_digest BOOLEAN DEFAULT TRUE,
+            monthly_report BOOLEAN DEFAULT TRUE,
+            auto_save_jd BOOLEAN DEFAULT TRUE,
+            default_job_type VARCHAR(50) DEFAULT 'Full-time',
+            default_location VARCHAR(50) DEFAULT 'Remote',
+            require_assessment BOOLEAN DEFAULT FALSE,
+            auto_publish BOOLEAN DEFAULT FALSE,
+            default_expiry_days INTEGER DEFAULT 30,
+            auto_screen_resumes BOOLEAN DEFAULT TRUE,
+            ai_assistance BOOLEAN DEFAULT TRUE,
+            bulk_action_confirmation BOOLEAN DEFAULT TRUE,
+            show_advanced_filters BOOLEAN DEFAULT TRUE,
+            default_sort_order VARCHAR(50) DEFAULT 'latest',
+            profile_visibility VARCHAR(20) DEFAULT 'team',
+            show_email BOOLEAN DEFAULT FALSE,
+            show_phone BOOLEAN DEFAULT FALSE,
+            show_activity_status BOOLEAN DEFAULT TRUE,
+            theme VARCHAR(20) DEFAULT 'light',
+            language VARCHAR(10) DEFAULT 'en',
+            date_format VARCHAR(20) DEFAULT 'MM/DD/YYYY',
+            time_format VARCHAR(10) DEFAULT '12h',
+            default_view VARCHAR(50) DEFAULT 'dashboard',
+            two_factor_enabled BOOLEAN DEFAULT FALSE,
+            two_factor_secret VARCHAR(255),
+            session_timeout_minutes INTEGER DEFAULT 30,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -1537,6 +2108,72 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_notifications_tenant_user ON notifications(tenant_id, user_id)",
     "CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at)",
+    # ============================================================
+    # INDEXES FOR TABLES ADDED (Feb 2026)
+    # ============================================================
+    # JD Versions
+    "CREATE INDEX IF NOT EXISTS idx_jd_versions_jd_id ON jd_versions(jd_id)",
+    "CREATE INDEX IF NOT EXISTS idx_jd_versions_tenant ON jd_versions(tenant_id)",
+    # Assessment Version History
+    "CREATE INDEX IF NOT EXISTS idx_assessment_version_history_assessment ON assessment_version_history(assessment_id)",
+    "CREATE INDEX IF NOT EXISTS idx_assessment_version_history_version ON assessment_version_history(assessment_id, version)",
+    # Proctoring Settings
+    "CREATE INDEX IF NOT EXISTS idx_proctoring_settings_tenant ON proctoring_settings(tenant_id)",
+    # Resume Upload Attempts
+    "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_tenant ON resume_upload_attempts(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_user ON resume_upload_attempts(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_resume_upload_attempts_created ON resume_upload_attempts(created_at)",
+    # User Sessions
+    "CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_user_sessions_valid ON user_sessions(user_id, is_valid)",
+    # User Column Preferences
+    "CREATE INDEX IF NOT EXISTS idx_user_column_prefs_user ON user_column_preferences(user_id)",
+    "CREATE INDEX IF NOT EXISTS idx_user_column_prefs_module ON user_column_preferences(user_id, module)",
+    # Tenant Unit Pools
+    "CREATE UNIQUE INDEX IF NOT EXISTS ix_tenant_unit_pools_tenant_type ON tenant_unit_pools(tenant_id, unit_type)",
+    # Unit Consumption Logs
+    "CREATE INDEX IF NOT EXISTS ix_consumption_tenant_date ON unit_consumption_logs(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_consumption_user_date ON unit_consumption_logs(user_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_consumption_type_status ON unit_consumption_logs(unit_type, status)",
+    "CREATE INDEX IF NOT EXISTS ix_consumption_team_date ON unit_consumption_logs(team_id, created_at)",
+    # Unit Adjustment Logs
+    "CREATE INDEX IF NOT EXISTS ix_adjustment_tenant_date ON unit_adjustment_logs(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_adjustment_actor ON unit_adjustment_logs(actor_id, created_at)",
+    # Unit Pool Summaries
+    "CREATE UNIQUE INDEX IF NOT EXISTS ix_summary_tenant_date ON unit_pool_summaries(tenant_id, summary_date)",
+    "CREATE INDEX IF NOT EXISTS ix_summary_type_date ON unit_pool_summaries(unit_type, summary_date)",
+    # Unit Addons
+    "CREATE INDEX IF NOT EXISTS ix_addons_tenant_status ON unit_addons(tenant_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_addons_status_created ON unit_addons(status, created_at)",
+    # Manual Refund Logs
+    "CREATE INDEX IF NOT EXISTS ix_manual_refund_tenant_date ON manual_refund_logs(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_manual_refund_bi_staff ON manual_refund_logs(bi_staff_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_manual_refund_status ON manual_refund_logs(acknowledgement_status, created_at)",
+    # Support Tickets
+    "CREATE INDEX IF NOT EXISTS idx_support_tickets_tenant ON support_tickets(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_support_tickets_status ON support_tickets(status)",
+    "CREATE INDEX IF NOT EXISTS idx_ticket_responses_ticket ON ticket_responses(ticket_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ticket_attachments_ticket ON ticket_attachments(ticket_id)",
+    # Agreement Logs
+    "CREATE INDEX IF NOT EXISTS ix_agreement_tenant_type ON tenant_agreement_logs(tenant_id, agreement_type)",
+    "CREATE INDEX IF NOT EXISTS ix_agreement_tenant_date ON tenant_agreement_logs(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_agreement_audit_tenant_date ON agreement_audit_logs(tenant_id, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_agreement_version_type_active ON agreement_versions(agreement_type, is_active)",
+    # API Keys
+    "CREATE INDEX IF NOT EXISTS idx_api_keys_tenant ON api_keys(tenant_id)",
+    # Integrations
+    "CREATE INDEX IF NOT EXISTS idx_integrations_tenant ON integrations(tenant_id)",
+    # Internal Tickets
+    "CREATE INDEX IF NOT EXISTS idx_internal_tickets_tenant ON internal_support_tickets(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_internal_tickets_status ON internal_support_tickets(status)",
+    "CREATE INDEX IF NOT EXISTS idx_internal_ticket_responses_ticket ON internal_ticket_responses(ticket_id)",
+    # Bulk Scoring
+    "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_jobs_tenant ON bulk_scoring_jobs(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_jobs_status ON bulk_scoring_jobs(status)",
+    "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_items_job ON bulk_scoring_items(job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_items_status ON bulk_scoring_items(status)",
+    # User Settings
+    "CREATE INDEX IF NOT EXISTS idx_user_settings_user ON user_settings(user_id)",
 ]
 
 
@@ -7416,3 +8053,131 @@ async def migrate_granular_permissions_to_all_tenants(
         "results": results,
         "timestamp": datetime.utcnow().isoformat()
     }
+
+
+# ============================================================================
+# Admin: Schema Validation & Repair Endpoints
+# ============================================================================
+
+class SchemaValidationResponse(BaseModel):
+    """Response from schema validation endpoint."""
+    is_valid: bool
+    expected_count: int
+    actual_count: int
+    missing_tables: List[str]
+    missing_columns: dict = {}
+    errors: List[str] = []
+
+
+class RepairResponse(BaseModel):
+    """Response from tenant repair endpoint."""
+    success: bool
+    tenant_id: str
+    steps_completed: List[str]
+    steps_failed: List[str] = []
+    validation_summary: Optional[dict] = None
+    error: Optional[str] = None
+
+
+class TenantHealthItem(BaseModel):
+    """Health info for a single tenant."""
+    subdomain: str
+    is_valid: bool
+    missing_table_count: int
+    missing_tables: List[str]
+
+
+class BulkHealthResponse(BaseModel):
+    """Response from bulk health check endpoint."""
+    total_tenants: int
+    healthy: int
+    unhealthy: int
+    tenants: List[TenantHealthItem]
+
+
+@router.post("/admin/validate-schema/{tenant_id}", response_model=SchemaValidationResponse)
+async def admin_validate_schema(tenant_id: str, db: AsyncSession = Depends(get_db)):
+    """
+    Validate a tenant's database schema against expected SQLAlchemy models.
+    Returns missing tables and columns.
+    """
+    from app.utils.schema_validator import validate_tenant_schema
+
+    # Look up tenant
+    result = await db.execute(
+        text("SELECT database_name, schema_name, isolation_type FROM tenants WHERE id = :tid"),
+        {"tid": tenant_id},
+    )
+    tenant = result.fetchone()
+    if not tenant:
+        raise HTTPException(status_code=404, detail=f"Tenant {tenant_id} not found")
+
+    database_name, schema_name, isolation_type = tenant
+    if not database_name:
+        raise HTTPException(status_code=400, detail="Tenant has no database_name configured")
+
+    effective_schema = schema_name if isolation_type == "SCHEMA" else None
+
+    validation = await validate_tenant_schema(
+        database_name=database_name,
+        schema_name=effective_schema,
+    )
+
+    return SchemaValidationResponse(
+        is_valid=validation.is_valid,
+        expected_count=len(validation.expected_tables),
+        actual_count=len(validation.actual_tables),
+        missing_tables=sorted(validation.missing_tables),
+        errors=validation.errors,
+    )
+
+
+@router.post("/admin/repair/{tenant_id}", response_model=RepairResponse)
+async def admin_repair_tenant(tenant_id: str, db: AsyncSession = Depends(get_db)):
+    """
+    Repair a FAILED or drifted tenant by re-running migrations, seeds, and validation.
+    All operations are idempotent (safe to run multiple times).
+    """
+    from app.services.tenant_repair import TenantRepairService
+
+    service = TenantRepairService(db)
+    result = await service.repair_tenant(tenant_id)
+
+    return RepairResponse(
+        success=result.success,
+        tenant_id=result.tenant_id or tenant_id,
+        steps_completed=result.steps_completed,
+        steps_failed=result.steps_failed,
+        validation_summary=result.validation_summary,
+        error=result.error,
+    )
+
+
+@router.get("/admin/health", response_model=BulkHealthResponse)
+async def admin_tenant_health():
+    """
+    Bulk health check across all ACTIVE tenants.
+    Returns which tenants have complete schemas and which have missing tables.
+    """
+    from app.utils.schema_validator import validate_all_tenants
+
+    results = await validate_all_tenants()
+
+    tenant_items = []
+    for subdomain, validation in results.items():
+        tenant_items.append(TenantHealthItem(
+            subdomain=subdomain,
+            is_valid=validation.is_valid,
+            missing_table_count=len(validation.missing_tables),
+            missing_tables=sorted(validation.missing_tables),
+        ))
+
+    healthy = sum(1 for t in tenant_items if t.is_valid)
+    unhealthy = sum(1 for t in tenant_items if not t.is_valid)
+
+    return BulkHealthResponse(
+        total_tenants=len(tenant_items),
+        healthy=healthy,
+        unhealthy=unhealthy,
+        tenants=tenant_items,
+    )
