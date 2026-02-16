@@ -216,7 +216,7 @@ async def create_folder(
 async def update_folder(
     folder_id: UUID,
     request: FolderUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_permission("can_update_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -298,7 +298,7 @@ async def delete_folder(
     move_resumes_to: Optional[UUID] = Query(None),
     delete_subfolders: bool = Query(False),
     delete_resumes: bool = Query(False),
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_permission("can_delete_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """

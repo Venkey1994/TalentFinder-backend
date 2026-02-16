@@ -2122,7 +2122,7 @@ async def archive_resume(
 async def delete_resume(
     resume_id: UUID,
     request: Request,
-    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:delete")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_delete", "delete")),  # RBAC05

@@ -425,6 +425,33 @@ MIGRATION_TABLES = {
         )
     """,
 
+    "assessment_version_history": """
+        CREATE TABLE IF NOT EXISTS assessment_version_history (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            assessment_id UUID NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
+            version INTEGER NOT NULL,
+            title VARCHAR(255),
+            description TEXT,
+            hr_enabled BOOLEAN,
+            hr_percentage INTEGER,
+            hr_topics JSONB DEFAULT '[]',
+            technical_enabled BOOLEAN,
+            technical_percentage INTEGER,
+            technical_topics JSONB DEFAULT '[]',
+            coding_enabled BOOLEAN,
+            coding_percentage INTEGER,
+            coding_topics JSONB DEFAULT '[]',
+            coding_languages JSONB DEFAULT '[]',
+            changed_by UUID NOT NULL REFERENCES users(id),
+            changed_by_name VARCHAR(255),
+            change_summary TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_version_history_assessment_id ON assessment_version_history(assessment_id);
+        CREATE INDEX IF NOT EXISTS idx_version_history_version ON assessment_version_history(version);
+    """,
+
     "assessment_submissions": """
         CREATE TABLE IF NOT EXISTS assessment_submissions (
             id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

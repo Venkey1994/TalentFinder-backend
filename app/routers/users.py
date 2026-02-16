@@ -2135,7 +2135,73 @@ async def create_user(
             # Rollback to clear failed transaction state for existing tenants
             await db.rollback()
 
-        # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
+        # ========== CRITICAL FIX: Reset all permissions to False BEFORE applying permission_ids ==========
+        # This ensures that when a permission is REMOVED from permission_ids, it gets set to False
+        # Without this, removed permissions keep their old values!
+        print(f"[PERMISSION RESET] Resetting all permissions to False before applying permission_ids")
+
+        # Reset all permissions (legacy + granular + feature flags)
+        request.can_create_jd = False
+        request.can_manage_jd = False
+        request.can_upload_resumes = False
+        request.can_view_resumes = False
+        request.can_access_internal_db = False
+        request.can_create_assessments = False
+        request.can_view_analytics = False
+        request.can_manage_settings = False
+        request.can_manage_users = False
+        request.can_view_billing = False
+        request.can_view_invoices = False
+        request.can_view_usage = False
+        request.can_manage_roles = False
+        request.can_view_jd = False
+        request.can_update_jd = False
+        request.can_delete_jd = False
+        request.can_create_resumes = False
+        request.can_update_resumes = False
+        request.can_delete_resumes = False
+        request.can_view_resumes_granular = False
+        request.can_view_assessments = False
+        request.can_update_assessments = False
+        request.can_delete_assessments = False
+        request.can_view_analytics_granular = False
+        request.can_export_analytics = False
+        request.can_view_settings = False
+        request.can_update_settings = False
+        request.can_delete_settings = False
+        request.can_view_users = False
+        request.can_create_users = False
+        request.can_update_users = False
+        request.can_delete_users = False
+        request.can_view_roles = False
+        request.can_create_roles = False
+        request.can_update_roles = False
+        request.can_delete_roles = False
+        request.can_view_billing_granular = False
+        request.can_update_billing = False
+        request.can_manage_billing = False
+        request.can_view_invoices_granular = False
+        request.can_create_invoices = False
+        request.can_update_invoices = False
+        request.can_delete_invoices = False
+        request.can_view_usage_granular = False
+        request.can_manage_usage = False
+        request.can_view_internal_db = False
+        request.can_create_internal_db = False
+        request.can_update_internal_db = False
+        request.can_delete_internal_db = False
+        request.can_view_scoring = False
+        request.can_run_scoring = False
+        request.can_run_ai_interviews = False
+        request.can_view_ai_match = False
+        request.can_run_ai_match = False
+        request.can_bulk_operations = False
+        request.can_export = False
+        request.can_api_access = False
+
+        print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
+
+        # Map RBAC permissions to GRANULAR booleans (now REPLACES defaults instead of adding)
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
             # Set BOTH granular AND legacy permissions for compatibility
@@ -2924,7 +2990,73 @@ async def update_user(
             # Rollback to clear failed transaction state for existing tenants
             await db.rollback()
 
-        # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
+        # ========== CRITICAL FIX: Reset all permissions to False BEFORE applying permission_ids ==========
+        # This ensures that when a permission is REMOVED from permission_ids, it gets set to False
+        # Without this, removed permissions keep their old values!
+        print(f"[PERMISSION RESET] Resetting all permissions to False before applying permission_ids")
+
+        # Reset all permissions (legacy + granular + feature flags)
+        request.can_create_jd = False
+        request.can_manage_jd = False
+        request.can_upload_resumes = False
+        request.can_view_resumes = False
+        request.can_access_internal_db = False
+        request.can_create_assessments = False
+        request.can_view_analytics = False
+        request.can_manage_settings = False
+        request.can_manage_users = False
+        request.can_view_billing = False
+        request.can_view_invoices = False
+        request.can_view_usage = False
+        request.can_manage_roles = False
+        request.can_view_jd = False
+        request.can_update_jd = False
+        request.can_delete_jd = False
+        request.can_create_resumes = False
+        request.can_update_resumes = False
+        request.can_delete_resumes = False
+        request.can_view_resumes_granular = False
+        request.can_view_assessments = False
+        request.can_update_assessments = False
+        request.can_delete_assessments = False
+        request.can_view_analytics_granular = False
+        request.can_export_analytics = False
+        request.can_view_settings = False
+        request.can_update_settings = False
+        request.can_delete_settings = False
+        request.can_view_users = False
+        request.can_create_users = False
+        request.can_update_users = False
+        request.can_delete_users = False
+        request.can_view_roles = False
+        request.can_create_roles = False
+        request.can_update_roles = False
+        request.can_delete_roles = False
+        request.can_view_billing_granular = False
+        request.can_update_billing = False
+        request.can_manage_billing = False
+        request.can_view_invoices_granular = False
+        request.can_create_invoices = False
+        request.can_update_invoices = False
+        request.can_delete_invoices = False
+        request.can_view_usage_granular = False
+        request.can_manage_usage = False
+        request.can_view_internal_db = False
+        request.can_create_internal_db = False
+        request.can_update_internal_db = False
+        request.can_delete_internal_db = False
+        request.can_view_scoring = False
+        request.can_run_scoring = False
+        request.can_run_ai_interviews = False
+        request.can_view_ai_match = False
+        request.can_run_ai_match = False
+        request.can_bulk_operations = False
+        request.can_export = False
+        request.can_api_access = False
+
+        print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
+
+        # Map RBAC permissions to GRANULAR booleans (now REPLACES defaults instead of adding)
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
             # Set BOTH granular AND legacy permissions for compatibility
@@ -3137,6 +3269,8 @@ async def update_user(
 
     # user_service already declared at the beginning of function
     print(f"[UPDATE USER] Calling update_user service for user_id: {user_id}")
+    print(f"[UPDATE USER] request.can_view_scoring = {getattr(request, 'can_view_scoring', 'NOT SET')}")
+    print(f"[UPDATE USER] request.permission_ids = {getattr(request, 'permission_ids', 'NOT SET')}")
     user = await user_service.update_user(
         user_id=user_id,
         data=request,
