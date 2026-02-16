@@ -5,6 +5,7 @@ Handles async bulk resume uploads
 import os
 import json
 import hashlib
+import time
 from datetime import datetime
 from uuid import UUID, uuid4
 from typing import Optional
@@ -92,6 +93,16 @@ def process_resume_task(
         # Mark as processing immediately
         update_batch_item(db, batch_item_id, "processing")
         print(f"[CELERY-RESUME] Started processing: {file_name}")
+
+        # Wait for file to appear on disk (handles race condition where
+        # Celery picks up the task before the filesystem fully flushes the file)
+        for attempt in range(10):
+            if os.path.exists(file_path):
+                break
+            print(f"[CELERY-RESUME] File not found yet, waiting... (attempt {attempt + 1}/10): {file_name}")
+            time.sleep(1)
+        else:
+            raise FileNotFoundError(f"File not found after 10s wait: {file_path}")
 
         # Read file content
         with open(file_path, 'rb') as f:
@@ -805,16 +816,27 @@ def process_resume_task(
         import traceback
         traceback.print_exc()
 
-        # Update batch item with error
-        if db:
-            try:
-                update_batch_item(db, batch_item_id, "error", None, str(e))
-                update_batch_counts(db, batch_id)
-            except:
-                pass
-
-        # Retry on failure
-        raise self.retry(exc=e)
+        # Only mark as "error" on final retry attempt to avoid
+        # showing transient failures to the user
+        retries_left = self.max_retries - self.request.retries
+        if retries_left <= 0:
+            # Final failure - mark as error permanently
+            if db:
+                try:
+                    update_batch_item(db, batch_item_id, "error", None, str(e))
+                    update_batch_counts(db, batch_id)
+                except:
+                    pass
+            raise  # No more retries
+        else:
+            # Still has retries left - mark as pending (not error)
+            if db:
+                try:
+                    update_batch_item(db, batch_item_id, "pending", None,
+                                      f"Retrying ({retries_left} attempts left): {str(e)}")
+                except:
+                    pass
+            raise self.retry(exc=e)
 
     finally:
         # Release advisory lock if it was acquired

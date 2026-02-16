@@ -2207,7 +2207,7 @@ Return in this exact JSON format:
 SCORING CALCULATION:
 1. Essential Score = (sum of essential scores / (num_essential_criteria * 10)) * 100
 2. Non-Essential Score = (sum of non_essential scores / (num_non_essential_criteria * 10)) * 100
-3. Overall Score = (Essential Score * 0.6) + (Non-Essential Score * 0.4)
+3. Overall Score = (Essential Score + Non-Essential Score) / 2
 4. Match Status:
    - "exact_match" if essential_score >= 70 AND all essential criteria eligible (score >= 7)
    - "partial_match" if essential_score >= 50 OR at least 2 essential criteria eligible

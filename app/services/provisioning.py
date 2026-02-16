@@ -2094,24 +2094,50 @@ class ProvisioningService:
 
             # 7. Run Alembic migrations (granular permissions, schema updates, etc.)
             if not await self.run_alembic_migrations(tenant):
-                # Log warning but don't fail provisioning
-                print(f"[PROVISIONING] Warning: Alembic migrations failed for tenant {tenant.id}")
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Alembic migrations failed")
+                return tenant, False, "Alembic migrations failed"
 
             # 8. Seed company_settings with trial defaults
             if not await self.seed_company_settings(tenant):
-                # Log warning but don't fail provisioning
-                print(f"[PROVISIONING] Warning: Could not seed company_settings for tenant {tenant.id}")
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to seed company settings")
+                return tenant, False, "Failed to seed company settings"
 
             # 9. Fix company_settings DEFAULT constraint
             if not await self.fix_company_settings_default(tenant):
-                # Log warning but don't fail provisioning
-                print(f"[PROVISIONING] Warning: Could not fix company_settings DEFAULT for tenant {tenant.id}")
+                await self.update_tenant_status(tenant.id, TenantStatus.FAILED, "Failed to fix company_settings DEFAULT")
+                return tenant, False, "Failed to fix company_settings DEFAULT"
 
-            # 10. Mark as ACTIVE
+            # 10. Validate schema completeness before marking ACTIVE
+            try:
+                from app.utils.schema_validator import validate_tenant_schema
+                schema_for_validation = (
+                    tenant.schema_name
+                    if getattr(tenant, 'isolation_type', None) == IsolationType.SCHEMA.value
+                    else None
+                )
+                validation = await validate_tenant_schema(
+                    tenant.database_name,
+                    schema_for_validation,
+                )
+                if not validation.is_valid:
+                    error_detail = (
+                        f"Schema validation failed. "
+                        f"Missing {len(validation.missing_tables)} tables: "
+                        f"{sorted(validation.missing_tables)}"
+                    )
+                    print(f"[PROVISIONING] {error_detail}")
+                    await self.update_tenant_status(tenant.id, TenantStatus.FAILED, error_detail)
+                    return tenant, False, error_detail
+                print(f"[PROVISIONING] Schema validation PASSED: {len(validation.actual_tables)} tables verified")
+            except Exception as e:
+                print(f"[PROVISIONING] Warning: Schema validation check error (non-blocking): {e}")
+                # Don't block provisioning if validator itself errors — the tables were created above
+
+            # 11. Mark as ACTIVE
             await self.update_tenant_status(tenant.id, TenantStatus.ACTIVE)
             tenant.status = TenantStatus.ACTIVE.value
 
-            # 11. Log tenant signup audit event (PS01 Requirement)
+            # 12. Log tenant signup audit event (PS01 Requirement)
             plan_names = {1: "Free Trial", 2: "Starter", 3: "Professional", 4: "Enterprise", 5: "Custom"}
             plan_name = plan_names.get(data.plan_id or 1, "Free Trial")
             await self.log_tenant_signup_audit(

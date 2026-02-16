@@ -135,8 +135,14 @@ class Settings(BaseSettings):
 @lru_cache()
 def get_settings() -> Settings:
     s = Settings()
+    # Resolve UPLOAD_DIR to absolute path (relative to project root where .env lives)
+    # This ensures both FastAPI and Celery workers resolve the same path
+    if not os.path.isabs(s.UPLOAD_DIR):
+        project_root = str(CONFIG_DIR.parent)
+        s.UPLOAD_DIR = os.path.abspath(os.path.join(project_root, s.UPLOAD_DIR))
     # Debug: Print loaded API keys
     print(f"[CONFIG] Settings loaded successfully")
+    print(f"[CONFIG] UPLOAD_DIR resolved to: {s.UPLOAD_DIR}")
     print(f"[CONFIG] OPENAI_API_KEY: {'Set (' + s.OPENAI_API_KEY[:10] + '...)' if s.OPENAI_API_KEY else 'NOT SET'}")
     print(f"[CONFIG] GEMINI_API_KEY: {'Set' if s.GEMINI_API_KEY else 'NOT SET'}")
     return s

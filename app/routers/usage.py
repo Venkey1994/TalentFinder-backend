@@ -563,24 +563,43 @@ async def get_quota_status(
                     print(f"[USAGE] Admin API success: source={quota_source}, plan={plan_name}, is_trial={api_data.get('is_trial')}")
 
                     # CRITICAL FIX: Override is_trial based on LOCAL plan_id (landlord DB is source of truth)
+                    # BUT preserve suspended/expired status from Admin API OR landlord DB
                     try:
                         async with AsyncSessionLocal() as landlord_db:
-                            plan_check = await landlord_db.execute(
-                                text("SELECT plan_id FROM tenants WHERE id = :tenant_id"),
+                            # Query BOTH plan_id AND status from landlord DB
+                            tenant_query = await landlord_db.execute(
+                                text("SELECT plan_id, status FROM tenants WHERE id = :tenant_id"),
                                 {"tenant_id": current_user.tenant_id}
                             )
-                            plan_row = plan_check.fetchone()
-                            if plan_row:
-                                local_plan_id = plan_row[0] or 1
+                            tenant_row = tenant_query.fetchone()
+                            if tenant_row:
+                                local_plan_id = tenant_row[0] or 1
+                                local_tenant_status = str(tenant_row[1]).upper() if tenant_row[1] else None
                                 local_is_trial = local_plan_id == 1
-                                local_subscription_status = "trial" if local_is_trial else "active"
+
+                                # Get subscription status from Admin API
+                                admin_subscription_status = api_data.get('subscription_status', '').lower()
+
+                                # CRITICAL: Check landlord DB tenant status (SUSPENDED/EXPIRED takes priority)
+                                if local_tenant_status in ['SUSPENDED', 'EXPIRED', 'INACTIVE']:
+                                    # Landlord DB says suspended/expired - this is the source of truth
+                                    local_subscription_status = local_tenant_status.lower()
+                                    print(f"[USAGE] Landlord DB tenant status: {local_tenant_status} - using as subscription_status")
+                                elif admin_subscription_status in ['suspended', 'expired', 'inactive']:
+                                    # Admin API says suspended/expired
+                                    local_subscription_status = admin_subscription_status
+                                    print(f"[USAGE] Admin API status: {admin_subscription_status}")
+                                else:
+                                    # Normal case: trial vs active
+                                    local_subscription_status = "trial" if local_is_trial else "active"
 
                                 # Override Admin API values with local truth
-                                if api_data.get('is_trial') != local_is_trial:
-                                    print(f"[USAGE] OVERRIDING is_trial: Admin API said {api_data.get('is_trial')}, local plan_id={local_plan_id} says is_trial={local_is_trial}")
+                                if api_data.get('is_trial') != local_is_trial or api_data.get('subscription_status', '').lower() != local_subscription_status:
+                                    print(f"[USAGE] OVERRIDING: is_trial={local_is_trial}, subscription_status={local_subscription_status}")
                                     api_data['is_trial'] = local_is_trial
                                     api_data['subscription_status'] = local_subscription_status
-                                    api_data['quota_source'] = "FREE_TRIAL" if local_is_trial else "SUBSCRIPTION_PLAN"
+                                    if local_subscription_status not in ['suspended', 'expired', 'inactive']:
+                                        api_data['quota_source'] = "FREE_TRIAL" if local_is_trial else "SUBSCRIPTION_PLAN"
                     except Exception as plan_check_err:
                         print(f"[USAGE] Could not verify local plan_id: {plan_check_err}")
 

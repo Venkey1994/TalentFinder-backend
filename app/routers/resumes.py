@@ -1456,8 +1456,13 @@ async def upload_bulk_resumes(
         unique_name = f"{uuid4()}{file_ext}"
         file_path = os.path.join(upload_dir, unique_name)
 
-        async with aiofiles.open(file_path, "wb") as f:
-            await f.write(file_content)
+        # Use synchronous write + fsync to ensure file is fully flushed to disk
+        # before queuing Celery task (avoids race condition on Windows where
+        # aiofiles write may not be visible to other processes immediately)
+        with open(file_path, "wb") as f:
+            f.write(file_content)
+            f.flush()
+            os.fsync(f.fileno())
 
         # Create batch item with "pending" status
         batch_item = ResumeUploadItem(

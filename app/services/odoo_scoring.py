@@ -374,22 +374,32 @@ class OdooScoringService:
 
         # NEW FORMULA: Overall Score = (Required % + Preferred %) / 2
         # Calculate average of required and preferred percentages
-        if num_essential > 0 and num_non_essential > 0:
-            # Both required and preferred criteria exist
-            overall_score = round((essential_score_pct + non_essential_score_pct) / 2, 2)
-        elif num_essential > 0:
-            # Only required criteria exist
-            overall_score = round(essential_score_pct, 2)
-        elif num_non_essential > 0:
-            # Only preferred criteria exist
-            overall_score = round(non_essential_score_pct, 2)
-        else:
-            # No criteria
-            overall_score = 0
+        print(f"[ODOO-SCORING] ========== FORMULA CALCULATION START ==========")
+        print(f"[ODOO-SCORING] num_essential={num_essential}, num_non_essential={num_non_essential}")
+        print(f"[ODOO-SCORING] essential_score_pct={essential_score_pct}%, non_essential_score_pct={non_essential_score_pct}%")
 
+        # Round to integers first for display consistency
+        essential_score_rounded = round(essential_score_pct)
+        non_essential_score_rounded = round(non_essential_score_pct)
+
+        if num_essential > 0 and num_non_essential > 0:
+            overall_score = round((essential_score_rounded + non_essential_score_rounded) / 2)
+            print(f"[ODOO-SCORING] USING AVERAGE FORMULA: ({essential_score_rounded} + {non_essential_score_rounded}) / 2 = {overall_score}")
+        elif num_essential > 0:
+            overall_score = essential_score_rounded
+            print(f"[ODOO-SCORING] USING ESSENTIAL ONLY: {essential_score_rounded} = {overall_score}")
+        elif num_non_essential > 0:
+            overall_score = non_essential_score_rounded
+            print(f"[ODOO-SCORING] USING PREFERRED ONLY: {non_essential_score_rounded} = {overall_score}")
+        else:
+            overall_score = 0
+            print(f"[ODOO-SCORING] NO CRITERIA: overall_score = 0")
+
+        print(f"[ODOO-SCORING] ========== FINAL CALCULATION ==========")
         print(f"[ODOO-SCORING] Essential (Required): raw={essential_raw_total}/{required_max} = {essential_score_pct}%")
         print(f"[ODOO-SCORING] Non-Essential (Preferred): raw={non_essential_raw_total}/{preferred_max} = {non_essential_score_pct}%")
-        print(f"[ODOO-SCORING] Overall Score: ({essential_score_pct}% + {non_essential_score_pct}%) / 2 = {overall_score}%")
+        print(f"[ODOO-SCORING] Overall Score RESULT: {overall_score}%")
+        print(f"[ODOO-SCORING] ==========================================")
 
         # ============================================================
         # Determine match status based on overall score (proportional scoring)
@@ -464,14 +474,11 @@ class OdooScoringService:
         return {
             "criteria_scores": criteria_scores,
             "score_breakdown": score_records,
-            # Score percentages (raw score based for display)
-            "essential_score": round(essential_score_pct, 2),
-            "non_essential_score": round(non_essential_score_pct, 2),
-            # DevRMS pass/fail weighted scores (60/40 max)
-            "essential_capped": round(essential_result, 2),  # Max 60 (pass/fail weighted)
-            "non_essential_capped": round(non_essential_result, 2),  # Max 40 (pass/fail weighted)
-            # Overall score (DevRMS formula: pass/fail weighted, max 100)
-            "overall_score": round(overall_score, 2),
+            # Score percentages (rounded to integers for display consistency)
+            "essential_score": essential_score_rounded,
+            "non_essential_score": non_essential_score_rounded,
+            # Overall score = (Required + Preferred) / 2
+            "overall_score": overall_score,
             # Classification (AI-determined like DevRMS)
             "match_status": match_status,
             "match_reasoning": match_reasoning,

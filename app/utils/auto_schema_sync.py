@@ -477,6 +477,17 @@ def get_tenant_models():
     from app.models.agreement import TenantAgreementLog, AgreementAuditLog, AgreementVersion
     from app.models.consent import CandidateConsentLog, ConsentAuditLog
     from app.models.scoring_batch import ScoringBatch, ScoringBatchItem
+    from app.models.support_ticket import SupportTicket, TicketResponse, TicketAttachment
+    from app.models.notification import Notification
+    from app.models.chat import ChatChannel, ChatChannelMember, ChatMessage, ChatMessageReaction
+    from app.models.api_key import ApiKey
+    from app.models.user_settings import UserSettings
+    from app.models.integration import Integration
+    from app.models.activity_log import ActivityLog
+    from app.models.user_column_preference import UserColumnPreference
+    from app.models.internal_ticket import InternalSupportTicket, InternalTicketResponse
+    from app.models.assessment import AssessmentVersionHistory
+    from app.models.rbac import Permission, Role, RolePermission, UserRole
 
     return [
         # Core tenant models
@@ -546,6 +557,46 @@ def get_tenant_models():
         AgreementVersion,
         CandidateConsentLog,
         ConsentAuditLog,
+
+        # Support Tickets
+        SupportTicket,
+        TicketResponse,
+        TicketAttachment,
+
+        # Notifications
+        Notification,
+
+        # Chat
+        ChatChannel,
+        ChatChannelMember,
+        ChatMessage,
+        ChatMessageReaction,
+
+        # API Keys & Settings
+        ApiKey,
+        UserSettings,
+
+        # Integrations
+        Integration,
+
+        # Activity Log
+        ActivityLog,
+
+        # User Preferences
+        UserColumnPreference,
+
+        # Internal Tickets
+        InternalSupportTicket,
+        InternalTicketResponse,
+
+        # Assessment Version History
+        AssessmentVersionHistory,
+
+        # RBAC
+        Permission,
+        Role,
+        RolePermission,
+        UserRole,
     ]
 
 
