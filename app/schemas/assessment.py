@@ -33,6 +33,9 @@ class AssessmentCreate(BaseModel):
     # Proctoring
     proctoring_enabled: bool = True  # Enable/disable proctoring for this assessment
 
+    # Status - allows users to create as draft or published
+    status: Optional[AssessmentStatus] = AssessmentStatus.DRAFT  # Default to draft
+
 
 class AssessmentUpdate(BaseModel):
     title: Optional[str] = Field(None, min_length=2, max_length=255)
@@ -63,6 +66,7 @@ class AssessmentResponse(BaseModel):
     jd_id: UUID
     jd_title: str
     jd_short_id: Optional[str] = None  # JD's short ID like "JD-001"
+    jd_version: Optional[int] = None  # JD version number when assessment was created
     created_by: UUID
     created_by_name: Optional[str] = None
     sequence_number: Optional[int] = None  # Per-tenant sequence number
@@ -71,6 +75,7 @@ class AssessmentResponse(BaseModel):
     title: str
     description: Optional[str] = None
     version: int = 1  # Assessment version - increments on each edit/publish
+    version_count: Optional[int] = 1  # Total number of versions in history
     duration_minutes: int = 30
 
     hr_enabled: bool
@@ -128,6 +133,8 @@ class AssessmentListResponse(BaseModel):
 class InvitationCreate(BaseModel):
     candidate_name: str = Field(..., min_length=1, max_length=255)
     candidate_email: EmailStr
+    candidate_phone: Optional[str] = None  # Optional phone number
+    invite_source: Optional[str] = None  # Source of invitation: "Resume Scoring", "JD", "Assessment", "Internal DB", "Manual"
     resume_id: Optional[UUID] = None
     custom_message: Optional[str] = None  # Custom email message from user
     expiry_days: Optional[int] = Field(default=7, ge=0, le=365)  # Link expiry in days (0 = no expiry)
@@ -147,6 +154,8 @@ class InvitationResponse(BaseModel):
     assessment_title: str
     candidate_name: str
     candidate_email: str
+    candidate_phone: Optional[str] = None  # Phone number
+    invite_source: Optional[str] = None  # Source of invitation
     resume_id: Optional[UUID] = None
 
     invitation_token: UUID
@@ -166,11 +175,22 @@ class InvitationResponse(BaseModel):
     current_question: Optional[int] = None  # Current question number
     total_questions: Optional[int] = None  # Total questions in assessment
     time_spent_minutes: Optional[int] = None  # Time spent in minutes
+    # Section Scores (Percentages 0-100)
     overall_score: Optional[float] = None  # Final score (if completed)
     hr_score: Optional[float] = None  # HR section score (if completed)
     technical_score: Optional[float] = None  # Technical section score (if completed)
     coding_score: Optional[float] = None  # Coding section score (if completed)
     passed: Optional[bool] = None  # Pass/fail status (if completed)
+
+    # Marks Breakdown (NEW - for detailed scoring info)
+    hr_marks_earned: Optional[float] = None
+    hr_total_marks: Optional[float] = None
+    technical_marks_earned: Optional[float] = None
+    technical_total_marks: Optional[float] = None
+    coding_marks_earned: Optional[float] = None
+    coding_total_marks: Optional[float] = None
+    total_marks_earned: Optional[float] = None
+    total_possible_marks: Optional[float] = None
 
     created_at: datetime
 
@@ -197,9 +217,15 @@ class CandidateAssessmentInfo(BaseModel):
 
 
 class CandidateAssessmentStart(BaseModel):
-    """Candidate accepts consent and starts"""
+    """
+    Candidate accepts consent and starts assessment.
+
+    SECURITY: Requires email verification to prevent link forwarding.
+    The email must match the invitation's candidate_email.
+    """
     invitation_token: UUID
     consent_accepted: bool = True
+    candidate_email: EmailStr  # SECURITY: Email verification to prevent unauthorized access
 
 
 class QuestionResponse(BaseModel):
@@ -216,6 +242,15 @@ class QuestionResponse(BaseModel):
 class CandidateAnswerSubmit(BaseModel):
     question_id: UUID
     answer: str  # Text answer or MCQ option ID or code
+
+
+class CandidateAnswerDraftSave(BaseModel):
+    """Save answer as draft (not locked, can be edited)"""
+    question_id: UUID
+    answer_text: Optional[str] = None  # Text answer for HR/Technical questions
+    selected_options: Optional[List[str]] = None  # Selected options for MCQ: ["a"] or ["a", "c"]
+    code_submission: Optional[str] = None  # Code for coding questions
+    code_language: Optional[str] = None  # Language used: python, java, etc.
 
 
 class AssessmentProgressResponse(BaseModel):
@@ -243,11 +278,22 @@ class AssessmentAttemptResponse(BaseModel):
     completed_at: Optional[datetime] = None
     time_spent_seconds: Optional[int] = None
 
+    # Section Scores (Percentages 0-100)
     hr_score: Optional[Decimal] = None
     technical_score: Optional[Decimal] = None
     coding_score: Optional[Decimal] = None
     overall_score: Optional[Decimal] = None
     passed: Optional[bool] = None
+
+    # Marks Breakdown (NEW - for detailed scoring info)
+    hr_marks_earned: Optional[float] = None
+    hr_total_marks: Optional[float] = None
+    technical_marks_earned: Optional[float] = None
+    technical_total_marks: Optional[float] = None
+    coding_marks_earned: Optional[float] = None
+    coding_total_marks: Optional[float] = None
+    total_marks_earned: Optional[float] = None
+    total_possible_marks: Optional[float] = None
     status: Optional[str] = None  # "in_progress", "completed", "pending"
 
     ai_evaluation: Optional[dict] = None

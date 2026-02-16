@@ -60,6 +60,10 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 ('assessments:read', 'View Assessments', 'View assessment details', 'assessments', 'read', TRUE),
                 ('assessments:update', 'Update Assessments', 'Edit assessments', 'assessments', 'update', TRUE),
                 ('assessments:delete', 'Delete Assessments', 'Delete assessments', 'assessments', 'delete', TRUE),
+                ('assessments:archive', 'Archive Assessments', 'Archive assessments', 'assessments', 'archive', TRUE),
+                ('assessments:invite', 'Invite to Assessments', 'Send assessment invitations to candidates', 'assessments', 'invite', TRUE),
+                ('assessments:review', 'Review Assessments', 'Review assessment results and candidate submissions', 'assessments', 'review', TRUE),
+                ('assessments:export', 'Export Assessments', 'Export assessment data and results', 'assessments', 'export', TRUE),
                 -- Analytics
                 ('analytics:read', 'View Analytics', 'Access analytics dashboard', 'analytics', 'read', TRUE),
                 -- Settings
@@ -81,10 +85,53 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 -- Invoices
                 ('invoices:read', 'View Invoices', 'View invoice history', 'invoices', 'read', TRUE),
                 -- Usage
-                ('usage:read', 'View Usage', 'View usage statistics', 'usage', 'read', TRUE)
+                ('usage:read', 'View Usage', 'View usage statistics', 'usage', 'read', TRUE),
+                -- Scoring
+                ('scoring:read', 'View Scoring Results', 'View resume scoring results', 'scoring', 'read', TRUE),
+                ('scoring:score', 'Score Resumes', 'Run resume scoring operations', 'scoring', 'score', TRUE),
+                ('scoring:export', 'Export Scoring Data', 'Export scoring results', 'scoring', 'export', TRUE),
+                ('scoring:download', 'Download Scoring Results', 'Download scoring reports', 'scoring', 'download', TRUE),
+                ('scoring:delete', 'Delete Scoring Results', 'Delete scoring data', 'scoring', 'delete', TRUE),
+                -- My Resumes
+                ('my_resumes:upload', 'Upload My Resumes', 'Upload resumes to personal database', 'my_resumes', 'upload', TRUE),
+                -- Internal Database Upload
+                ('internal_db:upload', 'Upload to Internal DB', 'Upload candidates to internal database', 'internal_db', 'upload', TRUE),
+                -- AI Match
+                ('ai_match:read', 'View AI Match Results', 'View AI talent matching results', 'ai_match', 'read', TRUE),
+                ('ai_match:run', 'Run AI Match', 'Execute AI talent matching', 'ai_match', 'run', TRUE),
+                ('ai_match:delete', 'Delete AI Match Results', 'Delete AI matching data', 'ai_match', 'delete', TRUE),
+                -- Billing History
+                ('billing_history:view', 'View Billing History', 'View billing transaction history', 'billing_history', 'view', TRUE),
+                -- Permissions & Roles Management
+                ('permissions_roles:read', 'View Permissions & Roles', 'View permissions and roles configuration', 'permissions_roles', 'read', TRUE),
+                ('permissions_roles:update', 'Update Permissions & Roles', 'Modify permissions and roles', 'permissions_roles', 'update', TRUE),
+                -- API Management
+                ('api_management:read', 'View API Settings', 'View API management settings', 'api_management', 'read', TRUE),
+                ('api_management:update', 'Update API Settings', 'Modify API management configuration', 'api_management', 'update', TRUE),
+                -- Security Settings
+                ('security_settings:read', 'View Security Settings', 'View security configuration settings', 'security_settings', 'read', TRUE),
+                ('security_settings:update', 'Update Security Settings', 'Modify security configuration', 'security_settings', 'update', TRUE),
+                -- AI Match Additional
+                ('ai_match:apply', 'Apply AI Match', 'Apply AI matching to candidates', 'ai_match', 'apply', TRUE),
+                ('ai_match:export', 'Export AI Match Results', 'Export AI matching data', 'ai_match', 'export', TRUE),
+                -- Current Plan
+                ('current_plan:read', 'View Current Plan', 'View current subscription plan details', 'current_plan', 'read', TRUE),
+                ('current_plan:upgrade', 'Upgrade Plan', 'Upgrade subscription plan', 'current_plan', 'upgrade', TRUE),
+                -- Refund History
+                ('refund_history:view', 'View Refund History', 'View refund transaction history', 'refund_history', 'view', TRUE),
+                -- Dispute History
+                ('dispute_history:view', 'View Dispute History', 'View payment dispute history', 'dispute_history', 'view', TRUE),
+                -- General Settings
+                ('general_settings:read', 'View General Settings', 'View general application settings', 'general_settings', 'read', TRUE),
+                ('general_settings:update', 'Update General Settings', 'Modify general application settings', 'general_settings', 'update', TRUE),
+                -- Branding
+                ('branding:read', 'View Branding', 'View branding and customization settings', 'branding', 'read', TRUE),
+                ('branding:update', 'Update Branding', 'Modify branding and customization', 'branding', 'update', TRUE),
+                -- Support
+                ('support:read', 'Access Support', 'Access support and help resources', 'support', 'read', TRUE)
                 ON CONFLICT (code) DO NOTHING
             """))
-            print(f"  [RBAC-SEED] ✓ Seeded 28 permissions")
+            print(f"  [RBAC-SEED] ✓ Seeded 60 permissions (32 new permissions added)")
 
             # Seed Default Roles
             await conn.execute(text("""
@@ -95,7 +142,7 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
 
             await conn.execute(text("""
                 INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
-                SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', FALSE, TRUE, 50, id
+                SELECT 'recruiter', 'Recruiter', 'Can manage job descriptions, resumes, and assessments', TRUE, FALSE, 50, id
                 FROM roles WHERE code = 'viewer'
                 ON CONFLICT (code) DO NOTHING
             """))
@@ -106,13 +153,20 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 ON CONFLICT (code) DO NOTHING
             """))
 
+            # RBAC04: Standard User - Default role with zero implicit permissions
+            await conn.execute(text("""
+                INSERT INTO roles (code, name, description, is_system, is_default, priority)
+                VALUES ('standard_user', 'Standard User', 'Base role with zero implicit permissions - all features must be explicitly granted', TRUE, TRUE, 20)
+                ON CONFLICT (code) DO NOTHING
+            """))
+
             await conn.execute(text("""
                 INSERT INTO roles (code, name, description, is_system, is_default, priority, parent_role_id)
                 SELECT 'admin', 'Admin', 'Full access to all features and settings', TRUE, FALSE, 100, id
                 FROM roles WHERE code = 'recruiter'
                 ON CONFLICT (code) DO NOTHING
             """))
-            print(f"  [RBAC-SEED] ✓ Seeded 4 roles (admin, recruiter, billing_manager, viewer)")
+            print(f"  [RBAC-SEED] ✓ Seeded 5 roles (admin, recruiter, billing_manager, viewer, standard_user)")
 
             # Assign Permissions to Roles
             await conn.execute(text("""
@@ -141,7 +195,10 @@ async def seed_rbac_for_tenant(tenant: Tenant) -> bool:
                 WHERE r.code = 'billing_manager' AND p.action = 'read' AND p.module IN ('billing', 'invoices', 'usage')
                 ON CONFLICT (role_id, permission_id) DO NOTHING
             """))
-            print(f"  [RBAC-SEED] ✓ Assigned permissions to all roles")
+
+            # RBAC04: standard_user gets ZERO permissions by default (explicit grant required)
+            # No permissions assigned - users must be explicitly granted permissions
+            print(f"  [RBAC-SEED] ✓ Assigned permissions to all roles (standard_user: 0 by design)")
 
         await engine.dispose()
         return True

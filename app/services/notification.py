@@ -483,3 +483,128 @@ async def notify_scoring_completed(
         entity_type="job_description",
         entity_id=jd_id,
     )
+
+
+async def notify_plan_upgrade(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    previous_plan: str,
+    new_plan: str,
+    new_limits: Dict[str, Any],
+):
+    """Create notification for successful plan upgrade"""
+    service = NotificationService(db)
+
+    # Build summary of key improvements
+    highlights = []
+    if new_limits.get('max_seats'):
+        highlights.append(f"{new_limits['max_seats']} seats")
+    if new_limits.get('max_resume_uploads'):
+        highlights.append(f"{new_limits['max_resume_uploads']} resume uploads")
+    if new_limits.get('storage_gb'):
+        highlights.append(f"{new_limits['storage_gb']}GB storage")
+
+    summary = ", ".join(highlights[:3]) if highlights else "enhanced features"
+
+    await service.create_notification(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        title="Plan upgraded successfully!",
+        message=f"Your plan has been upgraded from {previous_plan} to {new_plan}. New limits: {summary}",
+        type="success",
+        category="system",
+        action_label="View Details",
+        action_url="/organization/subscription",
+        entity_type="subscription",
+        extra_data={
+            "previous_plan": previous_plan,
+            "new_plan": new_plan,
+            "new_limits": new_limits,
+        },
+    )
+
+
+async def notify_plan_downgrade(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    previous_plan: str,
+    new_plan: str,
+    read_only_mode: bool = False,
+):
+    """Create notification for plan downgrade"""
+    service = NotificationService(db)
+
+    if read_only_mode:
+        await service.create_notification(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            title="Account in read-only mode",
+            message=f"Your plan was downgraded to {new_plan}. Usage exceeds new limits - please reduce usage to restore full access.",
+            type="warning",
+            category="system",
+            action_label="View Details",
+            action_url="/organization/subscription",
+            entity_type="subscription",
+            extra_data={
+                "previous_plan": previous_plan,
+                "new_plan": new_plan,
+                "read_only": True,
+            },
+        )
+    else:
+        await service.create_notification(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            title="Plan downgraded",
+            message=f"Your plan has been changed from {previous_plan} to {new_plan}.",
+            type="info",
+            category="system",
+            action_label="View Details",
+            action_url="/organization/subscription",
+            entity_type="subscription",
+            extra_data={
+                "previous_plan": previous_plan,
+                "new_plan": new_plan,
+            },
+        )
+
+
+async def notify_addon_purchase(
+    db: AsyncSession,
+    tenant_id: UUID,
+    user_id: UUID,
+    addon_name: str,
+    credits_added: int,
+    credit_type: str,
+):
+    """Create notification for successful add-on purchase"""
+    service = NotificationService(db)
+
+    # Format credit type for display
+    credit_type_display = {
+        "RU": "Resume Uploads",
+        "RS": "Resume Scorings",
+        "AS": "Assessments",
+        "AIU": "AI Interviews",
+        "max_jobs": "Job Postings",
+        "max_seats": "Team Seats",
+    }.get(credit_type, credit_type)
+
+    await service.create_notification(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        title="Add-on purchased successfully!",
+        message=f"Added {credits_added} {credit_type_display} credits to your account.",
+        type="success",
+        category="system",
+        action_label="View Usage",
+        action_url="/organization/subscription",
+        entity_type="addon",
+        extra_data={
+            "addon_name": addon_name,
+            "credits_added": credits_added,
+            "credit_type": credit_type,
+        },
+    )

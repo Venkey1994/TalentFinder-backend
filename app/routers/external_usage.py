@@ -5,7 +5,7 @@ Handles usage tracking via X-API-Key authentication (for frontend without JWT)
 from fastapi import APIRouter, Header
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from datetime import datetime
 from sqlalchemy import text
 import traceback
@@ -103,6 +103,42 @@ async def record_usage_external(
             await db.commit()
 
             print(f"[EXTERNAL_USAGE] Recorded: {request.quota_type} for tenant {str(tenant_id)[:8]}...")
+
+            # Log audit entry for usage tracking (Usage & Billing visibility)
+            try:
+                await db.execute(
+                    text("""
+                        INSERT INTO audit_logs (
+                            id, tenant_id, user_id, action,
+                            entity_type, entity_id, details,
+                            units_consumed, unit_type, created_at
+                        ) VALUES (
+                            :id, :tenant_id, NULL, 'usage_recorded',
+                            'quota', :entity_id, :details,
+                            :units_consumed, :unit_type, :created_at
+                        )
+                    """),
+                    {
+                        "id": uuid4(),
+                        "tenant_id": str(tenant_id),
+                        "entity_id": uuid4(),  # Generic entity for quota tracking
+                        "details": json.dumps({
+                            "quota_type": request.quota_type,
+                            "amount": request.amount or 1,
+                            "operation_type": request.operation_type or "unknown",
+                            "resource_id": request.resource_id,
+                            "metadata": request.metadata,
+                            "source": "external_api",
+                        }),
+                        "units_consumed": request.amount or 1,
+                        "unit_type": request.quota_type,
+                        "created_at": datetime.utcnow(),
+                    }
+                )
+                await db.commit()
+            except Exception as audit_err:
+                # Don't fail the main operation if audit logging fails
+                print(f"[EXTERNAL_USAGE] Audit log failed (non-blocking): {audit_err}")
 
         return {
             "status": "success",

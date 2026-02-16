@@ -22,8 +22,12 @@ class ConnectionManager:
         self._lock = asyncio.Lock()
 
     async def connect(self, websocket: WebSocket, user_id: str, tenant_id: str):
-        """Accept a new WebSocket connection for a user."""
+        """Accept and register a new WebSocket connection for a user."""
         await websocket.accept()
+        await self.register(websocket, user_id, tenant_id)
+
+    async def register(self, websocket: WebSocket, user_id: str, tenant_id: str):
+        """Register an already-accepted WebSocket connection for a user."""
         async with self._lock:
             if user_id not in self._connections:
                 self._connections[user_id] = set()

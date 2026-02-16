@@ -1,0 +1,12 @@
+#!/bin/bash
+echo "Checking Dani's permissions after save..."
+echo "Expected: jd:read, my_resumes:read, analytics:read (mandatory) + whatever was selected"
+echo ""
+echo "Please provide the API response for:"
+echo "GET https://talentflowdata.stgapi.mo.vc/api/v1/users"
+echo ""
+echo "Look for dani@abihan.com in the response and check:"
+echo "1. How many permission_ids? (should have at least 3 mandatory ones)"
+echo "2. can_view_jd: should be true (mandatory)"
+echo "3. can_view_resumes: should be true (mandatory)" 
+echo "4. can_view_analytics: should be true (mandatory)"

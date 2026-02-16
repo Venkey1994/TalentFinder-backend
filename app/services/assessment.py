@@ -12,6 +12,9 @@ from sqlalchemy.exc import DBAPIError
 import csv
 import io
 import json
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 
 from app.models.assessment import (
     Assessment,
@@ -25,6 +28,7 @@ from app.models.assessment import (
 )
 from app.models.job_description import JobDescription
 from app.models.user import User
+from app.services.jd_analyzer import JDAnalyzerService
 
 
 class AssessmentService:
@@ -36,6 +40,8 @@ class AssessmentService:
         self.db = db
         # CRITICAL: Never skip tenant_id filtering - always enforce data isolation
         self.skip_tenant_filter = False
+        # Initialize JD Analyzer Service for metadata extraction
+        self.jd_analyzer = JDAnalyzerService()
 
     async def _retry_on_deadlock(self, operation, *args, **kwargs):
         """Execute an async operation with retry logic for deadlock errors."""
@@ -239,9 +245,41 @@ class AssessmentService:
                 if row[4] is not None:
                     avg_coding_scores[row[0]] = round(float(row[4]), 1)
 
+        # Sync versions with version history for all assessments
+        from app.models.assessment import AssessmentVersionHistory
+        version_history_max = {}
+        version_history_count = {}
+        if assessment_ids:
+            vh_result = await self.db.execute(
+                select(
+                    AssessmentVersionHistory.assessment_id,
+                    func.max(AssessmentVersionHistory.version).label('max_version'),
+                    func.count(AssessmentVersionHistory.id).label('version_count')
+                )
+                .where(AssessmentVersionHistory.assessment_id.in_(assessment_ids))
+                .group_by(AssessmentVersionHistory.assessment_id)
+            )
+            for row in vh_result.fetchall():
+                version_history_max[row[0]] = row[1]
+                version_history_count[row[0]] = row[2]
+
         # Build response with jd_title and actual counts
         assessment_list = []
         for a in assessments:
+            # Sync version with version history if needed
+            current_version = getattr(a, 'version', 1) or 1
+            max_version_in_history = version_history_max.get(a.id, 0)
+            if max_version_in_history > 0 and current_version < max_version_in_history:
+                print(f"[VERSION_SYNC] Syncing assessment {a.id} version from {current_version} to {max_version_in_history}")
+                a.version = max_version_in_history
+                current_version = max_version_in_history
+                # Note: We don't commit here to avoid performance issues,
+                # but the version will be correct in the response
+
+            # Get version count from history (or default to 1 if no history)
+            ver_count = version_history_count.get(a.id, 0)
+            if ver_count == 0:
+                ver_count = 1  # If no version history, current version is v1
             inv_count = invitations_counts.get(a.id, 0)
             comp_count = completed_counts.get(a.id, 0)
             pass_count = passed_counts.get(a.id, 0)
@@ -264,13 +302,15 @@ class AssessmentService:
                 "jd_id": a.jd_id,
                 "jd_title": jd_titles.get(jd_id_str, "Unknown") if jd_id_str else "Unknown",
                 "jd_short_id": jd_short_ids.get(jd_id_str) if jd_id_str else None,  # JD's short ID (e.g., JD-001)
+                "jd_version": getattr(a, 'jd_version', None),  # JD version at time of assessment creation
                 "created_by": a.created_by,
                 "created_by_name": user_names.get(str(a.created_by), "System") if a.created_by else "System",
                 "sequence_number": seq_num,
                 "short_id": short_id,
                 "title": a.title,
                 "description": a.description,
-                "version": getattr(a, 'version', 1) or 1,
+                "version": current_version,
+                "version_count": ver_count,
                 "duration_minutes": a.duration_minutes,
                 "hr_enabled": a.hr_enabled,
                 "hr_percentage": a.hr_percentage,
@@ -324,14 +364,33 @@ class AssessmentService:
         )
         jd = jd_result.scalar_one_or_none()
 
-        # Extract JD metadata for snapshot
+        # Validate JD exists and is published
+        if not jd:
+            raise ValueError(f"Job Description with ID {data.jd_id} not found")
+
+        # Import JDStatus enum for validation
+        from app.models.job_description import JDStatus
+
+        # Ensure only published JDs can be used for assessments
+        if jd.status != JDStatus.PUBLISHED:
+            raise ValueError(
+                f"Cannot create assessment for JD '{jd.title}' (status: {jd.status}). "
+                f"Only published Job Descriptions can be used for assessments."
+            )
+
+        # ✅ USE JD ANALYZER SERVICE: Extract JD metadata for snapshot
+        print(f"[ASSESSMENT-CREATE] Analyzing JD metadata using JDAnalyzerService")
+        jd_metadata = self.jd_analyzer.analyze(jd)
+        print(f"[ASSESSMENT-CREATE] Analysis complete: {self.jd_analyzer.get_analysis_summary(jd)}")
+
+        # Extract individual fields from analyzer result
         jd_version = jd.current_version if jd and hasattr(jd, 'current_version') and jd.current_version else 1
-        jd_experience_level = self._determine_experience_level(jd) if jd else None
-        jd_complexity = self._determine_complexity(jd) if jd else None
-        jd_primary_domain = jd.industry_type if jd else None
-        jd_skill_depth = jd.must_have_skills if jd else []
-        jd_coding_required = jd.coding_required if jd else False
-        jd_supported_languages = jd.supported_languages if jd else []
+        jd_experience_level = jd_metadata['experience_level']
+        jd_complexity = jd_metadata['complexity']
+        jd_primary_domain = jd_metadata['primary_domain']
+        jd_skill_depth = jd_metadata['skill_depth']
+        jd_coding_required = jd_metadata['coding_required']
+        jd_supported_languages = jd_metadata['supported_languages']
 
         # Generate sequence_number with retry logic to handle race conditions
         # This prevents duplicate AS-XXX IDs when multiple assessments are created concurrently
@@ -346,6 +405,22 @@ class AssessmentService:
                     .where(Assessment.tenant_id == tenant_id)
                 )
                 next_sequence_number = (max_seq_result.scalar() or 0) + 1
+
+                # Get status from request or default to DRAFT
+                from app.models.assessment import AssessmentStatus as ASStatus
+                request_status = getattr(data, 'status', ASStatus.DRAFT)
+
+                # If status is PUBLISHED, set published_at timestamp
+                published_at_time = None
+                if request_status == ASStatus.PUBLISHED or request_status == "published":
+                    from datetime import datetime
+                    published_at_time = datetime.utcnow()
+
+                # 🔍 DEBUG: Log topics being saved
+                print(f"[ASSESSMENT-CREATE] 🔍 Topics from request:")
+                print(f"  HR topics: {data.hr_topics}")
+                print(f"  Technical topics: {data.technical_topics}")
+                print(f"  Coding topics: {data.coding_topics}")
 
                 assessment = Assessment(
                     tenant_id=tenant_id,
@@ -374,9 +449,18 @@ class AssessmentService:
                     coding_topics=data.coding_topics or [],
                     coding_languages=data.coding_languages or [],
                     proctoring_enabled=getattr(data, 'proctoring_enabled', True),  # Use configured proctoring or default to True
+                    status=request_status,  # Use status from request or default to DRAFT
+                    published_at=published_at_time,  # Set published_at if status is PUBLISHED
                 )
                 self.db.add(assessment)
                 await self.db.flush()
+
+                # 🔍 DEBUG: Log topics after save
+                print(f"[ASSESSMENT-CREATE] ✅ Assessment saved to DB:")
+                print(f"  Assessment ID: {assessment.id}")
+                print(f"  HR topics in DB: {assessment.hr_topics}")
+                print(f"  Technical topics in DB: {assessment.technical_topics}")
+                print(f"  Coding topics in DB: {assessment.coding_topics}")
 
                 # Log assessment creation for "total created" tracking (never decreases)
                 # Use AuditLog (not ActivityLog) for proper audit trail that persists
@@ -396,6 +480,54 @@ class AssessmentService:
                     print(f"[ASSESSMENT] Failed to log audit: {e}")
                     import traceback
                     traceback.print_exc()
+
+                # Create Version 1 in version history (in same transaction)
+                # This ensures version history is always created atomically with the assessment
+                try:
+                    from app.models.assessment import AssessmentVersionHistory
+                    import uuid
+                    from datetime import datetime
+
+                    # Set appropriate change summary based on status
+                    change_summary = "Initial assessment created as draft"
+                    if assessment.status == AssessmentStatus.PUBLISHED or assessment.status == "published":
+                        change_summary = "Initial assessment created and published"
+
+                    # Get user name for version history
+                    from app.models.user import User
+                    user_result = await self.db.execute(
+                        select(User.full_name).where(User.id == user_id)
+                    )
+                    user_name = user_result.scalar() or "Unknown"
+
+                    version_history = AssessmentVersionHistory(
+                        id=uuid.uuid4(),
+                        assessment_id=assessment.id,
+                        version=1,
+                        title=assessment.title,
+                        description=assessment.description,
+                        hr_enabled=assessment.hr_enabled,
+                        hr_percentage=assessment.hr_percentage,
+                        hr_topics=assessment.hr_topics,
+                        technical_enabled=assessment.technical_enabled,
+                        technical_percentage=assessment.technical_percentage,
+                        technical_topics=assessment.technical_topics,
+                        coding_enabled=assessment.coding_enabled,
+                        coding_percentage=assessment.coding_percentage,
+                        coding_topics=assessment.coding_topics,
+                        coding_languages=assessment.coding_languages,
+                        changed_by=user_id,
+                        changed_by_name=user_name,
+                        change_summary=change_summary,
+                        created_at=assessment.created_at or datetime.utcnow(),
+                    )
+                    self.db.add(version_history)
+                    print(f"[VERSION_HISTORY] Created Version 1 for assessment {assessment.id}")
+                except Exception as e:
+                    print(f"[VERSION_HISTORY] Failed to create version history: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    # Don't fail the entire request if version history fails
 
                 await self.db.commit()
                 return assessment
@@ -417,78 +549,11 @@ class AssessmentService:
         # All retries exhausted
         raise Exception(f"Failed to create assessment after {max_retries} attempts due to sequence number collision: {last_error}")
 
-    def _determine_experience_level(self, jd) -> str:
-        """Determine experience level from JD metadata."""
-        # First check job_level if available
-        if jd.job_level:
-            level_map = {
-                'entry': 'junior',
-                'junior': 'junior',
-                'mid': 'mid',
-                'mid-level': 'mid',
-                'senior': 'senior',
-                'lead': 'lead',
-                'principal': 'expert',
-                'staff': 'expert',
-                'expert': 'expert',
-            }
-            return level_map.get(jd.job_level.lower(), 'mid')
-
-        # Otherwise derive from experience years
-        if jd.experience_min is not None:
-            if jd.experience_min <= 1:
-                return 'junior'
-            elif jd.experience_min <= 3:
-                return 'mid'
-            elif jd.experience_min <= 6:
-                return 'senior'
-            elif jd.experience_min <= 10:
-                return 'lead'
-            else:
-                return 'expert'
-
-        return 'mid'  # Default
-
-    def _determine_complexity(self, jd) -> str:
-        """Determine job complexity from JD metadata."""
-        complexity_score = 0
-
-        # Factor 1: Number of must-have skills
-        if jd.must_have_skills:
-            skill_count = len(jd.must_have_skills)
-            if skill_count > 10:
-                complexity_score += 3
-            elif skill_count > 5:
-                complexity_score += 2
-            else:
-                complexity_score += 1
-
-        # Factor 2: Experience requirements
-        if jd.experience_min is not None:
-            if jd.experience_min >= 8:
-                complexity_score += 3
-            elif jd.experience_min >= 5:
-                complexity_score += 2
-            elif jd.experience_min >= 2:
-                complexity_score += 1
-
-        # Factor 3: Coding requirement
-        if jd.coding_required:
-            complexity_score += 1
-
-        # Factor 4: Certifications
-        if jd.certifications and len(jd.certifications) > 0:
-            complexity_score += 1
-
-        # Map score to complexity level
-        if complexity_score >= 7:
-            return 'expert'
-        elif complexity_score >= 5:
-            return 'high'
-        elif complexity_score >= 3:
-            return 'medium'
-        else:
-            return 'low'
+    # NOTE: JD metadata analysis methods moved to JDAnalyzerService
+    # See app/services/jd_analyzer.py for:
+    # - determine_experience_level(jd)
+    # - determine_complexity(jd)
+    # - analyze(jd) - full metadata extraction
 
     async def update_assessment(
         self, assessment_id: UUID, tenant_id: UUID, data, is_admin: bool = False, user_id: UUID = None
@@ -522,16 +587,34 @@ class AssessmentService:
 
         # Track changes for version history
         from app.models.assessment import AssessmentVersionHistory
+        import json
+
         changes = []
         for key, value in update_data.items():
-            if hasattr(assessment, key) and value is not None:
+            if hasattr(assessment, key):
                 old_value = getattr(assessment, key)
-                if old_value != value:
+
+                # Compare values (handle lists/dicts properly)
+                if isinstance(value, (list, dict)) and isinstance(old_value, (list, dict)):
+                    # For lists/dicts, compare JSON representations
+                    if json.dumps(value, sort_keys=True) != json.dumps(old_value or [], sort_keys=True):
+                        changes.append(f"{key}: {old_value or '[]'} → {value}")
+                elif old_value != value:
+                    # For simple types, direct comparison
                     changes.append(f"{key}: {old_value} → {value}")
+
+                # Always set the value (even if unchanged, to ensure consistency)
                 setattr(assessment, key, value)
 
-        # Increment version
-        current_version = getattr(assessment, 'version', 1) or 1
+        # Calculate new version from version history table (prevents duplicates)
+        latest_version_result = await self.db.execute(
+            select(func.max(AssessmentVersionHistory.version))
+            .where(AssessmentVersionHistory.assessment_id == assessment.id)
+        )
+        latest_version_in_history = latest_version_result.scalar() or 0
+
+        # Use the higher of: (latest version in history) or (current assessment version)
+        current_version = max(getattr(assessment, 'version', 1) or 1, latest_version_in_history)
         new_version = current_version + 1
         assessment.version = new_version
 
@@ -559,7 +642,10 @@ class AssessmentService:
         )
         self.db.add(version_record)
 
+        print(f"[VERSION] Assessment {assessment.id} updated from v{current_version} to v{new_version}")
+
         await self.db.commit()
+        await self.db.refresh(assessment)  # Refresh to get the committed version
         return assessment
 
     async def publish_assessment(
@@ -572,9 +658,10 @@ class AssessmentService:
         # AS-07: Pre-publish validation
         validation_errors = []
 
-        # 1. Check if already published
+        # 1. Check if already published - if so, return it (idempotent operation)
         if assessment.status == "published":
-            raise ValueError("Assessment is already published")
+            print(f"[PUBLISH] Assessment {assessment_id} is already published, returning as-is")
+            return assessment
 
         # 2. Check if title is set
         if not assessment.title or not assessment.title.strip():
@@ -778,6 +865,8 @@ class AssessmentService:
         tenant_id: UUID,
         candidate_name: str,
         candidate_email: str,
+        candidate_phone: Optional[str] = None,
+        invite_source: Optional[str] = None,
         resume_id: Optional[UUID] = None,
         invited_by: Optional[UUID] = None,
         allow_duplicate: bool = False,
@@ -850,6 +939,8 @@ class AssessmentService:
             invited_by=invited_by,
             candidate_name=candidate_name,
             candidate_email=candidate_email.lower().strip(),
+            candidate_phone=candidate_phone,
+            invite_source=invite_source or "Manual",  # Default to "Manual" if not specified
             resume_id=resume_id,
             invitation_token=token,
             invitation_link=invitation_link,
@@ -885,6 +976,8 @@ class AssessmentService:
                 tenant_id=tenant_id,
                 candidate_name=candidate.get("candidate_name"),
                 candidate_email=candidate.get("candidate_email"),
+                candidate_phone=candidate.get("candidate_phone"),
+                invite_source=candidate.get("invite_source"),
                 resume_id=candidate.get("resume_id"),
                 invited_by=invited_by,
                 frontend_url=frontend_url,
@@ -908,6 +1001,8 @@ class AssessmentService:
             tenant_id=tenant_id,
             candidate_name=data.candidate_name if hasattr(data, 'candidate_name') else data.get("candidate_name"),
             candidate_email=data.candidate_email if hasattr(data, 'candidate_email') else data.get("candidate_email"),
+            candidate_phone=data.candidate_phone if hasattr(data, 'candidate_phone') else data.get("candidate_phone"),
+            invite_source=data.invite_source if hasattr(data, 'invite_source') else data.get("invite_source"),
             resume_id=data.resume_id if hasattr(data, 'resume_id') else data.get("resume_id"),
             invited_by=user_id,
             custom_message=data.custom_message if hasattr(data, 'custom_message') else data.get("custom_message"),
@@ -961,13 +1056,41 @@ class AssessmentService:
         return result.scalar_one_or_none()
 
     async def start_assessment(
-        self, invitation_token: str, consent_accepted: bool
+        self, invitation_token: str, consent_accepted: bool, candidate_email: str = None
     ) -> Optional[AssessmentAttempt]:
+        """
+        Start assessment with email verification to prevent link forwarding.
+
+        Args:
+            invitation_token: Unique invitation token
+            consent_accepted: Must be True
+            candidate_email: Candidate's email for verification (SECURITY)
+
+        Returns:
+            AssessmentAttempt if successful, None if validation fails
+
+        Security Checks:
+            1. Token exists and not expired
+            2. Consent accepted
+            3. Email matches invitation (prevents forwarding)
+            4. Not already started (status == PENDING)
+        """
         invitation = await self.get_invitation_by_token(invitation_token)
         if not invitation or not consent_accepted:
             return None
 
+        # SECURITY CHECK: Verify email matches invitation to prevent link forwarding
+        if candidate_email:
+            if invitation.candidate_email.lower() != candidate_email.lower():
+                print(f"[SECURITY] ❌ Email mismatch - Expected: {invitation.candidate_email}, Got: {candidate_email}")
+                return None
+            print(f"[SECURITY] ✅ Email verified: {candidate_email}")
+        else:
+            print("[SECURITY] ⚠️ Warning: Email verification skipped (legacy support)")
+
+        # Check if already started
         if invitation.status != InvitationStatus.PENDING:
+            print(f"[SECURITY] ❌ Assessment already started - Status: {invitation.status}")
             return None
 
         # Create attempt
@@ -1038,9 +1161,57 @@ class AssessmentService:
     #
     #     return questions
 
+    async def save_answer_draft(
+        self,
+        question_id: UUID,
+        answer_text: Optional[str] = None,
+        selected_options: Optional[list] = None,
+        code_submission: Optional[str] = None,
+        code_language: Optional[str] = None
+    ) -> Optional[AssessmentQuizAns]:
+        """
+        Save answer as draft (not locked, can be edited).
+        This allows candidates to save progress without final submission.
+        """
+        result = await self.db.execute(
+            select(AssessmentQuizAns).where(AssessmentQuizAns.id == question_id)
+        )
+        question = result.scalar_one_or_none()
+        if not question:
+            return None
+
+        # Save draft data based on question type
+        if answer_text is not None:
+            question.candidate_answer_text = answer_text
+        if selected_options is not None:
+            question.candidate_selected_options = selected_options
+        if code_submission is not None:
+            question.candidate_code_submission = code_submission
+        if code_language is not None:
+            question.candidate_code_language = code_language
+
+        # Mark as draft (not locked, not answered yet)
+        question.is_locked = False
+        question.status = "pending"  # Still pending, not "answered"
+
+        # Update attempt's auto_saved_at timestamp
+        attempt_result = await self.db.execute(
+            select(AssessmentAttempt).where(AssessmentAttempt.id == question.attempt_id)
+        )
+        attempt = attempt_result.scalar_one_or_none()
+        if attempt:
+            attempt.auto_saved_at = datetime.utcnow()
+
+        await self.db.commit()
+        return question
+
     async def submit_answer(
         self, question_id: UUID, answer: str
     ) -> Optional[AssessmentQuizAns]:
+        """
+        Submit final answer (locked, cannot be edited).
+        This is called when user clicks "Submit" button.
+        """
         result = await self.db.execute(
             select(AssessmentQuizAns).where(AssessmentQuizAns.id == question_id)
         )
@@ -1051,6 +1222,7 @@ class AssessmentService:
         question.candidate_answer_text = answer
         question.answered_at = datetime.utcnow()
         question.status = "answered"
+        question.is_locked = True  # Lock the answer
 
         # Auto-grade MCQ
         if question.question_type in ["mcq", "single_choice"] and question.correct_answer:
@@ -1092,28 +1264,46 @@ class AssessmentService:
         attempt.technical_score = scores['technical_score']
         attempt.coding_score = scores['coding_score']
 
-        # Calculate overall score using weighted averages
-        overall_score = 0.0
-        total_weightage = 0.0
+        # Save individual round marks to database
+        attempt.hr_marks_earned = scores.get('hr_marks_earned')
+        attempt.hr_total_marks = scores.get('hr_total_marks')
+        attempt.technical_marks_earned = scores.get('technical_marks_earned')
+        attempt.technical_total_marks = scores.get('technical_total_marks')
+        attempt.coding_marks_earned = scores.get('coding_marks_earned')
+        attempt.coding_total_marks = scores.get('coding_total_marks')
 
-        if assessment.hr_enabled and assessment.hr_percentage and scores['hr_score'] is not None:
-            hr_pct = float(assessment.hr_percentage)
-            overall_score += (scores['hr_score'] * hr_pct) / 100
-            total_weightage += hr_pct
+        # Calculate overall score using SIMPLE TOTAL MARKS formula
+        # Formula: (total_marks_earned / total_possible_marks) * 100
+        # Each question is marked out of 10 points
 
-        if assessment.technical_enabled and assessment.technical_percentage and scores['technical_score'] is not None:
-            tech_pct = float(assessment.technical_percentage)
-            overall_score += (scores['technical_score'] * tech_pct) / 100
-            total_weightage += tech_pct
+        # Get all questions to calculate total marks
+        from app.models.assessment import AssessmentQuizAns
+        questions_result = await self.db.execute(
+            select(AssessmentQuizAns)
+            .where(AssessmentQuizAns.attempt_id == attempt_id)
+        )
+        all_questions = questions_result.scalars().all()
 
-        if assessment.coding_enabled and assessment.coding_percentage and scores['coding_score'] is not None:
-            coding_pct = float(assessment.coding_percentage)
-            overall_score += (scores['coding_score'] * coding_pct) / 100
-            total_weightage += coding_pct
+        if all_questions:
+            # Calculate total possible marks (each question = 10 marks)
+            total_possible_marks = sum(float(q.points) if q.points else 10.0 for q in all_questions)
 
-        # Normalize if weightages don't add up to 100
-        if total_weightage > 0 and total_weightage != 100:
-            overall_score = (overall_score * 100) / total_weightage
+            # Calculate total marks earned
+            total_marks_earned = sum(float(q.score) if q.score else 0.0 for q in all_questions)
+
+            # Overall score = (earned / possible) * 100
+            overall_score = (total_marks_earned / total_possible_marks * 100) if total_possible_marks > 0 else 0.0
+
+            # Save overall marks to database
+            attempt.total_marks_earned = total_marks_earned
+            attempt.total_possible_marks = total_possible_marks
+
+            logger.info(f"[SCORE_CALC] Overall Score: {total_marks_earned}/{total_possible_marks} = {overall_score:.2f}%")
+        else:
+            overall_score = 0.0
+            attempt.total_marks_earned = 0.0
+            attempt.total_possible_marks = 0.0
+            logger.warning(f"[SCORE_CALC] No questions found for overall score calculation")
 
         attempt.overall_score = overall_score
         attempt.completed_at = datetime.utcnow()
@@ -1580,47 +1770,227 @@ class AssessmentService:
         await self.db.commit()
         return cloned
 
-    # 3. Export Results API
+    # 3. Export Results API - UPDATED to support column selection
     async def export_results(
-        self, assessment_id: UUID, tenant_id: UUID, format: str = "csv", include_details: bool = False
+        self,
+        assessment_id: UUID,
+        tenant_id: UUID,
+        format: str = "csv",
+        include_details: bool = False,
+        enabled_columns: Optional[List[str]] = None,
+        # Filters
+        search: Optional[str] = None,
+        status_filter: Optional[str] = None,
+        passed: Optional[bool] = None,
+        score_min: Optional[float] = None,
+        score_max: Optional[float] = None,
+        # Sorting
+        sort_by: Optional[str] = None,
+        sort_order: str = "desc",
     ) -> Tuple[Optional[str], Optional[bytes]]:
-        """Export assessment results to CSV/Excel/JSON."""
+        """
+        Export assessment results to CSV/Excel/JSON with filters, sorting, and column selection.
+
+        Args:
+            assessment_id: Assessment UUID
+            tenant_id: Tenant UUID
+            format: Export format (csv, excel, json)
+            include_details: Include detailed question responses
+            enabled_columns: List of column IDs to include (e.g., ['candidate', 'email', 'techScore'])
+                           If None, all columns are exported
+            search: Search by candidate name or email
+            status_filter: Filter by status (completed, in_progress, pending)
+            passed: Filter by pass/fail
+            score_min, score_max: Filter by score range
+            sort_by: Sort field (name, score, status, date)
+            sort_order: Sort direction (asc or desc)
+        """
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         if not assessment:
             return None, None
 
-        # Get all completed attempts with invitation data
+        # Get tenant information
+        # Note: Tenant table is in landlord DB, not tenant DB, so we skip this lookup
+        # and use tenant_id as identifier instead
+        tenant_name = str(tenant_id)
+
+        # Get JD title for the jdTitle column
+        jd_title = "N/A"
+        try:
+            if assessment.jd_id:
+                jd = await self.db.execute(
+                    select(JobDescription).where(JobDescription.id == assessment.jd_id)
+                )
+                jd_obj = jd.scalar_one_or_none()
+                if jd_obj:
+                    jd_title = jd_obj.title
+        except Exception as e:
+            print(f"[EXPORT] Failed to fetch JD title: {e}")
+            # Rollback transaction if it's in a failed state
+            try:
+                await self.db.rollback()
+            except:
+                pass
+            jd_title = "N/A"
+
+        # Get current export timestamp (datetime already imported at top of file)
+        export_timestamp = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        # Build query with filters - Include ALL statuses (completed, in-progress, pending)
         query = (
             select(AssessmentAttempt, AssessmentInvitation)
-            .join(AssessmentInvitation)
-            .where(
-                AssessmentInvitation.assessment_id == assessment_id,
-                AssessmentAttempt.completed_at.isnot(None),
-            )
-            .order_by(AssessmentAttempt.overall_score.desc())
+            .outerjoin(AssessmentAttempt, AssessmentInvitation.id == AssessmentAttempt.invitation_id)
+            .where(AssessmentInvitation.assessment_id == assessment_id)
         )
 
-        result = await self.db.execute(query)
-        rows = result.all()
+        # Apply search filter
+        if search:
+            search_pattern = f"%{search}%"
+            query = query.where(
+                or_(
+                    AssessmentInvitation.candidate_name.ilike(search_pattern),
+                    AssessmentInvitation.candidate_email.ilike(search_pattern)
+                )
+            )
 
-        # Prepare data
+        # Apply status filter
+        if status_filter:
+            if status_filter == 'completed':
+                query = query.where(AssessmentAttempt.completed_at.isnot(None))
+            elif status_filter == 'in_progress':
+                query = query.where(
+                    and_(
+                        AssessmentAttempt.started_at.isnot(None),
+                        AssessmentAttempt.completed_at.is_(None)
+                    )
+                )
+            elif status_filter == 'pending':
+                query = query.where(AssessmentAttempt.id.is_(None))
+
+        # Apply pass/fail filter
+        if passed is not None:
+            query = query.where(AssessmentAttempt.passed == passed)
+
+        # Apply score range filters
+        if score_min is not None:
+            query = query.where(AssessmentAttempt.overall_score >= score_min)
+        if score_max is not None:
+            query = query.where(AssessmentAttempt.overall_score <= score_max)
+
+        # Apply sorting
+        if sort_by == 'name':
+            sort_column = AssessmentInvitation.candidate_name
+        elif sort_by == 'score':
+            sort_column = AssessmentAttempt.overall_score
+        elif sort_by == 'status':
+            sort_column = AssessmentInvitation.status
+        else:  # Default to date
+            sort_column = AssessmentAttempt.completed_at
+
+        if sort_order == 'asc':
+            query = query.order_by(sort_column.asc().nullslast())
+        else:
+            query = query.order_by(sort_column.desc().nullslast())
+
+        try:
+            result = await self.db.execute(query)
+            rows = result.all()
+        except Exception as e:
+            print(f"[EXPORT] Database query failed: {type(e).__name__}: {e}")
+            # Rollback transaction if it's in a failed state
+            try:
+                await self.db.rollback()
+            except:
+                pass
+            raise Exception(f"Failed to fetch assessment results from database: {str(e)}")
+
+        # Define column mapping (column_id -> (db_field, display_name, formatter))
+        def format_score(value):
+            """Format score as percentage with % symbol"""
+            if value is None:
+                return "-"
+            return f"{int(float(value))}%"
+
+        def format_date(value):
+            """Format datetime to YYYY-MM-DD HH:MM"""
+            if not value:
+                return "-"
+            return value.strftime("%Y-%m-%d %H:%M")
+
+        def format_duration(seconds):
+            """Format duration in minutes"""
+            if not seconds:
+                return "-"
+            return f"{int(seconds / 60)} min"
+
+        def format_status(status_value):
+            """Format status enum to display string"""
+            if not status_value:
+                return "Unknown"
+            status_map = {
+                "completed": "Completed",
+                "started": "In Progress",
+                "pending": "Pending",
+                "expired": "Expired",
+                "failed": "Failed"
+            }
+            return status_map.get(status_value.lower(), status_value.capitalize())
+
+        # Column mapping with conditional columns
+        all_columns = {
+            'candidate': ('name', 'Candidate Name', lambda attempt, inv: inv.candidate_name or 'Unknown'),
+            'email': ('email', 'Email', lambda attempt, inv: inv.candidate_email or '-'),
+            'jdTitle': ('jd_title', 'JD Title', lambda attempt, inv: jd_title),
+            'phone': ('phone', 'Phone', lambda attempt, inv: inv.candidate_phone or '-'),
+            'inviteSource': ('invite_source', 'Invite Source', lambda attempt, inv: getattr(inv, 'invite_source', None) or 'Manual'),
+            'techScore': ('tech_score', 'Tech Score (%)', lambda attempt, inv: format_score(attempt.technical_score) if attempt else '-'),
+            'codingScore': ('coding_score', 'Coding Score (%)', lambda attempt, inv: format_score(attempt.coding_score) if attempt else '-'),
+            'status': ('status', 'Status', lambda attempt, inv: format_status(inv.status.value if inv.status else None)),
+            'completed': ('completed_at', 'Completed At', lambda attempt, inv: format_date(attempt.completed_at) if attempt else '-'),
+            'duration': ('duration', 'Duration', lambda attempt, inv: format_duration(attempt.time_spent_seconds) if attempt else '-'),
+            'tenantName': ('tenant_name', 'Tenant Name', lambda attempt, inv: tenant_name),
+            'tenantId': ('tenant_id', 'Tenant ID', lambda attempt, inv: str(tenant_id)),
+            'exportTimestamp': ('export_timestamp', 'Export Timestamp', lambda attempt, inv: export_timestamp),
+        }
+
+        # If no columns specified, use all columns EXCEPT metadata columns
+        if not enabled_columns:
+            # Exclude metadata columns by default (tenantName, tenantId, exportTimestamp)
+            enabled_columns = [col_id for col_id in all_columns.keys()
+                             if col_id not in ['tenantName', 'tenantId', 'exportTimestamp']]
+
+        # Filter out conditional columns based on assessment configuration
+        final_columns = []
+        for col_id in enabled_columns:
+            if col_id in all_columns:
+                # Skip techScore if technical round not enabled
+                if col_id == 'techScore' and not assessment.technical_enabled:
+                    continue
+                # Skip codingScore if coding round not enabled
+                if col_id == 'codingScore' and not assessment.coding_enabled:
+                    continue
+                final_columns.append(col_id)
+
+        # Build export data
         export_data = []
         for attempt, invitation in rows:
-            row = {
-                "candidate_name": invitation.candidate_name,
-                "candidate_email": invitation.candidate_email,
-                "started_at": attempt.started_at.isoformat() if attempt.started_at else "",
-                "completed_at": attempt.completed_at.isoformat() if attempt.completed_at else "",
-                "time_spent_minutes": round(attempt.time_spent_seconds / 60, 1) if attempt.time_spent_seconds else 0,
-                "hr_score": float(attempt.hr_score) if attempt.hr_score else 0,
-                "technical_score": float(attempt.technical_score) if attempt.technical_score else 0,
-                "coding_score": float(attempt.coding_score) if attempt.coding_score else 0,
-                "overall_score": float(attempt.overall_score) if attempt.overall_score else 0,
-                "passed": "Yes" if attempt.passed else "No",
-                "status": invitation.status.value if invitation.status else "unknown",
-            }
-            export_data.append(row)
+            try:
+                row = {}
+                for col_id in final_columns:
+                    if col_id in all_columns:
+                        _, display_name, formatter = all_columns[col_id]
+                        try:
+                            row[display_name] = formatter(attempt, invitation)
+                        except Exception as e:
+                            print(f"[EXPORT] Error formatting column {col_id}: {e}")
+                            row[display_name] = "-"
+                export_data.append(row)
+            except Exception as e:
+                print(f"[EXPORT] Error processing row: {e}")
+                # Skip this row and continue with next
+                continue
 
+        # Return based on format
         if format == "json":
             return "application/json", json.dumps(export_data, indent=2).encode('utf-8')
 
@@ -1629,22 +1999,159 @@ class AssessmentService:
                 return "text/csv", b"No results to export"
 
             output = io.StringIO()
-            writer = csv.DictWriter(output, fieldnames=export_data[0].keys())
+
+            # Write metadata as comments
+            output.write(f"# Assessment Results: {assessment.title}\n")
+            output.write(f"# Tenant: {tenant_name}\n")
+            output.write(f"# Tenant ID: {tenant_id}\n")
+            output.write(f"# JD: {jd_title}\n")
+            output.write(f"# Exported: {export_timestamp}\n")
+            output.write(f"# Total Records: {len(export_data)}\n")
+
+            # Add filter info if filters were applied
+            if search:
+                output.write(f"# Filter - Search: {search}\n")
+            if status_filter:
+                output.write(f"# Filter - Status: {status_filter}\n")
+            if passed is not None:
+                output.write(f"# Filter - Pass/Fail: {'Passed' if passed else 'Failed'}\n")
+            if score_min is not None or score_max is not None:
+                output.write(f"# Filter - Score Range: {score_min or 0}-{score_max or 100}\n")
+
+            output.write("#\n")  # Blank comment line
+
+            # Write data table
+            fieldnames = [all_columns[col_id][1] for col_id in final_columns if col_id in all_columns]
+            writer = csv.DictWriter(output, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(export_data)
             return "text/csv", output.getvalue().encode('utf-8')
 
         elif format == "excel":
-            # For Excel, we'll return CSV format with Excel-compatible headers
-            # A full Excel implementation would require openpyxl library
             if not export_data:
-                return "text/csv", b"No results to export"
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"No results to export"
 
-            output = io.StringIO()
-            writer = csv.DictWriter(output, fieldnames=export_data[0].keys())
-            writer.writeheader()
-            writer.writerows(export_data)
-            return "application/vnd.ms-excel", output.getvalue().encode('utf-8')
+            # Create Excel workbook with proper formatting
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Assessment Results"
+
+            # Define styles
+            metadata_font = Font(bold=True, size=11)
+            metadata_fill = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
+            header_font = Font(bold=True, color="FFFFFF")
+            header_fill = PatternFill(start_color="4B5563", end_color="4B5563", fill_type="solid")
+            header_alignment = Alignment(horizontal="center", vertical="center")
+            border = Border(
+                left=Side(style='thin', color='D1D5DB'),
+                right=Side(style='thin', color='D1D5DB'),
+                top=Side(style='thin', color='D1D5DB'),
+                bottom=Side(style='thin', color='D1D5DB')
+            )
+
+            # Add metadata rows at the top
+            current_row = 1
+
+            # Title row
+            ws.merge_cells(f'A{current_row}:D{current_row}')
+            title_cell = ws.cell(row=current_row, column=1, value=f"Assessment Results: {assessment.title}")
+            title_cell.font = Font(bold=True, size=14)
+            title_cell.fill = metadata_fill
+            current_row += 1
+
+            # Metadata rows
+            metadata = [
+                ("Tenant:", tenant_name),
+                ("Tenant ID:", str(tenant_id)),
+                ("JD:", jd_title),
+                ("Exported:", export_timestamp),
+                ("Total Records:", str(len(export_data))),
+            ]
+
+            # Add filter info if filters were applied
+            filter_info = []
+            if search:
+                filter_info.append(f"Search: {search}")
+            if status_filter:
+                filter_info.append(f"Status: {status_filter}")
+            if passed is not None:
+                filter_info.append(f"Pass/Fail: {'Passed' if passed else 'Failed'}")
+            if score_min is not None or score_max is not None:
+                score_range = f"Score: {score_min or 0}-{score_max or 100}"
+                filter_info.append(score_range)
+
+            if filter_info:
+                metadata.append(("Filters Applied:", ", ".join(filter_info)))
+
+            for label, value in metadata:
+                ws.merge_cells(f'A{current_row}:B{current_row}')
+                label_cell = ws.cell(row=current_row, column=1, value=label)
+                label_cell.font = metadata_font
+                value_cell = ws.cell(row=current_row, column=3, value=value)
+                current_row += 1
+
+            # Add blank row
+            current_row += 1
+
+            # Data table starts here
+            data_start_row = current_row
+
+            # Write headers
+            fieldnames = [all_columns[col_id][1] for col_id in final_columns if col_id in all_columns]
+            for col_idx, header in enumerate(fieldnames, start=1):
+                cell = ws.cell(row=current_row, column=col_idx, value=header)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = header_alignment
+                cell.border = border
+
+            # Write data rows
+            current_row += 1
+            for row_data in export_data:
+                for col_idx, header in enumerate(fieldnames, start=1):
+                    value = row_data.get(header, '-')
+                    cell = ws.cell(row=current_row, column=col_idx, value=value)
+                    cell.border = border
+
+                    # Center-align specific columns
+                    if any(keyword in header for keyword in ['Score', 'Status', 'Duration']):
+                        cell.alignment = Alignment(horizontal="center", vertical="center")
+                    else:
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+                current_row += 1
+
+            # Auto-adjust column widths
+            column_widths = {
+                'Candidate Name': 25,
+                'Email': 30,
+                'JD Title': 30,
+                'Phone': 15,
+                'Invite Source': 15,
+                'Tech Score (%)': 12,
+                'Coding Score (%)': 12,
+                'Status': 12,
+                'Completed At': 20,
+                'Duration': 12,
+                'Tenant Name': 25,
+                'Tenant ID': 40,
+                'Export Timestamp': 25,
+            }
+            for col_idx, header in enumerate(fieldnames, start=1):
+                width = column_widths.get(header, 15)
+                ws.column_dimensions[get_column_letter(col_idx)].width = width
+
+            # Freeze header row (after metadata)
+            ws.freeze_panes = f"A{data_start_row + 1}"
+
+            # Save to BytesIO
+            try:
+                output = io.BytesIO()
+                wb.save(output)
+                output.seek(0)
+                return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", output.getvalue()
+            except Exception as e:
+                print(f"[EXPORT] Failed to save Excel workbook: {type(e).__name__}: {e}")
+                raise Exception(f"Failed to generate Excel file: {str(e)}")
 
         return None, None
 

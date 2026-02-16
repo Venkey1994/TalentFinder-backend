@@ -1,6 +1,8 @@
 """
 AI Talent Match Router
-With RAG pipeline endpoints
+2-stage matching pipeline:
+- Stage 1: Cosine similarity retrieval using pgvector
+- Stage 2: Min-max normalization (1-10 scale)
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.ai_talent_match import AITalentMatchService
-from app.dependencies import get_current_user, require_permission, get_tenant_db, CurrentUser
+from app.dependencies import get_current_user, require_permission, require_rbac_permission, get_tenant_db, CurrentUser, get_client_ip
 from app.models.user import User
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
@@ -32,7 +34,7 @@ class AIMatchRunRequest(BaseModel):
     """Request to run AI Talent Match"""
     jd_id: Optional[UUID] = Field(None, description="Job Description ID to match against")
     search_query: Optional[str] = Field(None, description="Custom search query (alternative to JD)")
-    min_similarity: float = Field(0.5, ge=0.0, le=1.0, description="Minimum similarity threshold")
+    min_similarity: float = Field(0.75, ge=0.0, le=1.0, description="Minimum similarity threshold (0.75 recommended)")
     embedding_model: str = Field("bge-small-en-v1.5", description="Local embedding model to use")
 
 
@@ -88,18 +90,11 @@ class UpdateResultStatusRequest(BaseModel):
 async def run_ai_talent_match(
     request: AIMatchRunRequest,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    """
-    Run AI Talent Match using RAG pipeline.
+    import time as _time
 
-    Two-stage matching:
-    1. Vector similarity search (fast, broad)
-    2. AI re-ranking with Gemini (accurate, filtered)
-
-    This is FREE and does not consume any units.
-    """
     if not request.jd_id and not request.search_query:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -107,6 +102,7 @@ async def run_ai_talent_match(
         )
 
     ai_match_service = AITalentMatchService(db, embedding_model=request.embedding_model)
+    _start_time = _time.time()
 
     try:
         session = await ai_match_service.run_match(
@@ -122,6 +118,7 @@ async def run_ai_talent_match(
         print(f"[AI-MATCH] Returning {len(results)} results to client")
 
         # Log audit
+        _execution_time_ms = int((_time.time() - _start_time) * 1000)
         try:
             await log_audit(
                 db=db,
@@ -134,8 +131,11 @@ async def run_ai_talent_match(
                     "jd_id": str(request.jd_id) if request.jd_id else None,
                     "search_query": request.search_query,
                     "total_matches": session.total_matches or 0,
+                    "execution_time_ms": _execution_time_ms,
+                    "embedding_model": request.embedding_model,
+                    "min_similarity": request.min_similarity,
                 },
-                ip_address=http_request.client.host if http_request.client else None,
+                ip_address=get_client_ip(http_request),
                 user_agent=http_request.headers.get("user-agent"),
                 auto_commit=True,
             )
@@ -164,6 +164,30 @@ async def run_ai_talent_match(
         import traceback
         print(f"[AI-MATCH ERROR] {str(e)}")
         print(traceback.format_exc())
+
+        # Audit log: AI match failure
+        _execution_time_ms = int((_time.time() - _start_time) * 1000)
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.AI_MATCH_FAILED,
+                entity_type="ai_talent_match_session",
+                details={
+                    "jd_id": str(request.jd_id) if request.jd_id else None,
+                    "search_query": request.search_query,
+                    "error": str(e)[:200],
+                    "execution_time_ms": _execution_time_ms,
+                    "embedding_model": request.embedding_model,
+                },
+                ip_address=get_client_ip(http_request),
+                user_agent=http_request.headers.get("user-agent"),
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Match failed: {str(e)}",
@@ -288,7 +312,7 @@ async def get_session_results(
 async def update_result_status(
     result_id: UUID,
     request: UpdateResultStatusRequest,
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -320,7 +344,7 @@ async def update_result_status(
 @router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_session(
     session_id: UUID,
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -361,12 +385,17 @@ async def get_shortlisted_candidates(
 async def submit_matches_for_scoring(
     session_id: UUID,
     resume_ids: List[UUID],
-    current_user: CurrentUser = Depends(require_permission("can_view_resumes")),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
+    scoring_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),  # RBAC: Requires scoring permission
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Submit selected AI Talent Match results for Resume Scoring.
     This is a shortcut to start scoring from match results.
+
+    **RBAC**: Requires BOTH permissions:
+    - ai_match:run (to access AI match results)
+    - scoring:score (to trigger resume scoring)
     """
     from app.services.resume_scoring import ScoringService
 

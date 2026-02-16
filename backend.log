@@ -1,2 +1,49 @@
-INFO:     Will watch for changes in these directories: ['/home/xmedia-tower/Documents/Talentflow/talentflow-data-plane-backend']
-ERROR:    [Errno 98] Address already in use
+INFO:     Started server process [373333]
+INFO:     Waiting for application startup.
+[CONFIG] Looking for .env at: /root/staging/talentflow-data-plane-backend/.env
+[CONFIG] .env exists: True
+[CONFIG] Settings loaded successfully
+[CONFIG] OPENAI_API_KEY: Set (sk-proj-Fv...)
+[CONFIG] GEMINI_API_KEY: Set
+[OCR-CONFIG] Detecting OCR dependencies for platform: linux
+[OCR-CONFIG] Tesseract found at: /usr/bin/tesseract
+[OCR-CONFIG] Poppler found in PATH
+[OCR-CONFIG] OCR fully configured and enabled
+[INFO] Knowledge base disabled (ENABLE_KNOWLEDGE_BASE=false)
+[STARTUP] Applying CORS middleware with allow_origins=['*']
+[STARTUP] Applying ProxyHeadersMiddleware (trusted_hosts=['*'])
+[STARTUP] Step 1: Initializing database...
+[MIGRATION] Created/verified all database tables
+[MIGRATION] Checked/fixed tenants.status column type
+[MIGRATION] Ensured all tenant lifecycle columns exist
+[MIGRATION] Ensured all audit_logs columns exist
+[MIGRATION] Ensured resumes.is_latest_version column exists
+[MIGRATION] Ensured resumes.is_archived and archived_at columns exist
+[MIGRATION] Ensured job_descriptions.current_version column exists
+[MIGRATION] Ensured assessments.jd_version column exists
+[MIGRATION] Ensured all assessments JD snapshot columns exist
+[MIGRATION] Ensured assessment_invitations.candidate_phone and invite_source columns exist
+[MIGRATION] Ensured assessment_invitations.units_consumed_amount column exists
+[MIGRATION] Ensured assessment_quiz_ans.is_locked column exists
+[MIGRATION] Ensured unit_consumption_logs table exists
+[MIGRATION] Ensured unit_consumption_logs columns: team_id, team_name, overall_score, audit_log_id
+[MIGRATION] Skipping tenant schema migrations (SKIP_TENANT_MIGRATIONS=true)
+[STARTUP] Step 1 complete: Database initialized
+[STARTUP] Step 2: Creating upload directory...
+[STARTUP] Upload directory ready: ./uploads
+[STARTUP] Step 2 complete
+[STARTUP] Step 3: Running Alembic migrations...
+[STARTUP] Running Alembic migrations on landlord database...
+[ALEMBIC] Running migrations on landlord database...
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+[ALEMBIC] Running migrations with sync driver (psycopg2)
+[ALEMBIC] Using version table: alembic_version_dataplane
+[ALEMBIC] Landlord migrations complete
+[STARTUP] Landlord Alembic migrations complete
+[STARTUP] Step 3 complete
+[STARTUP] Step 4: Skipped tenant migrations (SKIP_TENANT_MIGRATIONS=true)
+[STARTUP] Step 4.5: Skipped assessment column migrations (SKIP_TENANT_MIGRATIONS=true)
+[STARTUP] Step 5: About to yield (start serving requests)...
+[STARTUP] ✅ APPLICATION STARTUP COMPLETE - Server is ready!
+[STARTUP] Shutdown: Application shutting down...

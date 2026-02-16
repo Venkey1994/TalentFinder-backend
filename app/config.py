@@ -27,6 +27,7 @@ class Settings(BaseSettings):
 
     # Startup options
     SKIP_TENANT_MIGRATIONS: bool = False  # Set to true to skip tenant schema migrations on startup
+    SQL_ECHO: bool = False  # Set to true to echo all SQL queries (independent of DEBUG)
 
     # Database - ALL values MUST come from environment
     DATABASE_HOST: str = ""  # Required: Set in .env
@@ -73,6 +74,7 @@ class Settings(BaseSettings):
     # Admin/Upstream API
     ADMIN_API_URL: str = ""  # Required: Set in .env
     ADMIN_API_KEY: str = ""  # Optional: API key for control plane authentication
+    DATA_PLANE_API_KEY: str = ""  # Optional: API key for receiving webhooks from Control Plane
 
     # File Storage
     UPLOAD_DIR: str = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads")
@@ -133,8 +135,14 @@ class Settings(BaseSettings):
 @lru_cache()
 def get_settings() -> Settings:
     s = Settings()
+    # Resolve UPLOAD_DIR to absolute path (relative to project root where .env lives)
+    # This ensures both FastAPI and Celery workers resolve the same path
+    if not os.path.isabs(s.UPLOAD_DIR):
+        project_root = str(CONFIG_DIR.parent)
+        s.UPLOAD_DIR = os.path.abspath(os.path.join(project_root, s.UPLOAD_DIR))
     # Debug: Print loaded API keys
     print(f"[CONFIG] Settings loaded successfully")
+    print(f"[CONFIG] UPLOAD_DIR resolved to: {s.UPLOAD_DIR}")
     print(f"[CONFIG] OPENAI_API_KEY: {'Set (' + s.OPENAI_API_KEY[:10] + '...)' if s.OPENAI_API_KEY else 'NOT SET'}")
     print(f"[CONFIG] GEMINI_API_KEY: {'Set' if s.GEMINI_API_KEY else 'NOT SET'}")
     return s

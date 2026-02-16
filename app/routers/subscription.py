@@ -19,7 +19,7 @@ from uuid import UUID
 from pydantic import BaseModel
 import httpx
 
-from app.dependencies import get_current_user, CurrentUser
+from app.dependencies import get_current_user, CurrentUser, block_billing_manager_write
 from app.database import get_db
 from app.services.usage_tracking import UsageTrackingService, QuotaType
 from app.services.provisioning import ProvisioningService
@@ -526,6 +526,7 @@ async def select_plan(
     request: SelectPlanRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Select/Upgrade a plan - Simulates Stripe payment flow.
@@ -1530,6 +1531,7 @@ async def apply_queued_upgrade(
     request: ApplyQueuedUpgradeRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Apply a queued upgrade immediately.
@@ -1984,6 +1986,7 @@ async def upgrade_plan(
     request: UpgradePlanRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Upgrade a tenant's plan with immediate resource allocation (PS05 Requirement).
@@ -2320,6 +2323,7 @@ async def downgrade_plan(
     request: DowngradePlanRequest,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
     Downgrade a tenant's plan with read-only enforcement (PS06 Requirement).
@@ -2430,6 +2434,37 @@ async def downgrade_plan(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Plan with ID {new_plan_id} not found"
             )
+
+        # Validate user count before downgrade - prevent downgrade if too many active users
+        new_max_seats = plan_data.get("max_seats", 5)
+        if new_max_seats > 0:  # Skip check for unlimited plans
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            ) as tenant_db:
+                # Count active users
+                result = await tenant_db.execute(
+                    text("SELECT COUNT(*) FROM users WHERE is_active = true")
+                )
+                active_users = result.scalar() or 0
+
+                if active_users > new_max_seats:
+                    users_to_deactivate = active_users - new_max_seats
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "error": "DOWNGRADE_BLOCKED_USER_LIMIT",
+                            "message": f"Cannot downgrade: You have {active_users} active users, but the new plan allows only {new_max_seats} users.",
+                            "active_users": active_users,
+                            "new_plan_max_seats": new_max_seats,
+                            "users_to_deactivate": users_to_deactivate,
+                            "action_required": f"Please deactivate {users_to_deactivate} user(s) before downgrading to this plan.",
+                            "new_plan_name": plan_data.get("plan_name", "Unknown"),
+                        }
+                    )
 
         # Execute downgrade with PlanDowngradeService
         downgrade_service = PlanDowngradeService(db)
@@ -2558,6 +2593,61 @@ async def get_compliance_status(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to check compliance status: {str(e)}"
+        )
+
+
+@router.get("/{tenant_id}/previous-plan")
+async def get_previous_plan(
+    tenant_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get previous plan details for expired users.
+    Fetches from Control Plane admin API - single source of truth.
+    This endpoint returns the last active plan (trial or paid) for users whose subscription has expired.
+    """
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin API URL not configured"
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(f"{ADMIN_API_URL}/subscriptions/{tenant_id}/previous-plan")
+
+            if response.status_code == 200:
+                data = response.json()
+                logger.info(f"[PREVIOUS-PLAN] Successfully fetched previous plan for tenant {tenant_id}")
+                return {
+                    "status": "success",
+                    "data": data.get("data", data)
+                }
+            elif response.status_code == 404:
+                logger.warning(f"[PREVIOUS-PLAN] No previous plan found for tenant {tenant_id}")
+                raise HTTPException(
+                    status_code=404,
+                    detail="No previous plan found for this tenant"
+                )
+            else:
+                logger.error(f"[PREVIOUS-PLAN] Admin API returned status {response.status_code} for tenant {tenant_id}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=f"Failed to fetch previous plan: {response.text}"
+                )
+    except httpx.HTTPError as e:
+        logger.error(f"[PREVIOUS-PLAN] HTTP error for tenant {tenant_id}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to connect to Admin API"
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[PREVIOUS-PLAN] Unexpected error for tenant {tenant_id}: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Internal server error: {str(e)}"
         )
 
 

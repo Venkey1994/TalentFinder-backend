@@ -13,7 +13,7 @@ class UserCreate(BaseModel):
     email: EmailStr
     password: str
     name: str
-    role: str = "recruiter"  # Accept any role string (from RBAC or legacy)
+    role: str = "standard_user"  # RBAC04: Default to standard_user (zero implicit permissions)
     phone: Optional[str] = None
     # RBAC integration: Accept role_id and permission_ids from frontend
     role_id: Optional[int] = None  # RBAC role ID
@@ -33,8 +33,10 @@ class UserCreate(BaseModel):
     can_view_invoices: bool = False
     can_view_usage: bool = False
     # RBAC06: Feature flags permissions
+    can_view_scoring: bool = False  # View scoring results
     can_run_scoring: bool = False
     can_run_ai_interviews: bool = False
+    can_view_ai_match: bool = False  # View AI match results
     can_run_ai_match: bool = False
     can_bulk_operations: bool = False
     can_export: bool = False
@@ -78,6 +80,9 @@ class UserCreate(BaseModel):
     can_create_internal_db: bool = False
     can_update_internal_db: bool = False
     can_delete_internal_db: bool = False
+    # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
+    can_view_dashboard: bool = True
+    can_view_support: bool = True
 
     @field_validator('email', mode='before')
     @classmethod
@@ -140,8 +145,10 @@ class UserUpdate(BaseModel):
     can_view_invoices: Optional[bool] = None
     can_view_usage: Optional[bool] = None
     # RBAC06: Feature flags permissions
+    can_view_scoring: Optional[bool] = None  # View scoring results
     can_run_scoring: Optional[bool] = None
     can_run_ai_interviews: Optional[bool] = None
+    can_view_ai_match: Optional[bool] = None  # View AI match results
     can_run_ai_match: Optional[bool] = None
     can_bulk_operations: Optional[bool] = None
     can_export: Optional[bool] = None
@@ -185,6 +192,9 @@ class UserUpdate(BaseModel):
     can_create_internal_db: Optional[bool] = None
     can_update_internal_db: Optional[bool] = None
     can_delete_internal_db: Optional[bool] = None
+    # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
+    can_view_dashboard: Optional[bool] = None
+    can_view_support: Optional[bool] = None
 
     @field_validator('role', mode='before')
     @classmethod

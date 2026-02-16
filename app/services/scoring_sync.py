@@ -67,6 +67,30 @@ def score_resume_sync(
         # Extract criteria scores
         criteria_scores = score_data.get("criteria_scores", {}) or {}
 
+        # CRITICAL FIX: Ensure ALL 10 criteria exist (AI sometimes skips job_hopping and location)
+        required_criteria = [
+            "job_title", "experience", "must_have_skills", "must_have_comments",
+            "education", "job_hopping", "nice_to_have_skills", "nice_to_have_comments",
+            "industry", "location"
+        ]
+
+        # Add missing criteria with default values
+        for criterion in required_criteria:
+            if criterion not in criteria_scores:
+                print(f"[SCORING-FIX] AI missed criterion '{criterion}', adding default")
+                # Default: score 7 for essential, 5 for non-essential
+                is_essential = criterion in ["job_title", "experience", "must_have_skills", "must_have_comments", "education", "job_hopping"]
+                default_score = 7 if is_essential else 5
+                criteria_scores[criterion] = {
+                    "score": default_score,
+                    "eligible": default_score >= 7,
+                    "reasoning": f"Not evaluated by AI - using default score",
+                    "is_essential": is_essential
+                }
+
+        print(f"[DEBUG-AI-RESPONSE] Criteria keys after fix: {list(criteria_scores.keys())}")
+        print(f"[DEBUG-AI-RESPONSE] Total criteria: {len(criteria_scores)}")
+
         # Helper function to safely get score value
         def safe_get_score(criteria_dict: dict, key: str) -> float:
             criteria = criteria_dict.get(key, {}) or {}
@@ -83,11 +107,14 @@ def score_resume_sync(
         overall_score_val = score_data.get("overall_score")
         overall_score = float(overall_score_val) if overall_score_val is not None else 0.0
 
-        # If overall not calculated by AI, calculate from criteria
+        # If overall not calculated by AI, calculate from criteria using average formula
         if overall_score == 0:
             essential_score = score_data.get("essential_score", 0) or 0
             non_essential_score = score_data.get("non_essential_score", 0) or 0
-            overall_score = round((essential_score * 0.6) + (non_essential_score * 0.4), 2)
+            # Round to integers, then average for display consistency
+            essential_score = round(essential_score)
+            non_essential_score = round(non_essential_score)
+            overall_score = round((essential_score + non_essential_score) / 2)
 
         # Determine recommendation based on match status
         match_status = score_data.get("match_status", "no_match")
@@ -284,7 +311,7 @@ Return in this exact JSON format:
 SCORING CALCULATION:
 1. Essential Score = (job_title + experience + must_have_skills + must_have_comments + education + job_hopping) / 60 * 100
 2. Non-Essential Score = (nice_to_have_skills + nice_to_have_comments + industry + location) / 40 * 100
-3. Overall Score = (Essential Score * 0.6) + (Non-Essential Score * 0.4)
+3. Overall Score = (Essential Score + Non-Essential Score) / 2
 4. Match Status:
    - "exact_match" if essential_score >= 70 AND at least 4/6 essential criteria >= 7
    - "partial_match" if essential_score >= 50 OR at least 2/6 essential criteria >= 7

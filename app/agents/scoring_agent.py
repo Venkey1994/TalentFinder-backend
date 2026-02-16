@@ -575,7 +575,23 @@ class ScoringAgent:
         for i, q in enumerate(questions_with_answers.get('questions', [])):
             ans = q.get('candidate_answer', {})
             print(f"[SCORING_AGENT] Q{i+1} ({q.get('round_type', 'unknown')}): {q.get('question_text', 'N/A')[:50]}...")
-            print(f"[SCORING_AGENT]   Answer preview: {(ans.get('text_response') or str(ans.get('selected_options', '')) or 'None')[:60]}")
+
+            # Show appropriate preview based on question type
+            preview = None
+            if ans.get('code_submission'):
+                # For coding questions, show code preview
+                code = ans.get('code_submission', '').strip()
+                preview = f"CODE: {code[:100]}..." if len(code) > 100 else f"CODE: {code}"
+            elif ans.get('text_response'):
+                # For text/behavioral questions
+                preview = ans.get('text_response')[:60]
+            elif ans.get('selected_options'):
+                # For MCQ questions
+                preview = str(ans.get('selected_options', ''))[:60]
+            else:
+                preview = 'None'
+
+            print(f"[SCORING_AGENT]   Answer preview: {preview}")
 
         last_error = None
         for attempt in range(max_retries):
@@ -1010,6 +1026,12 @@ def build_scoring_input(attempt, quiz_answers: List) -> Dict[str, Any]:
     questions = []
 
     for q in quiz_answers:
+        # Debug: Log coding question answers
+        if q.question_type == "coding":
+            print(f"[SCORING] Building input for coding question {q.id}:")
+            print(f"[SCORING]   candidate_code_submission: {q.candidate_code_submission[:100] if q.candidate_code_submission else 'None'}")
+            print(f"[SCORING]   candidate_code_language: {q.candidate_code_language}")
+
         # Core fields needed for evaluation
         question_data = {
             "question_id": str(q.id),

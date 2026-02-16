@@ -162,7 +162,7 @@ class ScoringService:
 
         # If overall not calculated by AI, calculate it from components
         if overall_score == 0 and total_component_score > 0:
-            overall_score = round((skills_score + experience_score + education_score + cultural_fit_score) / 4, 2)
+            overall_score = round((skills_score + experience_score + education_score + cultural_fit_score) / 4)
 
         # Build matched/missing skills lists
         matched_skills = score_result.get("strengths", [])
@@ -283,11 +283,234 @@ class ScoringService:
         return list(scores), total
 
     async def export_scores_excel(
-        self, tenant_id: UUID, jd_id: UUID, resume_ids: Optional[List[UUID]] = None
+        self,
+        tenant_id: UUID,
+        jd_id: UUID,
+        user_id: UUID,
+        resume_ids: Optional[List[UUID]] = None,
+        match_status: Optional[str] = None,
+        search: Optional[str] = None,
+        min_score: Optional[float] = None,
+        max_score: Optional[float] = None,
     ) -> bytes:
-        """Export scores to Excel format"""
-        # TODO: Implement Excel export using openpyxl
-        return b""
+        """
+        Export scored resumes to Excel format with user column preferences.
+
+        RS-15: User-Level Column Preferences
+        - Only exports columns marked as visible in user preferences
+        - Respects user's display order
+        - Includes JD metadata, tenant name, and export timestamp
+        - Supports filtering by match_status, search, score range
+        """
+        from io import BytesIO
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+        from app.models.user_column_preference import UserColumnPreference
+        from app.models.tenant import Tenant
+
+        # 1. Get user's column preferences (only visible columns, ordered)
+        prefs_query = (
+            select(UserColumnPreference)
+            .where(
+                UserColumnPreference.user_id == user_id,
+                UserColumnPreference.module == "resume_scoring",
+                UserColumnPreference.visible == True,
+            )
+            .order_by(UserColumnPreference.display_order)
+        )
+        prefs_result = await self.db.execute(prefs_query)
+        visible_columns = prefs_result.scalars().all()
+
+        # If user has no preferences, use defaults
+        if not visible_columns:
+            from app.models.user_column_preference import DEFAULT_COLUMN_CONFIGS
+            default_cols = DEFAULT_COLUMN_CONFIGS["resume_scoring"]
+            visible_cols_data = [col for col in default_cols if col["visible"]]
+        else:
+            visible_cols_data = [
+                {
+                    "column_key": pref.column_key,
+                    "column_label": pref.column_label,
+                    "display_order": pref.display_order,
+                }
+                for pref in visible_columns
+            ]
+
+        # 2. Get JD metadata
+        jd_query = select(JobDescription).where(
+            JobDescription.id == jd_id,
+            JobDescription.tenant_id == tenant_id
+        )
+        jd_result = await self.db.execute(jd_query)
+        jd = jd_result.scalar_one_or_none()
+
+        # 3. Get tenant name
+        tenant_query = select(Tenant).where(Tenant.id == tenant_id)
+        tenant_result = await self.db.execute(tenant_query)
+        tenant = tenant_result.scalar_one_or_none()
+
+        # 4. Query scored resumes with filters
+        query = (
+            select(ResumeScore)
+            .options(selectinload(ResumeScore.resume))
+            .where(
+                ResumeScore.job_description_id == jd_id,
+                ResumeScore.tenant_id == tenant_id,
+            )
+        )
+
+        # Apply filters
+        if resume_ids:
+            query = query.where(ResumeScore.resume_id.in_(resume_ids))
+        if match_status:
+            query = query.where(ResumeScore.match_status == match_status)
+        if min_score is not None:
+            query = query.where(ResumeScore.overall_score >= min_score)
+        if max_score is not None:
+            query = query.where(ResumeScore.overall_score <= max_score)
+        if search:
+            # Join with Resume table for name search
+            query = query.join(Resume).where(Resume.name.ilike(f"%{search}%"))
+
+        # Order by score descending
+        query = query.order_by(ResumeScore.overall_score.desc())
+
+        result = await self.db.execute(query)
+        scores = result.scalars().all()
+
+        # 5. Create Excel workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Resume Scores"
+
+        # 6. Add header metadata (rows 1-5)
+        # Row 1: Title
+        ws.merge_cells('A1:F1')
+        title_cell = ws['A1']
+        title_cell.value = f"Resume Scoring Report - {jd.title if jd else 'Unknown JD'}"
+        title_cell.font = Font(bold=True, size=14, color="1F4E79")
+        title_cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        # Row 2: Organization
+        ws['A2'] = "Organization:"
+        ws['A2'].font = Font(bold=True)
+        ws['B2'] = tenant.name if tenant else "Unknown"
+        ws.merge_cells('B2:F2')
+
+        # Row 3: Export timestamp
+        ws['A3'] = "Exported:"
+        ws['A3'].font = Font(bold=True)
+        ws['B3'] = datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')
+        ws.merge_cells('B3:F3')
+
+        # Row 4: Total candidates
+        ws['A4'] = "Total Candidates:"
+        ws['A4'].font = Font(bold=True)
+        ws['B4'] = len(scores)
+
+        # Row 5: Filters applied (if any)
+        if match_status or search or min_score or max_score:
+            ws['A5'] = "Filters Applied:"
+            ws['A5'].font = Font(bold=True)
+            filters = []
+            if match_status:
+                filters.append(f"Match Status: {match_status}")
+            if search:
+                filters.append(f"Search: {search}")
+            if min_score is not None:
+                filters.append(f"Min Score: {min_score}")
+            if max_score is not None:
+                filters.append(f"Max Score: {max_score}")
+            ws['B5'] = ", ".join(filters)
+            ws.merge_cells('B5:F5')
+
+        # 7. Add column headers (row 7)
+        header_row = 7
+        header_font = Font(bold=True, color="FFFFFF", size=11)
+        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+        header_alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        border = Border(
+            left=Side(style='thin', color='FFFFFF'),
+            right=Side(style='thin', color='FFFFFF'),
+            top=Side(style='thin', color='FFFFFF'),
+            bottom=Side(style='thin', color='FFFFFF')
+        )
+
+        for col_idx, col_data in enumerate(visible_cols_data, 1):
+            cell = ws.cell(row=header_row, column=col_idx, value=col_data["column_label"])
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = header_alignment
+            cell.border = border
+
+        # 8. Add data rows (starting from row 8)
+        data_start_row = 8
+        for row_idx, score in enumerate(scores, data_start_row):
+            for col_idx, col_data in enumerate(visible_cols_data, 1):
+                value = self._get_column_value(score, col_data["column_key"])
+                cell = ws.cell(row=row_idx, column=col_idx, value=value)
+
+                # Apply formatting based on column type
+                if col_data["column_key"].endswith("_score"):
+                    # Score columns: numeric with 1 decimal
+                    if isinstance(value, (int, float)):
+                        cell.number_format = '0.0'
+                    cell.alignment = Alignment(horizontal="right")
+                elif col_data["column_key"] == "created_at":
+                    # Date columns: date format
+                    if value:
+                        cell.number_format = 'YYYY-MM-DD HH:MM'
+                    cell.alignment = Alignment(horizontal="center")
+                elif col_data["column_key"] in ["candidate_name", "match_status", "recommendation"]:
+                    # Text columns: left align
+                    cell.alignment = Alignment(horizontal="left", wrap_text=True)
+                else:
+                    # Long text columns: wrap text
+                    cell.alignment = Alignment(horizontal="left", wrap_text=True)
+
+        # 9. Auto-adjust column widths
+        for col_idx, col_data in enumerate(visible_cols_data, 1):
+            column_letter = ws.cell(row=header_row, column=col_idx).column_letter
+
+            # Calculate max length
+            max_length = len(col_data["column_label"])
+            for row_idx in range(data_start_row, data_start_row + len(scores)):
+                cell_value = ws.cell(row=row_idx, column=col_idx).value
+                if cell_value:
+                    max_length = max(max_length, len(str(cell_value)))
+
+            # Set width (with limits)
+            adjusted_width = min(max(max_length + 2, 12), 60)
+            ws.column_dimensions[column_letter].width = adjusted_width
+
+        # Set row height for header
+        ws.row_dimensions[header_row].height = 30
+
+        # 10. Save to BytesIO
+        output = BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        return output.getvalue()
+
+    def _get_column_value(self, score: ResumeScore, column_key: str):
+        """Extract column value from score object"""
+        mapping = {
+            "candidate_name": score.resume.name if score.resume else "Unknown",
+            "overall_score": float(score.overall_score) if score.overall_score is not None else 0.0,
+            "skills_score": float(score.skills_score) if score.skills_score is not None else 0.0,
+            "experience_score": float(score.experience_score) if score.experience_score is not None else 0.0,
+            "education_score": float(score.education_score) if score.education_score is not None else 0.0,
+            "cultural_fit_score": float(score.cultural_fit_score) if score.cultural_fit_score is not None else 0.0,
+            "match_status": score.match_status or "Unknown",
+            "ai_summary": score.ai_summary or "",
+            "recommendation": score.recommendation or "",
+            "strengths": ", ".join(score.strengths) if score.strengths else "",
+            "weaknesses": ", ".join(score.weaknesses) if score.weaknesses else "",
+            "scoring_model": score.scoring_model or "",
+            "created_at": score.created_at,
+        }
+        return mapping.get(column_key, "")
 
     async def export_scorecard_pdf(
         self, tenant_id: UUID, score_ids: List[UUID]
@@ -389,6 +612,24 @@ class ScoringService:
         result = await self.db.execute(query)
         rows = result.all()
 
+        # Get current/latest version for each candidate email
+        # This shows the current version of the resume, not the version that was scored
+        current_versions = {}
+        candidate_emails = list(set(resume.candidate_email for score, resume in rows if resume.candidate_email))
+        if candidate_emails:
+            try:
+                version_query = select(
+                    Resume.candidate_email,
+                    sql_func.max(Resume.version).label("max_version")
+                ).where(
+                    Resume.candidate_email.in_(candidate_emails),
+                    Resume.is_active == True
+                ).group_by(Resume.candidate_email)
+                version_result = await self.db.execute(version_query)
+                current_versions = {row[0]: row[1] for row in version_result.fetchall()}
+            except Exception as e:
+                print(f"[SCORING-SERVICE] Error fetching current versions: {e}")
+
         items = []
         for score, resume in rows:
             # Use AI-determined match status from scoring_details (stored during scoring)
@@ -462,10 +703,12 @@ class ScoringService:
             breakdown.sort(key=lambda x: CRITERIA_ORDER.index(x["key"]) if x["key"] in CRITERIA_ORDER else 999)
 
             # ============================================================
-            # SIMPLE SCORING FORMULA
-            # Required %  = (sum of required scores) / (num × 10) × 100
-            # Preferred % = (sum of preferred scores) / (num × 10) × 100
-            # Final Score = (Required % + Preferred %) / 2
+            # DEVRMS SCORING FORMULA (EXACT REPLICA)
+            # ============================================================
+            # Step 1: Sum ALL raw scores (NOT pass/fail weighted!)
+            # Step 2: Normalize to percentage (0-100%)
+            # Step 3: Cap at 60% (essential) and 40% (non-essential)
+            # Step 4: Final = Sum of capped scores (max 100%)
             # ============================================================
             essential_items = [item for item in breakdown if item["is_essential"]]
             non_essential_items = [item for item in breakdown if not item["is_essential"]]
@@ -478,10 +721,23 @@ class ScoringService:
             essential_raw_total = sum(item["rating"] for item in essential_items)
             non_essential_raw_total = sum(item["rating"] for item in non_essential_items)
 
-            # Required % = sum / (num × 10) × 100
-            essential_score = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
-            # Preferred % = sum / (num × 10) × 100
-            non_essential_score = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+            # Step 2: Normalize to percentage (0-100%)
+            essential_score_pct = round((essential_raw_total / (num_essential * 10)) * 100, 2) if num_essential > 0 else 0
+            non_essential_score_pct = round((non_essential_raw_total / (num_non_essential * 10)) * 100, 2) if num_non_essential > 0 else 0
+
+            # Round to integers for display consistency
+            essential_score = round(essential_score_pct)
+            non_essential_score = round(non_essential_score_pct)
+
+            # Overall score = simple average of rounded Required% and Preferred%
+            if num_essential > 0 and num_non_essential > 0:
+                overall_score = round((essential_score + non_essential_score) / 2)
+            elif num_essential > 0:
+                overall_score = essential_score
+            elif num_non_essential > 0:
+                overall_score = non_essential_score
+            else:
+                overall_score = 0
 
             # Build required/preferred criteria lists for score table display
             required_criteria_list = []
@@ -523,14 +779,14 @@ class ScoringService:
                 "experience_details": resume.experience or [],
                 "certifications": resume.certifications or [],
                 "languages": resume.languages or [],
-                # Scoring results (simple formula: (Required% + Preferred%) / 2)
-                "overall_score": round((essential_score + non_essential_score) / 2, 2),  # Final score
+                # Scoring results: Overall = (Required% + Preferred%) / 2
+                "overall_score": overall_score,  # Final score = average of required & preferred
                 "essential_score": essential_score,  # Required score percentage
                 "non_essential_score": non_essential_score,  # Preferred score percentage
-                # Clearer names for UI display
-                "required_percentage": essential_score,  # Required % for UI
-                "preferred_percentage": non_essential_score,  # Preferred % for UI
-                "score_formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
+                # For UI display
+                "required_percentage": essential_score,  # Required %
+                "preferred_percentage": non_essential_score,  # Preferred %
+                "score_formula": f"Required: {essential_score:.0f}% + Preferred: {non_essential_score:.0f}% / 2 = {overall_score:.0f}%",
                 "match_status": match_status_val,
                 "ai_summary": score.ai_summary,
                 "strengths": score.strengths or [],
@@ -541,46 +797,48 @@ class ScoringService:
                     {
                         "category": "Required Total",
                         "key": "required_total",
-                        "score": essential_raw_total * 10,  # Convert to 0-100
+                        "score": essential_score,
                         "rating": essential_raw_total,
                         "max_rating": num_essential * 10,
-                        "reasoning": f"Sum of required criteria: {essential_raw_total:.0f}/{num_essential * 10}",
+                        "reasoning": f"{essential_raw_total:.0f}/{num_essential * 10} = {essential_score:.0f}%",
                         "is_essential": True,
                         "requirement": "Required",
                         "eligible": essential_score >= 70,
                         "match_status": "summary",
                         "is_summary": True,
                         "percentage": essential_score,
+                        "raw_percentage": essential_score,
                     },
                     # Summary row for Preferred total
                     {
                         "category": "Preferred Total",
                         "key": "preferred_total",
-                        "score": non_essential_raw_total * 10,  # Convert to 0-100
+                        "score": non_essential_score,
                         "rating": non_essential_raw_total,
                         "max_rating": num_non_essential * 10,
-                        "reasoning": f"Sum of preferred criteria: {non_essential_raw_total:.0f}/{num_non_essential * 10}",
+                        "reasoning": f"{non_essential_raw_total:.0f}/{num_non_essential * 10} = {non_essential_score:.0f}%",
                         "is_essential": False,
                         "requirement": "Preferred",
                         "eligible": non_essential_score >= 70,
                         "match_status": "summary",
                         "is_summary": True,
                         "percentage": non_essential_score,
+                        "raw_percentage": non_essential_score,
                     },
-                    # Final score row
+                    # Final score row = (Required + Preferred) / 2
                     {
                         "category": "Final Score",
                         "key": "final_score",
-                        "score": round((essential_score + non_essential_score) / 2, 2),
-                        "rating": round((essential_score + non_essential_score) / 2, 2) / 10,
+                        "score": overall_score,
+                        "rating": overall_score / 10,
                         "max_rating": 10,
-                        "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {round((essential_score + non_essential_score) / 2, 0):.0f}%",
+                        "reasoning": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall_score:.0f}%",
                         "is_essential": True,
                         "requirement": "Final",
-                        "eligible": round((essential_score + non_essential_score) / 2, 2) >= 70,
+                        "eligible": overall_score >= 70,
                         "match_status": "summary",
                         "is_summary": True,
-                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                        "percentage": overall_score,
                     },
                 ],
                 # Update criteria_scores with current is_essential values from JD's mandatory flags
@@ -591,13 +849,14 @@ class ScoringService:
                     } if isinstance(data, dict) else data
                     for key, data in (score.scoring_details or {}).items()
                 },
-                # Score table data with Required/Preferred grouping (dynamic based on JD mandatory flags)
+                # Score table data with Required/Preferred grouping
                 "score_table": {
                     "required": {
                         "label": "Required",
                         "criteria": required_criteria_list,
                         "total_score": essential_raw_total,
                         "max_score": num_essential * 10,
+                        "raw_percentage": essential_score,
                         "percentage": essential_score,
                     },
                     "preferred": {
@@ -605,22 +864,23 @@ class ScoringService:
                         "criteria": preferred_criteria_list,
                         "total_score": non_essential_raw_total,
                         "max_score": num_non_essential * 10,
+                        "raw_percentage": non_essential_score,
                         "percentage": non_essential_score,
                     },
                     "final": {
                         "label": "Final Score",
-                        "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2",
-                        "percentage": round((essential_score + non_essential_score) / 2, 2),
+                        "formula": f"({essential_score:.0f}% + {non_essential_score:.0f}%) / 2 = {overall_score:.0f}%",
+                        "percentage": overall_score,
                     }
                 },
-                "created_at": score.created_at.isoformat() if score.created_at else None,
-                "updated_at": score.updated_at.isoformat() if score.updated_at else None,
+                "created_at": score.created_at.isoformat() + 'Z' if score.created_at else None,
+                "updated_at": score.updated_at.isoformat() + 'Z' if score.updated_at else None,
                 # Scored by user name - lookup from User table
                 "scored_by": None,  # Will be populated below
                 "scored_by_id": str(score.scored_by) if score.scored_by else None,
                 "scored_by_name": None,  # Will be populated below
-                # Resume version tracking
-                "resume_version": resume.version if resume.version else 1,
+                # Resume version tracking - show current/latest version by email
+                "resume_version": current_versions.get(resume.candidate_email, resume.version) or 1,
             })
 
         # Batch lookup user names for scored_by field

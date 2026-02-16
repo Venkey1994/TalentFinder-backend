@@ -14,7 +14,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import get_current_user, CurrentUser
+from app.dependencies import get_current_user, get_client_ip, CurrentUser
 from app.services.agreement import AgreementService, AgreementError, AgreementNotAcceptedError
 
 
@@ -97,7 +97,7 @@ async def accept_agreement(
     service = AgreementService(db)
 
     # Get client info
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent", "unknown")
     request_id = request.headers.get("X-Request-ID")
 
@@ -149,7 +149,7 @@ async def accept_multiple_agreements(
 
     service = AgreementService(db)
 
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent", "unknown")
 
     try:
@@ -186,7 +186,7 @@ async def decline_agreement(
     """
     service = AgreementService(db)
 
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent", "unknown")
     request_id = request.headers.get("X-Request-ID")
 
@@ -403,7 +403,7 @@ async def get_agreement_logs(
             raise HTTPException(status_code=400, detail="Invalid end_date format")
 
     # Log access for audit
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent")
     await service.log_agreement_access(
         action="AGREEMENT_LOGS_VIEWED",
@@ -540,7 +540,7 @@ async def get_agreement_log_detail(
     service = AgreementService(db)
 
     # Log access
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent")
     await service.log_agreement_access(
         action="AGREEMENT_DETAIL_VIEWED",

@@ -119,9 +119,11 @@ class TenantUser(TenantBase):
     can_manage_usage = Column(Boolean, default=False)
 
     # RBAC06: Feature flags permissions
-    can_run_scoring = Column(Boolean, default=False)
+    can_view_scoring = Column(Boolean, default=False)  # View resume scoring page/results
+    can_run_scoring = Column(Boolean, default=False)   # Run scoring operations
     can_run_ai_interviews = Column(Boolean, default=False)
-    can_run_ai_match = Column(Boolean, default=False)
+    can_view_ai_match = Column(Boolean, default=False)  # View AI talent match page/results
+    can_run_ai_match = Column(Boolean, default=False)   # Run AI match operations
     can_bulk_operations = Column(Boolean, default=False)
     can_export = Column(Boolean, default=False)
     can_api_access = Column(Boolean, default=False)

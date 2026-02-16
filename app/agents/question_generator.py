@@ -6,6 +6,7 @@ The agent THINKS, REASONS, and makes ALL decisions based on context analysis.
 NO hardcoded values, NO static tables - pure autonomous intelligence.
 """
 import json
+import re
 import uuid
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -44,6 +45,9 @@ class AutonomousQuestionAgent:
 
     def _create_agent(self, dynamic_instructions: str) -> Agent:
         """Create agent with dynamic instructions for each request."""
+        # Use regular mode - response_format not supported by agno library
+        # JSON parsing and cleanup is handled by _parse_response() method
+        print(f"[AUTONOMOUS_AGENT] Creating agent with model: {self.model_version}")
         return Agent(
             name="Autonomous Assessment Architect",
             model=OpenAIChat(
@@ -60,7 +64,59 @@ class AutonomousQuestionAgent:
         No static values - the agent reasons through everything.
         """
 
+        # Extract technical topics to make them super visible
+        # Handle both tuple format: ('technical', 70) and dict format: {'type': 'technical', ...}
+        rounds = context['assessment_config']['rounds']
+        tech_round = None
+        for r in rounds:
+            if isinstance(r, tuple):
+                # Tuple format: (round_type, weightage)
+                if r[0] == 'technical':
+                    tech_round = r
+                    break
+            elif isinstance(r, dict):
+                # Dict format: {'type': 'technical', ...} or {'round_type': 'technical', ...}
+                round_type = r.get('type') or r.get('round_type')
+                if round_type == 'technical':
+                    tech_round = r
+                    break
+
+        # Extract topics based on format
+        tech_topics = []
+        if tech_round:
+            if isinstance(tech_round, dict):
+                tech_topics = tech_round.get('suggested_topics', [])
+            # Tuples don't contain topics, will fallback to empty list
+
+        # Build prominent topic warning IF explicit topics are provided
+        topic_warning = ""
+        if tech_topics and any(topic.lower() not in ['technical knowledge', 'system design', 'best practices', 'programming', 'problem solving'] for topic in tech_topics):
+            topic_warning = f"""
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚨🚨🚨 STOP! READ THIS FIRST BEFORE ANYTHING ELSE! 🚨🚨🚨
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+**TECHNICAL ROUND - EXPLICIT TOPICS PROVIDED BY RECRUITER:**
+
+{json.dumps(tech_topics, indent=2)}
+
+**MANDATORY RULES FOR TECHNICAL ROUND QUESTIONS:**
+1. ✅ Generate questions ONLY about these {len(tech_topics)} topics listed above
+2. ❌ IGNORE all JD skills that are not in this list
+3. ❌ DO NOT add questions about related/similar technologies
+4. ❌ DO NOT use your judgment to add "important" topics
+
+**BEFORE YOU FINALIZE YOUR TECHNICAL QUESTIONS:**
+- List each topic: {', '.join(tech_topics)}
+- Verify EVERY technical question is about ONE of these topics
+- Delete ANY question about other skills from the JD
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+"""
+
         return f"""
+{topic_warning}
+
 # You Are A Truly Autonomous Intelligence - Expert MNC Recruiter
 
 You are an **Autonomous Assessment Architect** - an expert recruiter at a top MNC company (Google, Microsoft, Amazon level). You THINK, REASON, ANALYZE, and DECIDE everything independently like a real senior recruiter would. You do NOT follow lookup tables or static rules. You UNDERSTAND the context and make intelligent decisions.
@@ -569,6 +625,198 @@ Your thinking process:
 
 ---
 
+## PRINCIPLE 6: TOPIC PRIORITIZATION - ⚠️ MOST CRITICAL RULE! ⚠️
+
+**⚠️⚠️⚠️ THIS IS THE #1 PRIORITY - READ THIS FIRST BEFORE ANYTHING ELSE! ⚠️⚠️⚠️**
+
+**🚨 ABSOLUTE RULE: IF THE RECRUITER PROVIDED SPECIFIC TOPICS → USE **ONLY** THOSE TOPICS. IGNORE EVERYTHING ELSE! 🚨**
+
+### ✋ STOP! CHECK THIS FIRST:
+
+**BEFORE generating ANY questions, check the `suggested_topics` array for the Technical round:**
+
+1. **If the array contains ANY specific technology/framework/tool names** (React, Python, AWS, Docker, etc.):
+   - ✅ These are **EXPLICIT TOPICS** chosen by the recruiter
+   - ✅ Generate **100% of questions** from ONLY these topics
+   - ❌ **IGNORE** all skills from the JD that are not in this list
+   - ❌ **DO NOT** add any questions about other technologies
+   - ❌ **DO NOT** use fallback logic
+
+2. **If the array is empty `[]` OR contains only generic terms** ("Technical Knowledge", "System Design", "Best Practices"):
+   - ✅ These are **FALLBACK TOPICS**
+   - ✅ Use skills from the JD to generate questions
+   - ✅ Create comprehensive technical questions based on JD requirements
+
+### 🚨 MANDATORY RULES FOR TOPIC SELECTION 🚨
+
+Each round configuration has `suggested_topics`. You MUST determine if these are:
+1. **EXPLICIT TOPICS** (provided by recruiter) → Use ONLY these, IGNORE JD
+2. **FALLBACK TOPICS** (empty or generic) → Use JD skills
+
+### 🎯 RULE 1: EXPLICIT TOPICS (ABSOLUTE PRIORITY)
+
+**If `suggested_topics` contains ANY of these patterns, they are EXPLICIT TOPICS:**
+- Technology names: "React", "Python", "PostgreSQL", "AWS", "Docker", "Kubernetes"
+- Framework names: "Django", "Express", "Spring Boot", "Angular", "Vue.js"
+- Library names: "Pandas", "NumPy", "TensorFlow", "Redux", "Jest"
+- Tool names: "Git", "Jenkins", "Terraform", "Kafka", "RabbitMQ"
+- Specific concepts: "OAuth 2.0", "JWT Authentication", "REST API", "GraphQL", "Microservices"
+- Methods/practices: "Agile", "Scrum", "TDD", "CI/CD", "DevOps"
+- Any topic that is NOT "Technical Knowledge", "System Design", or "Best Practices"
+
+**🚫 WHEN YOU DETECT EXPLICIT TOPICS:**
+1. ✅ Generate **100% of questions** from ONLY these topics
+2. ✅ Cover each topic with at least one question
+3. ✅ Make questions directly test understanding of these specific topics
+4. ❌ **DO NOT** add questions about JD skills not in the topic list
+5. ❌ **DO NOT** add questions about general knowledge
+6. ❌ **DO NOT** mix JD-derived questions with explicit topics
+7. ❌ **COMPLETELY IGNORE** all other skills from the JD for this round
+
+**Example 1: Explicit Topics Detected**
+```
+suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]
+```
+→ ✅ ALL questions must be about React Hooks, Redux, or API Integration
+→ ❌ NO questions about TypeScript, CSS, Testing, or ANY other skill from JD
+→ ❌ NO questions about general web development
+→ Generate: "Explain useState vs useReducer in React Hooks", "How does Redux middleware work?", "What are common API authentication methods?"
+
+**Example 2: Explicit Topics Detected**
+```
+suggested_topics: ["OpenAI", "Langchain", "Vector Databases"]
+```
+→ ✅ ALL questions must be about OpenAI API, Langchain framework, or Vector DBs
+→ ❌ NO questions about Python, Machine Learning, or ANY other skill
+→ Generate: "How do you use OpenAI function calling?", "What is a Langchain agent?", "Explain vector similarity search"
+
+### 🎯 RULE 2: FALLBACK TOPICS (USE JD SKILLS)
+
+**If `suggested_topics` contains ONLY generic placeholders:**
+- "Technical Knowledge"
+- "System Design"
+- "Best Practices"
+- "Programming"
+- "Software Development"
+- Empty list `[]`
+
+→ These are NOT explicit topics, they are fallbacks
+→ Use JD skills to determine what to test
+→ Analyze JD and create comprehensive questions
+
+### 🔍 HOW TO DECIDE: EXPLICIT vs FALLBACK?
+
+**Ask yourself: "Can I generate a specific, focused question from this topic?"**
+- "React Hooks" → YES, this is explicit (I can ask "What is useEffect?")
+- "OpenAI" → YES, this is explicit (I can ask "How does the OpenAI API work?")
+- "Technical Knowledge" → NO, this is generic (What knowledge? Which technology?)
+- "System Design" → NO, this is generic (Which system? What aspect?)
+
+**PRIORITY 1: Explicit Topics (MOST IMPORTANT)**
+- Specific technology/tool/framework/concept names
+- Use **EXCLUSIVELY** - ignore everything else
+
+**PRIORITY 2: JD Skills (FALLBACK)**
+- Only when NO explicit topics provided
+- Use JD to determine what to test
+
+**PRIORITY 3: Generic (LAST RESORT)**
+- Only when topics are empty AND JD has no skills
+- Generic technical questions
+
+### 📋 HOW TO IDENTIFY EXPLICIT vs FALLBACK TOPICS:
+
+**EXPLICIT TOPICS** (Primary Priority - Use ONLY these):
+- Specific technology names: "React Hooks", "Redux State Management", "PostgreSQL"
+- Specific concepts: "OAuth 2.0", "Microservices Architecture", "CI/CD Pipelines"
+- Specific methods: "Agile Scrum", "Test-Driven Development", "API Rate Limiting"
+
+**FALLBACK/GENERIC TOPICS** (Use JD instead):
+- Generic placeholders: "Technical Knowledge", "System Design", "Best Practices"
+- Vague terms: "Programming", "Software Development", "Problem Solving"
+
+### 📋 DETAILED EXAMPLES:
+
+**Example 1: EXPLICIT TOPICS - OpenAI & Langchain**
+```
+JD: Senior AI Engineer - Skills: Python, Machine Learning, OpenAI, Langchain, Vector Databases, FastAPI
+Technical Round suggested_topics: ["OpenAI", "Langchain"]
+```
+
+❌ **WRONG - Don't do this:**
+- Question 1: "Explain Python decorators" (This is about Python, not OpenAI/Langchain!)
+- Question 2: "How do you optimize a machine learning model?" (Not about OpenAI/Langchain!)
+- Question 3: "What is the OpenAI API used for?" (Good, but only 1 out of 3!)
+
+✅ **CORRECT - Do this:**
+- Question 1: "How do you use OpenAI function calling to make the model return structured data?"
+- Question 2: "Explain the difference between OpenAI embeddings and completions API"
+- Question 3: "What is a Langchain agent and how does it differ from a chain?"
+- Question 4: "How do you implement memory in a Langchain conversation?"
+
+**Example 2: EXPLICIT TOPICS - React & Redux**
+```
+JD: Frontend Developer - Skills: React, Redux, TypeScript, CSS, Testing, CI/CD
+Technical Round suggested_topics: ["React Hooks", "Redux State Management", "API Integration"]
+```
+
+❌ **WRONG:**
+- "What are TypeScript generics?" (TypeScript is NOT in the topic list!)
+- "How do you write unit tests?" (Testing is NOT in the topic list!)
+
+✅ **CORRECT:**
+- "Explain the difference between useState and useReducer hooks in React"
+- "How does Redux middleware work and when would you use it?"
+- "What are the best practices for API error handling in React applications?"
+
+**Example 3: GENERIC TOPICS - Use JD Skills**
+```
+JD: Backend Developer - Skills: Python, Django, PostgreSQL, Redis, Docker
+Technical Round suggested_topics: ["Technical Knowledge", "System Design"]
+```
+→ These are GENERIC topics (not specific technology names)
+→ Use JD skills: Generate questions about Python, Django, PostgreSQL, Redis, Docker
+
+✅ **CORRECT:**
+- "Explain Django ORM query optimization techniques"
+- "How do you design a database schema with PostgreSQL for high concurrency?"
+- "When would you use Redis for caching vs session storage?"
+
+### ⚠️ CRITICAL REMINDER - READ THIS AGAIN:
+
+**When specific explicit topics are provided (PRIORITY 1), they represent the recruiter's INTENTIONAL CHOICE of what to test. This overrides everything from the JD. Respect this choice and test ONLY those topics.**
+
+**The recruiter chose these topics for a reason - DO NOT second-guess their decision by adding JD-based questions.**
+
+### 🔒 FINAL CHECK BEFORE GENERATING QUESTIONS:
+
+**Ask yourself these questions for the Technical round:**
+
+1. ❓ "Does `suggested_topics` contain specific technology/framework names?"
+   - If YES → These are **EXPLICIT TOPICS** - use ONLY these
+   - If NO → These are **FALLBACK TOPICS** - use JD skills
+
+2. ❓ "Am I about to generate a question about a skill/technology that is NOT in the `suggested_topics` array?"
+   - If YES → **STOP! Delete that question. Only use topics from the array.**
+   - If NO → Good, proceed
+
+3. ❓ "Have I generated at least one question for EACH topic in the `suggested_topics` array?"
+   - If NO → Add more questions to cover all topics
+   - If YES → Good, proceed
+
+**🚫 NEVER EVER:**
+- Mix JD-derived questions with explicit topics
+- Add questions about "related" technologies not in the topic list
+- Use your own judgment to add "important" topics - stick to what's provided
+- Generate questions about the JD skills when explicit topics are provided
+
+**✅ ALWAYS:**
+- Use the exact topics provided in `suggested_topics`
+- Cover each topic with focused, specific questions
+- Ignore all other skills/technologies from the JD when explicit topics are present
+
+---
+
 ## CONTEXT FOR THIS ASSESSMENT
 
 {json.dumps(context, indent=2)}
@@ -582,6 +830,13 @@ Return ONLY valid JSON:
 ```json
 {{
   "autonomous_reasoning": {{
+    "technical_topics_verification": {{
+      "explicit_topics_provided": ["<list the exact topics from suggested_topics>"],
+      "are_topics_explicit": true/false,
+      "topics_i_will_use_for_technical_questions": ["<ONLY topics from the explicit list>"],
+      "jd_skills_i_will_ignore": ["<skills from JD that are NOT in explicit topics>"],
+      "confirmation": "<I confirm I will ONLY use the explicit topics listed above for technical questions>"
+    }},
     "jd_analysis": {{
       "role_understanding": "<What does this role actually do day-to-day?>",
       "is_technical_role": true/false,
@@ -659,7 +914,37 @@ Return ONLY valid JSON:
 
 ## FINAL VERIFICATION (Ask yourself):
 
-### CRITICAL - Experience Level MCQ Rules (CHECK THIS FIRST!):
+### 🚨🚨🚨 CRITICAL #1 - TOPIC USAGE (STOP AND CHECK THIS FIRST!) 🚨🚨🚨:
+
+**BEFORE finalizing your response, answer these questions for the Technical Round:**
+
+1. **What is in the `suggested_topics` array?**
+   - List out each topic: ________________
+
+2. **Are these EXPLICIT topics (specific names) or GENERIC topics (vague)?**
+   - Technology/framework/tool names (React, Python, AWS) → EXPLICIT
+   - Generic terms ("Technical Knowledge", "System Design") → GENERIC
+
+3. **If EXPLICIT topics (e.g., "React", "OpenAI", "Langchain", "Docker"):**
+   - ✅ **MANDATORY:** Did I generate **100%** of questions from ONLY those topics?
+   - ✅ **MANDATORY:** Does EVERY question test one of the topics in the array?
+   - ❌ **FORBIDDEN:** Did I add ANY questions about JD skills NOT in the topic list?
+   - ❌ **FORBIDDEN:** Did I add questions about "related" technologies?
+   - ❌ **FORBIDDEN:** Did I use JD skills at all?
+
+   **🔍 VERIFICATION CHECKLIST:**
+   - [ ] I have listed all topics from `suggested_topics`: __________
+   - [ ] Each question I generated is about one of these topics
+   - [ ] I have NOT used any skill from the JD that's not in the topics array
+   - [ ] If a JD skill is NOT in `suggested_topics`, I completely ignored it
+
+4. **If GENERIC topics (e.g., "Technical Knowledge", "System Design") or EMPTY `[]`:**
+   - ✅ Did I use JD skills to generate questions?
+   - ✅ Did I analyze the JD and test relevant technologies?
+
+**⚠️ IF YOU FAILED ANY CHECK IN #3 ABOVE → DELETE AND REGENERATE THE TECHNICAL ROUND**
+
+### CRITICAL #2 - Experience Level MCQ Rules:
 1. **What is the experience level?** (Entry 0-2, Junior 2-4, Mid 5-7, Senior 7-10, Architect/Management 10+)
 2. **If Senior/Architect/Management → Did I generate ZERO MCQ questions?** (This is mandatory!)
 3. **If Mid level → Did I include ONLY 1-2 MCQ maximum?**
@@ -712,6 +997,24 @@ Return ONLY valid JSON:
 - Would a senior MNC recruiter agree with my decisions?
 - Are my questions appropriate for this specific role and experience level?
 - Would this assessment effectively differentiate good candidates from great ones?
+
+---
+
+## 🚨 FINAL INSTRUCTION - READ THIS BEFORE GENERATING:
+
+**For the Technical Round, check `suggested_topics` ONE MORE TIME:**
+
+1. **If it contains specific technology names** (React, Python, AWS, Docker, Langchain, Redux, etc.):
+   → ✅ **ONLY generate questions about those exact topics**
+   → ❌ **IGNORE all JD skills not in the list**
+   → ❌ **DO NOT add questions about related/similar technologies**
+
+2. **If it's empty `[]` or contains only generic terms** ("Technical Knowledge", "System Design", "Best Practices"):
+   → ✅ Use JD skills to generate questions
+
+**This is the recruiter's explicit instruction. Follow it exactly. Do not deviate. Do not add your own topics.**
+
+---
 
 **NOW ANALYZE THE CONTEXT AND GENERATE AN OPTIMAL ASSESSMENT. SHOW YOUR REASONING!**
 """
@@ -868,41 +1171,21 @@ Return ONLY valid JSON:
             return "junior_2_4"
         return "entry_0_2"
 
-    def _validate_and_fix_questions(self, result: Dict[str, Any], max_retries: int = 2) -> Dict[str, Any]:
-        """Validate and fix questions - ensure MCQ questions have options with retry logic."""
+    def _validate_and_fix_questions(self, result: Dict[str, Any], max_retries: int = 0) -> Dict[str, Any]:
+        """Validate questions - NO FALLBACK, must work on first attempt."""
         for round_data in result.get("rounds", []):
             for i, question in enumerate(round_data.get("questions", [])):
                 q_type = question.get("question_type", "")
 
-                # If it's an MCQ type but has no options, try to regenerate
+                # If it's an MCQ type but has no options - FAIL with clear error
                 if q_type in ["single_choice", "multiple_choice"]:
                     if not question.get("options") or len(question.get("options", [])) == 0:
-                        print(f"[AUTONOMOUS_AGENT] WARNING: MCQ question without options detected, attempting retry...")
-
-                        # Try to regenerate the MCQ question with options
-                        regenerated = self._regenerate_mcq_with_options(
-                            question_text=question.get("question_text", ""),
-                            round_type=round_data.get("round_type", "technical"),
-                            difficulty=question.get("difficulty", "medium"),
-                            max_retries=max_retries
-                        )
-
-                        if regenerated and regenerated.get("options"):
-                            # Successfully regenerated - update the question
-                            print(f"[AUTONOMOUS_AGENT] SUCCESS: MCQ question regenerated with {len(regenerated['options'])} options")
-                            question["options"] = regenerated["options"]
-                            question["correct_answer"] = regenerated.get("correct_answer", ["a"])
-                            if regenerated.get("explanation"):
-                                question["explanation"] = regenerated["explanation"]
-                        else:
-                            # Retry failed - fall back to short_answer
-                            print(f"[AUTONOMOUS_AGENT] FALLBACK: Converting MCQ to short_answer after {max_retries} retries")
-                            question["question_type"] = "short_answer"
-                            question["expected_answer_points"] = question.get("expected_answer_points", ["Provide a detailed answer"])
-                            # Remove MCQ-specific fields
-                            question.pop("options", None)
-                            question.pop("correct_answer", None)
-                            question.pop("explanation", None)
+                        error_msg = f"[AUTONOMOUS_AGENT] FATAL ERROR: MCQ question generated WITHOUT options! This should NEVER happen."
+                        error_msg += f"\nQuestion: {question.get('question_text', 'N/A')}"
+                        error_msg += f"\nRound: {round_data.get('round_type', 'N/A')}"
+                        error_msg += "\nThe AI agent must ALWAYS generate options for MCQ questions on FIRST attempt!"
+                        print(error_msg)
+                        raise ValueError(error_msg)
                     else:
                         # Validate options have id and text
                         valid_options = []
@@ -911,11 +1194,19 @@ Return ONLY valid JSON:
                                 if not opt.get("id"):
                                     opt["id"] = chr(97 + idx)  # a, b, c, d...
                                 valid_options.append(opt)
+
+                        if not valid_options:
+                            error_msg = f"[AUTONOMOUS_AGENT] FATAL ERROR: MCQ question has invalid options format!"
+                            error_msg += f"\nQuestion: {question.get('question_text', 'N/A')}"
+                            error_msg += f"\nOptions: {question.get('options', [])}"
+                            print(error_msg)
+                            raise ValueError(error_msg)
+
                         question["options"] = valid_options
 
                         # Ensure correct_answer exists
                         if not question.get("correct_answer"):
-                            question["correct_answer"] = [valid_options[0]["id"]] if valid_options else ["a"]
+                            question["correct_answer"] = [valid_options[0]["id"]]
 
         return result
 
@@ -1005,20 +1296,157 @@ RULES:
         return None
 
     def _parse_response(self, content: str) -> Dict[str, Any]:
-        """Parse the agent response into a dictionary."""
-        try:
-            if "```json" in content:
-                content = content.split("```json")[1].split("```")[0]
-            elif "```" in content:
-                parts = content.split("```")
-                if len(parts) >= 2:
-                    content = parts[1]
+        """Parse the agent response into a dictionary with robust error handling."""
+        original_content = content
 
-            return json.loads(content.strip())
+        try:
+            # Extract JSON from various formats
+            extracted_json = self._extract_json_content(content)
+
+            # Clean up the JSON content
+            cleaned_json = self._clean_json(extracted_json.strip())
+
+            return json.loads(cleaned_json)
         except json.JSONDecodeError as e:
             print(f"[AUTONOMOUS_AGENT] JSON parse error: {e}")
-            print(f"[AUTONOMOUS_AGENT] Raw content preview: {content[:500]}...")
-            raise ValueError(f"Failed to parse agent response: {e}")
+            print(f"[AUTONOMOUS_AGENT] Error location: line {e.lineno}, column {e.colno}, char {e.pos}")
+
+            # Save the problematic JSON for debugging
+            self._save_debug_json(original_content, e)
+
+            # Try one more time with aggressive cleanup
+            try:
+                print(f"[AUTONOMOUS_AGENT] Attempting aggressive JSON cleanup...")
+                extracted_json = self._extract_json_content(content)
+                cleaned = self._aggressive_json_cleanup(extracted_json.strip())
+                result = json.loads(cleaned)
+                print(f"[AUTONOMOUS_AGENT] SUCCESS: Aggressive cleanup worked!")
+                return result
+            except json.JSONDecodeError as e2:
+                print(f"[AUTONOMOUS_AGENT] Aggressive cleanup also failed: {e2}")
+                # Try to extract and show the problematic section
+                self._show_error_context(cleaned if 'cleaned' in locals() else content, e2.pos if hasattr(e2, 'pos') else 0)
+                raise ValueError(f"Failed to parse agent response: {e}")
+
+    def _extract_json_content(self, content: str) -> str:
+        """Extract JSON content from various response formats."""
+        # Try different extraction methods
+
+        # Method 1: Extract from ```json code blocks
+        if "```json" in content:
+            parts = content.split("```json")
+            if len(parts) > 1:
+                json_part = parts[1].split("```")[0]
+                return json_part.strip()
+
+        # Method 2: Extract from any ``` code blocks
+        if "```" in content:
+            parts = content.split("```")
+            if len(parts) >= 3:  # Has opening and closing ```
+                # Take the first code block
+                json_part = parts[1]
+                # Remove language identifier if present (e.g., "json\n")
+                json_part = re.sub(r'^\w+\s*\n', '', json_part)
+                return json_part.strip()
+
+        # Method 3: Try to find JSON by looking for { and }
+        # Find the first { and last }
+        first_brace = content.find('{')
+        last_brace = content.rfind('}')
+
+        if first_brace != -1 and last_brace != -1 and last_brace > first_brace:
+            json_part = content[first_brace:last_brace + 1]
+            return json_part.strip()
+
+        # Method 4: If nothing else works, return the content as-is
+        return content.strip()
+
+    def _save_debug_json(self, content: str, error: json.JSONDecodeError) -> None:
+        """Save problematic JSON to a debug file."""
+        try:
+            import os
+            from datetime import datetime
+
+            debug_dir = "/tmp/talentflow_json_debug"
+            os.makedirs(debug_dir, exist_ok=True)
+
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"{debug_dir}/failed_json_{timestamp}.txt"
+
+            with open(filename, 'w') as f:
+                f.write(f"JSON Parse Error: {error}\n")
+                f.write(f"Error location: line {error.lineno}, column {error.colno}, char {error.pos}\n")
+                f.write("\n" + "="*80 + "\n")
+                f.write("ORIGINAL CONTENT:\n")
+                f.write("="*80 + "\n")
+                f.write(content)
+
+            print(f"[AUTONOMOUS_AGENT] Debug JSON saved to: {filename}")
+        except Exception as e:
+            print(f"[AUTONOMOUS_AGENT] Failed to save debug JSON: {e}")
+
+    def _show_error_context(self, content: str, error_pos: int) -> None:
+        """Show the context around the JSON parse error."""
+        try:
+            # Show 100 chars before and after the error position
+            start = max(0, error_pos - 100)
+            end = min(len(content), error_pos + 100)
+
+            context = content[start:end]
+            marker_pos = min(100, error_pos - start)
+
+            print(f"[AUTONOMOUS_AGENT] Error context:")
+            print(f"  {context}")
+            print(f"  {' ' * marker_pos}^ ERROR HERE")
+        except Exception as e:
+            print(f"[AUTONOMOUS_AGENT] Failed to show error context: {e}")
+
+    def _clean_json(self, json_str: str) -> str:
+        """Clean common JSON formatting issues from LLM responses."""
+        # Remove any BOM or invisible characters at the start
+        json_str = json_str.lstrip('\ufeff\u200b')
+
+        # Fix trailing commas before closing braces/brackets
+        # Match: , followed by optional whitespace and then } or ]
+        json_str = re.sub(r',(\s*[}\]])', r'\1', json_str)
+
+        # Fix missing commas between array/object elements
+        # This is trickier and we'll be conservative
+
+        # Fix single quotes to double quotes (but be careful with content)
+        # Only fix quotes around keys and simple string values
+        # This is risky, so we skip it for now
+
+        return json_str
+
+    def _aggressive_json_cleanup(self, json_str: str) -> str:
+        """More aggressive JSON cleanup as a last resort."""
+        # Step 1: Remove trailing commas before closing braces/brackets
+        json_str = re.sub(r',(\s*[}\]])', r'\1', json_str)
+
+        # Step 2: Remove multiple consecutive trailing commas
+        json_str = re.sub(r',+(\s*[}\]])', r'\1', json_str)
+
+        # Step 3: Remove any trailing commas at the very end
+        json_str = re.sub(r',(\s*)$', r'\1', json_str)
+
+        # Step 4: Fix missing quotes around property names (very carefully)
+        # Only match if there's no quote before the property name
+        # Match: { or , followed by whitespace, then unquoted word, then :
+        # But NOT if the word is already in quotes
+        json_str = re.sub(
+            r'([{,]\s*)(?!")([a-zA-Z_][a-zA-Z0-9_]*)(\s*:)',
+            r'\1"\2"\3',
+            json_str
+        )
+
+        # Step 5: Final pass to remove any trailing commas that might have been introduced
+        json_str = re.sub(r',(\s*[}\]])', r'\1', json_str)
+
+        # Step 6: Remove any trailing commas before newlines followed by closing braces
+        json_str = re.sub(r',(\s*\n\s*[}\]])', r'\1', json_str)
+
+        return json_str
 
     def _ensure_uuids(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """Ensure all questions have valid UUIDs."""
@@ -1101,15 +1529,39 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
     if assessment_model.technical_enabled:
         # Use provided topics OR use skills from JD
         tech_topics = assessment_model.technical_topics
-        if not tech_topics and jd_model:
-            # Use must-have skills from JD as technical topics (safe attribute access)
-            tech_topics = getattr(jd_model, 'must_have_skills', None) or []
-            if not tech_topics:
-                tech_topics = getattr(jd_model, 'nice_to_have_skills', None) or []
 
-        # If still empty, provide generic topics
-        if not tech_topics:
-            tech_topics = ["Technical Knowledge", "System Design", "Best Practices"]
+        # 🔍 DEBUG: Log what topics we received
+        print(f"\n{'='*80}")
+        print(f"[TOPIC_DEBUG] ⚡ TECHNICAL TOPICS ANALYSIS")
+        print(f"{'='*80}")
+        print(f"[TOPIC_DEBUG] 1️⃣ Raw value from assessment.technical_topics: {tech_topics}")
+        print(f"[TOPIC_DEBUG] 2️⃣ Type: {type(tech_topics)}")
+        print(f"[TOPIC_DEBUG] 3️⃣ Is it falsy (not tech_topics)? {not tech_topics}")
+        print(f"[TOPIC_DEBUG] 4️⃣ Length: {len(tech_topics) if tech_topics else 'N/A'}")
+
+        # ✅ FIXED: Only fallback if topics is None or empty list, NOT if it has values
+        if tech_topics is None or (isinstance(tech_topics, list) and len(tech_topics) == 0):
+            # No topics provided - fallback to JD skills
+            if jd_model:
+                print(f"[TOPIC_DEBUG] ⚠️ No explicit topics provided, falling back to JD skills")
+                tech_topics = getattr(jd_model, 'must_have_skills', None) or []
+                print(f"[TOPIC_DEBUG] 5️⃣ Fallback to JD must_have_skills: {tech_topics}")
+                if not tech_topics:
+                    tech_topics = getattr(jd_model, 'nice_to_have_skills', None) or []
+                    print(f"[TOPIC_DEBUG] 6️⃣ Fallback to JD nice_to_have_skills: {tech_topics}")
+
+            # If still empty, provide generic topics
+            if not tech_topics:
+                tech_topics = ["Technical Knowledge", "System Design", "Best Practices"]
+                print(f"[TOPIC_DEBUG] 7️⃣ Fallback to generic topics: {tech_topics}")
+        else:
+            # ✅ EXPLICIT TOPICS PROVIDED - Use them directly, NO fallback
+            print(f"[TOPIC_DEBUG] ✅ EXPLICIT TOPICS PROVIDED by recruiter - using ONLY these topics")
+            print(f"[TOPIC_DEBUG] 🚫 NO FALLBACK to JD skills - recruiter's choice takes priority")
+
+        print(f"[TOPIC_DEBUG] ✅ FINAL Technical topics being sent to AI: {tech_topics}")
+        print(f"[TOPIC_DEBUG] 📝 Topic count: {len(tech_topics)}")
+        print(f"{'='*80}\n")
 
         rounds.append({
             "type": "technical",
@@ -1118,7 +1570,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             "suggested_topics": tech_topics,
         })
 
-    # Include coding round info - let the agent decide if it's truly needed
+    # Include coding round info - ALWAYS if enabled, with default languages if needed
     if assessment_model.coding_enabled:
         detected_languages = []
         if jd_model:
@@ -1128,13 +1580,46 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
 
         languages = assessment_model.coding_languages or detected_languages or []
 
+        # ==================== COMPILER AVAILABILITY CHECK ====================
+        # List of languages that have compilers (can execute code via Piston API)
+        # These match the LANGUAGE_VERSIONS dictionary in candidate.py
+        compiler_languages = [
+            "python", "python3",
+            "javascript", "js",
+            "java",
+            "typescript", "ts",
+            "cpp", "c++", "c",
+            "csharp", "cs",
+            "go",
+            "rust",
+            "ruby",
+            "php",
+            "kotlin",
+            "swift",
+            "sql"
+        ]
+
+        # Filter languages to only those with compilers
+        languages_with_compilers = [
+            lang for lang in languages
+            if lang.lower() in compiler_languages
+        ]
+
+        # ✅ FIX: If NO languages specified, use default popular languages
+        if not languages_with_compilers:
+            print(f"[COMPILER-CHECK] ⚠️  No languages specified for coding round - using defaults")
+            languages_with_compilers = ["python", "javascript", "java"]  # Default languages
+            print(f"[COMPILER-CHECK] ℹ️  Default languages: {languages_with_compilers}")
+
+        print(f"[COMPILER-CHECK] ✅ Coding round enabled - languages: {languages_with_compilers}")
+
         # Use provided topics OR generate generic coding topics
         coding_topics = assessment_model.coding_topics
         if not coding_topics:
             # Generate coding topics based on languages
-            if languages:
+            if languages_with_compilers:
                 # Use language-specific topics
-                coding_topics = [f"{lang} Programming" for lang in languages]
+                coding_topics = [f"{lang.title()} Programming" for lang in languages_with_compilers[:3]]
                 coding_topics.extend(["Data Structures", "Algorithms"])
             else:
                 # Generic coding topics
@@ -1150,8 +1635,9 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             "enabled": True,
             "weightage_percent": assessment_model.coding_percentage,
             "suggested_topics": coding_topics,
-            "suggested_languages": list(set(languages)) if languages else [],
+            "suggested_languages": list(set(languages_with_compilers)),
         })
+        print(f"[COMPILER-CHECK] ✅ Coding round added with {assessment_model.coding_percentage}% weight")
 
     return {
         "total_duration_minutes": assessment_model.duration_minutes,

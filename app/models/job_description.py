@@ -101,8 +101,12 @@ class JobDescription(Base):
     published_at = Column(DateTime)
     current_version = Column(Integer, default=1)  # Tracks current published version number
 
-    # Vector embedding for AI Talent Match (requires pgvector extension)
-    # embedding = Column(Vector(1536))
+    # Vector embedding for AI Talent Match (stored as JSONB for portability)
+    embedding = Column(JSONB, nullable=True)  # 384-dim vector as JSON array
+    embedding_model_name = Column(String(100), nullable=True, default="bge-small-en-v1.5")
+    embedding_model_version = Column(String(20), nullable=True, default="1.5")
+    embedding_created_at = Column(DateTime, nullable=True)
+    embedding_text_hash = Column(String(64), nullable=True)  # SHA256 hash of text used for embedding
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -112,7 +116,8 @@ class JobDescription(Base):
     # created_by_user relationship removed for multi-db
     # locations relationship removed - query separately due to schema isolation FK issues
     resume_scores = relationship("ResumeScore", back_populates="job_description", cascade="all, delete-orphan")
-    assessments = relationship("Assessment", back_populates="job_description", cascade="all, delete-orphan")
+    # DATA RETENTION: Assessments are independent - don't cascade delete when JD is deleted
+    assessments = relationship("Assessment", back_populates="job_description")
     ai_match_sessions = relationship("AITalentMatchSession", back_populates="job_description", cascade="all, delete-orphan")
 
 

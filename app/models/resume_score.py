@@ -88,13 +88,13 @@ class ResumeScore(Base):
 
     @property
     def match_status(self):
-        # First, try to get AI-determined match status from scoring_details
+        # Try to get AI-determined match status from scoring_details first
         if self.scoring_details and isinstance(self.scoring_details, dict):
             ai_status = self.scoring_details.get("_match_status")
             if ai_status:
                 return ai_status
 
-        # Fallback to threshold-based calculation if no AI status stored
+        # Fallback to score-based thresholds (aligned with odoo_scoring.py)
         if self.overall_score:
             score = float(self.overall_score)
             if score >= 70:

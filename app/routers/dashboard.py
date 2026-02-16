@@ -21,6 +21,8 @@ router = APIRouter(prefix="/dashboard", tags=["Dashboard"])
 
 class DashboardStats(BaseModel):
     total_resumes: int
+    my_resumes: int = 0  # Resumes uploaded by current user
+    internal_db_resumes: int = 0  # All tenant resumes (internal database)
     resumes_this_week: int
     total_jds: int
     active_jds: int  # Published JDs
@@ -157,8 +159,6 @@ async def get_dashboard(
     - Available AI interview units
     - Recently created/updated JDs
     """
-    from app.services.usage_tracking import check_quota_external
-
     tenant_id = current_user.tenant_id
     now = datetime.utcnow()
     week_ago = now - timedelta(days=7)
@@ -168,6 +168,17 @@ async def get_dashboard(
         select(func.count(Resume.id)).where(Resume.tenant_id == tenant_id)
     )
     total_resumes = total_resumes_result.scalar() or 0
+
+    # My Resumes: uploaded by current user
+    my_resumes_result = await db.execute(
+        select(func.count(Resume.id)).where(
+            and_(Resume.tenant_id == tenant_id, Resume.uploaded_by == current_user.id)
+        )
+    )
+    my_resumes = my_resumes_result.scalar() or 0
+
+    # Internal DB resumes: all tenant resumes (same as total_resumes)
+    internal_db_resumes = total_resumes
 
     resumes_this_week_result = await db.execute(
         select(func.count(Resume.id)).where(
@@ -295,63 +306,123 @@ async def get_dashboard(
     ]
 
     # ==========================================
-    # JD02A: Get Subscription Units
+    # JD02A: Get Subscription Units from /quota-status API (single call)
     # ==========================================
     subscription_units = None
     try:
-        ru_quota = await check_quota_external(
-            tenant_id=str(tenant_id),
-            quota_type="RU",
-        )
-        rs_quota = await check_quota_external(
-            tenant_id=str(tenant_id),
-            quota_type="RS",
-        )
-        as_quota = await check_quota_external(
-            tenant_id=str(tenant_id),
-            quota_type="AS",
-        )
-        aiu_quota = await check_quota_external(
-            tenant_id=str(tenant_id),
-            quota_type="AIU",
-        )
-        max_seats_quota = await check_quota_external(
-            tenant_id=str(tenant_id),
-            quota_type="max_seats",
-        )
+        import httpx
+        from app.config import settings
 
-        def build_unit_availability(quota_data: dict) -> UnitAvailability:
-            remaining = quota_data.get("remaining", 0)
-            limit = quota_data.get("limit", 0)
-            used = quota_data.get("used", 0)
-            is_unlimited = quota_data.get("is_unlimited", False) or remaining == -1 or limit == -1
-
-            if is_unlimited:
-                return UnitAvailability(
-                    available=999999,
-                    used=used if used != -1 else 0,
-                    limit=999999,
-                    is_unlimited=True,
-                    percentage_used=0.0,
-                )
-            else:
-                available = remaining if remaining >= 0 else 0
-                pct = (used / limit * 100) if limit > 0 else 0.0
-                return UnitAvailability(
-                    available=available,
-                    used=used,
-                    limit=limit,
-                    is_unlimited=False,
-                    percentage_used=round(pct, 1),
+        ADMIN_API_URL = settings.ADMIN_API_URL
+        if ADMIN_API_URL:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                response = await client.get(
+                    f"{ADMIN_API_URL}/external/usage/{tenant_id}/quota-status"
                 )
 
-        subscription_units = SubscriptionUnits(
-            RU=build_unit_availability(ru_quota),
-            RS=build_unit_availability(rs_quota),
-            AS=build_unit_availability(as_quota),
-            AIU=build_unit_availability(aiu_quota),
-            max_seats=build_unit_availability(max_seats_quota),
-        )
+                if response.status_code == 200:
+                    api_response = response.json()
+                    quota_data = api_response.get("data", api_response)
+                    quotas = quota_data.get("quotas", {})
+
+                    print(f"[DASHBOARD] /quota-status response for tenant {tenant_id}: quota keys={list(quotas.keys())}")
+
+                    def build_unit_from_quota(q: dict) -> UnitAvailability:
+                        """Build UnitAvailability from /quota-status quota object."""
+                        sub = q.get("subscription", {})
+                        addon = q.get("addon", {})
+
+                        raw_limit = sub.get("limit", 0)
+                        is_unlimited = raw_limit == "unlimited" or raw_limit == -1
+
+                        # Subscription limit
+                        if is_unlimited:
+                            sub_limit = -1
+                        elif isinstance(raw_limit, (int, float)):
+                            sub_limit = int(raw_limit)
+                        elif isinstance(raw_limit, str) and raw_limit.isdigit():
+                            sub_limit = int(raw_limit)
+                        else:
+                            sub_limit = 0
+
+                        # Addon purchased
+                        addon_purchased = addon.get("total_purchased", 0)
+                        if isinstance(addon_purchased, str) and addon_purchased.isdigit():
+                            addon_purchased = int(addon_purchased)
+                        elif not isinstance(addon_purchased, (int, float)):
+                            addon_purchased = 0
+                        else:
+                            addon_purchased = int(addon_purchased)
+
+                        # Total limit = subscription + addon
+                        total_limit = -1 if is_unlimited else sub_limit + addon_purchased
+
+                        # Used from API (source of truth)
+                        used = sub.get("used", 0)
+                        if isinstance(used, str) and used.isdigit():
+                            used = int(used)
+                        elif isinstance(used, (int, float)):
+                            used = int(used)
+                        else:
+                            used = 0
+
+                        # Total remaining from API (accounts for subscription + addon)
+                        total_remaining = q.get("total_remaining")
+                        if total_remaining is not None:
+                            if isinstance(total_remaining, str) and total_remaining.lower() == "unlimited":
+                                total_remaining = -1
+                            elif isinstance(total_remaining, (int, float)):
+                                total_remaining = int(total_remaining)
+                            elif isinstance(total_remaining, str) and total_remaining.lstrip('-').isdigit():
+                                total_remaining = int(total_remaining)
+                            else:
+                                total_remaining = max(0, total_limit - used) if total_limit != -1 else -1
+                        else:
+                            total_remaining = max(0, total_limit - used) if total_limit != -1 else -1
+
+                        if is_unlimited:
+                            return UnitAvailability(
+                                available=999999,
+                                used=used,
+                                limit=999999,
+                                is_unlimited=True,
+                                percentage_used=0.0,
+                            )
+                        else:
+                            available = max(0, total_remaining) if total_remaining >= 0 else 0
+                            pct = (used / total_limit * 100) if total_limit > 0 else 0.0
+                            return UnitAvailability(
+                                available=available,
+                                used=used,
+                                limit=total_limit,
+                                is_unlimited=False,
+                                percentage_used=round(pct, 1),
+                            )
+
+                    # Build max_seats with ACTUAL user count instead of quota tracking
+                    max_seats_quota = quotas.get("max_seats", {})
+                    max_seats_data = build_unit_from_quota(max_seats_quota)
+
+                    # Override the 'used' field with actual active user count
+                    max_seats_data.used = active_users
+
+                    # Recalculate percentage based on actual user count
+                    if not max_seats_data.is_unlimited and max_seats_data.limit > 0:
+                        max_seats_data.percentage_used = round((active_users / max_seats_data.limit) * 100, 1)
+                        max_seats_data.available = max(0, max_seats_data.limit - active_users)
+
+                    subscription_units = SubscriptionUnits(
+                        RU=build_unit_from_quota(quotas.get("RU", {})),
+                        RS=build_unit_from_quota(quotas.get("RS", {})),
+                        AS=build_unit_from_quota(quotas.get("AS", {})),
+                        AIU=build_unit_from_quota(quotas.get("AIU", {})),
+                        max_seats=max_seats_data,
+                    )
+                    print(f"[DASHBOARD] Subscription units built successfully (max_seats uses actual user count: {active_users})")
+                else:
+                    print(f"[DASHBOARD] /quota-status returned {response.status_code}")
+        else:
+            print(f"[DASHBOARD] ADMIN_API_URL not configured")
     except Exception as e:
         print(f"[JD02A] Error fetching subscription units: {e}")
         # Continue without subscription units if fetch fails
@@ -423,6 +494,8 @@ async def get_dashboard(
 
     stats = DashboardStats(
         total_resumes=total_resumes,
+        my_resumes=my_resumes,
+        internal_db_resumes=internal_db_resumes,
         resumes_this_week=resumes_this_week,
         total_jds=total_jds,
         active_jds=active_jds,

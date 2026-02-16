@@ -132,28 +132,87 @@ class PermissionCodes:
     JD_READ = "jd:read"
     JD_UPDATE = "jd:update"
     JD_DELETE = "jd:delete"
+    JD_ARCHIVE = "jd:archive"
+    JD_DISABLE = "jd:disable"
 
-    # Resumes
+    # Resume Scoring
+    SCORING_READ = "scoring:read"
+    SCORING_SCORE = "scoring:score"
+    SCORING_EXPORT = "scoring:export"
+    SCORING_DOWNLOAD = "scoring:download"
+    SCORING_DELETE = "scoring:delete"
+
+    # AI Talent Match
+    AI_MATCH_READ = "ai_match:read"
+    AI_MATCH_RUN = "ai_match:run"
+    AI_MATCH_APPLY = "ai_match:apply"
+    AI_MATCH_DELETE = "ai_match:delete"
+    AI_MATCH_EXPORT = "ai_match:export"
+
+    # My Resumes
+    MY_RESUMES_READ = "my_resumes:read"
+    MY_RESUMES_UPLOAD = "my_resumes:upload"
+    MY_RESUMES_DELETE = "my_resumes:delete"
+    MY_RESUMES_ARCHIVE = "my_resumes:archive"
+    MY_RESUMES_APPLY_ASSESSMENT = "my_resumes:apply_assessment"
+
+    # Internal Database
+    INTERNAL_DB_READ = "internal_db:read"
+    INTERNAL_DB_UPLOAD = "internal_db:upload"
+    INTERNAL_DB_DELETE = "internal_db:delete"
+    INTERNAL_DB_ARCHIVE = "internal_db:archive"
+    INTERNAL_DB_APPLY_ASSESSMENT = "internal_db:apply_assessment"
+
+    # Resumes (Legacy)
     RESUMES_CREATE = "resumes:create"
     RESUMES_READ = "resumes:read"
     RESUMES_UPDATE = "resumes:update"
     RESUMES_DELETE = "resumes:delete"
-
-    # Internal Database
-    INTERNAL_DB_READ = "internal_db:read"
 
     # Assessments
     ASSESSMENTS_CREATE = "assessments:create"
     ASSESSMENTS_READ = "assessments:read"
     ASSESSMENTS_UPDATE = "assessments:update"
     ASSESSMENTS_DELETE = "assessments:delete"
+    ASSESSMENTS_ARCHIVE = "assessments:archive"
+    ASSESSMENTS_INVITE = "assessments:invite"
+    ASSESSMENTS_REVIEW = "assessments:review"
+    ASSESSMENTS_EXPORT = "assessments:export"
 
     # Analytics
     ANALYTICS_READ = "analytics:read"
 
+    # Billing
+    BILLING_READ = "billing:read"
+    CURRENT_PLAN_READ = "current_plan:read"
+    CURRENT_PLAN_UPGRADE = "current_plan:upgrade"
+    USAGE_READ = "usage:read"
+    USAGE_UPGRADE = "usage:upgrade"
+    USAGE_EXPORT = "usage:export"
+    PAYMENT_METHODS_READ = "payment_methods:read"
+    PAYMENT_METHODS_CREATE = "payment_methods:create"
+    PAYMENT_METHODS_UPDATE = "payment_methods:update"
+    PAYMENT_METHODS_DELETE = "payment_methods:delete"
+    BILLING_HISTORY_VIEW = "billing_history:view"
+    REFUND_HISTORY_VIEW = "refund_history:view"
+    DISPUTE_HISTORY_VIEW = "dispute_history:view"
+
     # Settings
     SETTINGS_READ = "settings:read"
     SETTINGS_UPDATE = "settings:update"
+    GENERAL_SETTINGS_READ = "general_settings:read"
+    GENERAL_SETTINGS_UPDATE = "general_settings:update"
+    PERMISSIONS_ROLES_READ = "permissions_roles:read"
+    PERMISSIONS_ROLES_UPDATE = "permissions_roles:update"
+    API_MANAGEMENT_READ = "api_management:read"
+    API_MANAGEMENT_UPDATE = "api_management:update"
+    BRANDING_READ = "branding:read"
+    BRANDING_UPDATE = "branding:update"
+
+    # Support
+    SUPPORT_READ = "support:read"
+    SECURITY_SETTINGS_READ = "security_settings:read"
+    SECURITY_SETTINGS_UPDATE = "security_settings:update"
 
     # Users
     USERS_CREATE = "users:create"
@@ -171,11 +230,27 @@ class PermissionCodes:
 # Module definitions for frontend grouping
 PERMISSION_MODULES = {
     "jd": "Job Descriptions",
-    "resumes": "Resumes",
+    "scoring": "Resume Scoring",
+    "ai_match": "AI Talent Match",
+    "my_resumes": "My Resumes",
     "internal_db": "Internal Database",
+    "resumes": "Resumes",
     "assessments": "Assessments",
     "analytics": "Analytics",
+    "billing": "Billing",
+    "current_plan": "Current Plan",
+    "usage": "Usage & Quotas",
+    "payment_methods": "Payment Methods",
+    "billing_history": "Billing History",
+    "refund_history": "Refund History",
+    "dispute_history": "Dispute History",
     "settings": "Settings",
+    "general_settings": "General Settings",
+    "permissions_roles": "Permissions & Roles",
+    "api_management": "API Management",
+    "branding": "Branding & White Label",
+    "support": "Support",
+    "security_settings": "Security Settings",
     "users": "Users",
     "roles": "Roles",
 }

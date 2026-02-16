@@ -50,7 +50,18 @@ from app.services.activity_logging import (
 )
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, require_permission,  require_rbac_permission,CurrentUser, get_tenant_db
+from app.dependencies import (
+    get_current_user,
+    require_permission,
+    require_rbac_permission,
+    require_tenant_admin,
+    CurrentUser,
+    get_tenant_db,
+    block_billing_manager_operational,
+    block_billing_manager_write,
+    block_viewer_operation,
+    get_client_ip,
+)
 from app.models.job_description import JDStatus
 
 router = APIRouter()
@@ -433,14 +444,14 @@ async def list_job_descriptions(
     # Pass status as lowercase string value
     status_str = status.value.lower() if status else None
 
-    # JD02B: Filter by creator if source='my-jds'
-    created_by = current_user.id if source == "my-jds" else None
+    # All roles see all tenant JDs (same as tenant_admin)
+    created_by = None
 
     items, total = await jd_service.list_jds(
         tenant_id=current_user.tenant_id,
         status=status_str,
         search=search,
-        created_by=created_by,  # JD02B: Pass creator filter
+        created_by=created_by,
         sort_by=sort_by,  # JD04: Pass sort order
         page=page,
         page_size=page_size,
@@ -487,7 +498,7 @@ async def list_job_descriptions(
 @router.get("/generate-stream")
 async def generate_job_description_stream(
     prompt: str = Query(..., min_length=10, description="Job description generation prompt"),
-    current_user: CurrentUser = Depends(get_current_user),
+    current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
 ):
     """
     Generate a job description using AI with SSE streaming.
@@ -621,6 +632,8 @@ async def create_job_description(
     request: JDCreate,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:create")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_creation", "create")),  # RBAC05: Block Viewer
 ):
     """
     Create a new job description as draft.
@@ -658,7 +671,7 @@ async def create_job_description(
             entity_type="job_description",
             entity_id=jd_id_val,
             details={"title": jd_title_str, "jd_number": jd_number_str},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -892,6 +905,8 @@ async def update_job_description(
     request: JDUpdate,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_update", "update")),  # RBAC05: Block Viewer
 ):
     """
     Update a job description.
@@ -934,6 +949,7 @@ async def publish_job_description(
     http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_publish", "update")),  # RBAC05
 ):
     """
     Publish a job description, making it available for scoring and assessments.
@@ -992,7 +1008,7 @@ async def publish_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str, "jd_number": jd_number_str},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -1016,11 +1032,12 @@ async def publish_job_description(
 async def archive_job_description(
     jd_id: UUID,
     http_request: Request,
-    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
+    current_user: CurrentUser = Depends(require_tenant_admin),  # Only Tenant Admin can archive
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Archive a job description.
+    Only Tenant Admin can archive JDs.
     """
     jd_service = JDService(tenant_db, isolation_type=current_user.isolation_type)
     jd = await jd_service.archive_jd(jd_id, current_user.tenant_id)
@@ -1042,7 +1059,7 @@ async def archive_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -1064,13 +1081,13 @@ async def archive_job_description(
 @router.post("/{jd_id}/disable", response_model=JDResponse)
 async def disable_job_description(
     jd_id: UUID,
-    current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
+    current_user: CurrentUser = Depends(require_tenant_admin),  # AC1: Only Tenant Admin can disable
     tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Disable a job description.
 
-    AC1: Only Tenant Admin Can Disable
+    AC1: Only Tenant Admin Can Disable ✅ ENFORCED
     AC2: JD Status Changes to "Disabled"
     AC3: Disabled JDs Must Be Removed from All Modules
 
@@ -1098,6 +1115,7 @@ async def republish_job_description(
     http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:update")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_republish", "update")),  # RBAC05
 ):
     """
     Republish an edited JD that hasn't been used yet.
@@ -1140,7 +1158,7 @@ async def republish_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={"title": jd_title_str, "jd_number": jd_number_str, "version": jd_version, "action_type": "republish"},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )
@@ -1199,6 +1217,8 @@ async def delete_job_description(
     http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("jd:delete")),
     tenant_db: AsyncSession = Depends(get_tenant_db),
+    _billing: CurrentUser = Depends(block_billing_manager_operational),  # RBAC03: Block Billing Manager
+    _viewer: CurrentUser = Depends(block_viewer_operation("jd_deletion", "delete")),  # RBAC05: Block Viewer
 ):
     """
     Delete a job description (only drafts can be deleted).
@@ -1222,7 +1242,7 @@ async def delete_job_description(
             entity_type="job_description",
             entity_id=jd_id,
             details={},
-            ip_address=http_request.client.host if http_request.client else None,
+            ip_address=get_client_ip(http_request),
             user_agent=http_request.headers.get("user-agent"),
             auto_commit=True,
         )

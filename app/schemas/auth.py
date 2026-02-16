@@ -124,8 +124,10 @@ class PermissionsResponse(BaseModel):
     can_manage_usage: Optional[bool] = False
 
     # RBAC06: Feature flags permissions
+    can_view_scoring: Optional[bool] = False  # View scoring results
     can_run_scoring: Optional[bool] = False
     can_run_ai_interviews: Optional[bool] = False
+    can_view_ai_match: Optional[bool] = False  # View AI match results
     can_run_ai_match: Optional[bool] = False
     can_bulk_operations: Optional[bool] = False
     can_export: Optional[bool] = False
@@ -205,6 +207,15 @@ class UserUpdate(BaseModel):
     can_access_internal_db: Optional[bool] = None
     can_create_assessments: Optional[bool] = None
     can_view_analytics: Optional[bool] = None
+    # Feature flags
+    can_view_scoring: Optional[bool] = None
+    can_run_scoring: Optional[bool] = None
+    can_run_ai_interviews: Optional[bool] = None
+    can_view_ai_match: Optional[bool] = None
+    can_run_ai_match: Optional[bool] = None
+    can_bulk_operations: Optional[bool] = None
+    can_export: Optional[bool] = None
+    can_api_access: Optional[bool] = None
 
 
 class RefreshTokenRequest(BaseModel):
@@ -246,3 +257,18 @@ class ResetPasswordRequest(BaseModel):
 class ResetPasswordResponse(BaseModel):
     success: bool
     message: str
+
+
+# 2FA Login Schemas
+class TwoFactorRequiredResponse(BaseModel):
+    """Response when 2FA is required during login"""
+    requires_2fa: bool = True
+    temp_token: str  # Temporary token to complete 2FA verification
+    message: str = "Two-factor authentication required"
+    user_email: str  # For display purposes
+
+
+class Verify2FALoginRequest(BaseModel):
+    """Request to verify 2FA code during login"""
+    temp_token: str
+    otp_code: str = Field(..., min_length=6, max_length=6, pattern=r'^\d{6}$')

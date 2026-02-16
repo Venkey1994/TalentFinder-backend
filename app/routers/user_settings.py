@@ -155,6 +155,11 @@ class Enable2FAResponse(BaseModel):
     message: str
 
 
+class Disable2FARequest(BaseModel):
+    """Disable 2FA request - requires OTP confirmation"""
+    verification_code: str
+
+
 # ========================================================================
 # Helper Functions
 # ========================================================================
@@ -617,6 +622,48 @@ async def update_user_settings(
 # Password Change Endpoint
 # ========================================================================
 
+async def _invalidate_all_user_sessions(tenant_db, user_id: str) -> None:
+    """Invalidate all sessions for a user after password change"""
+    try:
+        sql = text("""
+            UPDATE user_sessions
+            SET is_valid = false
+            WHERE user_id = :user_id AND is_valid = true
+        """)
+        await tenant_db.execute(sql, {"user_id": user_id})
+        await tenant_db.commit()
+        print(f"[DEBUG] Invalidated all sessions for user {user_id}")
+    except Exception as e:
+        print(f"[DEBUG] Error invalidating sessions (non-critical): {e}")
+
+
+async def _detect_password_column(tenant_db, schema_name: str = None) -> str:
+    """Detect which password column exists in the users table"""
+    table_schema = schema_name if schema_name else 'public'
+    try:
+        result = await tenant_db.execute(text("""
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = :schema
+            AND table_name = 'users'
+            AND column_name IN ('password_hash', 'hashed_password', 'password')
+        """), {"schema": table_schema})
+        cols = [row[0] for row in result.fetchall()]
+        print(f"[DEBUG] Password change - Found password columns: {cols}")
+
+        # Prefer password_hash, then hashed_password, then password
+        if 'password_hash' in cols:
+            return 'password_hash'
+        elif 'hashed_password' in cols:
+            return 'hashed_password'
+        elif 'password' in cols:
+            return 'password'
+    except Exception as e:
+        print(f"[DEBUG] Password change - Error detecting password column: {e}")
+
+    return 'password'  # Default fallback
+
+
 @router.post("/change-password")
 async def change_password(
     request: ChangePasswordRequest,
@@ -624,6 +671,77 @@ async def change_password(
     db: AsyncSession = Depends(get_db),
 ):
     """Change current user's password"""
+    auth_service = AuthService(db)
+
+    # Check if user is a tenant admin (password stored in tenants table)
+    if current_user.is_tenant_admin:
+        print(f"[DEBUG] Password change - User is tenant admin, checking tenants table")
+        try:
+            # Get current password from tenants table
+            sql = text("SELECT password FROM tenants WHERE id = :tenant_id")
+            result = await db.execute(sql, {"tenant_id": current_user.tenant_id})
+            row = result.fetchone()
+
+            if not row:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Tenant not found"
+                )
+
+            if not row[0]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No password set for this account"
+                )
+
+            # Verify current password
+            if not auth_service.verify_password(request.current_password, row[0]):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Current password is incorrect"
+                )
+
+            # Hash new password
+            new_password_hash = auth_service.hash_password(request.new_password)
+
+            # Update password in tenants table
+            update_sql = text("""
+                UPDATE tenants
+                SET password = :password, updated_at = CURRENT_TIMESTAMP
+                WHERE id = :tenant_id
+            """)
+            await db.execute(update_sql, {
+                "password": new_password_hash,
+                "tenant_id": current_user.tenant_id
+            })
+            await db.commit()
+
+            # Invalidate all sessions for tenant admin (sessions are in tenant DB)
+            if current_user.database_name:
+                try:
+                    async with TenantDatabaseManager.get_tenant_session_with_schema(
+                        database_name=current_user.database_name,
+                        schema_name=current_user.schema_name,
+                        database_host=current_user.database_host,
+                        database_port=current_user.database_port,
+                        isolation_type=current_user.isolation_type or "SCHEMA"
+                    ) as tenant_db:
+                        await _invalidate_all_user_sessions(tenant_db, str(current_user.id))
+                except Exception as e:
+                    print(f"[DEBUG] Error invalidating tenant admin sessions (non-critical): {e}")
+
+            return {"message": "Password changed successfully"}
+
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"[DEBUG] Error changing tenant admin password: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=f"Failed to change password: {str(e)}"
+            )
+
+    # Regular user - password stored in tenant's users table
     if not current_user.database_name:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -638,8 +756,12 @@ async def change_password(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
+            # Detect the correct password column name
+            pwd_column = await _detect_password_column(tenant_db, current_user.schema_name)
+            print(f"[DEBUG] Password change - Using password column: {pwd_column}")
+
             # Get current password hash
-            sql = text("SELECT password FROM users WHERE id = :user_id")
+            sql = text(f"SELECT {pwd_column} FROM users WHERE id = :user_id")
             result = await tenant_db.execute(sql, {"user_id": current_user.id})
             row = result.fetchone()
 
@@ -649,8 +771,13 @@ async def change_password(
                     detail="User not found"
                 )
 
+            if not row[0]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No password set for this account"
+                )
+
             # Verify current password
-            auth_service = AuthService(db)
             if not auth_service.verify_password(request.current_password, row[0]):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -660,10 +787,10 @@ async def change_password(
             # Hash new password
             new_password_hash = auth_service.hash_password(request.new_password)
 
-            # Update password
-            update_sql = text("""
+            # Update password using the same column name
+            update_sql = text(f"""
                 UPDATE users
-                SET password = :password, updated_at = CURRENT_TIMESTAMP
+                SET {pwd_column} = :password, updated_at = CURRENT_TIMESTAMP
                 WHERE id = :user_id
             """)
             await tenant_db.execute(update_sql, {
@@ -671,6 +798,9 @@ async def change_password(
                 "user_id": current_user.id
             })
             await tenant_db.commit()
+
+            # Invalidate all user sessions after password change
+            await _invalidate_all_user_sessions(tenant_db, str(current_user.id))
 
             return {"message": "Password changed successfully"}
 
@@ -834,9 +964,10 @@ async def verify_2fa(
 
 @router.post("/disable-2fa")
 async def disable_2fa(
+    request: Disable2FARequest,
     current_user: CurrentUser = Depends(get_current_user),
 ):
-    """Disable two-factor authentication for current user"""
+    """Disable two-factor authentication for current user - requires OTP verification"""
     if not current_user.database_name:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -844,6 +975,8 @@ async def disable_2fa(
         )
 
     try:
+        import pyotp
+
         async with TenantDatabaseManager.get_tenant_session_with_schema(
             database_name=current_user.database_name,
             schema_name=current_user.schema_name,
@@ -851,14 +984,43 @@ async def disable_2fa(
             database_port=current_user.database_port,
             isolation_type=current_user.isolation_type or "SCHEMA"
         ) as tenant_db:
+            # Get stored secret to verify OTP
             sql = text("""
+                SELECT two_factor_secret, two_factor_enabled FROM user_settings
+                WHERE user_id = :user_id
+            """)
+            result = await tenant_db.execute(sql, {"user_id": current_user.id})
+            row = result.fetchone()
+
+            if not row or not row[0]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="2FA is not enabled for this account"
+                )
+
+            if not row[1]:  # two_factor_enabled is False
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="2FA is not currently enabled"
+                )
+
+            # Verify OTP code before disabling
+            totp = pyotp.TOTP(row[0])
+            if not totp.verify(request.verification_code):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid verification code"
+                )
+
+            # OTP verified - now disable 2FA
+            update_sql = text("""
                 UPDATE user_settings
                 SET two_factor_enabled = false,
                     two_factor_secret = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE user_id = :user_id
             """)
-            await tenant_db.execute(sql, {"user_id": current_user.id})
+            await tenant_db.execute(update_sql, {"user_id": current_user.id})
             await tenant_db.commit()
 
             return {
@@ -866,6 +1028,13 @@ async def disable_2fa(
                 "message": "Two-factor authentication disabled"
             }
 
+    except ImportError:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="2FA module not installed"
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"[DEBUG] Error disabling 2FA: {e}")
         raise HTTPException(

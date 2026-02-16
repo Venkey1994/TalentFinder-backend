@@ -15,9 +15,12 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.unit_pool import UnitPoolService, UnitPoolError, InsufficientUnitsError
-from app.dependencies import get_current_user, require_tenant_admin, CurrentUser
+from app.dependencies import get_current_user, get_client_ip, require_tenant_admin, CurrentUser, enforce_read_only_check
 from app.models.tenant import Tenant
 from app.models.unit_pool import UnitType
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
+from app.services.plan_downgrade import ReadOnlyModeException
 
 router = APIRouter()
 
@@ -405,6 +408,121 @@ async def get_consumption_history(
         },
     )
     await db.commit()
+
+    # If unit_consumption_logs has no data, fall back to audit_logs in tenant schema
+    # This handles the case where TenantUnitPool was never allocated (common for trials/new tenants)
+    if not history and current_user.database_name:
+        try:
+            import asyncpg
+            from app.config import settings as app_settings
+
+            # Connect directly via asyncpg (avoids auto-migration issues)
+            db_host = current_user.database_host or app_settings.DATABASE_HOST
+            db_port = current_user.database_port or app_settings.DATABASE_PORT
+            db_name = current_user.database_name
+            schema_name = current_user.schema_name
+
+            print(f"[UNIT-POOL] Fallback: querying audit_logs from {db_name}.{schema_name or 'public'}")
+
+            conn = await asyncpg.connect(
+                host=db_host,
+                port=db_port,
+                user=app_settings.DATABASE_USER,
+                password=app_settings.DATABASE_PASSWORD,
+                database=db_name,
+                timeout=10,
+            )
+            try:
+                # Set search_path for schema isolation
+                if schema_name:
+                    await conn.execute(f'SET search_path TO "{schema_name}", public')
+
+                # Build query
+                where_parts = ["a.units_consumed > 0", "a.unit_type IS NOT NULL"]
+                query_params = []
+                param_idx = 1
+
+                if unit_type:
+                    where_parts.append(f"a.unit_type = ${param_idx}")
+                    query_params.append(unit_type)
+                    param_idx += 1
+                if user_id:
+                    where_parts.append(f"a.user_id = ${param_idx}::uuid")
+                    query_params.append(user_id)
+                    param_idx += 1
+                if start_date:
+                    where_parts.append(f"a.created_at >= ${param_idx}")
+                    query_params.append(start_date)
+                    param_idx += 1
+                if end_date:
+                    where_parts.append(f"a.created_at <= ${param_idx}")
+                    query_params.append(end_date)
+                    param_idx += 1
+                if status and status.upper() == "SUCCESS":
+                    where_parts.append("a.action NOT LIKE '%_failed'")
+                    where_parts.append("a.action != 'quota_exhausted'")
+                    where_parts.append("a.action != 'user_limit_exceeded'")
+
+                where_clause = " AND ".join(where_parts)
+
+                # Count total
+                count_sql = f"SELECT COUNT(*) FROM audit_logs a WHERE {where_clause}"
+                total_count = await conn.fetchval(count_sql, *query_params)
+
+                # Get records (JOIN users to get name/email)
+                data_sql = f"""
+                    SELECT a.id, a.action, a.entity_type, a.entity_id, a.user_id,
+                           a.units_consumed, a.unit_type, a.details, a.created_at,
+                           u.full_name AS user_name, u.email AS user_email
+                    FROM audit_logs a
+                    LEFT JOIN users u ON a.user_id = u.id
+                    WHERE {where_clause}
+                    ORDER BY a.created_at DESC
+                    LIMIT ${param_idx} OFFSET ${param_idx + 1}
+                """
+                query_params.extend([limit, offset])
+                rows = await conn.fetch(data_sql, *query_params)
+
+                history = []
+                for row in rows:
+                    import json
+                    details = json.loads(row['details']) if row['details'] and isinstance(row['details'], str) else (row['details'] or {})
+                    actual_units = details.get("units_consumed_actual", row['units_consumed']) if isinstance(details, dict) else row['units_consumed']
+                    entity_name = None
+                    if isinstance(details, dict):
+                        entity_name = details.get("candidate_name") or details.get("file_name") or details.get("jd_title")
+                    history.append({
+                        "id": str(row['id']),
+                        "unit_type": row['unit_type'],
+                        "units_consumed": float(actual_units) if actual_units else float(row['units_consumed']),
+                        "status": "SUCCESS",
+                        "user_id": str(row['user_id']) if row['user_id'] else None,
+                        "user_email": row['user_email'],
+                        "user_name": row['user_name'],
+                        "entity_type": row['entity_type'],
+                        "entity_id": str(row['entity_id']) if row['entity_id'] else None,
+                        "entity_name": entity_name,
+                        "balance_before": details.get("balance_before") if isinstance(details, dict) else None,
+                        "balance_after": details.get("balance_after") if isinstance(details, dict) else None,
+                        "created_at": row['created_at'].isoformat() if row['created_at'] else None,
+                        "source": "audit_logs",
+                    })
+
+                return {
+                    "items": history,
+                    "total": total_count or 0,
+                    "limit": limit,
+                    "offset": offset,
+                    "visibility": visibility,
+                    "source": "audit_logs",
+                    "note": "Consumption data sourced from audit logs" if history else None,
+                }
+            finally:
+                await conn.close()
+        except Exception as fallback_err:
+            print(f"[UNIT-POOL] Audit log fallback failed: {fallback_err}")
+            import traceback
+            traceback.print_exc()
 
     return {
         "items": history,
@@ -1274,7 +1392,7 @@ async def admin_adjust_units(
             notes=data.notes,
             reference_type=data.reference_type,
             reference_id=data.reference_id,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return {
@@ -1315,7 +1433,7 @@ async def admin_set_units(
             actor_name=current_user.name,
             reason=data.reason,
             notes=data.notes,
-            ip_address=request.client.host if request.client else None,
+            ip_address=get_client_ip(request),
         )
 
         return {
@@ -1650,6 +1768,34 @@ async def admin_approve_addon_request(
             approval_notes=data.approval_notes,
         )
 
+        # Log audit entry for addon purchase approval (Usage & Billing visibility)
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=addon.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.ADDON_PURCHASE,
+                entity_type="addon",
+                entity_id=addon.id,
+                details={
+                    "addon_type": "unit_topup",
+                    "unit_type": addon.unit_type,
+                    "requested_units": float(addon.requested_units),
+                    "approved_units": float(addon.approved_units) if addon.approved_units else float(addon.requested_units),
+                    "status": addon.status,
+                    "valid_until": addon.valid_until.isoformat(),
+                    "approval_notes": data.approval_notes,
+                    "source": "unit_pool_addon",
+                },
+                ip_address=get_client_ip(request),
+                user_agent=request.headers.get("user-agent"),
+                units_consumed=int(addon.approved_units) if addon.approved_units else int(addon.requested_units),
+                unit_type=addon.unit_type,
+                auto_commit=True,
+            )
+        except Exception as audit_err:
+            print(f"[UNIT_POOL] Addon approval audit log failed (non-blocking): {audit_err}")
+
         return {
             "success": True,
             "addon_id": str(addon.id),
@@ -1829,6 +1975,20 @@ async def consume_units(
     Consume units from the tenant's pool.
     Called internally by feature services (Resume Scoring, Assessment, AI Interview).
     """
+    # PS06: Check if tenant is in read-only mode (downgrade enforcement)
+    try:
+        await enforce_read_only_check(current_user, f"unit_consumption_{data.unit_type}", db)
+    except ReadOnlyModeException as e:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "READ_ONLY_MODE",
+                "message": e.message,
+                "violations": e.violations,
+                "action_attempted": f"unit_consumption_{data.unit_type}",
+            }
+        )
+
     if data.unit_type not in ["RS", "AS", "AIU"]:
         raise HTTPException(status_code=400, detail="Invalid unit type. Must be RS, AS, or AIU")
 
@@ -1850,7 +2010,7 @@ async def consume_units(
         entity_name=data.entity_name,
         job_description_id=UUID(data.job_description_id) if data.job_description_id else None,
         candidate_id=UUID(data.candidate_id) if data.candidate_id else None,
-        ip_address=request.client.host if request.client else None,
+        ip_address=get_client_ip(request),
         user_agent=request.headers.get("user-agent"),
         request_id=request.headers.get("x-request-id"),
     )
@@ -1866,6 +2026,33 @@ async def consume_units(
                 "code": "INSUFFICIENT_UNITS",
             }
         )
+
+    # Log audit entry for Usage & Billing visibility
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.USAGE_RECORDED,
+            entity_type="quota",
+            entity_id=UUID(data.entity_id) if data.entity_id else None,
+            details={
+                "unit_type": data.unit_type,
+                "units_consumed": data.units,
+                "entity_type": data.entity_type,
+                "entity_name": data.entity_name,
+                "remaining_units": remaining,
+                "source": "unit_pool",
+            },
+            ip_address=get_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            units_consumed=int(data.units),
+            unit_type=data.unit_type,
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        # Don't fail the main operation if audit logging fails
+        print(f"[UNIT_POOL] Audit log failed (non-blocking): {audit_err}")
 
     return ConsumeUnitsResponse(
         success=True,
@@ -2330,6 +2517,176 @@ async def get_my_teams_usage_summary(
     }
 
 
+@router.get("/teams/{team_id}/members/usage", tags=["Unit Pool - Team Usage"])
+async def get_team_members_usage(
+    team_id: str,
+    request: Request,
+    days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Team Member Individual Usage: Get usage breakdown by individual members within a team.
+
+    Role-Based Access:
+    - Tenant Admin: Can view any team's member usage
+    - Standard User: Cannot view individual member usage (privacy)
+
+    Returns usage data for ALL team members, including those with zero consumption.
+    This provides complete visibility of active and inactive members in the team.
+    """
+    tenant_id = str(current_user.tenant_id)
+    if not tenant_id:
+        raise HTTPException(status_code=400, detail="Tenant ID required")
+
+    from app.middleware.unit_visibility import (
+        check_tenant_status_for_visibility,
+        get_visibility_level,
+        VisibilityLevel,
+        log_data_access,
+    )
+    from sqlalchemy import select
+
+    # Check tenant status
+    result = await db.execute(
+        select(Tenant.status).where(Tenant.id == UUID(tenant_id))
+    )
+    tenant_status = result.scalar_one_or_none()
+
+    is_allowed, error_message = check_tenant_status_for_visibility(tenant_status)
+    if not is_allowed:
+        raise HTTPException(status_code=403, detail=error_message)
+
+    # Only Tenant Admin can view member-level usage
+    visibility = get_visibility_level(current_user.role)
+    if visibility != VisibilityLevel.FULL:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "INSUFFICIENT_PERMISSIONS",
+                "message": "Only Tenant Admin can view individual member usage data.",
+            }
+        )
+
+    # Get team member usage from consumption logs
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+
+    from sqlalchemy import text
+
+    # Query to get ALL team members with their usage (including zero-usage users)
+    # LEFT JOIN ensures all team members appear, even those without consumption logs
+    query = text("""
+        WITH team_member_info AS (
+            SELECT DISTINCT
+                tm.user_id,
+                u.email as user_email,
+                u.full_name as user_name
+            FROM team_members tm
+            JOIN users u ON tm.user_id = u.id
+            WHERE tm.team_id = :team_id
+        )
+        SELECT
+            tmi.user_id,
+            tmi.user_email,
+            tmi.user_name,
+            ucl.unit_type,
+            COUNT(ucl.id) as consumption_count,
+            COALESCE(SUM(CAST(ucl.units_consumed AS NUMERIC)), 0) as total_consumed,
+            MAX(ucl.created_at) as last_activity
+        FROM team_member_info tmi
+        LEFT JOIN unit_consumption_logs ucl ON
+            tmi.user_id = ucl.user_id
+            AND ucl.tenant_id = :tenant_id
+            AND ucl.team_id = :team_id
+            AND ucl.status = 'SUCCESS'
+            AND ucl.created_at >= :start_date
+            AND ucl.created_at <= :end_date
+        GROUP BY tmi.user_id, tmi.user_email, tmi.user_name, ucl.unit_type
+        ORDER BY total_consumed DESC
+    """)
+
+    result = await db.execute(query, {
+        "tenant_id": UUID(tenant_id),
+        "team_id": UUID(team_id),
+        "start_date": start_date,
+        "end_date": end_date,
+    })
+    rows = result.fetchall()
+
+    # Aggregate by user (includes zero-usage users from LEFT JOIN)
+    members_usage = {}
+    for row in rows:
+        user_id = str(row[0])
+        if user_id not in members_usage:
+            members_usage[user_id] = {
+                "user_id": user_id,
+                "user_email": row[1],
+                "user_name": row[2] or "Unknown User",
+                "by_type": {},
+                "total_consumed": 0,
+                "total_actions": 0,
+                "last_activity": None,
+            }
+
+        unit_type = row[3]
+        consumption_count = row[4]
+        total_consumed = float(row[5])
+        last_activity = row[6]
+
+        # Only add unit_type data if unit_type is not NULL (NULL means no consumption for this user)
+        if unit_type:
+            members_usage[user_id]["by_type"][unit_type] = {
+                "consumption_count": consumption_count,
+                "total_consumed": total_consumed,
+            }
+            members_usage[user_id]["total_consumed"] += total_consumed
+            members_usage[user_id]["total_actions"] += consumption_count
+
+            if last_activity and (
+                members_usage[user_id]["last_activity"] is None or
+                last_activity > members_usage[user_id]["last_activity"]
+            ):
+                members_usage[user_id]["last_activity"] = last_activity
+
+    # Convert last_activity to ISO format
+    for member in members_usage.values():
+        if member["last_activity"]:
+            member["last_activity"] = member["last_activity"].isoformat()
+
+    # Get team name
+    team_result = await db.execute(
+        text("SELECT name FROM teams WHERE id = :team_id AND tenant_id = :tenant_id"),
+        {"team_id": UUID(team_id), "tenant_id": UUID(tenant_id)}
+    )
+    team_row = team_result.fetchone()
+    team_name = team_row[0] if team_row else "Unknown Team"
+
+    # Audit log
+    await log_data_access(
+        db=db,
+        tenant_id=UUID(tenant_id),
+        user_id=current_user.id,
+        user_role=current_user.role,
+        data_scope="team_members_usage",
+        endpoint=f"/teams/{team_id}/members/usage",
+        filters_applied={"days": days, "team_id": team_id},
+    )
+    await db.commit()
+
+    return {
+        "team_id": team_id,
+        "team_name": team_name,
+        "reporting_scope": "team_members",
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat(),
+        },
+        "members": list(members_usage.values()),
+        "total_members": len(members_usage),
+    }
+
+
 # =============================================================================
 # MANUAL REFUND & CORRECTION LOGGING ENDPOINTS
 # =============================================================================
@@ -2390,7 +2747,7 @@ async def process_manual_refund(
     service = UnitPoolService(db)
 
     # Get request metadata
-    request_ip = request.client.host if request.client else None
+    request_ip = get_client_ip(request)
     request_id = request.headers.get("X-Request-ID")
 
     try:
@@ -2491,7 +2848,7 @@ async def create_refund_correction(
     service = UnitPoolService(db)
 
     # Get request metadata
-    request_ip = request.client.host if request.client else None
+    request_ip = get_client_ip(request)
     request_id = request.headers.get("X-Request-ID")
 
     try:

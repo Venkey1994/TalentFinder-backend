@@ -14,7 +14,7 @@ from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.dependencies import get_current_user, CurrentUser
+from app.dependencies import get_current_user, get_client_ip, CurrentUser
 from app.services.consent import ConsentService, ConsentError, ConsentNotGivenError
 
 
@@ -91,7 +91,7 @@ async def log_consent(
     service = ConsentService(db)
 
     # Get client info
-    ip_address = request.client.host if request.client else "unknown"
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent", "unknown")
     request_id = request.headers.get("X-Request-ID")
 
@@ -266,7 +266,7 @@ async def get_consent_logs(
             raise HTTPException(status_code=400, detail="Invalid end_date format. Use YYYY-MM-DD")
 
     # Log access for audit
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent")
     await service.log_consent_access(
         tenant_id=tenant_id,
@@ -407,7 +407,7 @@ async def get_consent_log_detail(
     service = ConsentService(db)
 
     # Log access
-    ip_address = request.client.host if request.client else None
+    ip_address = get_client_ip(request)
     user_agent = request.headers.get("User-Agent")
     await service.log_consent_access(
         tenant_id=tenant_id,

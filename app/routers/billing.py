@@ -17,6 +17,8 @@ from app.dependencies import get_current_user, CurrentUser
 from app.database import get_db
 from app.tenant_db import TenantDatabaseManager
 from app.config import settings
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 
 router = APIRouter()
 
@@ -145,6 +147,36 @@ async def get_billing_history(
 
             print(f"[BILLING] Found {len(transactions)} transactions (total: {total})")
 
+            # Log audit for billing history access
+            try:
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    current_user.database_name,
+                    current_user.schema_name,
+                    current_user.database_host,
+                    current_user.database_port,
+                    current_user.isolation_type or "DATABASE",
+                ) as audit_db:
+                    await log_audit(
+                        db=audit_db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.BILLING_DATA_ACCESSED,
+                        entity_type="billing",
+                        details={
+                            "operation": "billing_history_viewed",
+                            "transaction_count": len(transactions),
+                            "filters": {
+                                "transaction_type": transaction_type,
+                                "status": status,
+                                "limit": limit,
+                                "offset": offset,
+                            },
+                        },
+                        auto_commit=True,
+                    )
+            except Exception as audit_err:
+                print(f"[BILLING] Audit log failed (non-fatal): {audit_err}")
+
             return {
                 "status": "success",
                 "data": {
@@ -204,6 +236,24 @@ async def get_invoice_details(
             row = result.fetchone()
 
             if not row:
+                # Log audit for invoice not found
+                try:
+                    await log_audit(
+                        db=tenant_db,
+                        tenant_id=current_user.tenant_id,
+                        user_id=current_user.id,
+                        action=AuditAction.INVOICE_VIEWED,
+                        entity_type="billing",
+                        details={
+                            "operation": "invoice_view_failed",
+                            "invoice_number": invoice_number,
+                            "error": "Invoice not found",
+                        },
+                        auto_commit=True,
+                    )
+                except Exception as audit_err:
+                    print(f"[BILLING] Audit log failed (non-fatal): {audit_err}")
+
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=f"Invoice {invoice_number} not found"
@@ -214,6 +264,25 @@ async def get_invoice_details(
                 text("SELECT company_name, billing_address, billing_city, billing_zip, billing_country FROM company_settings LIMIT 1")
             )
             company_row = company_result.fetchone()
+
+            # Log audit for successful invoice view
+            try:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.INVOICE_VIEWED,
+                    entity_type="billing",
+                    details={
+                        "operation": "invoice_viewed",
+                        "invoice_number": invoice_number,
+                        "transaction_type": row[4],  # transaction_type
+                        "total_amount": float(row[10]) if row[10] else 0,  # total_amount
+                    },
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                print(f"[BILLING] Audit log failed (non-fatal): {audit_err}")
 
             return {
                 "status": "success",
@@ -297,6 +366,24 @@ async def get_billing_summary(
                 {"tenant_id": current_user.tenant_id}
             )
             row = result.fetchone()
+
+            # Log audit for billing summary access
+            try:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.USAGE_SUMMARY_VIEWED,
+                    entity_type="billing",
+                    details={
+                        "operation": "billing_summary_viewed",
+                        "total_transactions": row[0] if row else 0,
+                        "total_paid": float(row[1]) if row and row[1] else 0,
+                    },
+                    auto_commit=True,
+                )
+            except Exception as audit_err:
+                print(f"[BILLING] Audit log failed (non-fatal): {audit_err}")
 
             return {
                 "status": "success",

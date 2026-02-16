@@ -24,14 +24,17 @@ from app.schemas.auth import (
     VerifyResetOTPResponse,
     ResetPasswordRequest,
     ResetPasswordResponse,
+    TwoFactorRequiredResponse,
+    Verify2FALoginRequest,
 )
 from app.services.auth import AuthService
 from app.services.password_reset import PasswordResetService
 from app.services.email import send_password_reset_otp, verify_password_reset_otp
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
-from app.dependencies import get_current_user, CurrentUser
+from app.dependencies import get_current_user, get_tenant_db, CurrentUser, get_client_ip
 from app.services.activity_logging import log_login, log_logout, log_activity_async
+from app.tenant_db import TenantDatabaseManager
 
 
 def log_login_failed(email: str, reason: str, error_message: str, ip_address: str = None):
@@ -52,11 +55,295 @@ def log_login_failed(email: str, reason: str, error_message: str, ip_address: st
     )
 from app.models.user import User
 import re
+import json
+from sqlalchemy import text as sql_text_import
 
 router = APIRouter()
 
 
-@router.post("/login", response_model=LoginResponse)
+async def get_location_from_ip(ip_address: str) -> str:
+    """Get location from IP address using free geolocation API"""
+    import httpx
+
+    if not ip_address or ip_address in ['127.0.0.1', 'localhost', '::1']:
+        return "Local Network"
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            # Using ip-api.com (free, no API key needed)
+            response = await client.get(f"http://ip-api.com/json/{ip_address}?fields=city,regionName,country,status")
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("status") == "success":
+                    city = data.get("city", "")
+                    region = data.get("regionName", "")
+                    country = data.get("country", "")
+
+                    # Build location string
+                    parts = [p for p in [city, region, country] if p]
+                    if parts:
+                        return ", ".join(parts)
+    except Exception as e:
+        print(f"[SESSION] IP geolocation error: {e}")
+
+    return "Unknown Location"
+
+
+async def create_user_session(
+    tenant_db,
+    user_id: str,
+    refresh_token: str,
+    ip_address: str = None,
+    user_agent: str = None,
+    expires_at = None
+):
+    """Create a new session record for a user after login"""
+    from sqlalchemy import text
+    from datetime import datetime, timedelta
+    import uuid
+
+    print(f"[SESSION] Creating session for user_id: {user_id}, IP: {ip_address}")
+
+    # Parse user agent to get device info
+    device_info = parse_user_agent_for_device(user_agent) if user_agent else "Unknown Device"
+    print(f"[SESSION] Device info: {device_info}")
+
+    # Get location from IP address
+    location = await get_location_from_ip(ip_address)
+    print(f"[SESSION] Location: {location}")
+
+    # Create table if it doesn't exist (inline to avoid transaction issues)
+    try:
+        create_table_sql = text("""
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id UUID NOT NULL,
+                refresh_token VARCHAR(512),
+                is_valid BOOLEAN DEFAULT true,
+                device_info VARCHAR(255),
+                ip_address VARCHAR(50),
+                location VARCHAR(255),
+                user_agent TEXT,
+                is_current BOOLEAN DEFAULT false,
+                last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                expires_at TIMESTAMP,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await tenant_db.execute(create_table_sql)
+        await tenant_db.commit()
+        print("[SESSION] Table user_sessions ensured")
+    except Exception as table_error:
+        print(f"[SESSION] Table creation note: {table_error}")
+        # Table might already exist, continue
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
+    # Create session record
+    session_id = uuid.uuid4()
+    insert_sql = text("""
+        INSERT INTO user_sessions (
+            id, user_id, refresh_token, is_valid, device_info,
+            ip_address, location, user_agent, is_current, last_active_at, expires_at, created_at
+        ) VALUES (
+            :id, :user_id, :refresh_token, true, :device_info,
+            :ip_address, :location, :user_agent, true, CURRENT_TIMESTAMP, :expires_at, CURRENT_TIMESTAMP
+        )
+        RETURNING id
+    """)
+
+    try:
+        result = await tenant_db.execute(insert_sql, {
+            "id": session_id,
+            "user_id": user_id,
+            "refresh_token": refresh_token[:100] if refresh_token else None,
+            "device_info": device_info,
+            "ip_address": ip_address,
+            "location": location,
+            "user_agent": user_agent[:500] if user_agent else None,
+            "expires_at": expires_at or (datetime.utcnow() + timedelta(days=30)),
+        })
+        await tenant_db.commit()
+        print(f"[SESSION] Successfully created session {session_id} for user {user_id}")
+        return session_id
+    except Exception as e:
+        print(f"[SESSION] Error creating session: {e}")
+        import traceback
+        traceback.print_exc()
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+        return None
+
+
+async def ensure_sessions_table_exists(tenant_db):
+    """Create user_sessions table if it doesn't exist in current schema"""
+    from sqlalchemy import text
+
+    # Use CREATE TABLE IF NOT EXISTS - this is schema-aware when search_path is set
+    create_sql = text("""
+        CREATE TABLE IF NOT EXISTS user_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            user_id UUID NOT NULL,
+            refresh_token VARCHAR(512),
+            is_valid BOOLEAN DEFAULT true,
+            device_info VARCHAR(255),
+            ip_address VARCHAR(50),
+            location VARCHAR(255),
+            user_agent TEXT,
+            is_current BOOLEAN DEFAULT false,
+            last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            expires_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    try:
+        await tenant_db.execute(create_sql)
+        await tenant_db.commit()
+        print("[SESSION] Table user_sessions ensured to exist")
+    except Exception as e:
+        print(f"[SESSION] Table creation error: {e}")
+        import traceback
+        traceback.print_exc()
+        # Try to rollback and continue
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
+
+def parse_user_agent_for_device(user_agent: str) -> str:
+    """Parse user agent string to extract device info"""
+    if not user_agent:
+        return "Unknown Device"
+
+    browser = "Unknown"
+    os_info = "Unknown"
+
+    # Detect browser
+    if "Chrome" in user_agent and "Edg" not in user_agent:
+        browser = "Chrome"
+    elif "Firefox" in user_agent:
+        browser = "Firefox"
+    elif "Safari" in user_agent and "Chrome" not in user_agent:
+        browser = "Safari"
+    elif "Edg" in user_agent:
+        browser = "Edge"
+    elif "MSIE" in user_agent or "Trident" in user_agent:
+        browser = "Internet Explorer"
+
+    # Detect OS
+    if "Windows" in user_agent:
+        os_info = "Windows"
+    elif "Mac OS X" in user_agent or "Macintosh" in user_agent:
+        os_info = "macOS"
+    elif "Linux" in user_agent:
+        os_info = "Linux"
+    elif "Android" in user_agent:
+        os_info = "Android"
+    elif "iPhone" in user_agent:
+        os_info = "iOS"
+    elif "iPad" in user_agent:
+        os_info = "iPadOS"
+
+    return f"{browser} on {os_info}"
+
+
+async def invalidate_user_session(tenant_db, user_id: str, refresh_token: str = None):
+    """Invalidate a user's session on logout"""
+    from sqlalchemy import text
+
+    if refresh_token:
+        # Invalidate specific session by token
+        sql = text("""
+            UPDATE user_sessions
+            SET is_valid = false
+            WHERE user_id = :user_id
+              AND refresh_token LIKE :token_pattern
+        """)
+        await tenant_db.execute(sql, {
+            "user_id": user_id,
+            "token_pattern": f"{refresh_token[:50]}%"
+        })
+    else:
+        # Invalidate all sessions for user
+        sql = text("""
+            UPDATE user_sessions
+            SET is_valid = false
+            WHERE user_id = :user_id AND is_valid = true
+        """)
+        await tenant_db.execute(sql, {"user_id": user_id})
+
+    await tenant_db.commit()
+
+
+def create_temp_2fa_token(user_id: str, tenant_id: str, email: str, login_response_json: str) -> str:
+    """Create a temporary token for 2FA verification that encodes the pending login response"""
+    from jose import jwt
+    from datetime import datetime, timedelta
+    from app.config import settings
+
+    expire = datetime.utcnow() + timedelta(minutes=5)  # 5 minute expiry
+    payload = {
+        "sub": user_id,
+        "tenant_id": tenant_id,
+        "email": email,
+        "login_data": login_response_json,
+        "exp": expire,
+        "type": "2fa_temp",
+    }
+    return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def decode_temp_2fa_token(token: str) -> dict:
+    """Decode and validate a temporary 2FA token"""
+    from jose import jwt, JWTError
+    from app.config import settings
+
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        if payload.get("type") != "2fa_temp":
+            return None
+        return payload
+    except JWTError:
+        return None
+
+
+async def check_user_2fa_status(tenant, user_id) -> tuple:
+    """
+    Check if user has 2FA enabled.
+    Returns (two_factor_enabled, two_factor_secret)
+    """
+    from sqlalchemy import text
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            tenant.database_name,
+            tenant.schema_name,
+            tenant.database_host,
+            tenant.database_port,
+            tenant.isolation_type or "DATABASE"
+        ) as tenant_db:
+            sql = text("""
+                SELECT two_factor_enabled, two_factor_secret
+                FROM user_settings
+                WHERE user_id = :user_id
+            """)
+            result = await tenant_db.execute(sql, {"user_id": user_id})
+            row = result.fetchone()
+
+            if row and row[0]:  # two_factor_enabled is True
+                return (True, row[1])
+            return (False, None)
+    except Exception as e:
+        print(f"[2FA] Error checking 2FA status: {e}")
+        return (False, None)
+
+
+@router.post("/login")
 async def login(
     request: LoginRequest,
     req: Request,
@@ -85,7 +372,7 @@ async def login(
                     "reason": result.code.value,
                     "error_message": result.message
                 },
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -96,7 +383,7 @@ async def login(
             email=request.email,
             reason=result.code.value,
             error_message=result.message,
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
         )
 
         # Return user-friendly error message based on error code
@@ -105,29 +392,142 @@ async def login(
             detail=result.message,
         )
 
-    # Log successful login
+    # Log successful login to tenant database
     try:
-        await log_audit(
-            db=db,
-            tenant_id=result.user.tenant_id,
-            user_id=result.user.id,
-            action=AuditAction.LOGIN,
-            entity_type="user",
-            entity_id=result.user.id,
-            details={"email": request.email},
-            ip_address=req.client.host if req.client else None,
-            user_agent=req.headers.get("user-agent"),
-            auto_commit=True,
+        from sqlalchemy import text
+        # Get tenant database connection info from landlord DB
+        tenant_result = await db.execute(
+            text("""
+                SELECT database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": result.user.tenant_id}
         )
+        tenant_row = tenant_result.fetchone()
+
+        if tenant_row:
+            db_name, schema_name, db_host, db_port, isolation_type = tenant_row
+            # Use tenant database session for audit logging
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                db_name, schema_name, db_host, db_port, isolation_type or "DATABASE"
+            ) as tenant_db:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=result.user.tenant_id,
+                    user_id=result.user.id,
+                    action=AuditAction.LOGIN,
+                    entity_type="user",
+                    entity_id=result.user.id,
+                    details={"email": request.email},
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                )
+                print(f"[AUDIT] Successfully logged login for {request.email} to tenant DB")
+        else:
+            print(f"[AUDIT] Tenant not found for audit logging: {result.user.tenant_id}")
     except Exception as e:
         print(f"[AUDIT] Failed to log login: {e}")
+        import traceback
+        traceback.print_exc()
+
+    # Check if user has 2FA enabled BEFORE logging successful login
+    # We need to get tenant info to query user_settings
+    try:
+        from sqlalchemy import text as sql_text
+        tenant_result = await db.execute(
+            sql_text("""
+                SELECT id, database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": result.user.tenant_id}
+        )
+        tenant_row = tenant_result.fetchone()
+
+        if tenant_row:
+            from types import SimpleNamespace
+            tenant_for_2fa = SimpleNamespace(
+                id=tenant_row[0],
+                database_name=tenant_row[1],
+                schema_name=tenant_row[2],
+                database_host=tenant_row[3],
+                database_port=tenant_row[4],
+                isolation_type=tenant_row[5]
+            )
+
+            two_factor_enabled, two_factor_secret = await check_user_2fa_status(tenant_for_2fa, result.user.id)
+
+            if two_factor_enabled and two_factor_secret:
+                print(f"[2FA] User {result.user.email} has 2FA enabled, requiring OTP verification")
+
+                # Store the login response as JSON to return after 2FA verification
+                login_response_dict = {
+                    "user": result.user.model_dump(mode='json'),
+                    "tenant_name": result.tenant_name,
+                    "tokens": result.tokens.model_dump(),
+                    "pending_payment": result.pending_payment,
+                    "pending_payment_redirect": result.pending_payment_redirect,
+                }
+
+                temp_token = create_temp_2fa_token(
+                    user_id=str(result.user.id),
+                    tenant_id=str(result.user.tenant_id),
+                    email=result.user.email,
+                    login_response_json=json.dumps(login_response_dict)
+                )
+
+                return TwoFactorRequiredResponse(
+                    requires_2fa=True,
+                    temp_token=temp_token,
+                    message="Two-factor authentication required",
+                    user_email=result.user.email
+                )
+    except Exception as e:
+        print(f"[2FA] Error checking 2FA status: {e}")
+        import traceback
+        traceback.print_exc()
+        # Continue with normal login if 2FA check fails
+
+    # Create session record for the user
+    try:
+        from sqlalchemy import text as sql_text
+        tenant_result = await db.execute(
+            sql_text("""
+                SELECT database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": result.user.tenant_id}
+        )
+        tenant_row = tenant_result.fetchone()
+
+        if tenant_row:
+            db_name, schema_name, db_host, db_port, isolation_type = tenant_row
+            # Determine isolation type: use explicit value, or infer from schema_name
+            # If schema_name exists and is not 'public', use SCHEMA isolation
+            # Otherwise use DATABASE isolation (tables go in public schema)
+            if not isolation_type:
+                isolation_type = "SCHEMA" if (schema_name and schema_name != 'public') else "DATABASE"
+            print(f"[SESSION] Tenant DB config: db={db_name}, schema={schema_name}, isolation={isolation_type}")
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                db_name, schema_name, db_host, db_port, isolation_type
+            ) as tenant_db:
+                await create_user_session(
+                    tenant_db=tenant_db,
+                    user_id=str(result.user.id),
+                    refresh_token=result.tokens.refresh_token,
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                )
+    except Exception as e:
+        print(f"[SESSION] Failed to create session record: {e}")
+        # Don't fail login if session creation fails
 
     # Log activity to control plane (fire-and-forget)
     log_login(
         tenant_id=result.user.tenant_id,
         user_id=result.user.id,
         user_email=result.user.email,
-        ip_address=req.client.host if req.client else None,
+        ip_address=get_client_ip(req),
     )
 
     return result
@@ -136,6 +536,7 @@ async def login(
 @router.post("/login/form", response_model=LoginResponse)
 async def login_form(
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    req: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """
@@ -151,7 +552,208 @@ async def login_form(
             detail=result.message,
         )
 
+    # Log successful login to tenant database
+    try:
+        from sqlalchemy import text
+        tenant_result = await db.execute(
+            text("""
+                SELECT database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": result.user.tenant_id}
+        )
+        tenant_row = tenant_result.fetchone()
+
+        if tenant_row:
+            db_name, schema_name, db_host, db_port, isolation_type = tenant_row
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                db_name, schema_name, db_host, db_port, isolation_type or "DATABASE"
+            ) as tenant_db:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=result.user.tenant_id,
+                    user_id=result.user.id,
+                    action=AuditAction.LOGIN,
+                    entity_type="user",
+                    entity_id=result.user.id,
+                    details={"email": form_data.username},
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log form login: {e}")
+
     return result
+
+
+@router.post("/verify-2fa-login", response_model=LoginResponse)
+async def verify_2fa_login(
+    request: Verify2FALoginRequest,
+    req: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Verify 2FA OTP code during login process.
+    After successful password authentication, if user has 2FA enabled,
+    they receive a temporary token. This endpoint verifies the OTP and
+    returns the full login response.
+    """
+    # Decode the temporary token
+    payload = decode_temp_2fa_token(request.temp_token)
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired verification token. Please login again.",
+        )
+
+    user_id = payload.get("sub")
+    tenant_id = payload.get("tenant_id")
+    email = payload.get("email")
+    login_data_json = payload.get("login_data")
+
+    if not all([user_id, tenant_id, login_data_json]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid verification token data",
+        )
+
+    # Get tenant info to verify 2FA
+    try:
+        from sqlalchemy import text as sql_text
+        tenant_result = await db.execute(
+            sql_text("""
+                SELECT id, database_name, schema_name, database_host, database_port, isolation_type
+                FROM tenants WHERE id = :tenant_id
+            """),
+            {"tenant_id": tenant_id}
+        )
+        tenant_row = tenant_result.fetchone()
+
+        if not tenant_row:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Tenant not found",
+            )
+
+        # Determine isolation type
+        db_name_2fa = tenant_row[1]
+        schema_name_2fa = tenant_row[2]
+        db_host_2fa = tenant_row[3]
+        db_port_2fa = tenant_row[4]
+        isolation_type_2fa = tenant_row[5]
+        if not isolation_type_2fa:
+            isolation_type_2fa = "SCHEMA" if (schema_name_2fa and schema_name_2fa != 'public') else "DATABASE"
+
+        # Get 2FA secret from user_settings
+        async with TenantDatabaseManager.get_tenant_session_with_schema(
+            db_name_2fa, schema_name_2fa, db_host_2fa, db_port_2fa, isolation_type_2fa
+        ) as tenant_db:
+            sql = sql_text("""
+                SELECT two_factor_secret
+                FROM user_settings
+                WHERE user_id = :user_id AND two_factor_enabled = true
+            """)
+            result = await tenant_db.execute(sql, {"user_id": user_id})
+            row = result.fetchone()
+
+            if not row or not row[0]:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="2FA is not enabled for this user",
+                )
+
+            # Verify the OTP code
+            try:
+                import pyotp
+                totp = pyotp.TOTP(row[0])
+                if not totp.verify(request.otp_code):
+                    # Log failed 2FA attempt
+                    try:
+                        await log_audit(
+                            db=tenant_db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.LOGIN_FAILED,
+                            entity_type="user",
+                            details={"email": email, "reason": "invalid_2fa_code"},
+                            ip_address=get_client_ip(req),
+                            user_agent=req.headers.get("user-agent"),
+                            auto_commit=True,
+                        )
+                    except Exception:
+                        pass
+
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Invalid verification code",
+                    )
+            except ImportError:
+                raise HTTPException(
+                    status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                    detail="2FA module not available",
+                )
+
+            # OTP verified - parse the stored login response
+            login_data = json.loads(login_data_json)
+
+            # Log successful 2FA verification
+            try:
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    action=AuditAction.LOGIN,
+                    entity_type="user",
+                    entity_id=user_id,
+                    details={"email": email, "2fa_verified": True},
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                )
+            except Exception as e:
+                print(f"[AUDIT] Failed to log 2FA login: {e}")
+
+            # Create session record for 2FA login
+            try:
+                await create_user_session(
+                    tenant_db=tenant_db,
+                    user_id=user_id,
+                    refresh_token=login_data["tokens"]["refresh_token"],
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                )
+            except Exception as e:
+                print(f"[SESSION] Failed to create session for 2FA login: {e}")
+
+        # Log activity to control plane
+        from uuid import UUID
+        log_login(
+            tenant_id=UUID(tenant_id),
+            user_id=UUID(user_id),
+            user_email=email,
+            ip_address=get_client_ip(req),
+        )
+
+        # Reconstruct the LoginResponse from stored data
+        return LoginResponse(
+            user=UserResponse(**login_data["user"]),
+            tenant_name=login_data["tenant_name"],
+            tokens=TokenResponse(**login_data["tokens"]),
+            pending_payment=login_data.get("pending_payment", False),
+            pending_payment_redirect=login_data.get("pending_payment_redirect"),
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[2FA] Error verifying 2FA login: {e}")
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to verify 2FA code",
+        )
 
 
 @router.post("/refresh", response_model=TokenResponse)
@@ -183,20 +785,46 @@ async def logout(
     """
     Logout current user and invalidate tokens.
     """
-    # Log logout
+    # Determine isolation type
+    isolation_type = current_user.isolation_type
+    if not isolation_type:
+        isolation_type = "SCHEMA" if (current_user.schema_name and current_user.schema_name != 'public') else "DATABASE"
+
+    # Log logout to tenant database and invalidate session
     try:
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.LOGOUT,
-            entity_type="user",
-            entity_id=current_user.id,
-            details={"email": current_user.email},
-            ip_address=req.client.host if req.client else None,
-            user_agent=req.headers.get("user-agent"),
-            auto_commit=True,
-        )
+        if current_user.database_name:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                isolation_type
+            ) as tenant_db:
+                # Log audit
+                await log_audit(
+                    db=tenant_db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.LOGOUT,
+                    entity_type="user",
+                    entity_id=current_user.id,
+                    details={"email": current_user.email},
+                    ip_address=get_client_ip(req),
+                    user_agent=req.headers.get("user-agent"),
+                    auto_commit=True,
+                )
+
+                # Invalidate ALL sessions for the user on logout
+                # (We can't match specific session since we store refresh_token but have access_token)
+                try:
+                    await invalidate_user_session(
+                        tenant_db=tenant_db,
+                        user_id=str(current_user.id),
+                        refresh_token=None  # None = invalidate all sessions
+                    )
+                    print(f"[SESSION] Invalidated all sessions for user {current_user.id}")
+                except Exception as e:
+                    print(f"[SESSION] Failed to invalidate session: {e}")
     except Exception as e:
         print(f"[AUDIT] Failed to log logout: {e}")
 
@@ -219,6 +847,7 @@ async def logout(
 async def get_current_user_info(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Get current authenticated user info.
@@ -282,13 +911,13 @@ async def get_current_user_info(
     custom_role_name = None
     custom_role_code = None
     try:
-        # Query user_roles to find custom role
-        result = await db.execute(
+        # Query user_roles to find custom role (must use tenant_db - table is in tenant schema)
+        result = await tenant_db.execute(
             text("""
                 SELECT r.code, r.name
                 FROM user_roles ur
                 JOIN roles r ON ur.role_id = r.id
-                WHERE ur.user_id = :user_id AND ur.is_active = true
+                WHERE ur.user_id = CAST(:user_id AS UUID) AND ur.is_active = true
                 ORDER BY ur.assigned_at DESC
                 LIMIT 1
             """),
@@ -381,8 +1010,10 @@ async def get_current_user_info(
             can_view_usage_granular=getattr(current_user, 'can_view_usage_granular', False),
             can_manage_usage=getattr(current_user, 'can_manage_usage', False),
             # Feature flags permissions
+            can_view_scoring=getattr(current_user, 'can_view_scoring', False),
             can_run_scoring=getattr(current_user, 'can_run_scoring', False),
             can_run_ai_interviews=getattr(current_user, 'can_run_ai_interviews', False),
+            can_view_ai_match=getattr(current_user, 'can_view_ai_match', False),
             can_run_ai_match=getattr(current_user, 'can_run_ai_match', False),
             can_bulk_operations=getattr(current_user, 'can_bulk_operations', False),
             can_export=getattr(current_user, 'can_export', False),
@@ -400,6 +1031,12 @@ async def get_current_user_info(
         suspension_notes=suspension_notes,
         suspended_at=suspended_at,
     )
+
+
+# ❌ REMOVED: /permission-version endpoint (was being called too frequently, causing performance issues)
+# The frontend now uses event-driven permission updates instead of polling
+# @router.get("/permission-version")
+# async def get_permission_version(...):
 
 
 @router.post("/change-password")
@@ -442,7 +1079,7 @@ async def change_password(
             entity_type="user",
             entity_id=current_user.id,
             details={"email": current_user.email},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -482,7 +1119,7 @@ async def forgot_password(
                 action=AuditAction.PASSWORD_RESET_RATE_LIMITED,
                 entity_type="user",
                 details={"email": email, "reason": "rate_limited"},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -501,7 +1138,7 @@ async def forgot_password(
     if user_type and user_data:
         # User found - send OTP
         full_name = user_data.get('full_name', '')
-        ip_address = req.client.host if req.client else None
+        ip_address = get_client_ip(req)
         user_agent = req.headers.get("user-agent")
 
         success, message = await send_password_reset_otp(
@@ -570,7 +1207,7 @@ async def verify_reset_otp(
                 action=AuditAction.PASSWORD_RESET_FAILED,
                 entity_type="user",
                 details={"email": email, "reason": "invalid_otp"},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -593,7 +1230,7 @@ async def verify_reset_otp(
             action=AuditAction.PASSWORD_RESET_OTP_VERIFIED,
             entity_type="user",
             details={"email": email},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
@@ -686,7 +1323,7 @@ async def reset_password(
                 action=AuditAction.PASSWORD_RESET_FAILED,
                 entity_type="user",
                 details={"email": email, "reason": "password_update_failed"},
-                ip_address=req.client.host if req.client else None,
+                ip_address=get_client_ip(req),
                 user_agent=req.headers.get("user-agent"),
             )
         except Exception:
@@ -706,7 +1343,7 @@ async def reset_password(
             action=AuditAction.PASSWORD_RESET_COMPLETED,
             entity_type="user",
             details={"email": email, "user_type": user_type},
-            ip_address=req.client.host if req.client else None,
+            ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
         )
     except Exception:
