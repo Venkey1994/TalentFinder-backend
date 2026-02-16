@@ -386,11 +386,16 @@ async def submit_matches_for_scoring(
     session_id: UUID,
     resume_ids: List[UUID],
     current_user: CurrentUser = Depends(require_rbac_permission("ai_match:run")),
+    scoring_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),  # RBAC: Requires scoring permission
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Submit selected AI Talent Match results for Resume Scoring.
     This is a shortcut to start scoring from match results.
+
+    **RBAC**: Requires BOTH permissions:
+    - ai_match:run (to access AI match results)
+    - scoring:score (to trigger resume scoring)
     """
     from app.services.resume_scoring import ScoringService
 

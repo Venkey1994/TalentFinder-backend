@@ -2916,6 +2916,15 @@ async def export_assessment_results(
     format: ExportFormat = Query(ExportFormat.EXCEL),
     include_details: bool = Query(False),
     columns: Optional[str] = Query(None, description="Comma-separated list of column IDs to include in export"),
+    # Filters
+    search: Optional[str] = Query(None, description="Search by candidate name or email"),
+    status_filter: Optional[str] = Query(None, description="Filter by status: completed, in_progress, pending"),
+    passed: Optional[bool] = Query(None, description="Filter by pass/fail status"),
+    score_min: Optional[float] = Query(None, description="Minimum score filter"),
+    score_max: Optional[float] = Query(None, description="Maximum score filter"),
+    # Sorting
+    sort_by: Optional[str] = Query(None, description="Sort field: name, score, status, date"),
+    sort_order: Optional[str] = Query('desc', description="Sort order: asc or desc"),
     current_user: CurrentUser = Depends(require_assessment_access),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -2932,6 +2941,16 @@ async def export_assessment_results(
     - columns: Comma-separated column IDs (e.g., "candidate,email,techScore,status")
                If not provided, all columns are exported.
                Available: candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, completed, duration
+
+    Filters:
+    - search: Search by candidate name or email
+    - status_filter: Filter by completion status (completed, in_progress, pending)
+    - passed: Filter by pass/fail (true/false)
+    - score_min, score_max: Filter by score range
+
+    Sorting:
+    - sort_by: Field to sort by (name, score, status, date)
+    - sort_order: Sort direction (asc/desc)
     """
     # Parse columns parameter
     enabled_columns = None
@@ -2941,13 +2960,30 @@ async def export_assessment_results(
 
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
-    content_type, data = await assessment_service.export_results(
-        assessment_id=assessment_id,
-        tenant_id=current_user.tenant_id,
-        format=format.value,
-        include_details=include_details,
-        enabled_columns=enabled_columns,
-    )
+    try:
+        content_type, data = await assessment_service.export_results(
+            assessment_id=assessment_id,
+            tenant_id=current_user.tenant_id,
+            format=format.value,
+            include_details=include_details,
+            enabled_columns=enabled_columns,
+            # Pass filters and sorting
+            search=search,
+            status_filter=status_filter,
+            passed=passed,
+            score_min=score_min,
+            score_max=score_max,
+            sort_by=sort_by,
+            sort_order=sort_order,
+        )
+    except Exception as e:
+        logger.error(f"[EXPORT] Error exporting results for assessment {assessment_id}: {type(e).__name__}: {e}")
+        import traceback
+        logger.error(f"[EXPORT] Traceback: {traceback.format_exc()}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to export assessment results: {str(e)}",
+        )
 
     if not data:
         raise HTTPException(
@@ -2964,8 +3000,12 @@ async def export_assessment_results(
     extension = extension_map.get(format.value, "csv")
 
     # Get assessment title for filename
-    assessment = await assessment_service.get_assessment(assessment_id, current_user.tenant_id)
-    filename = f"{assessment.title.replace(' ', '_')}_results.{extension}" if assessment else f"results.{extension}"
+    try:
+        assessment = await assessment_service.get_assessment(assessment_id, current_user.tenant_id)
+        filename = f"{assessment.title.replace(' ', '_')}_results.{extension}" if assessment else f"results.{extension}"
+    except Exception as e:
+        logger.warning(f"[EXPORT] Could not fetch assessment title for filename: {e}")
+        filename = f"results.{extension}"
 
     return StreamingResponse(
         io.BytesIO(data),

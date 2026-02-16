@@ -10,7 +10,7 @@ from uuid import UUID
 from datetime import datetime
 
 from app.database import get_db as get_main_db
-from app.dependencies import get_tenant_db, require_permission
+from app.dependencies import get_tenant_db, require_permission, require_rbac_permission, get_current_user, CurrentUser
 from app.models.user import User
 from app.models.resume_score import ResumeScore
 from app.utils.scoring_errors import (
@@ -63,7 +63,7 @@ class BulkRetryResponse(BaseModel):
 @router.post("/single", response_model=RetryResponse)
 async def retry_single_failed_scoring(
     request: RetryScoreRequest,
-    current_user: User = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),  # RBAC: Requires scoring permission
     tenant_db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
@@ -239,7 +239,7 @@ async def retry_single_failed_scoring(
 @router.post("/bulk", response_model=BulkRetryResponse)
 async def bulk_retry_failed_scoring(
     request: BulkRetryRequest,
-    current_user: User = Depends(require_permission("can_run_scoring")),
+    current_user: CurrentUser = Depends(require_rbac_permission("scoring:score")),  # RBAC: Requires scoring permission
     tenant_db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
 ):
