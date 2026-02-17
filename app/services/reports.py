@@ -694,7 +694,9 @@ class ReportService:
                 'candidate_answer': candidate_answer,
                 'correct_answer': correct_answer,
                 'is_correct': quiz.is_correct if quiz.is_correct is not None else False,
-                'score': float(quiz.score) if quiz.score else 0,
+                'score': float(quiz.score) if quiz.score else 0,  # Percentage score (0-100) for internal use
+                'points_earned': float(quiz.points_earned) if quiz.points_earned is not None else 0.0,  # Actual points earned (0-10)
+                'points_possible': float(quiz.points) if quiz.points else 10.0,  # Maximum points (default 10)
                 'ai_feedback': quiz.feedback,
             })
 

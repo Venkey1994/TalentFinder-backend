@@ -1033,44 +1033,10 @@ async def get_current_user_info(
     )
 
 
-@router.get("/permission-version")
-async def get_permission_version(
-    current_user: CurrentUser = Depends(get_current_user),
-    tenant_db: AsyncSession = Depends(get_tenant_db),
-):
-    """
-    ✅ NEW: Get current user's permission version
-    Used by frontend to detect if permissions have changed and need to refresh token
-    Returns a version number that increments when user's permissions are modified
-    """
-    from sqlalchemy import text
-
-    try:
-        # Get the latest update timestamp from BOTH user_roles AND users table
-        # This catches both role changes and direct permission updates
-        result = await tenant_db.execute(
-            text("""
-                SELECT GREATEST(
-                    COALESCE(EXTRACT(EPOCH FROM MAX(ur.assigned_at))::INTEGER, 0),
-                    COALESCE(EXTRACT(EPOCH FROM u.updated_at)::INTEGER, 0)
-                ) as version
-                FROM users u
-                LEFT JOIN user_roles ur ON u.id = ur.user_id AND ur.is_active = true
-                WHERE u.id = CAST(:user_id AS UUID)
-                GROUP BY u.updated_at
-            """),
-            {"user_id": str(current_user.id)}
-        )
-        row = result.fetchone()
-
-        # Use epoch timestamp as version number (changes when permissions or user updated)
-        version = row[0] if row and row[0] else 0
-
-        return {"permission_version": version}
-    except Exception as e:
-        print(f"[AUTH] Error getting permission version: {e}")
-        # Return 0 as fallback - will not trigger refresh
-        return {"permission_version": 0}
+# ❌ REMOVED: /permission-version endpoint (was being called too frequently, causing performance issues)
+# The frontend now uses event-driven permission updates instead of polling
+# @router.get("/permission-version")
+# async def get_permission_version(...):
 
 
 @router.post("/change-password")

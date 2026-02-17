@@ -1,9 +1,9 @@
 """
 Folder Router
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from typing import List
+from typing import List, Optional
 from uuid import UUID
 
 from app.schemas.resume import FolderCreate, FolderUpdate, FolderResponse
@@ -71,6 +71,33 @@ async def list_folders(
         tenant_id=current_user.tenant_id,
         user_id=current_user.id,
     )
+
+
+@router.get("/{folder_id}/deletion-info")
+async def get_folder_deletion_info(
+    folder_id: UUID,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get detailed info about what will be affected when deleting a folder.
+    Returns subfolder count, subfolder details (name + resume_count),
+    total resume count across folder + all descendants.
+    """
+    folder_service = FolderService(db)
+    info = await folder_service.get_folder_deletion_info(
+        folder_id=folder_id,
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+    )
+
+    if not info:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Folder not found",
+        )
+
+    return info
 
 
 @router.get("/{folder_id}", response_model=FolderResponse)
@@ -189,7 +216,7 @@ async def create_folder(
 async def update_folder(
     folder_id: UUID,
     request: FolderUpdate,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    current_user: CurrentUser = Depends(require_permission("can_update_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
@@ -265,17 +292,22 @@ async def update_folder(
     return folder
 
 
-@router.delete("/{folder_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/{folder_id}", status_code=status.HTTP_200_OK)
 async def delete_folder(
     folder_id: UUID,
-    move_resumes_to: UUID = None,
-    current_user: CurrentUser = Depends(require_permission("can_upload_resumes")),
+    move_resumes_to: Optional[UUID] = Query(None),
+    delete_subfolders: bool = Query(False),
+    delete_resumes: bool = Query(False),
+    current_user: CurrentUser = Depends(require_permission("can_delete_resumes")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Delete a folder.
-    Resumes in the folder will be moved to the specified folder or root.
-    User can only delete their own folders.
+    - move_resumes_to: Target folder ID for moving resumes
+    - delete_subfolders: If true, also delete all subfolders (not just promote them)
+    - delete_resumes: If true (with delete_subfolders), soft-delete all resumes instead of moving
+
+    Returns a summary of what was deleted/moved.
     """
     folder_service = FolderService(db)
 
@@ -287,14 +319,16 @@ async def delete_folder(
     )
     folder_name = existing_folder.name if existing_folder else "Unknown"
 
-    success = await folder_service.delete_folder(
+    result = await folder_service.delete_folder(
         folder_id=folder_id,
         tenant_id=current_user.tenant_id,
-        user_id=current_user.id,  # User isolation
+        user_id=current_user.id,
         move_resumes_to=move_resumes_to,
+        delete_subfolders=delete_subfolders,
+        delete_resumes=delete_resumes,
     )
 
-    if not success:
+    if not result:
         # Audit log: folder delete failure
         try:
             await log_audit(
@@ -323,6 +357,30 @@ async def delete_folder(
         folder_name=folder_name,
     )
 
+    # Audit log: folder deleted
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.FOLDER_DELETE,
+            entity_type="folder",
+            entity_id=folder_id,
+            details={
+                "folder_name": folder_name,
+                "move_resumes_to": str(move_resumes_to) if move_resumes_to else None,
+                "delete_subfolders": delete_subfolders,
+                "delete_resumes": delete_resumes,
+                "result": result,
+            },
+            auto_commit=True,
+        )
+    except Exception as audit_err:
+        logger.warning(f"[AUDIT] Failed to log folder delete: {audit_err}")
+
+    return result
+
+
 @router.post("/fix-counts")
 async def fix_folder_counts(
     current_user: CurrentUser = Depends(get_current_user),
@@ -335,13 +393,13 @@ async def fix_folder_counts(
     from sqlalchemy import select, update, func
     from app.models.folder import Folder
     from app.models.resume import Resume
-    
+
     # Get all folders for this tenant
     folders_result = await db.execute(
         select(Folder).where(Folder.tenant_id == current_user.tenant_id)
     )
     folders = folders_result.scalars().all()
-    
+
     fixed_folders = []
     for folder in folders:
         # Count active resumes in this folder
@@ -353,7 +411,7 @@ async def fix_folder_counts(
             )
         )
         correct_count = count_result.scalar() or 0
-        
+
         # Update if count is different
         if folder.resume_count != correct_count:
             await db.execute(
@@ -367,28 +425,10 @@ async def fix_folder_counts(
                 "old_count": folder.resume_count or 0,
                 "new_count": correct_count
             })
-    
+
     await db.commit()
-    
+
     return {
         "message": f"Fixed {len(fixed_folders)} folders",
         "fixed_folders": fixed_folders
     }
-
-    # Audit log: folder deleted
-    try:
-        await log_audit(
-            db=db,
-            tenant_id=current_user.tenant_id,
-            user_id=current_user.id,
-            action=AuditAction.FOLDER_DELETE,
-            entity_type="folder",
-            entity_id=folder_id,
-            details={
-                "folder_name": folder_name,
-                "move_resumes_to": str(move_resumes_to) if move_resumes_to else None,
-            },
-            auto_commit=True,
-        )
-    except Exception as audit_err:
-        logger.warning(f"[AUDIT] Failed to log folder delete: {audit_err}")

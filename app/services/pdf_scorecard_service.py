@@ -92,11 +92,11 @@ class NumberedCanvas(canvas.Canvas):
         self.saveState()
         # Gradient line above footer
         self.setStrokeColor(colors.HexColor('#3b82f6'))
-        self.setLineWidth(1.5)
+        self.setLineWidth(2)
         self.line(50, 48, 562, 48)
         self.setStrokeColor(colors.HexColor('#f59e0b'))
-        self.setLineWidth(0.5)
-        self.line(50, 46, 562, 46)
+        self.setLineWidth(1)
+        self.line(50, 45.5, 562, 45.5)
 
         self.setFont('Helvetica', 8)
         self.setFillColor(colors.HexColor('#6b7280'))
@@ -218,11 +218,8 @@ class PDFScorecardService:
         # --- Screening Criteria Evaluation ---
         story.extend(self._criteria_section(score_breakdown, styles))
 
-        # ===================== PAGE 2 =====================
-        story.append(PageBreak())
-
-        # --- Page 2 Header ---
-        story.extend(self._page2_header(esc(candidate_name), esc(job_title), styles))
+        # ===================== CONTINUED =====================
+        story.append(Spacer(1, 0.2 * inch))
 
         # --- Hiring Recommendation ---
         story.extend(self._hiring_recommendation(
@@ -267,7 +264,7 @@ class PDFScorecardService:
 
         # Orange accent line
         line = Table([['']], colWidths=[W])
-        line.setStyle(TableStyle([('LINEBELOW', (0, 0), (-1, -1), 2, colors.HexColor('#f59e0b'))]))
+        line.setStyle(TableStyle([('LINEBELOW', (0, 0), (-1, -1), 3, colors.HexColor('#f59e0b'))]))
         elements.append(line)
         elements.append(Spacer(1, 0.12 * inch))
         return elements
@@ -295,14 +292,14 @@ class PDFScorecardService:
         t = Table(card_data, colWidths=[cw, cw])
         t.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#eff6ff')),
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#bfdbfe')),
+            ('BOX', (0, 0), (-1, -1), 1.5, colors.HexColor('#93c5fd')),
             ('ROUNDEDCORNERS', [6, 6, 6, 6]),
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('TOPPADDING', (0, 0), (-1, -1), 10),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
             ('LEFTPADDING', (0, 0), (-1, -1), 12),
             ('RIGHTPADDING', (0, 0), (-1, -1), 12),
-            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#bfdbfe')),
+            ('INNERGRID', (0, 0), (-1, -1), 1, colors.HexColor('#bfdbfe')),
         ]))
         elements.append(t)
         elements.append(Spacer(1, 0.12 * inch))
@@ -344,16 +341,16 @@ class PDFScorecardService:
         t = Table(data, colWidths=[label_w, score_w, score_w, score_w])
         t.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f8fafc')),
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e2e8f0')),
+            ('BOX', (0, 0), (-1, -1), 1.5, colors.HexColor('#cbd5e1')),
             ('ROUNDEDCORNERS', [4, 4, 4, 4]),
             ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
             ('ALIGN', (1, 0), (-1, -1), 'CENTER'),
             ('TOPPADDING', (0, 0), (-1, -1), 10),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
             ('LEFTPADDING', (0, 0), (-1, -1), 12),
-            ('LINEBEFORE', (1, 0), (1, 0), 0.5, colors.HexColor('#e2e8f0')),
-            ('LINEBEFORE', (2, 0), (2, 0), 0.5, colors.HexColor('#e2e8f0')),
-            ('LINEBEFORE', (3, 0), (3, 0), 0.5, colors.HexColor('#e2e8f0')),
+            ('LINEBEFORE', (1, 0), (1, 0), 1, colors.HexColor('#cbd5e1')),
+            ('LINEBEFORE', (2, 0), (2, 0), 1, colors.HexColor('#cbd5e1')),
+            ('LINEBEFORE', (3, 0), (3, 0), 1, colors.HexColor('#cbd5e1')),
         ]))
         elements.append(t)
         elements.append(Spacer(1, 0.15 * inch))
@@ -361,7 +358,7 @@ class PDFScorecardService:
 
     def _candidate_job_info(self, name, email, phone, experience,
                             position, emp_type, exp_required, education, styles):
-        """Candidate & Job Information – 2 cols × 4 rows for mobile readability"""
+        """Candidate & Job Information – 3 cols × 3 rows for better readability"""
         elements = []
         W = self.W
         n = styles['base']['Normal']
@@ -381,32 +378,26 @@ class PDFScorecardService:
 
         lbl = '<font face="Helvetica-Bold" size=9 color="#6b7280">{}</font>'
         val = '<font face="Helvetica" size=10 color="#000000">{}</font>'
-        cw = W / 2
+        cw = W / 3
 
         rows = [
             [
                 Paragraph(lbl.format("Name") + "<br/>" + val.format(name or "N/A"), n),
                 Paragraph(lbl.format("Email") + "<br/>" + val.format(email or "N/A"), n),
-            ],
-            [
                 Paragraph(lbl.format("Phone") + "<br/>" + val.format(phone or "N/A"), n),
-                Paragraph(lbl.format("Experience") + "<br/>" + val.format(experience or "N/A"), n),
-            ],
-            [
-                Paragraph(lbl.format("Position") + "<br/>" + val.format(position or "N/A"), n),
-                Paragraph(lbl.format("Employment Type / Mode") + "<br/>" + val.format(emp_type or "N/A"), n),
             ],
             [
                 Paragraph(lbl.format("Experience Required") + "<br/>" + val.format(exp_required or "N/A"), n),
-                Paragraph(lbl.format("Education") + "<br/>" + val.format(education or "N/A"), n),
+                Paragraph(lbl.format("Position") + "<br/>" + val.format(position or "N/A"), n),
+                Paragraph(lbl.format("Employment Type / Mode") + "<br/>" + val.format(emp_type or "N/A"), n),
             ],
         ]
 
-        body = Table(rows, colWidths=[cw, cw])
+        body = Table(rows, colWidths=[cw, cw, cw])
         body.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#ffffff')),
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e2e8f0')),
-            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e2e8f0')),
+            ('BOX', (0, 0), (-1, -1), 1.5, colors.HexColor('#cbd5e1')),
+            ('INNERGRID', (0, 0), (-1, -1), 1, colors.HexColor('#e2e8f0')),
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('TOPPADDING', (0, 0), (-1, -1), 8),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
@@ -418,35 +409,34 @@ class PDFScorecardService:
         return elements
 
     def _criteria_section(self, score_breakdown, styles):
-        """Screening Criteria Evaluation – 3 columns: Category | Score | Reasoning"""
+        """Screening Criteria Evaluation – 3 columns: Category | Score | Reasoning
+        Header bar + column headers repeat on every page via repeatRows."""
         elements = []
         W = self.W
         n = styles['base']['Normal']
         esc = self._esc
-
-        # Section header bar
-        hdr = Table([[Paragraph(
-            "<font face='Helvetica-Bold' size=11 color='#ffffff'>Screening Criteria Evaluation</font>", n
-        )]], colWidths=[W])
-        hdr.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#1e3a5f')),
-            ('ROUNDEDCORNERS', [6, 6, 0, 0]),
-            ('TOPPADDING', (0, 0), (-1, -1), 8),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
-            ('LEFTPADDING', (0, 0), (-1, -1), 12),
-        ]))
-        elements.append(hdr)
 
         # 3 columns: Category (with badge) | Rating + Score | Reasoning
         cat_w = 1.6 * inch
         score_w = 1.1 * inch
         reason_w = W - cat_w - score_w
 
-        table_data = [[
+        # Row 0: Section header bar (spans all 3 columns)
+        section_hdr = Paragraph(
+            "<font face='Helvetica-Bold' size=11 color='#ffffff'>Screening Criteria Evaluation</font>", n
+        )
+
+        # Row 1: Column headers
+        col_headers = [
             Paragraph("<font face='Helvetica-Bold' size=9 color='#1e3a5f'>Category</font>", n),
             Paragraph("<font face='Helvetica-Bold' size=9 color='#1e3a5f'>Score</font>", n),
             Paragraph("<font face='Helvetica-Bold' size=9 color='#1e3a5f'>Reasoning</font>", n),
-        ]]
+        ]
+
+        table_data = [
+            [section_hdr, '', ''],   # row 0 – will be spanned
+            col_headers,              # row 1
+        ]
 
         wrap_style = ParagraphStyle('CriteriaWrap', parent=n, fontSize=9, leading=13,
                                     wordWrap='CJK')
@@ -502,20 +492,29 @@ class PDFScorecardService:
                           wrap_style),
             ])
 
-        criteria_table = Table(table_data, colWidths=[cat_w, score_w, reason_w])
+        # repeatRows=2 → row 0 (section header) + row 1 (column headers) repeat on every page
+        criteria_table = Table(table_data, colWidths=[cat_w, score_w, reason_w], repeatRows=2)
         style_cmds = [
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#dbeafe')),
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#bfdbfe')),
-            ('INNERGRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#e2e8f0')),
-            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            # Row 0: dark section header spanning all columns
+            ('SPAN', (0, 0), (-1, 0)),
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1e3a5f')),
             ('TOPPADDING', (0, 0), (-1, 0), 8),
             ('BOTTOMPADDING', (0, 0), (-1, 0), 8),
-            ('LEFTPADDING', (0, 0), (-1, -1), 8),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 8),
-            ('TOPPADDING', (0, 1), (-1, -1), 6),
-            ('BOTTOMPADDING', (0, 1), (-1, -1), 6),
+            ('LEFTPADDING', (0, 0), (-1, 0), 12),
+            # Row 1: column headers
+            ('BACKGROUND', (0, 1), (-1, 1), colors.HexColor('#dbeafe')),
+            ('TOPPADDING', (0, 1), (-1, 1), 8),
+            ('BOTTOMPADDING', (0, 1), (-1, 1), 8),
+            # General styles
+            ('BOX', (0, 0), (-1, -1), 1.5, colors.HexColor('#93c5fd')),
+            ('INNERGRID', (0, 1), (-1, -1), 1, colors.HexColor('#e2e8f0')),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('LEFTPADDING', (0, 1), (-1, -1), 8),
+            ('RIGHTPADDING', (0, 1), (-1, -1), 8),
+            ('TOPPADDING', (0, 2), (-1, -1), 6),
+            ('BOTTOMPADDING', (0, 2), (-1, -1), 6),
         ]
-        for i in range(1, len(table_data)):
+        for i in range(2, len(table_data)):
             style_cmds.append(('BACKGROUND', (0, i), (-1, i), colors.white))
         criteria_table.setStyle(TableStyle(style_cmds))
         elements.append(criteria_table)
@@ -619,8 +618,8 @@ class PDFScorecardService:
         card = Table([[inner]], colWidths=[W])
         card.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#f0fdf4')),
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#bbf7d0')),
-            ('LINEBEFORE', (0, 0), (0, -1), 4, colors.HexColor('#16a34a')),
+            ('BOX', (0, 0), (-1, -1), 1.5, colors.HexColor('#86efac')),
+            ('LINEBEFORE', (0, 0), (0, -1), 5, colors.HexColor('#16a34a')),
             ('ROUNDEDCORNERS', [6, 6, 6, 6]),
             ('TOPPADDING', (0, 0), (-1, -1), 14),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 14),
@@ -632,7 +631,7 @@ class PDFScorecardService:
         return elements
 
     def _ai_insights(self, strengths, gaps, styles):
-        """AI-Powered Insights card with purple left border"""
+        """Strengths & Weaknesses card with purple left border"""
         elements = []
         W = self.W
         n = styles['base']['Normal']
@@ -641,7 +640,7 @@ class PDFScorecardService:
         # Icon + Title row
         ai_badge = RoundedBadge("AI", "#ffffff", "#7c3aed", font_size=10, padding_x=8, padding_y=5)
         title_para = Paragraph(
-            "<font face='Helvetica-Bold' size=13 color='#7c3aed'>AI-Powered Insights</font>", n
+            "<font face='Helvetica-Bold' size=13 color='#7c3aed'>Strengths &amp; Weaknesses</font>", n
         )
         title_row = Table([[ai_badge, title_para]], colWidths=[0.5 * inch, W - 0.95 * inch])
         title_row.setStyle(TableStyle([
@@ -650,24 +649,24 @@ class PDFScorecardService:
         ]))
 
         # Strengths column
-        s_header = '<font face="Helvetica-Bold" size=10 color="#16a34a">Key Strengths</font><br/><br/>'
+        s_header = '<font face="Helvetica-Bold" size=10 color="#16a34a">Strengths</font><br/><br/>'
         s_items = ""
         if strengths:
-            for s in strengths[:5]:
+            for s in strengths:
                 s_text = s if isinstance(s, str) else str(s)
                 s_items += f'<font face="Helvetica" size=9 color="#374151">\u2713 &nbsp;{esc(s_text)}</font><br/>'
         else:
             s_items = '<font face="Helvetica" size=9 color="#9ca3af">No specific strengths identified</font>'
 
-        # Gaps column
-        g_header = '<font face="Helvetica-Bold" size=10 color="#d97706">Areas to Explore</font><br/><br/>'
+        # Weaknesses column
+        g_header = '<font face="Helvetica-Bold" size=10 color="#dc2626">Weaknesses</font><br/><br/>'
         g_items = ""
         if gaps:
-            for g in gaps[:5]:
+            for g in gaps:
                 g_text = g if isinstance(g, str) else str(g)
-                g_items += f'<font face="Helvetica" size=9 color="#374151">\u26A0 &nbsp;{esc(g_text)}</font><br/>'
+                g_items += f'<font face="Helvetica" size=9 color="#374151">\u2717 &nbsp;{esc(g_text)}</font><br/>'
         else:
-            g_items = '<font face="Helvetica" size=9 color="#9ca3af">No significant gaps identified</font>'
+            g_items = '<font face="Helvetica" size=9 color="#9ca3af">No weaknesses identified</font>'
 
         col_w = (W - 0.6 * inch) / 2
         cols = Table([
@@ -694,8 +693,8 @@ class PDFScorecardService:
         card = Table([[inner]], colWidths=[W])
         card.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#faf5ff')),
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e9d5ff')),
-            ('LINEBEFORE', (0, 0), (0, -1), 4, colors.HexColor('#7c3aed')),
+            ('BOX', (0, 0), (-1, -1), 1.5, colors.HexColor('#d8b4fe')),
+            ('LINEBEFORE', (0, 0), (0, -1), 5, colors.HexColor('#7c3aed')),
             ('ROUNDEDCORNERS', [6, 6, 6, 6]),
             ('TOPPADDING', (0, 0), (-1, -1), 14),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 14),
@@ -724,8 +723,8 @@ class PDFScorecardService:
         ]]
         t = Table(data, colWidths=[W / 2, W / 2])
         t.setStyle(TableStyle([
-            ('BOX', (0, 0), (-1, -1), 1, colors.HexColor('#e2e8f0')),
-            ('LINEBEFORE', (1, 0), (1, 0), 0.5, colors.HexColor('#e2e8f0')),
+            ('BOX', (0, 0), (-1, -1), 1.5, colors.HexColor('#cbd5e1')),
+            ('LINEBEFORE', (1, 0), (1, 0), 1, colors.HexColor('#cbd5e1')),
             ('ROUNDEDCORNERS', [6, 6, 6, 6]),
             ('VALIGN', (0, 0), (-1, -1), 'TOP'),
             ('TOPPADDING', (0, 0), (-1, -1), 12),
@@ -741,17 +740,18 @@ class PDFScorecardService:
     # -------------------------------------------------------------------------
 
     def _get_rating_colors(self, rating):
-        """Return (label, text_color, bg_color) for rating badges"""
-        if rating >= 9:
+        """Return (label, text_color, bg_color) for rating badges
+        Matches frontend DetailedScorecardTab.tsx getRatingRange logic exactly."""
+        if rating >= 10:
             return "Excellent", "#15803d", "#dcfce7"
+        elif rating >= 9:
+            return "Very Good", "#15803d", "#dcfce7"
+        elif rating >= 8:
+            return "Good", "#111827", "#f3f4f6"
         elif rating >= 7:
             return "Average", "#b45309", "#fef3c7"
-        elif rating >= 5:
-            return "Good", "#1d4ed8", "#dbeafe"
-        elif rating >= 3:
-            return "Below Average", "#c2410c", "#fed7aa"
         else:
-            return "Poor", "#991b1b", "#fee2e2"
+            return "Below Average", "#991b1b", "#fee2e2"
 
 
 # Singleton instance

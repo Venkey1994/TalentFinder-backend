@@ -2596,6 +2596,61 @@ async def get_compliance_status(
         )
 
 
+@router.get("/{tenant_id}/previous-plan")
+async def get_previous_plan(
+    tenant_id: str,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Get previous plan details for expired users.
+    Fetches from Control Plane admin API - single source of truth.
+    This endpoint returns the last active plan (trial or paid) for users whose subscription has expired.
+    """
+    if not ADMIN_API_URL:
+        raise HTTPException(
+            status_code=503,
+            detail="Admin API URL not configured"
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(f"{ADMIN_API_URL}/subscriptions/{tenant_id}/previous-plan")
+
+            if response.status_code == 200:
+                data = response.json()
+                logger.info(f"[PREVIOUS-PLAN] Successfully fetched previous plan for tenant {tenant_id}")
+                return {
+                    "status": "success",
+                    "data": data.get("data", data)
+                }
+            elif response.status_code == 404:
+                logger.warning(f"[PREVIOUS-PLAN] No previous plan found for tenant {tenant_id}")
+                raise HTTPException(
+                    status_code=404,
+                    detail="No previous plan found for this tenant"
+                )
+            else:
+                logger.error(f"[PREVIOUS-PLAN] Admin API returned status {response.status_code} for tenant {tenant_id}")
+                raise HTTPException(
+                    status_code=response.status_code,
+                    detail=f"Failed to fetch previous plan: {response.text}"
+                )
+    except httpx.HTTPError as e:
+        logger.error(f"[PREVIOUS-PLAN] HTTP error for tenant {tenant_id}: {e}")
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to connect to Admin API"
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[PREVIOUS-PLAN] Unexpected error for tenant {tenant_id}: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Internal server error: {str(e)}"
+        )
+
+
 @router.post("/{tenant_id}/restore-access")
 async def restore_access(
     tenant_id: str,

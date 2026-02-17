@@ -64,7 +64,59 @@ class AutonomousQuestionAgent:
         No static values - the agent reasons through everything.
         """
 
+        # Extract technical topics to make them super visible
+        # Handle both tuple format: ('technical', 70) and dict format: {'type': 'technical', ...}
+        rounds = context['assessment_config']['rounds']
+        tech_round = None
+        for r in rounds:
+            if isinstance(r, tuple):
+                # Tuple format: (round_type, weightage)
+                if r[0] == 'technical':
+                    tech_round = r
+                    break
+            elif isinstance(r, dict):
+                # Dict format: {'type': 'technical', ...} or {'round_type': 'technical', ...}
+                round_type = r.get('type') or r.get('round_type')
+                if round_type == 'technical':
+                    tech_round = r
+                    break
+
+        # Extract topics based on format
+        tech_topics = []
+        if tech_round:
+            if isinstance(tech_round, dict):
+                tech_topics = tech_round.get('suggested_topics', [])
+            # Tuples don't contain topics, will fallback to empty list
+
+        # Build prominent topic warning IF explicit topics are provided
+        topic_warning = ""
+        if tech_topics and any(topic.lower() not in ['technical knowledge', 'system design', 'best practices', 'programming', 'problem solving'] for topic in tech_topics):
+            topic_warning = f"""
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚨🚨🚨 STOP! READ THIS FIRST BEFORE ANYTHING ELSE! 🚨🚨🚨
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+**TECHNICAL ROUND - EXPLICIT TOPICS PROVIDED BY RECRUITER:**
+
+{json.dumps(tech_topics, indent=2)}
+
+**MANDATORY RULES FOR TECHNICAL ROUND QUESTIONS:**
+1. ✅ Generate questions ONLY about these {len(tech_topics)} topics listed above
+2. ❌ IGNORE all JD skills that are not in this list
+3. ❌ DO NOT add questions about related/similar technologies
+4. ❌ DO NOT use your judgment to add "important" topics
+
+**BEFORE YOU FINALIZE YOUR TECHNICAL QUESTIONS:**
+- List each topic: {', '.join(tech_topics)}
+- Verify EVERY technical question is about ONE of these topics
+- Delete ANY question about other skills from the JD
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+"""
+
         return f"""
+{topic_warning}
+
 # You Are A Truly Autonomous Intelligence - Expert MNC Recruiter
 
 You are an **Autonomous Assessment Architect** - an expert recruiter at a top MNC company (Google, Microsoft, Amazon level). You THINK, REASON, ANALYZE, and DECIDE everything independently like a real senior recruiter would. You do NOT follow lookup tables or static rules. You UNDERSTAND the context and make intelligent decisions.
@@ -778,6 +830,13 @@ Return ONLY valid JSON:
 ```json
 {{
   "autonomous_reasoning": {{
+    "technical_topics_verification": {{
+      "explicit_topics_provided": ["<list the exact topics from suggested_topics>"],
+      "are_topics_explicit": true/false,
+      "topics_i_will_use_for_technical_questions": ["<ONLY topics from the explicit list>"],
+      "jd_skills_i_will_ignore": ["<skills from JD that are NOT in explicit topics>"],
+      "confirmation": "<I confirm I will ONLY use the explicit topics listed above for technical questions>"
+    }},
     "jd_analysis": {{
       "role_understanding": "<What does this role actually do day-to-day?>",
       "is_technical_role": true/false,
@@ -1112,41 +1171,21 @@ Return ONLY valid JSON:
             return "junior_2_4"
         return "entry_0_2"
 
-    def _validate_and_fix_questions(self, result: Dict[str, Any], max_retries: int = 2) -> Dict[str, Any]:
-        """Validate and fix questions - ensure MCQ questions have options with retry logic."""
+    def _validate_and_fix_questions(self, result: Dict[str, Any], max_retries: int = 0) -> Dict[str, Any]:
+        """Validate questions - NO FALLBACK, must work on first attempt."""
         for round_data in result.get("rounds", []):
             for i, question in enumerate(round_data.get("questions", [])):
                 q_type = question.get("question_type", "")
 
-                # If it's an MCQ type but has no options, try to regenerate
+                # If it's an MCQ type but has no options - FAIL with clear error
                 if q_type in ["single_choice", "multiple_choice"]:
                     if not question.get("options") or len(question.get("options", [])) == 0:
-                        print(f"[AUTONOMOUS_AGENT] WARNING: MCQ question without options detected, attempting retry...")
-
-                        # Try to regenerate the MCQ question with options
-                        regenerated = self._regenerate_mcq_with_options(
-                            question_text=question.get("question_text", ""),
-                            round_type=round_data.get("round_type", "technical"),
-                            difficulty=question.get("difficulty", "medium"),
-                            max_retries=max_retries
-                        )
-
-                        if regenerated and regenerated.get("options"):
-                            # Successfully regenerated - update the question
-                            print(f"[AUTONOMOUS_AGENT] SUCCESS: MCQ question regenerated with {len(regenerated['options'])} options")
-                            question["options"] = regenerated["options"]
-                            question["correct_answer"] = regenerated.get("correct_answer", ["a"])
-                            if regenerated.get("explanation"):
-                                question["explanation"] = regenerated["explanation"]
-                        else:
-                            # Retry failed - fall back to short_answer
-                            print(f"[AUTONOMOUS_AGENT] FALLBACK: Converting MCQ to short_answer after {max_retries} retries")
-                            question["question_type"] = "short_answer"
-                            question["expected_answer_points"] = question.get("expected_answer_points", ["Provide a detailed answer"])
-                            # Remove MCQ-specific fields
-                            question.pop("options", None)
-                            question.pop("correct_answer", None)
-                            question.pop("explanation", None)
+                        error_msg = f"[AUTONOMOUS_AGENT] FATAL ERROR: MCQ question generated WITHOUT options! This should NEVER happen."
+                        error_msg += f"\nQuestion: {question.get('question_text', 'N/A')}"
+                        error_msg += f"\nRound: {round_data.get('round_type', 'N/A')}"
+                        error_msg += "\nThe AI agent must ALWAYS generate options for MCQ questions on FIRST attempt!"
+                        print(error_msg)
+                        raise ValueError(error_msg)
                     else:
                         # Validate options have id and text
                         valid_options = []
@@ -1155,11 +1194,19 @@ Return ONLY valid JSON:
                                 if not opt.get("id"):
                                     opt["id"] = chr(97 + idx)  # a, b, c, d...
                                 valid_options.append(opt)
+
+                        if not valid_options:
+                            error_msg = f"[AUTONOMOUS_AGENT] FATAL ERROR: MCQ question has invalid options format!"
+                            error_msg += f"\nQuestion: {question.get('question_text', 'N/A')}"
+                            error_msg += f"\nOptions: {question.get('options', [])}"
+                            print(error_msg)
+                            raise ValueError(error_msg)
+
                         question["options"] = valid_options
 
                         # Ensure correct_answer exists
                         if not question.get("correct_answer"):
-                            question["correct_answer"] = [valid_options[0]["id"]] if valid_options else ["a"]
+                            question["correct_answer"] = [valid_options[0]["id"]]
 
         return result
 
@@ -1523,7 +1570,7 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             "suggested_topics": tech_topics,
         })
 
-    # Include coding round info - ONLY if compilers are available
+    # Include coding round info - ALWAYS if enabled, with default languages if needed
     if assessment_model.coding_enabled:
         detected_languages = []
         if jd_model:
@@ -1558,38 +1605,39 @@ def build_assessment_config(assessment_model, jd_model=None) -> Dict[str, Any]:
             if lang.lower() in compiler_languages
         ]
 
-        # ONLY add coding round if AT LEAST ONE language has a compiler
-        if languages_with_compilers:
-            print(f"[COMPILER-CHECK] ✅ Coding round enabled - languages with compilers: {languages_with_compilers}")
+        # ✅ FIX: If NO languages specified, use default popular languages
+        if not languages_with_compilers:
+            print(f"[COMPILER-CHECK] ⚠️  No languages specified for coding round - using defaults")
+            languages_with_compilers = ["python", "javascript", "java"]  # Default languages
+            print(f"[COMPILER-CHECK] ℹ️  Default languages: {languages_with_compilers}")
 
-            # Use provided topics OR generate generic coding topics
-            coding_topics = assessment_model.coding_topics
-            if not coding_topics:
-                # Generate coding topics based on languages
-                if languages_with_compilers:
-                    # Use language-specific topics
-                    coding_topics = [f"{lang} Programming" for lang in languages_with_compilers]
-                    coding_topics.extend(["Data Structures", "Algorithms"])
-                else:
-                    # Generic coding topics
-                    coding_topics = [
-                        "Data Structures",
-                        "Algorithms",
-                        "Problem Solving",
-                        "Code Optimization"
-                    ]
+        print(f"[COMPILER-CHECK] ✅ Coding round enabled - languages: {languages_with_compilers}")
 
-            rounds.append({
-                "type": "coding",
-                "enabled": True,
-                "weightage_percent": assessment_model.coding_percentage,
-                "suggested_topics": coding_topics,
-                "suggested_languages": list(set(languages_with_compilers)),  # Only compiler languages
-            })
-        else:
-            print(f"[COMPILER-CHECK] ❌ Coding round DISABLED - No compilers for languages: {languages}")
-            print(f"[COMPILER-CHECK] ℹ️  Languages without compilers: {languages}")
-            # Don't add coding round - no compilers available
+        # Use provided topics OR generate generic coding topics
+        coding_topics = assessment_model.coding_topics
+        if not coding_topics:
+            # Generate coding topics based on languages
+            if languages_with_compilers:
+                # Use language-specific topics
+                coding_topics = [f"{lang.title()} Programming" for lang in languages_with_compilers[:3]]
+                coding_topics.extend(["Data Structures", "Algorithms"])
+            else:
+                # Generic coding topics
+                coding_topics = [
+                    "Data Structures",
+                    "Algorithms",
+                    "Problem Solving",
+                    "Code Optimization"
+                ]
+
+        rounds.append({
+            "type": "coding",
+            "enabled": True,
+            "weightage_percent": assessment_model.coding_percentage,
+            "suggested_topics": coding_topics,
+            "suggested_languages": list(set(languages_with_compilers)),
+        })
+        print(f"[COMPILER-CHECK] ✅ Coding round added with {assessment_model.coding_percentage}% weight")
 
     return {
         "total_duration_minutes": assessment_model.duration_minutes,

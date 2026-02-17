@@ -116,7 +116,8 @@ class JobDescription(Base):
     # created_by_user relationship removed for multi-db
     # locations relationship removed - query separately due to schema isolation FK issues
     resume_scores = relationship("ResumeScore", back_populates="job_description", cascade="all, delete-orphan")
-    assessments = relationship("Assessment", back_populates="job_description", cascade="all, delete-orphan")
+    # DATA RETENTION: Assessments are independent - don't cascade delete when JD is deleted
+    assessments = relationship("Assessment", back_populates="job_description")
     ai_match_sessions = relationship("AITalentMatchSession", back_populates="job_description", cascade="all, delete-orphan")
 
 

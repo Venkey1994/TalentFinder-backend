@@ -216,6 +216,73 @@ async def list_resumes(
             page=page,
             page_size=page_size,
         )
+
+        # Build filters dict for logging
+        filters = {}
+        if folder_id:
+            filters["folder_id"] = str(folder_id)
+        if skills_list:
+            filters["skills"] = skills_list
+        if experience_min is not None:
+            filters["experience_min"] = experience_min
+        if experience_max is not None:
+            filters["experience_max"] = experience_max
+        if location:
+            filters["location"] = location
+        if education:
+            filters["education"] = education
+        if current_company:
+            filters["current_company"] = current_company
+        if previous_company:
+            filters["previous_company"] = previous_company
+        if notice_period:
+            filters["notice_period"] = notice_period
+        if upload_date_from:
+            filters["upload_date_from"] = upload_date_from
+        if upload_date_to:
+            filters["upload_date_to"] = upload_date_to
+        if source_type:
+            filters["source_type"] = source_type
+        filters["sort_by"] = sort_by
+        filters["page"] = page
+        filters["page_size"] = page_size
+
+        # Log to LOCAL audit trail (tenant database) - visible in audit UI
+        from app.services.audit import log_audit
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_SEARCHED,
+                entity_type="resume",
+                details={
+                    "search_scope": source or "all",
+                    "search_query": search,
+                    "filters": filters,
+                    "results_count": total,
+                },
+                auto_commit=True,
+            )
+        except Exception as log_err:
+            print(f"[AUDIT] Failed to log resume search to local audit: {log_err}")
+
+        # Log to CONTROL PLANE (activity logging) - for centralized tracking
+        from app.services.activity_logging import log_resume_searched
+        try:
+            log_resume_searched(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                user_email=current_user.email,
+                search_scope=source or "all",
+                search_query=search,
+                filters=filters,
+                results_count=total,
+            )
+        except Exception as log_err:
+            print(f"[ACTIVITY] Failed to log resume search to control plane: {log_err}")
+
     except Exception as search_err:
         # Audit log: search failure
         try:
@@ -763,12 +830,10 @@ async def upload_single_resume(
                 ip_address=get_client_ip(request),
                 units_consumed=0,
                 unit_type="RU",
-                auto_commit=False,
+                auto_commit=True,
             )
         except Exception:
             pass
-
-        await db.commit()
 
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -833,6 +898,28 @@ async def upload_single_resume(
     file_content = await file.read()
 
     if not file_content or len(file_content) == 0:
+        # Log empty file to audit trail
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_UPLOAD_FAILED,
+                entity_type="resume",
+                details={
+                    "reason": "empty_file",
+                    "file_name": file.filename,
+                    "error": "Empty file - no content to process",
+                },
+                ip_address=get_client_ip(request),
+                units_consumed=0,
+                unit_type="RU",
+                auto_commit=True,
+            )
+        except Exception:
+            pass
+
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -857,6 +944,29 @@ async def upload_single_resume(
         # ==========================================
         if not parsed_data.is_valid_resume:
             print(f"[RESUME-VALIDATION] REJECTED: Not a valid resume - {file.filename}")
+
+            # Log invalid resume to audit trail
+            from app.models.audit import AuditAction
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.RESUME_UPLOAD_FAILED,
+                    entity_type="resume",
+                    details={
+                        "reason": "invalid_resume",
+                        "file_name": file.filename,
+                        "error": "The uploaded file does not appear to be a valid resume",
+                    },
+                    ip_address=get_client_ip(request),
+                    units_consumed=0,
+                    unit_type="RU",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -874,6 +984,30 @@ async def upload_single_resume(
 
         if not candidate_email:
             print(f"[RESUME-VALIDATION] REJECTED: No email found in resume")
+
+            # Log missing email to audit trail
+            from app.models.audit import AuditAction
+            try:
+                await log_audit(
+                    db=db,
+                    tenant_id=current_user.tenant_id,
+                    user_id=current_user.id,
+                    action=AuditAction.RESUME_UPLOAD_FAILED,
+                    entity_type="resume",
+                    details={
+                        "reason": "missing_email",
+                        "file_name": file.filename,
+                        "candidate_name": parsed_data.candidate_name,
+                        "error": "Resume must contain a valid email address",
+                    },
+                    ip_address=get_client_ip(request),
+                    units_consumed=0,
+                    unit_type="RU",
+                    auto_commit=True,
+                )
+            except Exception:
+                pass
+
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -1043,7 +1177,7 @@ async def upload_single_resume(
             except Exception:
                 pass
 
-        # Log activity to control plane (fire-and-forget)
+        # Log activity to control plane (fire-and-forget) with comprehensive details
         log_resume_uploaded(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
@@ -1051,6 +1185,12 @@ async def upload_single_resume(
             resume_id=str(resume_id),
             candidate_name=resume_dict.get("candidate_name", file.filename),
             file_name=file.filename,
+            validation_status="Success",
+            duplicate_check_result="No Duplicate",
+            version_decision=None,
+            candidate_email=resume_dict.get("candidate_email"),
+            file_size_kb=len(file_content) // 1024,
+            existing_resume_id=None,
         )
 
         # Log to local audit trail for dashboard
@@ -1073,12 +1213,10 @@ async def upload_single_resume(
                 ip_address=get_client_ip(request),
                 units_consumed=1,
                 unit_type="RU",
-                auto_commit=False,
+                auto_commit=True,
             )
         except Exception as e:
             print(f"[AUDIT] Failed to log resume upload: {e}")
-
-        await db.commit()
 
         # Return batch-like response with completed status (no polling needed)
         return {
@@ -1279,13 +1417,12 @@ async def upload_bulk_resumes(
                         "upload_type": "bulk",
                     },
                     ip_address=get_client_ip(request),
+                    units_consumed=0,
+                    unit_type="RU",
+                    auto_commit=True,
                 )
             except Exception:
                 pass
-
-    # Commit audit logs for rejected files
-    if validation_errors:
-        await db.commit()
 
     # AC5: If NO valid files, return clear error with all validation failures
     if not valid_files:
@@ -1392,8 +1529,13 @@ async def upload_bulk_resumes(
         unique_name = f"{uuid4()}{file_ext}"
         file_path = os.path.join(upload_dir, unique_name)
 
-        async with aiofiles.open(file_path, "wb") as f:
-            await f.write(file_content)
+        # Use synchronous write + fsync to ensure file is fully flushed to disk
+        # before queuing Celery task (avoids race condition on Windows where
+        # aiofiles write may not be visible to other processes immediately)
+        with open(file_path, "wb") as f:
+            f.write(file_content)
+            f.flush()
+            os.fsync(f.fileno())
 
         # Create batch item with "pending" status
         batch_item = ResumeUploadItem(
@@ -1436,6 +1578,32 @@ async def upload_bulk_resumes(
                 tenant_status="ACTIVE",
                 request=request,
             )
+
+    # Log bulk upload batch creation to audit trail
+    from app.models.audit import AuditAction
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.RESUME_UPLOAD,
+            entity_type="resume_batch",
+            entity_id=batch.id,
+            details={
+                "upload_type": "bulk",
+                "batch_id": str(batch.id),
+                "total_files": len(files),
+                "valid_files": len(valid_files),
+                "rejected_files": len(validation_errors),
+                "batch_name": f"Bulk Upload - {len(valid_files)} files",
+            },
+            ip_address=get_client_ip(request),
+            units_consumed=len(valid_files),
+            unit_type="RU",
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log bulk upload: {e}")
 
     await db.commit()
 
@@ -1746,6 +1914,18 @@ async def resolve_duplicate_and_upload(
             )
         except Exception as audit_err:
             logger.warning(f"[AUDIT] Failed to log duplicate resolution (discard): {audit_err}")
+
+        # Activity log: duplicate skipped/discarded to control plane
+        from app.services.activity_logging import log_resume_duplicate_skipped
+        log_resume_duplicate_skipped(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            existing_resume_id=str(existing_resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+        )
+
         return existing
 
     # For overwrite and version, check quota
@@ -1898,6 +2078,30 @@ async def resolve_duplicate_and_upload(
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log duplicate resolution ({action}): {audit_err}")
 
+    # Activity log: version created or overwritten to control plane
+    from app.services.activity_logging import log_resume_version_created, log_resume_overwritten
+    if action == 'version':
+        log_resume_version_created(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            resume_id=str(resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+            existing_resume_id=str(existing_resume_id),
+            version_number=resume_data.get("version"),
+        )
+    elif action == 'overwrite':
+        log_resume_overwritten(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            resume_id=str(resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+            old_file_name=existing.file_name,
+        )
+
     return resume_data
 
 
@@ -2027,7 +2231,7 @@ async def archive_resume(
 async def delete_resume(
     resume_id: UUID,
     request: Request,
-    current_user: CurrentUser = Depends(require_rbac_permission("resumes:create")),
+    current_user: CurrentUser = Depends(require_rbac_permission("resumes:delete")),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
     _viewer: CurrentUser = Depends(block_viewer_operation("resume_delete", "delete")),  # RBAC05
@@ -2546,6 +2750,7 @@ async def semantic_search_resumes(
     query: str = Query(..., description="Job description or search query"),
     num_results: int = Query(10, ge=1, le=50, description="Number of results to return"),
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Search resumes using AI-powered semantic search.
@@ -2565,6 +2770,45 @@ async def semantic_search_resumes(
             tenant_id=str(current_user.tenant_id),
             num_results=num_results,
         )
+
+        results_count = len(result.get("results", [])) if isinstance(result, dict) else 0
+
+        # Log to LOCAL audit trail (tenant database) - visible in audit UI
+        from app.services.audit import log_audit
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_SEARCHED,
+                entity_type="resume",
+                details={
+                    "search_scope": "semantic",
+                    "search_query": query,
+                    "filters": {"search_type": "semantic", "num_results": num_results},
+                    "results_count": results_count,
+                },
+                auto_commit=True,
+            )
+        except Exception as log_err:
+            print(f"[AUDIT] Failed to log semantic search to local audit: {log_err}")
+
+        # Log to CONTROL PLANE (activity logging) - for centralized tracking
+        from app.services.activity_logging import log_resume_searched
+        try:
+            log_resume_searched(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                user_email=current_user.email,
+                search_scope="semantic",
+                search_query=query,
+                filters={"search_type": "semantic", "num_results": num_results},
+                results_count=results_count,
+            )
+        except Exception as log_err:
+            print(f"[ACTIVITY] Failed to log semantic search to control plane: {log_err}")
+
         return result
     except Exception as e:
         raise HTTPException(

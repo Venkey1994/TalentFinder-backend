@@ -557,7 +557,22 @@ async def check_user_limit(
     if limits["is_unlimited"]:
         return limits
 
-    current_count = limits["current"]
+    # For activate/deactivate actions, ALWAYS use local DB count (source of truth)
+    # The Admin API count might be stale due to async updates or network issues
+    if action in ["activate", "deactivate"]:
+        try:
+            result = await tenant_db.execute(
+                text("SELECT COUNT(*) FROM users WHERE is_active = true")
+            )
+            local_active_count = result.scalar() or 0
+            print(f"[USER-LIMITS] Using LOCAL count for {action}: {local_active_count} active users")
+            current_count = local_active_count
+        except Exception as e:
+            print(f"[USER-LIMITS] Error getting local count, falling back to API count: {e}")
+            current_count = limits["current"]
+    else:
+        current_count = limits["current"]
+
     max_users = limits["max"]
 
     # Calculate percentage used
@@ -568,7 +583,7 @@ async def check_user_limit(
         # Log audit for limit exceeded
         try:
             await log_audit(
-                db=main_db,
+                db=tenant_db,
                 tenant_id=tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_LIMIT_EXCEEDED,
@@ -624,7 +639,7 @@ async def check_user_limit(
         try:
             # Log approaching limit
             await log_audit(
-                db=main_db,
+                db=tenant_db,
                 tenant_id=tenant_id,
                 user_id=current_user.id,
                 action=AuditAction.USER_LIMIT_APPROACHING,
@@ -1099,7 +1114,7 @@ async def get_user_limits_status(
     # Log audit for checking user count
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_COUNT_CHECK,
@@ -2120,7 +2135,73 @@ async def create_user(
             # Rollback to clear failed transaction state for existing tenants
             await db.rollback()
 
-        # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
+        # ========== CRITICAL FIX: Reset all permissions to False BEFORE applying permission_ids ==========
+        # This ensures that when a permission is REMOVED from permission_ids, it gets set to False
+        # Without this, removed permissions keep their old values!
+        print(f"[PERMISSION RESET] Resetting all permissions to False before applying permission_ids")
+
+        # Reset all permissions (legacy + granular + feature flags)
+        request.can_create_jd = False
+        request.can_manage_jd = False
+        request.can_upload_resumes = False
+        request.can_view_resumes = False
+        request.can_access_internal_db = False
+        request.can_create_assessments = False
+        request.can_view_analytics = False
+        request.can_manage_settings = False
+        request.can_manage_users = False
+        request.can_view_billing = False
+        request.can_view_invoices = False
+        request.can_view_usage = False
+        request.can_manage_roles = False
+        request.can_view_jd = False
+        request.can_update_jd = False
+        request.can_delete_jd = False
+        request.can_create_resumes = False
+        request.can_update_resumes = False
+        request.can_delete_resumes = False
+        request.can_view_resumes_granular = False
+        request.can_view_assessments = False
+        request.can_update_assessments = False
+        request.can_delete_assessments = False
+        request.can_view_analytics_granular = False
+        request.can_export_analytics = False
+        request.can_view_settings = False
+        request.can_update_settings = False
+        request.can_delete_settings = False
+        request.can_view_users = False
+        request.can_create_users = False
+        request.can_update_users = False
+        request.can_delete_users = False
+        request.can_view_roles = False
+        request.can_create_roles = False
+        request.can_update_roles = False
+        request.can_delete_roles = False
+        request.can_view_billing_granular = False
+        request.can_update_billing = False
+        request.can_manage_billing = False
+        request.can_view_invoices_granular = False
+        request.can_create_invoices = False
+        request.can_update_invoices = False
+        request.can_delete_invoices = False
+        request.can_view_usage_granular = False
+        request.can_manage_usage = False
+        request.can_view_internal_db = False
+        request.can_create_internal_db = False
+        request.can_update_internal_db = False
+        request.can_delete_internal_db = False
+        request.can_view_scoring = False
+        request.can_run_scoring = False
+        request.can_run_ai_interviews = False
+        request.can_view_ai_match = False
+        request.can_run_ai_match = False
+        request.can_bulk_operations = False
+        request.can_export = False
+        request.can_api_access = False
+
+        print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
+
+        # Map RBAC permissions to GRANULAR booleans (now REPLACES defaults instead of adding)
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
             # Set BOTH granular AND legacy permissions for compatibility
@@ -2436,7 +2517,7 @@ async def create_user(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_CREATE,
@@ -2445,6 +2526,7 @@ async def create_user(
             details={"email": request.email, "name": request.name, "role": request.role.value if request.role else None},
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception as e:
         print(f"[DEBUG] Failed to log audit for user_create: {e}")
@@ -2908,7 +2990,73 @@ async def update_user(
             # Rollback to clear failed transaction state for existing tenants
             await db.rollback()
 
-        # Map RBAC permissions to GRANULAR booleans (these ADD to role defaults, not replace)
+        # ========== CRITICAL FIX: Reset all permissions to False BEFORE applying permission_ids ==========
+        # This ensures that when a permission is REMOVED from permission_ids, it gets set to False
+        # Without this, removed permissions keep their old values!
+        print(f"[PERMISSION RESET] Resetting all permissions to False before applying permission_ids")
+
+        # Reset all permissions (legacy + granular + feature flags)
+        request.can_create_jd = False
+        request.can_manage_jd = False
+        request.can_upload_resumes = False
+        request.can_view_resumes = False
+        request.can_access_internal_db = False
+        request.can_create_assessments = False
+        request.can_view_analytics = False
+        request.can_manage_settings = False
+        request.can_manage_users = False
+        request.can_view_billing = False
+        request.can_view_invoices = False
+        request.can_view_usage = False
+        request.can_manage_roles = False
+        request.can_view_jd = False
+        request.can_update_jd = False
+        request.can_delete_jd = False
+        request.can_create_resumes = False
+        request.can_update_resumes = False
+        request.can_delete_resumes = False
+        request.can_view_resumes_granular = False
+        request.can_view_assessments = False
+        request.can_update_assessments = False
+        request.can_delete_assessments = False
+        request.can_view_analytics_granular = False
+        request.can_export_analytics = False
+        request.can_view_settings = False
+        request.can_update_settings = False
+        request.can_delete_settings = False
+        request.can_view_users = False
+        request.can_create_users = False
+        request.can_update_users = False
+        request.can_delete_users = False
+        request.can_view_roles = False
+        request.can_create_roles = False
+        request.can_update_roles = False
+        request.can_delete_roles = False
+        request.can_view_billing_granular = False
+        request.can_update_billing = False
+        request.can_manage_billing = False
+        request.can_view_invoices_granular = False
+        request.can_create_invoices = False
+        request.can_update_invoices = False
+        request.can_delete_invoices = False
+        request.can_view_usage_granular = False
+        request.can_manage_usage = False
+        request.can_view_internal_db = False
+        request.can_create_internal_db = False
+        request.can_update_internal_db = False
+        request.can_delete_internal_db = False
+        request.can_view_scoring = False
+        request.can_run_scoring = False
+        request.can_run_ai_interviews = False
+        request.can_view_ai_match = False
+        request.can_run_ai_match = False
+        request.can_bulk_operations = False
+        request.can_export = False
+        request.can_api_access = False
+
+        print(f"[PERMISSION RESET] ✅ All permissions reset complete, now applying permission_ids")
+
+        # Map RBAC permissions to GRANULAR booleans (now REPLACES defaults instead of adding)
         for perm_id, perm_code in permissions:
             # ========== Job Descriptions ==========
             # Set BOTH granular AND legacy permissions for compatibility
@@ -3121,6 +3269,8 @@ async def update_user(
 
     # user_service already declared at the beginning of function
     print(f"[UPDATE USER] Calling update_user service for user_id: {user_id}")
+    print(f"[UPDATE USER] request.can_view_scoring = {getattr(request, 'can_view_scoring', 'NOT SET')}")
+    print(f"[UPDATE USER] request.permission_ids = {getattr(request, 'permission_ids', 'NOT SET')}")
     user = await user_service.update_user(
         user_id=user_id,
         data=request,
@@ -3315,6 +3465,35 @@ async def update_user(
     except Exception as e:
         print(f"[AUDIT] Failed to log user update: {e}")
 
+    # Log role change separately if role was changed
+    if is_role_changing:
+        try:
+            old_role = existing_user.get("role", "")
+            new_role = user.get("role", "")
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.USER_ROLE_CHANGE,
+                entity_type="user",
+                entity_id=user_id,
+                details={
+                    "target_user_email": user.get("email"),
+                    "target_user_name": user.get("full_name"),
+                    "old_role": old_role,
+                    "new_role": new_role,
+                    "changed_by_id": str(current_user.id),
+                    "changed_by_email": current_user.email,
+                    "changed_by_name": current_user.name or current_user.email,
+                },
+                ip_address=get_client_ip(req),
+                user_agent=req.headers.get("user-agent"),
+                auto_commit=True,
+            )
+            print(f"[AUDIT] ✅ Logged role change: {old_role} → {new_role} for user {user.get('email')}")
+        except Exception as e:
+            print(f"[AUDIT] Failed to log role change: {e}")
+
     # Log activity (fire-and-forget, won't block or affect transaction)
     log_user_updated(
         tenant_id=current_user.tenant_id,
@@ -3398,15 +3577,25 @@ async def deactivate_user_post(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_DEACTIVATE,
             entity_type="user",
             entity_id=user_id,
-            details={"email": user_info.get("email") if user_info else None},
+            details={
+                "target_user_email": user_info.get("email") if user_info else None,
+                "target_user_name": user_info.get("full_name") if user_info else None,
+                "target_user_role": user_info.get("role") if user_info else None,
+                "old_status": "active",
+                "new_status": "inactive",
+                "deactivated_by_id": str(current_user.id),
+                "deactivated_by_email": current_user.email,
+                "deactivated_by_name": current_user.name or current_user.email,
+            },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception:
         pass
@@ -3478,15 +3667,25 @@ async def deactivate_user(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_DEACTIVATE,
             entity_type="user",
             entity_id=user_id,
-            details={"email": user_info.get("email") if user_info else None},
+            details={
+                "target_user_email": user_info.get("email") if user_info else None,
+                "target_user_name": user_info.get("full_name") if user_info else None,
+                "target_user_role": user_info.get("role") if user_info else None,
+                "old_status": "active",
+                "new_status": "inactive",
+                "deactivated_by_id": str(current_user.id),
+                "deactivated_by_email": current_user.email,
+                "deactivated_by_name": current_user.name or current_user.email,
+            },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception:
         pass
@@ -3541,15 +3740,25 @@ async def activate_user(
     # Log audit
     try:
         await log_audit(
-            db=main_db,
+            db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             action=AuditAction.USER_ACTIVATE,
             entity_type="user",
             entity_id=user_id,
-            details={"email": user_info.get("email") if user_info else None},
+            details={
+                "target_user_email": user_info.get("email") if user_info else None,
+                "target_user_name": user_info.get("full_name") if user_info else None,
+                "target_user_role": user_info.get("role") if user_info else None,
+                "old_status": "inactive",
+                "new_status": "active",
+                "activated_by_id": str(current_user.id),
+                "activated_by_email": current_user.email,
+                "activated_by_name": current_user.name or current_user.email,
+            },
             ip_address=get_client_ip(req),
             user_agent=req.headers.get("user-agent"),
+            auto_commit=True,
         )
     except Exception:
         pass
