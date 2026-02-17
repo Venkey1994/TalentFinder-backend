@@ -1358,6 +1358,7 @@ async def upload_bulk_resumes(
     from app.config import settings
     from app.models.resume import ResumeUploadItem
     from app.tasks.resume_tasks import process_resume_task
+    from app.utils.storage_helper import get_storage_helper
 
     # Validate file count FIRST - before reading any files
     count_valid, count_error = validate_file_count_for_bulk(len(files))
@@ -1498,9 +1499,13 @@ async def upload_bulk_resumes(
         file_count=len(valid_files),
     )
 
-    # Ensure upload directory exists
-    upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
-    os.makedirs(upload_dir, exist_ok=True)
+    # Initialize storage helper (handles both local and MinIO)
+    storage_helper = get_storage_helper()
+
+    # Ensure upload directory exists (only needed for local storage)
+    if not settings.USE_MINIO:
+        upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
+        os.makedirs(upload_dir, exist_ok=True)
 
     # Queue all files to Celery IMMEDIATELY - no parsing here
     # Celery will handle parsing, duplicate detection, and processing
@@ -1524,18 +1529,18 @@ async def upload_bulk_resumes(
         # This keeps bulk upload fast - files are queued immediately
         # Celery worker validates each file asynchronously
 
-        # Save file to disk immediately
+        # Save file to storage (local or MinIO based on settings.USE_MINIO)
         file_ext = os.path.splitext(file.filename)[1]
         unique_name = f"{uuid4()}{file_ext}"
-        file_path = os.path.join(upload_dir, unique_name)
 
-        # Use synchronous write + fsync to ensure file is fully flushed to disk
-        # before queuing Celery task (avoids race condition on Windows where
-        # aiofiles write may not be visible to other processes immediately)
-        with open(file_path, "wb") as f:
-            f.write(file_content)
-            f.flush()
-            os.fsync(f.fileno())
+        # Use storage helper to save file (automatically handles local vs MinIO)
+        file_path = storage_helper.save_file(
+            file_content=file_content,
+            tenant_id=str(current_user.tenant_id),
+            file_name=unique_name,
+        )
+
+        print(f"[BULK-UPLOAD] Saved to storage: {file_path} (MinIO: {settings.USE_MINIO})")
 
         # Create batch item with "pending" status
         batch_item = ResumeUploadItem(

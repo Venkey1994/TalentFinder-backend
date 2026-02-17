@@ -26,7 +26,7 @@ email-validator==2.1.0
 # AI/ML
 openai>=1.40.0
 google-genai>=1.0.0
-#sentence-transformers==2.2.2
+#sentence-transformers==2.7.0
 #numpy==1.26.3
 agno>=2.0.0
 pypdf>=4.0.0
@@ -83,7 +83,7 @@ email-validator==2.1.0
 # AI/ML
 openai>=1.40.0
 google-genai>=1.0.0
-sentence-transformers==2.2.2
+sentence-transformers==2.7.0
 numpy==1.26.3
 agno>=2.0.0
 pypdf>=4.0.0
@@ -108,3 +108,6 @@ user-agents==2.2.0
 pytest==7.4.4
 pytest-asyncio==0.23.3
 olefile>=0.46
+
+# S3 Object Storage
+minio==7.2.9
