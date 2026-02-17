@@ -660,12 +660,13 @@ class ChatService:
         return members
 
     async def _get_unread_count(self, channel_id: UUID, user_id: UUID) -> int:
-        """Get unread message count for user in channel"""
+        """Get unread message count for user in channel (excludes user's own messages)"""
         result = await self.db.execute(
             text("""
                 SELECT
                     (SELECT COUNT(*) FROM chat_messages
                      WHERE channel_id = :channel_id
+                       AND user_id != :user_id
                        AND created_at > COALESCE(
                            (SELECT last_read_at FROM chat_channel_members
                             WHERE channel_id = :channel_id AND user_id = :user_id),
