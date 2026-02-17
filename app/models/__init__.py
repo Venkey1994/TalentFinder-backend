@@ -49,6 +49,7 @@ from app.models.internal_ticket import (
 from app.models.user_settings import UserSettings
 from app.models.api_key import ApiKey
 from app.models.integration import Integration, DEFAULT_INTEGRATIONS
+from app.models.chat import ChatChannel, ChatChannelMember, ChatMessage, ChatMessageReaction
 
 __all__ = [
     # Tenant
@@ -127,4 +128,9 @@ __all__ = [
     # Integrations
     "Integration",
     "DEFAULT_INTEGRATIONS",
+    # Chat
+    "ChatChannel",
+    "ChatChannelMember",
+    "ChatMessage",
+    "ChatMessageReaction",
 ]
