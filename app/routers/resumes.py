@@ -2401,7 +2401,8 @@ async def download_resume(
     Download/preview the resume file.
     Opens inline in browser for preview.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
 
     resume_service = ResumeService(db)
@@ -2417,7 +2418,8 @@ async def download_resume(
         )
 
     # Get filename for content disposition
-    filename = os.path.basename(file_path)
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    filename = resume.file_name if resume and resume.file_name else os.path.basename(file_path)
 
     # Determine content type based on file extension
     ext = os.path.splitext(filename)[1].lower()
@@ -2447,6 +2449,22 @@ async def download_resume(
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
+
+    # For MinIO paths, read the file content and stream it
+    if file_path.startswith("s3://"):
+        storage_helper = get_storage_helper()
+        file_content = storage_helper.read_file(file_path)
+        return RawResponse(
+            content=file_content,
+            media_type=content_type,
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                "Content-Type": content_type,
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            }
+        )
 
     # Return file with attachment disposition to force download with original extension
     # CORS FIX: Add CORS headers for cross-origin downloads
@@ -2491,7 +2509,8 @@ async def preview_resume(
     """
     Preview resume file - converts DOCX/DOC to PDF for inline viewing.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
     import subprocess
     import tempfile
@@ -2515,11 +2534,34 @@ async def preview_resume(
     if not file_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Resume file not found on disk. Stored path: {resume.file_path}",
+            detail=f"Resume file not found. Stored path: {resume.file_path}",
         )
 
-    filename = os.path.basename(file_path)
+    filename = resume.file_name if resume.file_name else os.path.basename(file_path)
     ext = os.path.splitext(filename)[1].lower()
+
+    # For MinIO paths, download content first then write to temp file for processing
+    storage_helper = get_storage_helper()
+    if file_path.startswith("s3://"):
+        file_content = storage_helper.read_file(file_path)
+        # If already PDF, stream directly
+        if ext == ".pdf":
+            return RawResponse(
+                content=file_content,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"inline; filename=\"{filename}\"",
+                    "Content-Type": "application/pdf",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                }
+            )
+        # For DOCX/DOC, write to temp file so LibreOffice can convert it
+        temp_dir = tempfile.mkdtemp()
+        file_path = os.path.join(temp_dir, filename)
+        with open(file_path, "wb") as f:
+            f.write(file_content)
 
     # If already PDF, return directly
     if ext == ".pdf":
