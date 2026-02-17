@@ -36,6 +36,7 @@ from app.services.tenant_admin import (
     TenantAdminService,
 )
 from app.services.activity_logging import log_user_created, log_user_updated
+from app.services.websocket_manager import ws_manager
 
 router = APIRouter()
 
@@ -3446,6 +3447,16 @@ async def update_user(
                 print(f"[AUTO-SYNC] ⚠️ Failed to sync permissions after permission update: {sync_err}")
                 # Don't fail update if sync fails
                 await db.rollback()
+
+            # ✅ Push instant permission update to the user's active WebSocket session(s)
+            try:
+                await ws_manager.send_to_user(str(user_id), {
+                    "type": "permissions_updated",
+                    "data": {"message": "Your permissions have been updated"}
+                })
+                print(f"[WebSocket] Pushed permissions_updated to user {user_id}")
+            except Exception as ws_err:
+                print(f"[WebSocket] Failed to push permissions_updated to user {user_id}: {ws_err}")
 
         except Exception as e:
             print(f"[DEBUG] Failed to update user_permissions: {e}")
