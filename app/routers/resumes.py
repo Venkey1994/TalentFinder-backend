@@ -217,39 +217,60 @@ async def list_resumes(
             page_size=page_size,
         )
 
-        # Log successful resume search activity to control plane
+        # Build filters dict for logging
+        filters = {}
+        if folder_id:
+            filters["folder_id"] = str(folder_id)
+        if skills_list:
+            filters["skills"] = skills_list
+        if experience_min is not None:
+            filters["experience_min"] = experience_min
+        if experience_max is not None:
+            filters["experience_max"] = experience_max
+        if location:
+            filters["location"] = location
+        if education:
+            filters["education"] = education
+        if current_company:
+            filters["current_company"] = current_company
+        if previous_company:
+            filters["previous_company"] = previous_company
+        if notice_period:
+            filters["notice_period"] = notice_period
+        if upload_date_from:
+            filters["upload_date_from"] = upload_date_from
+        if upload_date_to:
+            filters["upload_date_to"] = upload_date_to
+        if source_type:
+            filters["source_type"] = source_type
+        filters["sort_by"] = sort_by
+        filters["page"] = page
+        filters["page_size"] = page_size
+
+        # Log to LOCAL audit trail (tenant database) - visible in audit UI
+        from app.services.audit import log_audit
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_SEARCHED,
+                entity_type="resume",
+                details={
+                    "search_scope": source or "all",
+                    "search_query": search,
+                    "filters": filters,
+                    "results_count": total,
+                },
+                auto_commit=True,
+            )
+        except Exception as log_err:
+            print(f"[AUDIT] Failed to log resume search to local audit: {log_err}")
+
+        # Log to CONTROL PLANE (activity logging) - for centralized tracking
         from app.services.activity_logging import log_resume_searched
         try:
-            # Build filters dict
-            filters = {}
-            if folder_id:
-                filters["folder_id"] = str(folder_id)
-            if skills_list:
-                filters["skills"] = skills_list
-            if experience_min is not None:
-                filters["experience_min"] = experience_min
-            if experience_max is not None:
-                filters["experience_max"] = experience_max
-            if location:
-                filters["location"] = location
-            if education:
-                filters["education"] = education
-            if current_company:
-                filters["current_company"] = current_company
-            if previous_company:
-                filters["previous_company"] = previous_company
-            if notice_period:
-                filters["notice_period"] = notice_period
-            if upload_date_from:
-                filters["upload_date_from"] = upload_date_from
-            if upload_date_to:
-                filters["upload_date_to"] = upload_date_to
-            if source_type:
-                filters["source_type"] = source_type
-            filters["sort_by"] = sort_by
-            filters["page"] = page
-            filters["page_size"] = page_size
-
             log_resume_searched(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
@@ -260,7 +281,7 @@ async def list_resumes(
                 results_count=total,
             )
         except Exception as log_err:
-            print(f"[ACTIVITY] Failed to log resume search: {log_err}")
+            print(f"[ACTIVITY] Failed to log resume search to control plane: {log_err}")
 
     except Exception as search_err:
         # Audit log: search failure
@@ -2729,6 +2750,7 @@ async def semantic_search_resumes(
     query: str = Query(..., description="Job description or search query"),
     num_results: int = Query(10, ge=1, le=50, description="Number of results to return"),
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Search resumes using AI-powered semantic search.
@@ -2749,10 +2771,32 @@ async def semantic_search_resumes(
             num_results=num_results,
         )
 
-        # Log successful semantic search activity to control plane
+        results_count = len(result.get("results", [])) if isinstance(result, dict) else 0
+
+        # Log to LOCAL audit trail (tenant database) - visible in audit UI
+        from app.services.audit import log_audit
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_SEARCHED,
+                entity_type="resume",
+                details={
+                    "search_scope": "semantic",
+                    "search_query": query,
+                    "filters": {"search_type": "semantic", "num_results": num_results},
+                    "results_count": results_count,
+                },
+                auto_commit=True,
+            )
+        except Exception as log_err:
+            print(f"[AUDIT] Failed to log semantic search to local audit: {log_err}")
+
+        # Log to CONTROL PLANE (activity logging) - for centralized tracking
         from app.services.activity_logging import log_resume_searched
         try:
-            results_count = len(result.get("results", [])) if isinstance(result, dict) else 0
             log_resume_searched(
                 tenant_id=current_user.tenant_id,
                 user_id=current_user.id,
@@ -2763,7 +2807,7 @@ async def semantic_search_resumes(
                 results_count=results_count,
             )
         except Exception as log_err:
-            print(f"[ACTIVITY] Failed to log semantic search: {log_err}")
+            print(f"[ACTIVITY] Failed to log semantic search to control plane: {log_err}")
 
         return result
     except Exception as e:

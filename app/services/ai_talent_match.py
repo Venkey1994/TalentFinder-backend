@@ -758,7 +758,29 @@ Include ALL candidates. Return valid JSON only."""
             if not query_embedding:
                 query_embedding = self._get_embedding(search_text)
                 if not query_embedding:
-                    # Log failed JD embedding generation
+                    # Log failed JD embedding generation to LOCAL audit trail
+                    from app.models.audit import AuditAction
+                    from app.services.audit import log_audit
+                    try:
+                        await log_audit(
+                            db=self.db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.EMBEDDING_FAILED,
+                            entity_type="job_description",
+                            entity_id=jd_id if jd_id else None,
+                            details={
+                                "jd_title": jd.title if jd else "Unknown JD",
+                                "embedding_type": "jd",
+                                "status": "Failed",
+                                "error_reason": "Embedding generation returned None",
+                            },
+                            auto_commit=True,
+                        )
+                    except Exception as log_err:
+                        print(f"[AUDIT] Failed to log JD embedding failure: {log_err}")
+
+                    # Log to CONTROL PLANE (activity logging)
                     from app.services.activity_logging import log_jd_embedding_failed
                     try:
                         log_jd_embedding_failed(
@@ -787,7 +809,31 @@ Include ALL candidates. Return valid JSON only."""
                     await self.db.commit()
                     log_match(f"JD Embedding GENERATED and STORED for future reuse (model: {jd.embedding_model_name} v{jd.embedding_model_version})")
 
-                    # Log successful JD embedding generation
+                    # Log successful JD embedding generation to LOCAL audit trail
+                    from app.models.audit import AuditAction
+                    from app.services.audit import log_audit
+                    try:
+                        await log_audit(
+                            db=self.db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.EMBEDDING_GENERATED,
+                            entity_type="job_description",
+                            entity_id=jd_id,
+                            details={
+                                "jd_title": jd.title,
+                                "embedding_type": "jd",
+                                "status": "Success",
+                                "model_name": jd.embedding_model_name,
+                                "model_version": jd.embedding_model_version,
+                                "dimension": len(query_embedding),
+                            },
+                            auto_commit=True,
+                        )
+                    except Exception as log_err:
+                        print(f"[AUDIT] Failed to log JD embedding generation: {log_err}")
+
+                    # Log to CONTROL PLANE (activity logging)
                     from app.services.activity_logging import log_jd_embedding_generated
                     try:
                         log_jd_embedding_generated(

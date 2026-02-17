@@ -559,20 +559,65 @@ class ResumeService:
                     resume.embedding = embedding
                     resume.status = "ready"
 
-                    # Log successful embedding generation
+                    # Log successful embedding generation to LOCAL audit trail
+                    from app.models.audit import AuditAction
+                    from app.services.audit import log_audit
+                    try:
+                        await log_audit(
+                            db=self.db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.EMBEDDING_GENERATED,
+                            entity_type="resume",
+                            entity_id=stored_resume_id,
+                            details={
+                                "candidate_name": resume.candidate_name or "Unknown",
+                                "embedding_type": "resume",
+                                "status": "Success",
+                                "model_name": "bge-small-en-v1.5",
+                                "dimension": len(embedding),
+                            },
+                            auto_commit=False,  # Will commit with main transaction
+                        )
+                    except Exception as log_err:
+                        print(f"[AUDIT] Failed to log embedding generation: {log_err}")
+
+                    # Log to CONTROL PLANE (activity logging)
                     from app.services.activity_logging import log_resume_embedding_generated
                     try:
                         log_resume_embedding_generated(
                             tenant_id=tenant_id,
                             user_id=user_id,
-                            user_email="system",  # Could be passed as parameter if available
+                            user_email="system",
                             resume_id=str(stored_resume_id),
                             candidate_name=resume.candidate_name or "Unknown",
                         )
                     except Exception as log_err:
                         print(f"[ACTIVITY] Failed to log embedding generation: {log_err}")
                 else:
-                    # Log failed embedding generation (embedding was None)
+                    # Log failed embedding generation to LOCAL audit trail
+                    from app.models.audit import AuditAction
+                    from app.services.audit import log_audit
+                    try:
+                        await log_audit(
+                            db=self.db,
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            action=AuditAction.EMBEDDING_FAILED,
+                            entity_type="resume",
+                            entity_id=stored_resume_id,
+                            details={
+                                "candidate_name": resume.candidate_name or "Unknown",
+                                "embedding_type": "resume",
+                                "status": "Failed",
+                                "error_reason": "Embedding generation returned None",
+                            },
+                            auto_commit=False,  # Will commit with main transaction
+                        )
+                    except Exception as log_err:
+                        print(f"[AUDIT] Failed to log embedding failure: {log_err}")
+
+                    # Log to CONTROL PLANE (activity logging)
                     from app.services.activity_logging import log_resume_embedding_failed
                     try:
                         log_resume_embedding_failed(
@@ -590,7 +635,29 @@ class ResumeService:
                 print(f"Error generating embedding: {e}")
                 # Keep status as parsed if embedding fails
 
-                # Log failed embedding generation with exception details
+                # Log failed embedding generation to LOCAL audit trail (exception case)
+                from app.models.audit import AuditAction
+                from app.services.audit import log_audit
+                try:
+                    await log_audit(
+                        db=self.db,
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        action=AuditAction.EMBEDDING_FAILED,
+                        entity_type="resume",
+                        entity_id=stored_resume_id,
+                        details={
+                            "candidate_name": resume.candidate_name or "Unknown",
+                            "embedding_type": "resume",
+                            "status": "Failed",
+                            "error_reason": str(e)[:500],
+                        },
+                        auto_commit=False,  # Will commit with main transaction
+                    )
+                except Exception as log_err:
+                    print(f"[AUDIT] Failed to log embedding failure: {log_err}")
+
+                # Log to CONTROL PLANE (activity logging)
                 from app.services.activity_logging import log_resume_embedding_failed
                 try:
                     log_resume_embedding_failed(
