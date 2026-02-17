@@ -246,22 +246,33 @@ class AssessmentService:
                     avg_coding_scores[row[0]] = round(float(row[4]), 1)
 
         # Sync versions with version history for all assessments
+        # CRITICAL FIX: Handle missing assessment_version_history table gracefully
         from app.models.assessment import AssessmentVersionHistory
         version_history_max = {}
         version_history_count = {}
         if assessment_ids:
-            vh_result = await self.db.execute(
-                select(
-                    AssessmentVersionHistory.assessment_id,
-                    func.max(AssessmentVersionHistory.version).label('max_version'),
-                    func.count(AssessmentVersionHistory.id).label('version_count')
+            try:
+                vh_result = await self.db.execute(
+                    select(
+                        AssessmentVersionHistory.assessment_id,
+                        func.max(AssessmentVersionHistory.version).label('max_version'),
+                        func.count(AssessmentVersionHistory.id).label('version_count')
+                    )
+                    .where(AssessmentVersionHistory.assessment_id.in_(assessment_ids))
+                    .group_by(AssessmentVersionHistory.assessment_id)
                 )
-                .where(AssessmentVersionHistory.assessment_id.in_(assessment_ids))
-                .group_by(AssessmentVersionHistory.assessment_id)
-            )
-            for row in vh_result.fetchall():
-                version_history_max[row[0]] = row[1]
-                version_history_count[row[0]] = row[2]
+                for row in vh_result.fetchall():
+                    version_history_max[row[0]] = row[1]
+                    version_history_count[row[0]] = row[2]
+            except Exception as e:
+                # Table might not exist in older tenant schemas - this is OK
+                # Version count will default to 1 for all assessments
+                error_msg = str(e).lower()
+                if 'does not exist' in error_msg or 'relation' in error_msg:
+                    print(f"[ASSESSMENT] assessment_version_history table not found - using default version count")
+                else:
+                    # Log unexpected errors but don't fail the entire request
+                    print(f"[ASSESSMENT] Error fetching version history (non-critical): {e}")
 
         # Build response with jd_title and actual counts
         assessment_list = []

@@ -342,7 +342,7 @@ class TenantUserService:
                 sql = text(f"""
                     SELECT u.id, u.email, u.{pwd_col} as password_hash, u.full_name, u.avatar_url,
                            u.phone,
-                           COALESCE(r.name, u.role) as role,
+                           u.role as role,
                            u.permissions, u.is_active, u.last_login, u.created_at,
                            {perm_cols_sql},
                            ur.role_id
@@ -552,7 +552,7 @@ class TenantUserService:
                 sql = text(f"""
                     SELECT u.id, u.email, u.{pwd_col} as password_hash, u.full_name, u.avatar_url,
                            u.phone,
-                           COALESCE(r.name, u.role) as role,
+                           u.role as role,
                            u.permissions, u.is_active, u.last_login, u.created_at,
                            u.can_create_jd, u.can_manage_jd, u.can_upload_resumes, u.can_view_resumes,
                            u.can_access_internal_db, u.can_create_assessments, u.can_view_analytics,
@@ -1277,6 +1277,9 @@ class TenantUserService:
 
         update_data = data.model_dump(exclude_unset=True)
         print(f"[UPDATE_USER_SERVICE] update_data keys: {list(update_data.keys())}")
+        print(f"[UPDATE_USER_SERVICE] 'role' in update_data: {'role' in update_data}")
+        if 'role' in update_data:
+            print(f"[UPDATE_USER_SERVICE] role value in update_data: {update_data['role']}")
         print(f"[UPDATE_USER_SERVICE] can_view_scoring in update_data: {'can_view_scoring' in update_data}")
         if 'can_view_scoring' in update_data:
             print(f"[UPDATE_USER_SERVICE] can_view_scoring value: {update_data['can_view_scoring']}")
@@ -1387,10 +1390,16 @@ class TenantUserService:
         if set_clauses:
             sql = text(f"UPDATE users SET {', '.join(set_clauses)} WHERE id = :id")
             print(f"[UPDATE_USER_SERVICE] SQL UPDATE clauses: {set_clauses}")
+            print(f"[UPDATE_USER_SERVICE] 'role' in params: {'role' in params}")
+            if 'role' in params:
+                print(f"[UPDATE_USER_SERVICE] ⚠️⚠️⚠️ params['role'] = {params['role']}")
             print(f"[UPDATE_USER_SERVICE] can_view_scoring in params: {'can_view_scoring' in params}")
             if 'can_view_scoring' in params:
                 print(f"[UPDATE_USER_SERVICE] can_view_scoring param value: {params['can_view_scoring']}")
-            await self.db.execute(sql, params)
+            print(f"[UPDATE_USER_SERVICE] 🔍 Full SQL: {sql}")
+            print(f"[UPDATE_USER_SERVICE] 🔍 All params keys: {list(params.keys())}")
+            result = await self.db.execute(sql, params)
+            print(f"[UPDATE_USER_SERVICE] 🚨 ROWS AFFECTED: {result.rowcount}")
             await self.db.commit()
             print(f"[UPDATE_USER_SERVICE] ✅ Database commit successful")
 

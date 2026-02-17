@@ -63,7 +63,7 @@ class AssessmentUpdate(BaseModel):
 class AssessmentResponse(BaseModel):
     id: UUID
     tenant_id: UUID
-    jd_id: UUID
+    jd_id: Optional[UUID] = None  # Can be None if the linked JD was deleted (FK uses SET NULL)
     jd_title: str
     jd_short_id: Optional[str] = None  # JD's short ID like "JD-001"
     jd_version: Optional[int] = None  # JD version number when assessment was created
