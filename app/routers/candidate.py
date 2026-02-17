@@ -1041,6 +1041,20 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             assessment = invitation.assessment
             jd = assessment.job_description if assessment else None
 
+            # Validate candidate name and role query params (anti-tampering)
+            from urllib.parse import unquote
+            param_c = request.query_params.get("c")
+            param_r = request.query_params.get("r")
+            if param_c is not None:
+                decoded_name = unquote(param_c).strip()
+                if decoded_name.lower() != (invitation.candidate_name or "").strip().lower():
+                    raise HTTPException(status_code=403, detail="Access denied: invalid invitation link")
+            if param_r is not None:
+                decoded_role = unquote(param_r).strip()
+                jd_title = jd.title.strip() if jd and jd.title else ""
+                if decoded_role.lower() != jd_title.lower():
+                    raise HTTPException(status_code=403, detail="Access denied: invalid invitation link")
+
             # Check expiration
             is_expired = False
             if invitation.expires_at and invitation.expires_at < datetime.utcnow():
@@ -1354,8 +1368,8 @@ async def accept_consent(token: str, consent: ConsentRequest, request: Request, 
             invitation.consent_accepted_at = datetime.utcnow()
             invitation.consent_ip = ip_address
 
-            # Update status to opened if pending
-            if invitation.status == InvitationStatus.PENDING:
+            # Update status to opened if pending or sent
+            if invitation.status in (InvitationStatus.PENDING, InvitationStatus.SENT):
                 invitation.status = InvitationStatus.OPENED
                 invitation.opened_at = datetime.utcnow()
 

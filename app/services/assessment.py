@@ -934,11 +934,22 @@ class AssessmentService:
         token = str(uuid4())
         # Use expiry_days parameter (0 means no expiry)
         expires_at = None if expiry_days == 0 else datetime.utcnow() + timedelta(days=expiry_days)
-        invitation_link = f"/assessment/take/{token}"
 
         # Get assessment title for email first (before creating invitation)
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         assessment_title = assessment.title if assessment else "Assessment"
+
+        # Build invitation link with candidate name and role params for validation
+        from urllib.parse import quote
+        jd_title = assessment.job_description.title if assessment and assessment.job_description else ""
+        encoded_name = quote(candidate_name.strip(), safe='')
+        encoded_role = quote(jd_title.strip(), safe='') if jd_title else ""
+        if encoded_name and encoded_role:
+            invitation_link = f"/assessment/take/{token}?c={encoded_name}&r={encoded_role}"
+        elif encoded_name:
+            invitation_link = f"/assessment/take/{token}?c={encoded_name}"
+        else:
+            invitation_link = f"/assessment/take/{token}"
 
         # Remove "- Version X" from title for email display
         import re
@@ -1114,8 +1125,8 @@ class AssessmentService:
         else:
             print("[SECURITY] ⚠️ Warning: Email verification skipped (legacy support)")
 
-        # Check if already started
-        if invitation.status != InvitationStatus.PENDING:
+        # Check if already started (allow pending, sent, and opened statuses)
+        if invitation.status not in (InvitationStatus.PENDING, InvitationStatus.SENT, InvitationStatus.OPENED):
             print(f"[SECURITY] ❌ Assessment already started - Status: {invitation.status}")
             return None
 
@@ -1127,7 +1138,8 @@ class AssessmentService:
         self.db.add(attempt)
 
         # Update invitation status
-        invitation.status = "started"
+        invitation.status = InvitationStatus.STARTED
+        invitation.started_at = datetime.utcnow()
 
         await self.db.flush()
 
@@ -1346,7 +1358,7 @@ class AssessmentService:
         )
         invitation = invitation_result.scalar_one_or_none()
         if invitation:
-            invitation.status = "completed"
+            invitation.status = InvitationStatus.COMPLETED
             invitation.completed_at = datetime.utcnow()
 
         await self.db.commit()

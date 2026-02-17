@@ -276,8 +276,10 @@ class AssessmentAttemptResponse(BaseModel):
     assessment_title: str
     jd_title: str
 
+    sent_at: Optional[datetime] = None
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
     time_spent_seconds: Optional[int] = None
 
     # Section Scores (Percentages 0-100)

@@ -640,13 +640,30 @@ class ReportService:
 
         invitation = primary_result.attempt.invitation
 
+        # Helper to format datetime in IST
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo('Asia/Kolkata')
+
+        def format_ist(dt):
+            if not dt:
+                return 'N/A'
+            dt_ist = dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(ist)
+            return dt_ist.strftime('%b %d, %Y at %I:%M %p IST')
+
         # Calculate time taken
         time_taken = "N/A"
         if primary_result.attempt.started_at and primary_result.attempt.completed_at:
             delta = primary_result.attempt.completed_at - primary_result.attempt.started_at
-            hours = delta.seconds // 3600
-            minutes = (delta.seconds % 3600) // 60
-            time_taken = f"{hours}h {minutes}m" if hours > 0 else f"{minutes}m"
+            total_seconds = int(delta.total_seconds())
+            hours = total_seconds // 3600
+            minutes = (total_seconds % 3600) // 60
+            seconds = total_seconds % 60
+            if hours > 0:
+                time_taken = f"{hours}h {minutes}m {seconds}s"
+            elif minutes > 0:
+                time_taken = f"{minutes}m {seconds}s"
+            else:
+                time_taken = f"{seconds}s"
 
         # Fetch detailed section results and questions using AssessmentQuizAns
         detailed_sections = []
@@ -745,9 +762,9 @@ class ReportService:
                 'name': invitation.candidate_name,
                 'email': invitation.candidate_email,
                 'phone': invitation.candidate_phone or 'N/A',
-                'invited_at': invitation.created_at.strftime('%Y-%m-%d %H:%M UTC') if invitation.created_at else 'N/A',
-                'started_at': primary_result.attempt.started_at.strftime('%Y-%m-%d %H:%M UTC') if primary_result.attempt.started_at else 'N/A',
-                'completed_at': primary_result.attempt.completed_at.strftime('%Y-%m-%d %H:%M UTC') if primary_result.attempt.completed_at else 'N/A',
+                'invited_at': format_ist(invitation.sent_at or invitation.created_at),
+                'started_at': format_ist(primary_result.attempt.started_at),
+                'completed_at': format_ist(primary_result.attempt.completed_at),
                 'time_taken': time_taken,
             },
 
