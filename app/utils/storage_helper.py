@@ -26,12 +26,22 @@ class StorageHelper:
         else:
             print(f"[STORAGE] Using local filesystem: {settings.UPLOAD_DIR}")
 
+    @staticmethod
+    def _make_tenant_folder(tenant_id: str, tenant_name: str = None) -> str:
+        """Build folder name: '{tenant_id}_{slug}' if name given, else just '{tenant_id}'"""
+        if not tenant_name:
+            return tenant_id
+        import re
+        slug = re.sub(r'[^a-zA-Z0-9]+', '_', tenant_name).strip('_')[:40]
+        return f"{tenant_id}_{slug}" if slug else tenant_id
+
     def save_file(
         self,
         file_content: bytes,
         tenant_id: str,
         file_name: str,
-        content_type: str = "application/octet-stream"
+        content_type: str = "application/octet-stream",
+        tenant_name: str = None,
     ) -> str:
         """
         Save a file to storage (MinIO or local filesystem)
@@ -45,13 +55,16 @@ class StorageHelper:
         Returns:
             Storage path (S3 URL or local file path)
         """
-        # Generate unique filename
-        file_ext = os.path.splitext(file_name)[1]
-        unique_name = f"{uuid4()}{file_ext}"
+        # Generate unique filename keeping original name readable
+        import re
+        short_id = str(uuid4())[:8]
+        safe_name = re.sub(r'[^\w\-.]', '_', file_name)[:80].strip('_')
+        unique_name = f"{short_id}_{safe_name}"
 
         if self.use_minio:
             # Upload to MinIO
-            object_name = f"{tenant_id}/{unique_name}"
+            folder = self._make_tenant_folder(tenant_id, tenant_name)
+            object_name = f"{folder}/{unique_name}"
             s3_path = self.minio_service.upload_file(
                 file_content=file_content,
                 object_name=object_name,

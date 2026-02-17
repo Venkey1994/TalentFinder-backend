@@ -1124,6 +1124,17 @@ async def upload_single_resume(
     except Exception as e:
         logger.warning(f"Duplicate pre-check failed for {file.filename}: {e}")
 
+    # Fetch tenant name for readable MinIO folder naming
+    _single_company_name = None
+    try:
+        from app.models.tenant import Tenant
+        _tn2 = await main_db.execute(
+            select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+        )
+        _single_company_name = _tn2.scalar_one_or_none()
+    except Exception:
+        pass
+
     # NO DUPLICATE - Process resume synchronously
     try:
         resume_dict, resume_id = await resume_service.upload_resume(
@@ -1136,6 +1147,7 @@ async def upload_single_resume(
             generate_embedding=True,
             database_name=current_user.database_name,
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
+            tenant_name=_single_company_name,
         )
 
         # Track usage (use main_db for usage tracking in landlord database)
@@ -1502,6 +1514,17 @@ async def upload_bulk_resumes(
     # Initialize storage helper (handles both local and MinIO)
     storage_helper = get_storage_helper()
 
+    # Fetch tenant name for readable MinIO folder naming
+    tenant_company_name = None
+    try:
+        from app.models.tenant import Tenant
+        _tn = await main_db.execute(
+            select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+        )
+        tenant_company_name = _tn.scalar_one_or_none()
+    except Exception:
+        pass  # Falls back to tenant_id-only folder
+
     # Ensure upload directory exists (only needed for local storage)
     if not settings.USE_MINIO:
         upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
@@ -1529,15 +1552,12 @@ async def upload_bulk_resumes(
         # This keeps bulk upload fast - files are queued immediately
         # Celery worker validates each file asynchronously
 
-        # Save file to storage (local or MinIO based on settings.USE_MINIO)
-        file_ext = os.path.splitext(file.filename)[1]
-        unique_name = f"{uuid4()}{file_ext}"
-
         # Use storage helper to save file (automatically handles local vs MinIO)
         file_path = storage_helper.save_file(
             file_content=file_content,
             tenant_id=str(current_user.tenant_id),
-            file_name=unique_name,
+            file_name=file.filename,
+            tenant_name=tenant_company_name,
         )
 
         print(f"[BULK-UPLOAD] Saved to storage: {file_path} (MinIO: {settings.USE_MINIO})")
@@ -1995,6 +2015,17 @@ async def resolve_duplicate_and_upload(
                 }
             )
 
+        # Fetch tenant name for readable MinIO folder naming
+        _version_company_name = None
+        try:
+            from app.models.tenant import Tenant as _T
+            _tn3 = await main_db.execute(
+                select(_T.name).where(_T.id == current_user.tenant_id)
+            )
+            _version_company_name = _tn3.scalar_one_or_none()
+        except Exception:
+            pass
+
         # Upload as new version (linked to existing resume)
         resume_data, resume_id = await resume_service.upload_resume_version(
             tenant_id=current_user.tenant_id,
@@ -2004,6 +2035,7 @@ async def resolve_duplicate_and_upload(
             parent_resume_id=existing_resume_id,
             folder_id=folder_id or existing.folder_id,
             database_name=current_user.database_name,
+            tenant_name=_version_company_name,
         )
 
     # Track usage (already using main_db - correct)
