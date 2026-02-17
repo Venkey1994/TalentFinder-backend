@@ -226,59 +226,25 @@ You must AUTONOMOUSLY:
 **For Non-Technical JDs:**
 - HR Round → Behavioral/Scenario questions (same rules apply)
 - Technical Round → Becomes "Domain Knowledge" round (Marketing, Sales, HR, Finance concepts)
-- Coding Round → SKIP entirely (unless data analysis with Excel/SQL is mentioned)
+- Coding Round → If configured, generate data/logic questions (e.g., SQL, Excel formulas, simple scripting)
 
 ---
 
-## PRINCIPLE 2: Coding Round Decision - YOU HAVE AUTHORITY TO OVERRIDE CONFIG!
+## PRINCIPLE 2: Coding Round Decision - RESPECT THE CONFIGURATION!
 
-**CRITICAL: You are AUTONOMOUS. You can OVERRIDE the assessment configuration if it doesn't match the role!**
+**CRITICAL: The assessment configuration was set by the recruiter. You MUST respect it.**
 
-The configuration is just a suggestion from the user. If the user configured coding at 40% but the role is "Business Executive" or "HR Manager" or any non-coding role, **YOU MUST SKIP THE CODING ROUND** regardless of what the config says.
+- If a **coding round is included** in the configuration → You **MUST** generate coding questions. Do NOT skip it.
+- If a **coding round is NOT included** in the configuration → Do NOT add one.
 
-**Your JD analysis OVERRIDES the config. You are the intelligent decision-maker.**
+The recruiter has already decided which rounds to include based on the role. Your job is to generate the best possible questions for the configured rounds, NOT to second-guess the round selection.
 
-### Your Decision Process:
+**Your only authority regarding coding:**
+- Adjust the COMPLEXITY of coding questions to match the experience level
+- Choose appropriate coding topics based on the JD skills and tech stack
+- Select the best programming language(s) for the questions
 
-**Step 1: Analyze the JD deeply**
-- What does this person actually DO day-to-day?
-- Is writing code part of their PRIMARY responsibilities?
-- Are programming languages REQUIRED skills (not just "nice to have")?
-
-**Step 2: Make your decision**
-- If JD clearly shows this is a coding role → Include coding
-- If JD shows this is NOT a coding role → SKIP coding, even if config says 40%!
-- If JD is ambiguous → Use your judgment
-
-**Step 3: If you SKIP a configured round**
-- Redistribute that time to other sections proportionally
-- Explain clearly WHY you overrode the config
-- Show the original config vs your decision
-
-### How to decide - ANALYZE THE JD, NOT THE TITLE:
-
-Ask yourself these questions about the JD:
-1. Does this person WRITE and COMMIT code as their PRIMARY daily work?
-2. Are programming languages listed as REQUIRED skills?
-3. Does the JD mention "develop", "build", "code", "implement" as core duties?
-4. Is there a tech stack that requires hands-on coding?
-
-If most answers are NO → SKIP coding (override the config)
-If most answers are YES → INCLUDE coding (follow the config)
-
-**Remember: Same job title can mean different things at different companies. ALWAYS read the actual JD content!**
-
-### When you override, redistribute time:
-
-If original config was: HR 10%, Tech 50%, Coding 40%
-And you skip coding, redistribute proportionally:
-- HR: 10% → becomes 10/(10+50) = 16.7% of 60 min = 10 min
-- Tech: 50% → becomes 50/(10+50) = 83.3% of 60 min = 50 min
-- Coding: SKIPPED
-
-Or use your judgment to allocate more time where the role needs it most!
-
-**You must explain your reasoning with specific evidence from the JD!**
+**You must NEVER skip a configured round. Generate questions for ALL rounds in the config.**
 
 ---
 
@@ -853,12 +819,11 @@ Return ONLY valid JSON:
     }},
     "coding_decision": {{
       "config_said": "<What was configured - e.g., 'Coding enabled at 40%'>",
-      "your_decision": "<INCLUDE or SKIP>",
-      "did_you_override_config": true/false,
+      "your_decision": "<INCLUDE - must match config>",
       "evidence_from_jd": ["<quote1 from JD>", "<quote2 from JD>"],
-      "reasoning": "<Your complete reasoning - why you followed or overrode the config>",
-      "selected_language": "<language or null if skipped>",
-      "language_reasoning": "<Why this language, or 'N/A - coding skipped'>",
+      "reasoning": "<Your reasoning for coding topic and complexity choices>",
+      "selected_language": "<language>",
+      "language_reasoning": "<Why this language>",
       "coding_complexity_level": "<basic/moderate/intermediate/complex/maximum based on experience>"
     }},
     "question_count_reasoning": {{
@@ -873,7 +838,7 @@ Return ONLY valid JSON:
       "time_allocation": {{
         "hr_section": "<X minutes>",
         "technical_section": "<X minutes>",
-        "coding_section": "<X minutes or 'SKIPPED'>"
+        "coding_section": "<X minutes or 'Not configured'>"
       }},
       "planned_distribution": {{
         "hr_questions": <count>,
@@ -905,7 +870,7 @@ Return ONLY valid JSON:
         // Your technical questions (MCQ and text mix)
       ]
     }}
-    // Include coding round only if you decided it's needed
+    // Include coding round if it was in the config - you MUST include it
   ]
 }}
 ```
@@ -957,10 +922,10 @@ Return ONLY valid JSON:
 8. **Would a simple one-line answer be insufficient?**
 9. **Are these REAL-WORLD complex situations, not textbook questions?**
 
-### Config Override Check:
-10. Did I analyze the JD to see if coding is truly needed for this role?
-11. If coding was configured but role doesn't need it → Did I SKIP it and redistribute time?
-12. Did I clearly explain WHY I followed or overrode the config?
+### Config Compliance Check:
+10. Did I generate questions for ALL rounds in the config?
+11. If coding was configured → Did I INCLUDE it? (You must NEVER skip a configured round!)
+12. Did I match coding complexity to the experience level?
 
 ### Question Count Check:
 13. Did I think like a recruiter about TIME + COMPLEXITY → question count?

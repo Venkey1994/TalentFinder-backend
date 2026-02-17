@@ -468,7 +468,10 @@ class AuthService:
                                    can_view_billing_granular, can_update_billing,
                                    can_create_invoices, can_view_invoices_granular, can_update_invoices,
                                    can_view_usage_granular, can_manage_usage,
-                                   can_view_internal_db
+                                   can_view_internal_db,
+                                   can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations,
+                                   can_export, can_api_access
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -495,7 +498,10 @@ class AuthService:
                                    can_view_billing_granular, can_update_billing,
                                    can_create_invoices, can_view_invoices_granular, can_update_invoices,
                                    can_view_usage_granular, can_manage_usage,
-                                   can_view_internal_db
+                                   can_view_internal_db,
+                                   can_view_scoring, can_run_scoring, can_run_ai_interviews,
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations,
+                                   can_export, can_api_access
                             FROM users
                             WHERE email = :email AND is_active = true
                             LIMIT 1
@@ -578,6 +584,15 @@ class AuthService:
                     can_view_usage_granular = user_row[37]
                     can_manage_usage = user_row[38]
                     can_view_internal_db = user_row[39]
+                    # Feature permission columns (8 total)
+                    can_view_scoring = user_row[40]
+                    can_run_scoring = user_row[41]
+                    can_run_ai_interviews = user_row[42]
+                    can_view_ai_match = user_row[43]
+                    can_run_ai_match = user_row[44]
+                    can_bulk_operations = user_row[45]
+                    can_export = user_row[46]
+                    can_api_access = user_row[47]
                 else:
                     # Regular user: id, email, password_hash, full_name, avatar_url, phone, role, is_active, last_login, created_at, + 31 permission columns
                     user_id = user_row[0]
@@ -622,6 +637,15 @@ class AuthService:
                     can_view_usage_granular = user_row[38]
                     can_manage_usage = user_row[39]
                     can_view_internal_db = user_row[40]
+                    # Feature permission columns (8 total)
+                    can_view_scoring = user_row[41]
+                    can_run_scoring = user_row[42]
+                    can_run_ai_interviews = user_row[43]
+                    can_view_ai_match = user_row[44]
+                    can_run_ai_match = user_row[45]
+                    can_bulk_operations = user_row[46]
+                    can_export = user_row[47]
+                    can_api_access = user_row[48]
 
                 # ✅ NEW: Get permission version for cache invalidation
                 permission_version = await self.get_user_permission_version(tenant_db, user_id)
@@ -758,12 +782,15 @@ class AuthService:
                             # Legacy field for backward compatibility
                             can_access_internal_db=can_view_internal_db or False,
 
-                            # Feature flags - default to False (these should be role-based or separate)
-                            can_run_scoring=False,
-                            can_run_ai_interviews=False,
-                            can_run_ai_match=False,
-                            can_bulk_operations=False,
-                            can_export=False,
+                            # Feature permissions - from boolean columns
+                            can_view_scoring=can_view_scoring or False,
+                            can_run_scoring=can_run_scoring or False,
+                            can_run_ai_interviews=can_run_ai_interviews or False,
+                            can_view_ai_match=can_view_ai_match or False,
+                            can_run_ai_match=can_run_ai_match or False,
+                            can_bulk_operations=can_bulk_operations or False,
+                            can_export=can_export or False,
+                            can_api_access=can_api_access or False,
                         ),
                         last_login=user_last_login,
                         created_at=user_created_at,

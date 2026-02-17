@@ -337,10 +337,6 @@ class AssessmentPDFTemplate:
         stats = data.get('summary_stats', {})
         stats_data = [
             ['Metric', 'Score', 'Status'],
-            ['Overall Score', f"{stats.get('overall_score', 0):.1f}%",
-             '✓ PASS' if stats.get('passed') else '✗ FAIL'],
-            ['HR Score', f"{stats.get('hr_score', 0):.1f}%",
-             self._get_score_status(stats.get('hr_score', 0))],
             ['Technical Score', f"{stats.get('technical_score', 0):.1f}%",
              self._get_score_status(stats.get('technical_score', 0))],
             ['Coding Score', f"{stats.get('coding_score', 0):.1f}%",
@@ -356,10 +352,7 @@ class AssessmentPDFTemplate:
             ('FONTSIZE', (0, 0), (-1, -1), 10),
             ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
             ('TOPPADDING', (0, 0), (-1, 0), 10),
-            ('BACKGROUND', (0, 1), (0, 1), colors.HexColor('#e8f4f8')),  # Overall row highlight
-            ('FONTNAME', (0, 1), (-1, 1), 'Helvetica-Bold'),
-            ('FONTSIZE', (0, 1), (-1, 1), 11),
-            ('BACKGROUND', (0, 2), (-1, -1), colors.white),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.white),
             ('GRID', (0, 0), (-1, -1), 1, colors.HexColor('#cccccc')),
             ('TOPPADDING', (0, 1), (-1, -1), 8),
             ('BOTTOMPADDING', (0, 1), (-1, -1), 8),

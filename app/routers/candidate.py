@@ -32,6 +32,7 @@ from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.dependencies import get_client_ip
 from app.utils.privacy import mask_email, mask_candidate_name
+from app.services.assessment import generate_candidate_display_id
 
 # Import agents
 from app.agents.question_generator import (
@@ -2291,6 +2292,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                 invitation.status = InvitationStatus.STARTED
                 invitation.started_at = datetime.utcnow()
 
+                # Generate candidate display ID (CID-01, CID-02, ...)
+                if not invitation.candidate_display_id:
+                    seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id)
+                    invitation.candidate_seq_no = seq_no
+                    invitation.candidate_display_id = display_id
+
                 # AS-27: Log audit trail for assessment start (before commit)
                 # GDPR/DPDP Compliance: Mask candidate PII in audit logs
                 await log_audit(
@@ -2555,6 +2562,12 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
             # Update invitation status
             invitation.status = InvitationStatus.STARTED
             invitation.started_at = datetime.utcnow()
+
+            # Generate candidate display ID (CID-01, CID-02, ...)
+            if not invitation.candidate_display_id:
+                seq_no, display_id = await generate_candidate_display_id(db, invitation.tenant_id)
+                invitation.candidate_seq_no = seq_no
+                invitation.candidate_display_id = display_id
 
             await db.commit()
 

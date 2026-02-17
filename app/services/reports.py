@@ -700,15 +700,26 @@ class ReportService:
                 'ai_feedback': quiz.feedback,
             })
 
+        # Calculate scores from quiz answers as fallback
+        calculated_scores = {}
+        for round_type, data in rounds_data.items():
+            total_points = sum(q['points_possible'] for q in data['questions'])
+            total_earned = sum(q['points_earned'] for q in data['questions'])
+            if total_points > 0:
+                calculated_scores[round_type] = (total_earned / total_points) * 100
+            else:
+                calculated_scores[round_type] = 0
+
         # Convert to sections list and add scores
         for round_type, data in rounds_data.items():
+            # Use stored score from AssessmentResult, fall back to calculated from quiz answers
             section_score = 0
             if round_type == 'hr':
-                section_score = primary_result.hr_score or 0
+                section_score = primary_result.hr_score or calculated_scores.get('hr', 0)
             elif round_type == 'technical':
-                section_score = primary_result.technical_score or 0
+                section_score = primary_result.technical_score or calculated_scores.get('technical', 0)
             elif round_type == 'coding':
-                section_score = primary_result.coding_score or 0
+                section_score = primary_result.coding_score or calculated_scores.get('coding', 0)
 
             detailed_sections.append({
                 'section_name': data['section_name'],
@@ -759,12 +770,12 @@ class ReportService:
                 'proctoring_enabled': assessment.proctoring_enabled,
             },
 
-            # Summary Statistics
+            # Summary Statistics (use stored scores, fall back to calculated from quiz answers)
             'summary_stats': {
                 'overall_score': primary_result.overall_score or 0,
-                'hr_score': primary_result.hr_score or 0,
-                'technical_score': primary_result.technical_score or 0,
-                'coding_score': primary_result.coding_score or 0,
+                'hr_score': primary_result.hr_score or calculated_scores.get('hr', 0),
+                'technical_score': primary_result.technical_score or calculated_scores.get('technical', 0),
+                'coding_score': primary_result.coding_score or calculated_scores.get('coding', 0),
                 'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
             },
 

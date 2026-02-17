@@ -156,6 +156,7 @@ class InvitationResponse(BaseModel):
     candidate_email: str
     candidate_phone: Optional[str] = None  # Phone number
     invite_source: Optional[str] = None  # Source of invitation
+    candidate_display_id: Optional[str] = None  # Per-tenant candidate ID (CID-01, CID-02, ...)
     resume_id: Optional[UUID] = None
 
     invitation_token: UUID
@@ -271,6 +272,7 @@ class AssessmentAttemptResponse(BaseModel):
     candidate_email: str
     candidate_phone: Optional[str] = None
     invite_source: Optional[str] = None
+    candidate_display_id: Optional[str] = None  # Per-tenant candidate ID (CID-01, CID-02, ...)
     assessment_title: str
     jd_title: str
 

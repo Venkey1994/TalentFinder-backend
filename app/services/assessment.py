@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func, and_, or_, case
+from sqlalchemy import select, update, delete, func, and_, or_, case, text
 from sqlalchemy.orm import selectinload, joinedload
 from sqlalchemy.exc import DBAPIError
 import csv
@@ -29,6 +29,21 @@ from app.models.assessment import (
 from app.models.job_description import JobDescription
 from app.models.user import User
 from app.services.jd_analyzer import JDAnalyzerService
+
+
+async def generate_candidate_display_id(db: AsyncSession, tenant_id: UUID) -> Tuple[int, str]:
+    """
+    Generate the next candidate display ID (CID-01, CID-02, ...) for a tenant.
+    Uses pg_advisory_xact_lock to prevent race conditions.
+    """
+    lock_key = abs(hash(str(tenant_id))) % (2**31)
+    await db.execute(text(f"SELECT pg_advisory_xact_lock({lock_key})"))
+    result = await db.execute(
+        select(func.coalesce(func.max(AssessmentInvitation.candidate_seq_no), 0))
+        .where(AssessmentInvitation.tenant_id == tenant_id)
+    )
+    next_seq = result.scalar() + 1
+    return next_seq, f"CID-{next_seq:02d}"
 
 
 class AssessmentService:
