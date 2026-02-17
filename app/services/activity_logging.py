@@ -70,6 +70,12 @@ class ActivityType(str, Enum):
     RESUME_DELETED = "RESUME_DELETED"
     RESUME_MOVED = "RESUME_MOVED"
     RESUME_DOWNLOADED = "RESUME_DOWNLOADED"
+    RESUME_VERSION_CREATED = "RESUME_VERSION_CREATED"
+    RESUME_OVERWRITTEN = "RESUME_OVERWRITTEN"
+    RESUME_DUPLICATE_SKIPPED = "RESUME_DUPLICATE_SKIPPED"
+    RESUME_SEARCHED = "RESUME_SEARCHED"
+    RESUME_EMBEDDING_GENERATED = "RESUME_EMBEDDING_GENERATED"
+    RESUME_EMBEDDING_FAILED = "RESUME_EMBEDDING_FAILED"
     FOLDER_CREATED = "FOLDER_CREATED"
     FOLDER_RENAMED = "FOLDER_RENAMED"
     FOLDER_DELETED = "FOLDER_DELETED"
@@ -111,6 +117,11 @@ class ActivityType(str, Enum):
     JD_DISABLED = "JD_DISABLED"
     JD_DUPLICATED = "JD_DUPLICATED"
     JD_REPUBLISHED = "JD_REPUBLISHED"
+    JD_EMBEDDING_GENERATED = "JD_EMBEDDING_GENERATED"
+    JD_EMBEDDING_FAILED = "JD_EMBEDDING_FAILED"
+
+    # PERMISSION_DENIED (security audit)
+    PERMISSION_DENIED = "PERMISSION_DENIED"
 
     # CANDIDATE_MANAGEMENT
     CANDIDATE_CREATED = "CANDIDATE_CREATED"
@@ -172,6 +183,12 @@ ACTIVITY_TO_RESOURCE: Dict[str, str] = {
     "RESUME_DELETED": "RESUME_MANAGEMENT",
     "RESUME_MOVED": "RESUME_MANAGEMENT",
     "RESUME_DOWNLOADED": "RESUME_MANAGEMENT",
+    "RESUME_VERSION_CREATED": "RESUME_MANAGEMENT",
+    "RESUME_OVERWRITTEN": "RESUME_MANAGEMENT",
+    "RESUME_DUPLICATE_SKIPPED": "RESUME_MANAGEMENT",
+    "RESUME_SEARCHED": "RESUME_MANAGEMENT",
+    "RESUME_EMBEDDING_GENERATED": "RESUME_MANAGEMENT",
+    "RESUME_EMBEDDING_FAILED": "RESUME_MANAGEMENT",
     "FOLDER_CREATED": "RESUME_MANAGEMENT",
     "FOLDER_RENAMED": "RESUME_MANAGEMENT",
     "FOLDER_DELETED": "RESUME_MANAGEMENT",
@@ -213,6 +230,11 @@ ACTIVITY_TO_RESOURCE: Dict[str, str] = {
     "JD_DISABLED": "JOB_MANAGEMENT",
     "JD_DUPLICATED": "JOB_MANAGEMENT",
     "JD_REPUBLISHED": "JOB_MANAGEMENT",
+    "JD_EMBEDDING_GENERATED": "JOB_MANAGEMENT",
+    "JD_EMBEDDING_FAILED": "JOB_MANAGEMENT",
+
+    # PERMISSION_DENIED
+    "PERMISSION_DENIED": "SETTINGS_CONFIGURATION",
 
     # CANDIDATE_MANAGEMENT
     "CANDIDATE_CREATED": "CANDIDATE_MANAGEMENT",
@@ -520,8 +542,53 @@ def log_jd_republished(tenant_id: UUID, user_id: UUID, user_email: str, jd_id: s
     )
 
 
-def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_id: str, candidate_name: str, file_name: str):
-    """Log resume upload activity"""
+def log_resume_uploaded(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    resume_id: str,
+    candidate_name: str,
+    file_name: str,
+    validation_status: str = "Success",
+    duplicate_check_result: Optional[str] = None,
+    version_decision: Optional[str] = None,
+    candidate_email: Optional[str] = None,
+    file_size_kb: Optional[int] = None,
+    existing_resume_id: Optional[str] = None,
+):
+    """
+    Log resume upload activity with comprehensive audit details.
+
+    Args:
+        tenant_id: Tenant UUID
+        user_id: User UUID
+        user_email: User email
+        resume_id: Resume ID
+        candidate_name: Candidate name
+        file_name: Original file name
+        validation_status: Validation status (Success/Failed)
+        duplicate_check_result: Duplicate detection result (None/Duplicate Found/Exact Duplicate)
+        version_decision: Versioning decision (New Version/Overwrite/Skipped/None)
+        candidate_email: Candidate email
+        file_size_kb: File size in KB
+        existing_resume_id: ID of existing resume if duplicate found
+    """
+    metadata = {
+        "file_name": file_name,
+        "candidate_name": candidate_name,
+        "candidate_email": candidate_email,
+        "validation_status": validation_status,
+        "duplicate_check_result": duplicate_check_result or "No Duplicate",
+        "file_size_kb": file_size_kb,
+        "title": candidate_name,  # For frontend display
+    }
+
+    # Add versioning decision if applicable
+    if version_decision:
+        metadata["version_decision"] = version_decision
+    if existing_resume_id:
+        metadata["existing_resume_id"] = existing_resume_id
+
     log_activity_async(
         tenant_id=tenant_id,
         user_id=user_id,
@@ -529,11 +596,7 @@ def log_resume_uploaded(tenant_id: UUID, user_id: UUID, user_email: str, resume_
         activity_type="RESUME_UPLOADED",
         resource_id=resume_id,
         resource_name=candidate_name,
-        metadata={
-            "file_name": file_name,
-            "candidate_name": candidate_name,
-            "title": candidate_name,  # For frontend display
-        }
+        metadata=metadata
     )
 
 
@@ -664,6 +727,256 @@ def log_logout(tenant_id: UUID, user_id: UUID, user_email: str):
         user_id=user_id,
         user_email=user_email,
         activity_type="USER_LOGOUT",
+    )
+
+
+def log_resume_version_created(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    resume_id: str,
+    candidate_name: str,
+    file_name: str,
+    existing_resume_id: str,
+    version_number: int = None,
+):
+    """Log resume version creation activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_VERSION_CREATED",
+        resource_id=resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "file_name": file_name,
+            "candidate_name": candidate_name,
+            "existing_resume_id": existing_resume_id,
+            "version_number": version_number,
+            "action": "new_version",
+            "title": f"Version {version_number} created for {candidate_name}" if version_number else f"New version for {candidate_name}",
+        }
+    )
+
+
+def log_resume_overwritten(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    resume_id: str,
+    candidate_name: str,
+    file_name: str,
+    old_file_name: str = None,
+):
+    """Log resume overwrite activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_OVERWRITTEN",
+        resource_id=resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "file_name": file_name,
+            "old_file_name": old_file_name,
+            "candidate_name": candidate_name,
+            "action": "overwrite",
+            "title": f"Resume overwritten for {candidate_name}",
+        }
+    )
+
+
+def log_resume_duplicate_skipped(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    existing_resume_id: str,
+    candidate_name: str,
+    file_name: str,
+):
+    """Log resume duplicate skipped/discarded activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_DUPLICATE_SKIPPED",
+        resource_id=existing_resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "file_name": file_name,
+            "candidate_name": candidate_name,
+            "action": "discard",
+            "title": f"Duplicate resume skipped for {candidate_name}",
+        }
+    )
+
+
+def log_resume_searched(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    search_scope: str,
+    search_query: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    results_count: int = 0,
+):
+    """
+    Log resume search activity.
+
+    Args:
+        tenant_id: Tenant UUID
+        user_id: User UUID
+        user_email: User email
+        search_scope: Search scope (My Resumes / Internal DB / All)
+        search_query: Search query string
+        filters: Applied filters (date, recruiter, version, etc.)
+        results_count: Number of results returned
+    """
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_SEARCHED",
+        metadata={
+            "search_scope": search_scope,
+            "search_query": search_query,
+            "filters": filters or {},
+            "results_count": results_count,
+            "title": f"Searched resumes: {search_query or 'All'}" if search_query else "Resume search",
+        }
+    )
+
+
+def log_resume_embedding_generated(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    resume_id: str,
+    candidate_name: str,
+):
+    """Log successful resume embedding generation"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_EMBEDDING_GENERATED",
+        resource_id=resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "candidate_name": candidate_name,
+            "status": "Success",
+            "title": f"Embedding generated for {candidate_name}",
+        }
+    )
+
+
+def log_resume_embedding_failed(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    resume_id: str,
+    candidate_name: str,
+    error_reason: str,
+):
+    """Log failed resume embedding generation"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="RESUME_EMBEDDING_FAILED",
+        resource_id=resume_id,
+        resource_name=candidate_name,
+        metadata={
+            "candidate_name": candidate_name,
+            "status": "Failed",
+            "error_reason": error_reason,
+            "title": f"Embedding failed for {candidate_name}",
+        }
+    )
+
+
+def log_jd_embedding_generated(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    jd_id: str,
+    jd_title: str,
+):
+    """Log successful JD embedding generation"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="JD_EMBEDDING_GENERATED",
+        resource_id=jd_id,
+        resource_name=jd_title,
+        metadata={
+            "jd_title": jd_title,
+            "status": "Success",
+            "title": f"Embedding generated for JD: {jd_title}",
+        }
+    )
+
+
+def log_jd_embedding_failed(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    jd_id: str,
+    jd_title: str,
+    error_reason: str,
+):
+    """Log failed JD embedding generation"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="JD_EMBEDDING_FAILED",
+        resource_id=jd_id,
+        resource_name=jd_title,
+        metadata={
+            "jd_title": jd_title,
+            "status": "Failed",
+            "error_reason": error_reason,
+            "title": f"Embedding failed for JD: {jd_title}",
+        }
+    )
+
+
+def log_permission_denied(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    action_attempted: str,
+    resource_type: Optional[str] = None,
+    resource_id: Optional[str] = None,
+    reason: Optional[str] = None,
+):
+    """
+    Log permission denied attempt for security audit.
+
+    Args:
+        tenant_id: Tenant UUID
+        user_id: User UUID attempting the action
+        user_email: User email
+        action_attempted: Action that was attempted
+        resource_type: Type of resource (resume, jd, assessment, etc.)
+        resource_id: ID of resource if applicable
+        reason: Reason for denial (insufficient_permissions, expired_subscription, etc.)
+    """
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="PERMISSION_DENIED",
+        resource_id=resource_id,
+        metadata={
+            "action_attempted": action_attempted,
+            "resource_type": resource_type,
+            "status": "Denied",
+            "reason": reason or "Insufficient permissions",
+            "title": f"Permission denied: {action_attempted}",
+        }
     )
 
 

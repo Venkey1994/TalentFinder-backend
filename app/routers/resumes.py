@@ -216,6 +216,73 @@ async def list_resumes(
             page=page,
             page_size=page_size,
         )
+
+        # Build filters dict for logging
+        filters = {}
+        if folder_id:
+            filters["folder_id"] = str(folder_id)
+        if skills_list:
+            filters["skills"] = skills_list
+        if experience_min is not None:
+            filters["experience_min"] = experience_min
+        if experience_max is not None:
+            filters["experience_max"] = experience_max
+        if location:
+            filters["location"] = location
+        if education:
+            filters["education"] = education
+        if current_company:
+            filters["current_company"] = current_company
+        if previous_company:
+            filters["previous_company"] = previous_company
+        if notice_period:
+            filters["notice_period"] = notice_period
+        if upload_date_from:
+            filters["upload_date_from"] = upload_date_from
+        if upload_date_to:
+            filters["upload_date_to"] = upload_date_to
+        if source_type:
+            filters["source_type"] = source_type
+        filters["sort_by"] = sort_by
+        filters["page"] = page
+        filters["page_size"] = page_size
+
+        # Log to LOCAL audit trail (tenant database) - visible in audit UI
+        from app.services.audit import log_audit
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_SEARCHED,
+                entity_type="resume",
+                details={
+                    "search_scope": source or "all",
+                    "search_query": search,
+                    "filters": filters,
+                    "results_count": total,
+                },
+                auto_commit=True,
+            )
+        except Exception as log_err:
+            print(f"[AUDIT] Failed to log resume search to local audit: {log_err}")
+
+        # Log to CONTROL PLANE (activity logging) - for centralized tracking
+        from app.services.activity_logging import log_resume_searched
+        try:
+            log_resume_searched(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                user_email=current_user.email,
+                search_scope=source or "all",
+                search_query=search,
+                filters=filters,
+                results_count=total,
+            )
+        except Exception as log_err:
+            print(f"[ACTIVITY] Failed to log resume search to control plane: {log_err}")
+
     except Exception as search_err:
         # Audit log: search failure
         try:
@@ -1110,7 +1177,7 @@ async def upload_single_resume(
             except Exception:
                 pass
 
-        # Log activity to control plane (fire-and-forget)
+        # Log activity to control plane (fire-and-forget) with comprehensive details
         log_resume_uploaded(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
@@ -1118,6 +1185,12 @@ async def upload_single_resume(
             resume_id=str(resume_id),
             candidate_name=resume_dict.get("candidate_name", file.filename),
             file_name=file.filename,
+            validation_status="Success",
+            duplicate_check_result="No Duplicate",
+            version_decision=None,
+            candidate_email=resume_dict.get("candidate_email"),
+            file_size_kb=len(file_content) // 1024,
+            existing_resume_id=None,
         )
 
         # Log to local audit trail for dashboard
@@ -1841,6 +1914,18 @@ async def resolve_duplicate_and_upload(
             )
         except Exception as audit_err:
             logger.warning(f"[AUDIT] Failed to log duplicate resolution (discard): {audit_err}")
+
+        # Activity log: duplicate skipped/discarded to control plane
+        from app.services.activity_logging import log_resume_duplicate_skipped
+        log_resume_duplicate_skipped(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            existing_resume_id=str(existing_resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+        )
+
         return existing
 
     # For overwrite and version, check quota
@@ -1992,6 +2077,30 @@ async def resolve_duplicate_and_upload(
         )
     except Exception as audit_err:
         logger.warning(f"[AUDIT] Failed to log duplicate resolution ({action}): {audit_err}")
+
+    # Activity log: version created or overwritten to control plane
+    from app.services.activity_logging import log_resume_version_created, log_resume_overwritten
+    if action == 'version':
+        log_resume_version_created(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            resume_id=str(resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+            existing_resume_id=str(existing_resume_id),
+            version_number=resume_data.get("version"),
+        )
+    elif action == 'overwrite':
+        log_resume_overwritten(
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            user_email=current_user.email,
+            resume_id=str(resume_id),
+            candidate_name=existing.candidate_name or "Unknown",
+            file_name=file.filename,
+            old_file_name=existing.file_name,
+        )
 
     return resume_data
 
@@ -2641,6 +2750,7 @@ async def semantic_search_resumes(
     query: str = Query(..., description="Job description or search query"),
     num_results: int = Query(10, ge=1, le=50, description="Number of results to return"),
     current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Search resumes using AI-powered semantic search.
@@ -2660,6 +2770,45 @@ async def semantic_search_resumes(
             tenant_id=str(current_user.tenant_id),
             num_results=num_results,
         )
+
+        results_count = len(result.get("results", [])) if isinstance(result, dict) else 0
+
+        # Log to LOCAL audit trail (tenant database) - visible in audit UI
+        from app.services.audit import log_audit
+        from app.models.audit import AuditAction
+        try:
+            await log_audit(
+                db=db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                action=AuditAction.RESUME_SEARCHED,
+                entity_type="resume",
+                details={
+                    "search_scope": "semantic",
+                    "search_query": query,
+                    "filters": {"search_type": "semantic", "num_results": num_results},
+                    "results_count": results_count,
+                },
+                auto_commit=True,
+            )
+        except Exception as log_err:
+            print(f"[AUDIT] Failed to log semantic search to local audit: {log_err}")
+
+        # Log to CONTROL PLANE (activity logging) - for centralized tracking
+        from app.services.activity_logging import log_resume_searched
+        try:
+            log_resume_searched(
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                user_email=current_user.email,
+                search_scope="semantic",
+                search_query=query,
+                filters={"search_type": "semantic", "num_results": num_results},
+                results_count=results_count,
+            )
+        except Exception as log_err:
+            print(f"[ACTIVITY] Failed to log semantic search to control plane: {log_err}")
+
         return result
     except Exception as e:
         raise HTTPException(

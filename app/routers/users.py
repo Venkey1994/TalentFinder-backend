@@ -2728,13 +2728,16 @@ async def update_user(
                         # System role - use it directly
                         request.role = role_code
                         print(f"[DEBUG] Set role to system role '{request.role}' from role_id {request.role_id}")
+                        print(f"[DEBUG] model_fields_set after assignment: {request.model_fields_set}")
                     else:
                         # Custom role - use standard_user as base, store custom role in user_roles table
                         request.role = 'standard_user'
                         print(f"[DEBUG] Custom role '{role_code}' detected, set base role to 'standard_user', will store role_id {request.role_id} in user_roles")
+                        print(f"[DEBUG] model_fields_set after assignment: {request.model_fields_set}")
                 else:
                     print(f"[DEBUG] Role with id {request.role_id} not found")
                     request.role = 'standard_user'
+                    print(f"[DEBUG] model_fields_set after assignment: {request.model_fields_set}")
             # If role is provided but role_id is not, lookup role_id from role code
             elif request.role:
                 # Handle enum or string
@@ -2747,6 +2750,7 @@ async def update_user(
                 if role_row:
                     request.role_id = role_row[0]
                     request.role = role_row[1]
+                    print(f"[DEBUG] model_fields_set after assignment: {request.model_fields_set}")
                     print(f"[DEBUG] Found role_id {request.role_id} for role '{request.role}'")
                 else:
                     print(f"[DEBUG] Role '{role_code}' not found in roles table")
@@ -3269,6 +3273,9 @@ async def update_user(
 
     # user_service already declared at the beginning of function
     print(f"[UPDATE USER] Calling update_user service for user_id: {user_id}")
+    print(f"[UPDATE USER] request.role = {getattr(request, 'role', 'NOT SET')}")
+    print(f"[UPDATE USER] request.model_fields_set = {request.model_fields_set}")
+    print(f"[UPDATE USER] 'role' in model_fields_set = {'role' in request.model_fields_set}")
     print(f"[UPDATE USER] request.can_view_scoring = {getattr(request, 'can_view_scoring', 'NOT SET')}")
     print(f"[UPDATE USER] request.permission_ids = {getattr(request, 'permission_ids', 'NOT SET')}")
     user = await user_service.update_user(
