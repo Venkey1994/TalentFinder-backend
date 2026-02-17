@@ -2,7 +2,7 @@
 Assessment Schemas
 """
 from pydantic import BaseModel, EmailStr, Field
-from typing import Optional, List
+from typing import Optional, List, Any
 from uuid import UUID
 from datetime import datetime
 from decimal import Decimal
@@ -92,6 +92,12 @@ class AssessmentResponse(BaseModel):
     coding_languages: List[str] = []
 
     proctoring_enabled: bool = True
+
+    # JD-extracted metadata
+    jd_experience_level: Optional[str] = None  # junior, mid, senior, lead, expert
+    jd_complexity: Optional[str] = None         # low, medium, high, expert
+    jd_primary_domain: Optional[str] = None     # Primary industry/domain
+    jd_skill_depth: Optional[List[Any]] = None  # Must-have skills snapshot
 
     status: AssessmentStatus
     published_at: Optional[datetime] = None
