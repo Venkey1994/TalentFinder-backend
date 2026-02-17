@@ -324,6 +324,31 @@ class NotificationService:
         await self.db.commit()
         return marked_count
 
+    async def mark_channel_notifications_read(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        channel_id: UUID,
+    ) -> int:
+        """Mark all unread chat notifications for a specific channel as read."""
+        result = await self.db.execute(
+            text("""
+                UPDATE notifications
+                SET is_read = true, read_at = NOW()
+                WHERE tenant_id = :tenant_id AND user_id = :user_id
+                AND category = 'chat' AND is_read = false
+                AND action_url LIKE :channel_url_pattern
+            """),
+            {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "channel_url_pattern": f"%channel={channel_id}%",
+            }
+        )
+        marked_count = result.rowcount
+        await self.db.commit()
+        return marked_count
+
     async def delete_notification(
         self,
         tenant_id: UUID,

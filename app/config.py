@@ -81,6 +81,14 @@ class Settings(BaseSettings):
     MAX_FILE_SIZE_MB: int = 3
     ALLOWED_FILE_TYPES: str = "pdf,doc,docx,rtf,txt"
 
+    # MinIO S3 Object Storage
+    USE_MINIO: bool = False  # Set to True to use MinIO instead of local filesystem
+    MINIO_ENDPOINT: str = ""  # Required if USE_MINIO=True (e.g., "minio1.mo.vc")
+    MINIO_ACCESS_KEY: str = ""  # Required if USE_MINIO=True
+    MINIO_SECRET_KEY: str = ""  # Required if USE_MINIO=True
+    MINIO_BUCKET: str = "talentflow-resumes"  # Default bucket name
+    MINIO_SECURE: bool = True  # Use HTTPS (recommended)
+
     @property
     def ALLOWED_FILE_TYPES_LIST(self) -> list:
         return [ft.strip() for ft in self.ALLOWED_FILE_TYPES.split(",")]

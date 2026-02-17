@@ -1358,6 +1358,7 @@ async def upload_bulk_resumes(
     from app.config import settings
     from app.models.resume import ResumeUploadItem
     from app.tasks.resume_tasks import process_resume_task
+    from app.utils.storage_helper import get_storage_helper
 
     # Validate file count FIRST - before reading any files
     count_valid, count_error = validate_file_count_for_bulk(len(files))
@@ -1498,9 +1499,13 @@ async def upload_bulk_resumes(
         file_count=len(valid_files),
     )
 
-    # Ensure upload directory exists
-    upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
-    os.makedirs(upload_dir, exist_ok=True)
+    # Initialize storage helper (handles both local and MinIO)
+    storage_helper = get_storage_helper()
+
+    # Ensure upload directory exists (only needed for local storage)
+    if not settings.USE_MINIO:
+        upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
+        os.makedirs(upload_dir, exist_ok=True)
 
     # Queue all files to Celery IMMEDIATELY - no parsing here
     # Celery will handle parsing, duplicate detection, and processing
@@ -1524,18 +1529,18 @@ async def upload_bulk_resumes(
         # This keeps bulk upload fast - files are queued immediately
         # Celery worker validates each file asynchronously
 
-        # Save file to disk immediately
+        # Save file to storage (local or MinIO based on settings.USE_MINIO)
         file_ext = os.path.splitext(file.filename)[1]
         unique_name = f"{uuid4()}{file_ext}"
-        file_path = os.path.join(upload_dir, unique_name)
 
-        # Use synchronous write + fsync to ensure file is fully flushed to disk
-        # before queuing Celery task (avoids race condition on Windows where
-        # aiofiles write may not be visible to other processes immediately)
-        with open(file_path, "wb") as f:
-            f.write(file_content)
-            f.flush()
-            os.fsync(f.fileno())
+        # Use storage helper to save file (automatically handles local vs MinIO)
+        file_path = storage_helper.save_file(
+            file_content=file_content,
+            tenant_id=str(current_user.tenant_id),
+            file_name=unique_name,
+        )
+
+        print(f"[BULK-UPLOAD] Saved to storage: {file_path} (MinIO: {settings.USE_MINIO})")
 
         # Create batch item with "pending" status
         batch_item = ResumeUploadItem(
@@ -2396,7 +2401,8 @@ async def download_resume(
     Download/preview the resume file.
     Opens inline in browser for preview.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
 
     resume_service = ResumeService(db)
@@ -2412,7 +2418,8 @@ async def download_resume(
         )
 
     # Get filename for content disposition
-    filename = os.path.basename(file_path)
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    filename = resume.file_name if resume and resume.file_name else os.path.basename(file_path)
 
     # Determine content type based on file extension
     ext = os.path.splitext(filename)[1].lower()
@@ -2442,6 +2449,22 @@ async def download_resume(
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
+
+    # For MinIO paths, read the file content and stream it
+    if file_path.startswith("s3://"):
+        storage_helper = get_storage_helper()
+        file_content = storage_helper.read_file(file_path)
+        return RawResponse(
+            content=file_content,
+            media_type=content_type,
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                "Content-Type": content_type,
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            }
+        )
 
     # Return file with attachment disposition to force download with original extension
     # CORS FIX: Add CORS headers for cross-origin downloads
@@ -2486,7 +2509,8 @@ async def preview_resume(
     """
     Preview resume file - converts DOCX/DOC to PDF for inline viewing.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
     import subprocess
     import tempfile
@@ -2510,11 +2534,34 @@ async def preview_resume(
     if not file_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Resume file not found on disk. Stored path: {resume.file_path}",
+            detail=f"Resume file not found. Stored path: {resume.file_path}",
         )
 
-    filename = os.path.basename(file_path)
+    filename = resume.file_name if resume.file_name else os.path.basename(file_path)
     ext = os.path.splitext(filename)[1].lower()
+
+    # For MinIO paths, download content first then write to temp file for processing
+    storage_helper = get_storage_helper()
+    if file_path.startswith("s3://"):
+        file_content = storage_helper.read_file(file_path)
+        # If already PDF, stream directly
+        if ext == ".pdf":
+            return RawResponse(
+                content=file_content,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"inline; filename=\"{filename}\"",
+                    "Content-Type": "application/pdf",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                }
+            )
+        # For DOCX/DOC, write to temp file so LibreOffice can convert it
+        temp_dir = tempfile.mkdtemp()
+        file_path = os.path.join(temp_dir, filename)
+        with open(file_path, "wb") as f:
+            f.write(file_content)
 
     # If already PDF, return directly
     if ext == ".pdf":

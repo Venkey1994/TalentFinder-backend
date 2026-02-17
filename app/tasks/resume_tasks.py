@@ -18,6 +18,7 @@ from app.config import settings
 from app.models.resume import Resume, ResumeUploadBatch, ResumeUploadItem
 from app.services.resume_parser import get_resume_parser
 from app.services.embedding_service import EmbeddingService
+from app.utils.storage_helper import get_storage_helper
 
 
 def get_sync_session(database_name: str, schema_name: str = None) -> Session:
@@ -94,19 +95,30 @@ def process_resume_task(
         update_batch_item(db, batch_item_id, "processing")
         print(f"[CELERY-RESUME] Started processing: {file_name}")
 
-        # Wait for file to appear on disk (handles race condition where
-        # Celery picks up the task before the filesystem fully flushes the file)
-        for attempt in range(10):
-            if os.path.exists(file_path):
-                break
-            print(f"[CELERY-RESUME] File not found yet, waiting... (attempt {attempt + 1}/10): {file_name}")
-            time.sleep(1)
-        else:
-            raise FileNotFoundError(f"File not found after 10s wait: {file_path}")
+        # Initialize storage helper
+        storage_helper = get_storage_helper()
 
-        # Read file content
-        with open(file_path, 'rb') as f:
-            file_content = f.read()
+        # Check if file path is S3 (MinIO) or local
+        is_s3_path = file_path.startswith('s3://')
+
+        if is_s3_path:
+            # MinIO: Download file directly
+            print(f"[CELERY-RESUME] Reading from MinIO: {file_path}")
+            file_content = storage_helper.read_file(file_path)
+        else:
+            # Local filesystem: Wait for file to appear on disk
+            # (handles race condition where Celery picks up task before filesystem flush)
+            for attempt in range(10):
+                if os.path.exists(file_path):
+                    break
+                print(f"[CELERY-RESUME] File not found yet, waiting... (attempt {attempt + 1}/10): {file_name}")
+                time.sleep(1)
+            else:
+                raise FileNotFoundError(f"File not found after 10s wait: {file_path}")
+
+            # Read file content from local filesystem
+            with open(file_path, 'rb') as f:
+                file_content = f.read()
 
         file_ext = os.path.splitext(file_name)[1].lower()
         file_hash = compute_file_hash(file_content)
