@@ -207,7 +207,11 @@ def process_resume_task(
             # STRICT VALIDATION 1: Must be a valid resume
             # ==========================================
             if not parsed.is_valid_resume:
-                error_msg = "Invalid Resume. The uploaded file does not appear to be a valid resume."
+                rejection = parsed.rejection_reason or ""
+                if "insufficient_quota" in rejection or "exceeded your current quota" in rejection or "429" in rejection:
+                    error_msg = "AI service quota exceeded. Please check your OpenAI billing and add credits to continue processing resumes."
+                else:
+                    error_msg = "Invalid Resume. The uploaded file does not appear to be a valid resume."
 
                 print(f"[CELERY-RESUME] ❌ REJECTED - Invalid Resume: {file_name}")
 

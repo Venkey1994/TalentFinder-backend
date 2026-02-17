@@ -1825,7 +1825,7 @@ def require_rbac_permission(permission_code: str) -> Callable:
             # print(f"  Value from database: {permission_value}")
             # print(f"  Has permission: {bool(permission_value)}\n")
 
-            if legacy_permission and permission_value:
+            if permission_list and permission_value:
                 return current_user
 
             # Log permission denied attempt to control plane (legacy permission check failed)

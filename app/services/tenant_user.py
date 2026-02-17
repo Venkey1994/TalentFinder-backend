@@ -1387,6 +1387,12 @@ class TenantUserService:
         set_clauses.append("updated_at = :updated_at")
         params["updated_at"] = datetime.utcnow()
 
+        # Capture the current schema BEFORE the commit so we can restore it after.
+        # asyncpg can reset search_path when a transaction ends and the underlying
+        # connection is returned to the pool, causing the next query to run in the
+        # wrong schema and find no user (returning None → 404 "User not found").
+        schema_to_restore = await self._get_current_schema()
+
         if set_clauses:
             sql = text(f"UPDATE users SET {', '.join(set_clauses)} WHERE id = :id")
             print(f"[UPDATE_USER_SERVICE] SQL UPDATE clauses: {set_clauses}")
@@ -1402,6 +1408,14 @@ class TenantUserService:
             print(f"[UPDATE_USER_SERVICE] 🚨 ROWS AFFECTED: {result.rowcount}")
             await self.db.commit()
             print(f"[UPDATE_USER_SERVICE] ✅ Database commit successful")
+
+        # Restore the tenant search_path after commit (it may have been reset by the pool).
+        try:
+            if schema_to_restore and schema_to_restore != 'public':
+                await self.db.execute(text(f'SET search_path TO "{schema_to_restore}", public'))
+                print(f"[UPDATE_USER_SERVICE] ✅ Restored search_path to: {schema_to_restore}")
+        except Exception as e:
+            print(f"[UPDATE_USER_SERVICE] Warning: Could not restore schema after commit: {e}")
 
         return await self.get_user_by_id(user_id)
 
