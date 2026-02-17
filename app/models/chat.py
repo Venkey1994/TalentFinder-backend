@@ -65,7 +65,7 @@ class ChatMessage(TenantBase):
     is_pinned = Column(Boolean, nullable=False, default=False)
     is_edited = Column(Boolean, nullable=False, default=False)
     is_deleted = Column(Boolean, nullable=False, default=False)
-    message_metadata = Column(JSONB, nullable=True)  # For file attachments, mentions, etc. (renamed from 'metadata' to avoid SQLAlchemy conflict)
+    message_metadata = Column("metadata", JSONB, nullable=True)  # For file attachments, mentions, etc.
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 

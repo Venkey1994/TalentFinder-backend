@@ -884,31 +884,43 @@ class TenantDatabaseManager:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
             async with engine.begin() as conn:
+                # NOTE: Each potentially-failing block uses conn.begin_nested() (SAVEPOINT)
+                # so that individual failures don't abort the entire PostgreSQL transaction.
+
                 # Run CREATE TABLE statements first
+                create_count = 0
                 for stmt in CREATE_TABLE_STATEMENTS:
                     try:
-                        await conn.execute(text(stmt))
-                    except Exception as e:
-                        print(f"[AUTO-MIGRATION] CREATE TABLE warning: {e}")
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
+                        create_count += 1
+                    except Exception:
+                        pass  # Table may already exist
 
                 # Create index for jd_locations
                 try:
-                    await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)"))
+                    async with conn.begin_nested():
+                        await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_locations_jd_id ON jd_locations(jd_id)"))
                 except Exception:
                     pass
 
                 # Create indexes for jd_versions
-                try:
-                    await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_versions_jd_id ON jd_versions(jd_id)"))
-                    await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_jd_versions_tenant_id ON jd_versions(tenant_id)"))
-                except Exception:
-                    pass
+                for idx_stmt in [
+                    "CREATE INDEX IF NOT EXISTS idx_jd_versions_jd_id ON jd_versions(jd_id)",
+                    "CREATE INDEX IF NOT EXISTS idx_jd_versions_tenant_id ON jd_versions(tenant_id)",
+                ]:
+                    try:
+                        async with conn.begin_nested():
+                            await conn.execute(text(idx_stmt))
+                    except Exception:
+                        pass
 
                 # Run ALTER TABLE statements
                 success_count = 0
                 for stmt in ALTER_STATEMENTS:
                     try:
-                        await conn.execute(text(stmt))
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
                         success_count += 1
                     except Exception:
                         pass  # Column may already exist or table doesn't exist
@@ -916,180 +928,171 @@ class TenantDatabaseManager:
                 # Run FIX statements (fix column types)
                 for stmt in FIX_STATEMENTS:
                     try:
-                        await conn.execute(text(stmt))
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
                     except Exception:
                         pass  # May fail if column doesn't exist or is already correct type
 
                 # Run INDEX statements
                 for stmt in INDEX_STATEMENTS:
                     try:
-                        await conn.execute(text(stmt))
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
                     except Exception:
                         pass  # Index may already exist
 
                 # DATA MIGRATION: Populate job_id for existing JDs that don't have it
                 try:
-                    # Get all JDs without job_id, ordered by created_at
-                    result = await conn.execute(text("""
-                        SELECT id FROM job_descriptions
-                        WHERE job_id IS NULL
-                        ORDER BY created_at ASC
-                    """))
-                    jds_without_job_id = result.fetchall()
-
-                    if jds_without_job_id:
-                        # Get the current max job_id number
-                        max_result = await conn.execute(text("""
-                            SELECT COALESCE(MAX(CAST(REPLACE(job_id, 'JD-', '') AS INTEGER)), 0)
-                            FROM job_descriptions
-                            WHERE job_id IS NOT NULL AND job_id LIKE 'JD-%'
+                    async with conn.begin_nested():
+                        result = await conn.execute(text("""
+                            SELECT id FROM job_descriptions
+                            WHERE job_id IS NULL
+                            ORDER BY created_at ASC
                         """))
-                        current_max = max_result.scalar() or 0
+                        jds_without_job_id = result.fetchall()
 
-                        # Assign sequential job_ids to JDs without one
-                        for idx, (jd_id,) in enumerate(jds_without_job_id, start=1):
-                            new_job_id = f"JD-{str(current_max + idx).zfill(3)}"
-                            await conn.execute(text("""
-                                UPDATE job_descriptions SET job_id = :job_id WHERE id = :id
-                            """), {"job_id": new_job_id, "id": jd_id})
+                        if jds_without_job_id:
+                            max_result = await conn.execute(text("""
+                                SELECT COALESCE(MAX(CAST(REPLACE(job_id, 'JD-', '') AS INTEGER)), 0)
+                                FROM job_descriptions
+                                WHERE job_id IS NOT NULL AND job_id LIKE 'JD-%%'
+                            """))
+                            current_max = max_result.scalar() or 0
 
-                        print(f"[AUTO-MIGRATION] Populated job_id for {len(jds_without_job_id)} existing JDs")
+                            for idx, (jd_id,) in enumerate(jds_without_job_id, start=1):
+                                new_job_id = f"JD-{str(current_max + idx).zfill(3)}"
+                                await conn.execute(text("""
+                                    UPDATE job_descriptions SET job_id = :job_id WHERE id = :id
+                                """), {"job_id": new_job_id, "id": jd_id})
+
+                            print(f"[AUTO-MIGRATION] Populated job_id for {len(jds_without_job_id)} existing JDs")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] job_id population warning: {e}")
 
                 # DATA MIGRATION: Populate sequence_number for existing Assessments that don't have it
                 try:
-                    # Get all Assessments without sequence_number, ordered by created_at
-                    result = await conn.execute(text("""
-                        SELECT id FROM assessments
-                        WHERE sequence_number IS NULL
-                        ORDER BY created_at ASC
-                    """))
-                    assessments_without_seq = result.fetchall()
-
-                    if assessments_without_seq:
-                        # Get the current max sequence_number
-                        max_result = await conn.execute(text("""
-                            SELECT COALESCE(MAX(sequence_number), 0)
-                            FROM assessments
-                            WHERE sequence_number IS NOT NULL
+                    async with conn.begin_nested():
+                        result = await conn.execute(text("""
+                            SELECT id FROM assessments
+                            WHERE sequence_number IS NULL
+                            ORDER BY created_at ASC
                         """))
-                        current_max = max_result.scalar() or 0
+                        assessments_without_seq = result.fetchall()
 
-                        # Assign sequential numbers to assessments without one
-                        for idx, (assessment_id,) in enumerate(assessments_without_seq, start=1):
-                            new_seq = current_max + idx
-                            await conn.execute(text("""
-                                UPDATE assessments SET sequence_number = :seq WHERE id = :id
-                            """), {"seq": new_seq, "id": assessment_id})
+                        if assessments_without_seq:
+                            max_result = await conn.execute(text("""
+                                SELECT COALESCE(MAX(sequence_number), 0)
+                                FROM assessments
+                                WHERE sequence_number IS NOT NULL
+                            """))
+                            current_max = max_result.scalar() or 0
 
-                        print(f"[AUTO-MIGRATION] Populated sequence_number for {len(assessments_without_seq)} existing Assessments")
+                            for idx, (assessment_id,) in enumerate(assessments_without_seq, start=1):
+                                new_seq = current_max + idx
+                                await conn.execute(text("""
+                                    UPDATE assessments SET sequence_number = :seq WHERE id = :id
+                                """), {"seq": new_seq, "id": assessment_id})
+
+                            print(f"[AUTO-MIGRATION] Populated sequence_number for {len(assessments_without_seq)} existing Assessments")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] Assessment sequence_number population warning: {e}")
 
                 # DATA MIGRATION: Grant view permissions to tenant admins and users with RUN permissions
                 try:
-                    # Check if users table and columns exist
-                    has_users_table = await conn.execute(text("""
-                        SELECT EXISTS (
-                            SELECT FROM information_schema.tables
-                            WHERE table_name = 'users'
-                        )
-                    """))
-                    if has_users_table.scalar():
-                        # Grant view permissions to tenant admins
-                        result = await conn.execute(text("""
-                            UPDATE users
-                            SET can_view_scoring = true, can_view_ai_match = true
-                            WHERE role = 'tenant_admin'
-                            AND (can_view_scoring = false OR can_view_ai_match = false)
+                    async with conn.begin_nested():
+                        has_users_table = await conn.execute(text("""
+                            SELECT EXISTS (
+                                SELECT FROM information_schema.tables
+                                WHERE table_name = 'users'
+                            )
                         """))
-                        admin_count = result.rowcount
+                        if has_users_table.scalar():
+                            result = await conn.execute(text("""
+                                UPDATE users
+                                SET can_view_scoring = true, can_view_ai_match = true
+                                WHERE role = 'tenant_admin'
+                                AND (can_view_scoring = false OR can_view_ai_match = false)
+                            """))
+                            admin_count = result.rowcount
 
-                        # Grant view_scoring to users with run_scoring
-                        result = await conn.execute(text("""
-                            UPDATE users
-                            SET can_view_scoring = true
-                            WHERE can_run_scoring = true AND can_view_scoring = false
-                        """))
-                        scoring_count = result.rowcount
+                            result = await conn.execute(text("""
+                                UPDATE users
+                                SET can_view_scoring = true
+                                WHERE can_run_scoring = true AND can_view_scoring = false
+                            """))
+                            scoring_count = result.rowcount
 
-                        # Grant view_ai_match to users with run_ai_match
-                        result = await conn.execute(text("""
-                            UPDATE users
-                            SET can_view_ai_match = true
-                            WHERE can_run_ai_match = true AND can_view_ai_match = false
-                        """))
-                        match_count = result.rowcount
+                            result = await conn.execute(text("""
+                                UPDATE users
+                                SET can_view_ai_match = true
+                                WHERE can_run_ai_match = true AND can_view_ai_match = false
+                            """))
+                            match_count = result.rowcount
 
-                        # CRITICAL: Sync boolean columns to JSONB permissions column
-                        result = await conn.execute(text("""
-                            UPDATE users
-                            SET permissions = permissions ||
-                                jsonb_build_object(
-                                    'can_view_scoring', can_view_scoring,
-                                    'can_view_ai_match', can_view_ai_match
-                                )
-                            WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
-                        """))
-                        jsonb_count = result.rowcount
+                            result = await conn.execute(text("""
+                                UPDATE users
+                                SET permissions = permissions ||
+                                    jsonb_build_object(
+                                        'can_view_scoring', can_view_scoring,
+                                        'can_view_ai_match', can_view_ai_match
+                                    )
+                                WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
+                            """))
+                            jsonb_count = result.rowcount
 
-                        if admin_count > 0 or scoring_count > 0 or match_count > 0:
-                            print(f"[AUTO-MIGRATION] Granted view permissions: {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
-                        if jsonb_count > 0:
-                            print(f"[AUTO-MIGRATION] Synced JSONB for {jsonb_count} users")
+                            if admin_count > 0 or scoring_count > 0 or match_count > 0:
+                                print(f"[AUTO-MIGRATION] Granted view permissions: {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
+                            if jsonb_count > 0:
+                                print(f"[AUTO-MIGRATION] Synced JSONB for {jsonb_count} users")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] Permission grant warning (non-fatal): {e}")
 
                 # DATA MIGRATION: Fix any duplicate sequence_numbers in assessments
                 try:
-                    # Check for duplicates
-                    dup_result = await conn.execute(text("""
-                        SELECT sequence_number, COUNT(*) as cnt
-                        FROM assessments
-                        WHERE sequence_number IS NOT NULL
-                        GROUP BY sequence_number
-                        HAVING COUNT(*) > 1
-                    """))
-                    duplicates = dup_result.fetchall()
-
-                    if duplicates:
-                        print(f"[AUTO-MIGRATION] Found {len(duplicates)} duplicate sequence_numbers, fixing...")
-                        # Renumber all assessments by created_at to ensure unique sequence
-                        await conn.execute(text("""
-                            WITH renumbered AS (
-                                SELECT id,
-                                       ROW_NUMBER() OVER (ORDER BY created_at ASC) as new_seq
-                                FROM assessments
-                            )
-                            UPDATE assessments
-                            SET sequence_number = renumbered.new_seq
-                            FROM renumbered
-                            WHERE assessments.id = renumbered.id
+                    async with conn.begin_nested():
+                        dup_result = await conn.execute(text("""
+                            SELECT sequence_number, COUNT(*) as cnt
+                            FROM assessments
+                            WHERE sequence_number IS NOT NULL
+                            GROUP BY sequence_number
+                            HAVING COUNT(*) > 1
                         """))
-                        print(f"[AUTO-MIGRATION] Fixed duplicate sequence_numbers by renumbering all assessments")
+                        duplicates = dup_result.fetchall()
+
+                        if duplicates:
+                            print(f"[AUTO-MIGRATION] Found {len(duplicates)} duplicate sequence_numbers, fixing...")
+                            await conn.execute(text("""
+                                WITH renumbered AS (
+                                    SELECT id,
+                                           ROW_NUMBER() OVER (ORDER BY created_at ASC) as new_seq
+                                    FROM assessments
+                                )
+                                UPDATE assessments
+                                SET sequence_number = renumbered.new_seq
+                                FROM renumbered
+                                WHERE assessments.id = renumbered.id
+                            """))
+                            print(f"[AUTO-MIGRATION] Fixed duplicate sequence_numbers by renumbering all assessments")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] Duplicate sequence_number fix warning: {e}")
 
                 # DATA MIGRATION: Add unique constraint on (tenant_id, sequence_number) if not exists
                 try:
-                    # Check if unique constraint exists
-                    constraint_check = await conn.execute(text("""
-                        SELECT 1 FROM pg_constraint
-                        WHERE conname = 'uq_assessments_tenant_sequence'
-                    """))
-                    if not constraint_check.fetchone():
-                        # Drop old non-unique index if exists
-                        await conn.execute(text("""
-                            DROP INDEX IF EXISTS ix_assessments_tenant_sequence
+                    async with conn.begin_nested():
+                        constraint_check = await conn.execute(text("""
+                            SELECT 1 FROM pg_constraint
+                            WHERE conname = 'uq_assessments_tenant_sequence'
                         """))
-                        # Add unique constraint
-                        await conn.execute(text("""
-                            ALTER TABLE assessments
-                            ADD CONSTRAINT uq_assessments_tenant_sequence
-                            UNIQUE (tenant_id, sequence_number)
-                        """))
-                        print(f"[AUTO-MIGRATION] Added unique constraint on assessments(tenant_id, sequence_number)")
+                        if not constraint_check.fetchone():
+                            await conn.execute(text("""
+                                DROP INDEX IF EXISTS ix_assessments_tenant_sequence
+                            """))
+                            await conn.execute(text("""
+                                ALTER TABLE assessments
+                                ADD CONSTRAINT uq_assessments_tenant_sequence
+                                UNIQUE (tenant_id, sequence_number)
+                            """))
+                            print(f"[AUTO-MIGRATION] Added unique constraint on assessments(tenant_id, sequence_number)")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] Unique constraint warning: {e}")
 
@@ -1167,9 +1170,10 @@ class TenantDatabaseManager:
                 fk_dropped = 0
                 for table_name, constraint_name in FK_CONSTRAINTS_TO_DROP:
                     try:
-                        await conn.execute(text(
-                            f'ALTER TABLE IF EXISTS {table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
-                        ))
+                        async with conn.begin_nested():
+                            await conn.execute(text(
+                                f'ALTER TABLE IF EXISTS {table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
+                            ))
                         fk_dropped += 1
                     except Exception:
                         pass  # Constraint may not exist
@@ -2026,14 +2030,18 @@ class TenantDatabaseManager:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
             async with engine.begin() as conn:
+                # NOTE: Each potentially-failing block uses conn.begin_nested() (SAVEPOINT)
+                # so that individual failures don't abort the entire PostgreSQL transaction.
+
                 # Run CREATE TABLE statements
                 create_success = 0
                 for stmt in CREATE_TABLE_STATEMENTS:
                     try:
-                        await conn.execute(text(stmt))
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
                         create_success += 1
-                    except Exception as e:
-                        print(f"[AUTO-MIGRATION] CREATE TABLE warning for {schema_name}: {e}")
+                    except Exception:
+                        pass  # Table may already exist
 
                 if create_success > 0:
                     print(f"[AUTO-MIGRATION] Executed {create_success} CREATE TABLE statements for schema {schema_name}")
@@ -2041,7 +2049,8 @@ class TenantDatabaseManager:
                 # Run INDEX statements
                 for stmt in INDEX_STATEMENTS:
                     try:
-                        await conn.execute(text(stmt))
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
                     except Exception:
                         pass
 
@@ -2049,7 +2058,8 @@ class TenantDatabaseManager:
                 alter_success = 0
                 for stmt in ALTER_STATEMENTS:
                     try:
-                        await conn.execute(text(stmt))
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
                         alter_success += 1
                     except Exception:
                         pass  # Column may already exist or table doesn't exist
@@ -2059,55 +2069,51 @@ class TenantDatabaseManager:
 
                 # DATA MIGRATION: Grant view permissions to tenant admins and users with RUN permissions
                 try:
-                    # Check if users table exists in this schema
-                    has_users_table = await conn.execute(text(f"""
-                        SELECT EXISTS (
-                            SELECT FROM information_schema.tables
-                            WHERE table_schema = '{schema_name}' AND table_name = 'users'
-                        )
-                    """))
-                    if has_users_table.scalar():
-                        # Grant view permissions to tenant admins
-                        result = await conn.execute(text(f"""
-                            UPDATE "{schema_name}".users
-                            SET can_view_scoring = true, can_view_ai_match = true
-                            WHERE role = 'tenant_admin'
-                            AND (can_view_scoring = false OR can_view_ai_match = false)
+                    async with conn.begin_nested():
+                        has_users_table = await conn.execute(text(f"""
+                            SELECT EXISTS (
+                                SELECT FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'users'
+                            )
                         """))
-                        admin_count = result.rowcount
+                        if has_users_table.scalar():
+                            result = await conn.execute(text(f"""
+                                UPDATE "{schema_name}".users
+                                SET can_view_scoring = true, can_view_ai_match = true
+                                WHERE role = 'tenant_admin'
+                                AND (can_view_scoring = false OR can_view_ai_match = false)
+                            """))
+                            admin_count = result.rowcount
 
-                        # Grant view_scoring to users with run_scoring
-                        result = await conn.execute(text(f"""
-                            UPDATE "{schema_name}".users
-                            SET can_view_scoring = true
-                            WHERE can_run_scoring = true AND can_view_scoring = false
-                        """))
-                        scoring_count = result.rowcount
+                            result = await conn.execute(text(f"""
+                                UPDATE "{schema_name}".users
+                                SET can_view_scoring = true
+                                WHERE can_run_scoring = true AND can_view_scoring = false
+                            """))
+                            scoring_count = result.rowcount
 
-                        # Grant view_ai_match to users with run_ai_match
-                        result = await conn.execute(text(f"""
-                            UPDATE "{schema_name}".users
-                            SET can_view_ai_match = true
-                            WHERE can_run_ai_match = true AND can_view_ai_match = false
-                        """))
-                        match_count = result.rowcount
+                            result = await conn.execute(text(f"""
+                                UPDATE "{schema_name}".users
+                                SET can_view_ai_match = true
+                                WHERE can_run_ai_match = true AND can_view_ai_match = false
+                            """))
+                            match_count = result.rowcount
 
-                        # CRITICAL: Sync boolean columns to JSONB permissions column
-                        result = await conn.execute(text(f"""
-                            UPDATE "{schema_name}".users
-                            SET permissions = permissions ||
-                                jsonb_build_object(
-                                    'can_view_scoring', can_view_scoring,
-                                    'can_view_ai_match', can_view_ai_match
-                                )
-                            WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
-                        """))
-                        jsonb_count = result.rowcount
+                            result = await conn.execute(text(f"""
+                                UPDATE "{schema_name}".users
+                                SET permissions = permissions ||
+                                    jsonb_build_object(
+                                        'can_view_scoring', can_view_scoring,
+                                        'can_view_ai_match', can_view_ai_match
+                                    )
+                                WHERE NOT (permissions ? 'can_view_scoring' AND permissions ? 'can_view_ai_match')
+                            """))
+                            jsonb_count = result.rowcount
 
-                        if admin_count > 0 or scoring_count > 0 or match_count > 0:
-                            print(f"[AUTO-MIGRATION] Schema {schema_name}: Granted view permissions to {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
-                        if jsonb_count > 0:
-                            print(f"[AUTO-MIGRATION] Schema {schema_name}: Synced JSONB for {jsonb_count} users")
+                            if admin_count > 0 or scoring_count > 0 or match_count > 0:
+                                print(f"[AUTO-MIGRATION] Schema {schema_name}: Granted view permissions to {admin_count} admins, {scoring_count} scoring users, {match_count} match users")
+                            if jsonb_count > 0:
+                                print(f"[AUTO-MIGRATION] Schema {schema_name}: Synced JSONB for {jsonb_count} users")
                 except Exception as e:
                     print(f"[AUTO-MIGRATION] Permission grant warning for {schema_name} (non-fatal): {e}")
 
@@ -2182,9 +2188,10 @@ class TenantDatabaseManager:
                 fk_dropped = 0
                 for table_name, constraint_name in FK_CONSTRAINTS_TO_DROP:
                     try:
-                        await conn.execute(text(
-                            f'ALTER TABLE IF EXISTS "{schema_name}".{table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
-                        ))
+                        async with conn.begin_nested():
+                            await conn.execute(text(
+                                f'ALTER TABLE IF EXISTS "{schema_name}".{table_name} DROP CONSTRAINT IF EXISTS {constraint_name}'
+                            ))
                         fk_dropped += 1
                     except Exception:
                         pass  # Constraint may not exist
