@@ -1268,34 +1268,57 @@ async def select_plan(
         except Exception as email_err:
             logger.error(f"[PS02] Failed to send activation email: {email_err}")
 
-        # PS02: Send dashboard activation notification
+        # PS02: Send dashboard activation notification (must use TENANT DB, not landlord)
         try:
-            notification_service = NotificationService(db)
-            notification_id = await notification_service.create_notification(
-                tenant_id=UUID(tenant_id),
-                user_id=current_user.id,
-                title="Subscription Activated",
-                message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
-                type="success",
-                category="system",
-                action_label="View Dashboard",
-                action_url="/dashboard",
-            )
-            logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
+            from app.tenant_db import TenantDatabaseManager
 
-            # Broadcast via WebSocket for real-time update
-            await ws_manager.broadcast_notification(
-                user_id=str(current_user.id),
-                notification_data={
-                    "id": str(notification_id),
-                    "title": "Subscription Activated",
-                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
-                    "type": "success",
-                    "category": "system",
-                }
+            # Fetch latest tenant DB info (may have changed after plan upgrade)
+            tenant_info_result = await db.execute(
+                text("SELECT database_name, schema_name, database_host, database_port, isolation_type FROM tenants WHERE id = :tenant_id"),
+                {"tenant_id": tenant_id}
             )
+            tenant_info_row = tenant_info_result.fetchone()
+
+            if tenant_info_row:
+                t_db_name = tenant_info_row[0]
+                t_schema = tenant_info_row[1]
+                t_host = tenant_info_row[2] or settings.DATABASE_HOST
+                t_port = tenant_info_row[3] or settings.DATABASE_PORT
+                t_isolation = tenant_info_row[4] or "DATABASE"
+
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    t_db_name, t_schema, t_host, t_port, t_isolation
+                ) as tenant_db:
+                    notification_service = NotificationService(tenant_db)
+                    notification_id = await notification_service.create_notification(
+                        tenant_id=UUID(tenant_id),
+                        user_id=current_user.id,
+                        title="Subscription Activated",
+                        message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                        type="success",
+                        category="system",
+                        action_label="View Dashboard",
+                        action_url="/dashboard",
+                    )
+                    logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
+                    print(f"[PS02] Created activation notification in {t_db_name}.{t_schema}")
+
+                # Broadcast via WebSocket for real-time update
+                await ws_manager.broadcast_notification(
+                    user_id=str(current_user.id),
+                    notification_data={
+                        "id": str(notification_id),
+                        "title": "Subscription Activated",
+                        "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                        "type": "success",
+                        "category": "system",
+                    }
+                )
+            else:
+                logger.error(f"[PS02] Could not find tenant info for {tenant_id}")
         except Exception as notif_err:
             logger.error(f"[PS02] Failed to create activation notification: {notif_err}")
+            print(f"[PS02] Failed to create activation notification: {notif_err}")
 
         # PS02: Initialize shared unit pools (RS, AS, AIU)
         try:

@@ -417,20 +417,18 @@ class ResumeService:
                     max_version = await self._get_max_version_by_email(tenant_id, candidate_email)
                     version_number = max_version + 1
 
-        # Generate unique file path
+        # Generate unique file name
         file_ext = os.path.splitext(file_name)[1]
         unique_name = f"{uuid4()}{file_ext}"
 
-        # Create tenant-specific directory (ensures full path exists)
-        tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(tenant_id))
-        os.makedirs(tenant_upload_dir, exist_ok=True)
-
-        # Full file path
-        file_path = os.path.join(tenant_upload_dir, unique_name)
-
-        # Save file
-        async with aiofiles.open(file_path, "wb") as f:
-            await f.write(file_content)
+        # Save file via storage helper (handles both local and MinIO)
+        from app.utils.storage_helper import get_storage_helper
+        storage_helper = get_storage_helper()
+        file_path = storage_helper.save_file(
+            file_content=file_content,
+            tenant_id=str(tenant_id),
+            file_name=unique_name,
+        )
 
         # Check for duplicates by hash (fallback for non-email cases)
         existing = await self.check_duplicate(tenant_id, file_hash) if not existing_by_email else None
@@ -736,20 +734,18 @@ class ResumeService:
         max_version = version_result.scalar() or 1
         new_version = max_version + 1
 
-        # Generate unique file path
+        # Generate unique file name
         file_ext = os.path.splitext(file_name)[1]
         unique_name = f"{uuid4()}{file_ext}"
 
-        # Create tenant-specific directory (ensures full path exists)
-        tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(tenant_id))
-        os.makedirs(tenant_upload_dir, exist_ok=True)
-
-        # Full file path
-        file_path = os.path.join(tenant_upload_dir, unique_name)
-
-        # Save file
-        async with aiofiles.open(file_path, "wb") as f:
-            await f.write(file_content)
+        # Save file via storage helper (handles both local and MinIO)
+        from app.utils.storage_helper import get_storage_helper
+        storage_helper = get_storage_helper()
+        file_path = storage_helper.save_file(
+            file_content=file_content,
+            tenant_id=str(tenant_id),
+            file_name=unique_name,
+        )
 
         # Compute file hash
         file_hash = self._compute_file_hash(file_content)
@@ -906,27 +902,26 @@ class ResumeService:
 
         # Delete old file if it exists
         old_file_path = resume.file_path
-        if old_file_path and os.path.exists(old_file_path):
+        # Delete old file via storage helper
+        from app.utils.storage_helper import get_storage_helper
+        storage_helper = get_storage_helper()
+        if old_file_path:
             try:
-                os.remove(old_file_path)
+                storage_helper.delete_file(old_file_path)
                 print(f"[RESUME-UPDATE] Deleted old file: {old_file_path}")
             except Exception as e:
                 print(f"[RESUME-UPDATE] Could not delete old file: {e}")
 
-        # Generate unique file path for new file
+        # Generate unique file name
         file_ext = os.path.splitext(file_name)[1]
         unique_name = f"{uuid4()}{file_ext}"
 
-        # Create tenant-specific directory
-        tenant_upload_dir = os.path.join(settings.UPLOAD_DIR, str(tenant_id))
-        os.makedirs(tenant_upload_dir, exist_ok=True)
-
-        # Full file path
-        file_path = os.path.join(tenant_upload_dir, unique_name)
-
-        # Save new file
-        async with aiofiles.open(file_path, "wb") as f:
-            await f.write(file_content)
+        # Save new file via storage helper (handles both local and MinIO)
+        file_path = storage_helper.save_file(
+            file_content=file_content,
+            tenant_id=str(tenant_id),
+            file_name=unique_name,
+        )
 
         # Compute file hash
         file_hash = self._compute_file_hash(file_content)
@@ -1074,10 +1069,11 @@ class ResumeService:
         if not resume:
             return None
 
-        # Read file content
+        # Read file content via storage helper (handles both local and MinIO)
         try:
-            async with aiofiles.open(resume.file_path, "rb") as f:
-                file_content = await f.read()
+            from app.utils.storage_helper import get_storage_helper
+            storage_helper = get_storage_helper()
+            file_content = storage_helper.read_file(resume.file_path)
         except Exception as e:
             print(f"Error reading resume file: {e}")
             return None
@@ -1744,6 +1740,10 @@ class ResumeService:
             return None
 
         file_path = resume.file_path
+
+        # Handle MinIO / S3 paths
+        if file_path.startswith("s3://"):
+            return file_path
 
         # Handle relative paths by making them absolute
         if not os.path.isabs(file_path):

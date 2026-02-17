@@ -141,6 +141,28 @@ async def create_user_session(
         except:
             pass
 
+    # Ensure all expected columns exist (handles tables created before migrations added new columns)
+    expected_columns = [
+        ("refresh_token", "VARCHAR(512)"),
+        ("is_valid", "BOOLEAN DEFAULT true"),
+        ("device_info", "VARCHAR(255)"),
+        ("ip_address", "VARCHAR(50)"),
+        ("location", "VARCHAR(255)"),
+        ("user_agent", "TEXT"),
+        ("is_current", "BOOLEAN DEFAULT false"),
+        ("last_active_at", "TIMESTAMP DEFAULT CURRENT_TIMESTAMP"),
+        ("expires_at", "TIMESTAMP"),
+    ]
+    try:
+        for col_name, col_def in expected_columns:
+            await tenant_db.execute(text(f"ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS {col_name} {col_def}"))
+        await tenant_db.commit()
+    except Exception:
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
     # Create session record
     session_id = uuid.uuid4()
     insert_sql = text("""
