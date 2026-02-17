@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Optional, List, Tuple, Dict, Any
 from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, delete, func, and_, or_, case
+from sqlalchemy import select, update, delete, func, and_, or_, case, text
 from sqlalchemy.orm import selectinload, joinedload
 from sqlalchemy.exc import DBAPIError
 import csv
@@ -29,6 +29,21 @@ from app.models.assessment import (
 from app.models.job_description import JobDescription
 from app.models.user import User
 from app.services.jd_analyzer import JDAnalyzerService
+
+
+async def generate_candidate_display_id(db: AsyncSession, tenant_id: UUID) -> Tuple[int, str]:
+    """
+    Generate the next candidate display ID (CID-01, CID-02, ...) for a tenant.
+    Uses pg_advisory_xact_lock to prevent race conditions.
+    """
+    lock_key = abs(hash(str(tenant_id))) % (2**31)
+    await db.execute(text(f"SELECT pg_advisory_xact_lock({lock_key})"))
+    result = await db.execute(
+        select(func.coalesce(func.max(AssessmentInvitation.candidate_seq_no), 0))
+        .where(AssessmentInvitation.tenant_id == tenant_id)
+    )
+    next_seq = result.scalar() + 1
+    return next_seq, f"CID-{next_seq:02d}"
 
 
 class AssessmentService:
@@ -919,11 +934,22 @@ class AssessmentService:
         token = str(uuid4())
         # Use expiry_days parameter (0 means no expiry)
         expires_at = None if expiry_days == 0 else datetime.utcnow() + timedelta(days=expiry_days)
-        invitation_link = f"/assessment/take/{token}"
 
         # Get assessment title for email first (before creating invitation)
         assessment = await self.get_assessment_by_id(assessment_id, tenant_id)
         assessment_title = assessment.title if assessment else "Assessment"
+
+        # Build invitation link with candidate name and role params for validation
+        from urllib.parse import quote
+        jd_title = assessment.job_description.title if assessment and assessment.job_description else ""
+        encoded_name = quote(candidate_name.strip(), safe='')
+        encoded_role = quote(jd_title.strip(), safe='') if jd_title else ""
+        if encoded_name and encoded_role:
+            invitation_link = f"/assessment/take/{token}?c={encoded_name}&r={encoded_role}"
+        elif encoded_name:
+            invitation_link = f"/assessment/take/{token}?c={encoded_name}"
+        else:
+            invitation_link = f"/assessment/take/{token}"
 
         # Remove "- Version X" from title for email display
         import re
@@ -1099,8 +1125,8 @@ class AssessmentService:
         else:
             print("[SECURITY] ⚠️ Warning: Email verification skipped (legacy support)")
 
-        # Check if already started
-        if invitation.status != InvitationStatus.PENDING:
+        # Check if already started (allow pending, sent, and opened statuses)
+        if invitation.status not in (InvitationStatus.PENDING, InvitationStatus.SENT, InvitationStatus.OPENED):
             print(f"[SECURITY] ❌ Assessment already started - Status: {invitation.status}")
             return None
 
@@ -1112,7 +1138,8 @@ class AssessmentService:
         self.db.add(attempt)
 
         # Update invitation status
-        invitation.status = "started"
+        invitation.status = InvitationStatus.STARTED
+        invitation.started_at = datetime.utcnow()
 
         await self.db.flush()
 
@@ -1331,7 +1358,7 @@ class AssessmentService:
         )
         invitation = invitation_result.scalar_one_or_none()
         if invitation:
-            invitation.status = "completed"
+            invitation.status = InvitationStatus.COMPLETED
             invitation.completed_at = datetime.utcnow()
 
         await self.db.commit()

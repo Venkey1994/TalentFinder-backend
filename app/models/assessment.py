@@ -288,6 +288,10 @@ class AssessmentInvitation(Base):
     # Error tracking
     errors = Column(JSONB, default=[])
 
+    # Candidate Display ID (auto-incrementing per tenant, assigned on STARTED)
+    candidate_seq_no = Column(Integer, nullable=True)
+    candidate_display_id = Column(String(20), nullable=True)
+
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # Relationships

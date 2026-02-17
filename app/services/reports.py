@@ -640,13 +640,30 @@ class ReportService:
 
         invitation = primary_result.attempt.invitation
 
+        # Helper to format datetime in IST
+        from zoneinfo import ZoneInfo
+        ist = ZoneInfo('Asia/Kolkata')
+
+        def format_ist(dt):
+            if not dt:
+                return 'N/A'
+            dt_ist = dt.replace(tzinfo=ZoneInfo('UTC')).astimezone(ist)
+            return dt_ist.strftime('%b %d, %Y at %I:%M %p IST')
+
         # Calculate time taken
         time_taken = "N/A"
         if primary_result.attempt.started_at and primary_result.attempt.completed_at:
             delta = primary_result.attempt.completed_at - primary_result.attempt.started_at
-            hours = delta.seconds // 3600
-            minutes = (delta.seconds % 3600) // 60
-            time_taken = f"{hours}h {minutes}m" if hours > 0 else f"{minutes}m"
+            total_seconds = int(delta.total_seconds())
+            hours = total_seconds // 3600
+            minutes = (total_seconds % 3600) // 60
+            seconds = total_seconds % 60
+            if hours > 0:
+                time_taken = f"{hours}h {minutes}m {seconds}s"
+            elif minutes > 0:
+                time_taken = f"{minutes}m {seconds}s"
+            else:
+                time_taken = f"{seconds}s"
 
         # Fetch detailed section results and questions using AssessmentQuizAns
         detailed_sections = []
@@ -700,15 +717,26 @@ class ReportService:
                 'ai_feedback': quiz.feedback,
             })
 
+        # Calculate scores from quiz answers as fallback
+        calculated_scores = {}
+        for round_type, data in rounds_data.items():
+            total_points = sum(q['points_possible'] for q in data['questions'])
+            total_earned = sum(q['points_earned'] for q in data['questions'])
+            if total_points > 0:
+                calculated_scores[round_type] = (total_earned / total_points) * 100
+            else:
+                calculated_scores[round_type] = 0
+
         # Convert to sections list and add scores
         for round_type, data in rounds_data.items():
+            # Use stored score from AssessmentResult, fall back to calculated from quiz answers
             section_score = 0
             if round_type == 'hr':
-                section_score = primary_result.hr_score or 0
+                section_score = primary_result.hr_score or calculated_scores.get('hr', 0)
             elif round_type == 'technical':
-                section_score = primary_result.technical_score or 0
+                section_score = primary_result.technical_score or calculated_scores.get('technical', 0)
             elif round_type == 'coding':
-                section_score = primary_result.coding_score or 0
+                section_score = primary_result.coding_score or calculated_scores.get('coding', 0)
 
             detailed_sections.append({
                 'section_name': data['section_name'],
@@ -734,9 +762,9 @@ class ReportService:
                 'name': invitation.candidate_name,
                 'email': invitation.candidate_email,
                 'phone': invitation.candidate_phone or 'N/A',
-                'invited_at': invitation.created_at.strftime('%Y-%m-%d %H:%M UTC') if invitation.created_at else 'N/A',
-                'started_at': primary_result.attempt.started_at.strftime('%Y-%m-%d %H:%M UTC') if primary_result.attempt.started_at else 'N/A',
-                'completed_at': primary_result.attempt.completed_at.strftime('%Y-%m-%d %H:%M UTC') if primary_result.attempt.completed_at else 'N/A',
+                'invited_at': format_ist(invitation.sent_at or invitation.created_at),
+                'started_at': format_ist(primary_result.attempt.started_at),
+                'completed_at': format_ist(primary_result.attempt.completed_at),
                 'time_taken': time_taken,
             },
 
@@ -759,12 +787,12 @@ class ReportService:
                 'proctoring_enabled': assessment.proctoring_enabled,
             },
 
-            # Summary Statistics
+            # Summary Statistics (use stored scores, fall back to calculated from quiz answers)
             'summary_stats': {
                 'overall_score': primary_result.overall_score or 0,
-                'hr_score': primary_result.hr_score or 0,
-                'technical_score': primary_result.technical_score or 0,
-                'coding_score': primary_result.coding_score or 0,
+                'hr_score': primary_result.hr_score or calculated_scores.get('hr', 0),
+                'technical_score': primary_result.technical_score or calculated_scores.get('technical', 0),
+                'coding_score': primary_result.coding_score or calculated_scores.get('coding', 0),
                 'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
             },
 

@@ -793,6 +793,23 @@ class RBACService:
                     else:
                         break
 
+        # Also check individual user permission overrides from user_permissions table.
+        # These take precedence over role defaults (explicitly granted permissions).
+        try:
+            from sqlalchemy import text as sa_text
+            user_perm_result = await db.execute(
+                sa_text("""
+                    SELECT p.code FROM user_permissions up
+                    JOIN permissions p ON up.permission_id = p.id
+                    WHERE up.user_id = :user_id
+                """),
+                {"user_id": user_id}
+            )
+            for row in user_perm_result.fetchall():
+                permissions.add(row[0])
+        except Exception:
+            pass  # user_permissions table may not exist in this schema
+
         return permissions
 
     @staticmethod

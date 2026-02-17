@@ -371,6 +371,7 @@ class ResumeService:
         generate_embedding: bool = True,
         database_name: Optional[str] = None,
         parsed_data: Optional[Any] = None,  # Pre-parsed data to avoid double parsing
+        tenant_name: Optional[str] = None,
     ) -> tuple[Dict[str, Any], UUID]:
         """
         Upload and process a resume file with duplicate detection.
@@ -417,17 +418,14 @@ class ResumeService:
                     max_version = await self._get_max_version_by_email(tenant_id, candidate_email)
                     version_number = max_version + 1
 
-        # Generate unique file name
-        file_ext = os.path.splitext(file_name)[1]
-        unique_name = f"{uuid4()}{file_ext}"
-
         # Save file via storage helper (handles both local and MinIO)
         from app.utils.storage_helper import get_storage_helper
         storage_helper = get_storage_helper()
         file_path = storage_helper.save_file(
             file_content=file_content,
             tenant_id=str(tenant_id),
-            file_name=unique_name,
+            file_name=file_name,
+            tenant_name=tenant_name,
         )
 
         # Check for duplicates by hash (fallback for non-email cases)
@@ -713,6 +711,7 @@ class ResumeService:
         parse_resume: bool = True,
         generate_embedding: bool = True,
         database_name: Optional[str] = None,
+        tenant_name: Optional[str] = None,
     ) -> tuple[Dict[str, Any], UUID]:
         """
         Upload a new version of an existing resume.
@@ -734,17 +733,14 @@ class ResumeService:
         max_version = version_result.scalar() or 1
         new_version = max_version + 1
 
-        # Generate unique file name
-        file_ext = os.path.splitext(file_name)[1]
-        unique_name = f"{uuid4()}{file_ext}"
-
         # Save file via storage helper (handles both local and MinIO)
         from app.utils.storage_helper import get_storage_helper
         storage_helper = get_storage_helper()
         file_path = storage_helper.save_file(
             file_content=file_content,
             tenant_id=str(tenant_id),
-            file_name=unique_name,
+            file_name=file_name,
+            tenant_name=tenant_name,
         )
 
         # Compute file hash

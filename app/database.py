@@ -331,6 +331,13 @@ async def migrate_schema_based_tenants():
                                 await conn.execute(text(
                                     f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS units_consumed_amount NUMERIC(3,1) DEFAULT 0"
                                 ))
+                                # CID: Add candidate_seq_no and candidate_display_id for per-tenant candidate IDs
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS candidate_seq_no INTEGER"
+                                ))
+                                await conn.execute(text(
+                                    f"ALTER TABLE {schema}.assessment_invitations ADD COLUMN IF NOT EXISTS candidate_display_id VARCHAR(20)"
+                                ))
                             await savepoint.commit()
                         except Exception:
                             await savepoint.rollback()
@@ -934,6 +941,24 @@ async def init_db():
             print("[MIGRATION] Ensured assessment_invitations.units_consumed_amount column exists")
         except Exception as e:
             print(f"[MIGRATION] Warning during units_consumed_amount column check: {e}")
+
+        # CID: Add candidate_seq_no and candidate_display_id for per-tenant candidate IDs
+        try:
+            from sqlalchemy import text
+            await conn.execute(text("""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_invitations' AND column_name='candidate_seq_no') THEN
+                        ALTER TABLE assessment_invitations ADD COLUMN candidate_seq_no INTEGER;
+                    END IF;
+                    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='assessment_invitations' AND column_name='candidate_display_id') THEN
+                        ALTER TABLE assessment_invitations ADD COLUMN candidate_display_id VARCHAR(20);
+                    END IF;
+                END $$;
+            """))
+            print("[MIGRATION] Ensured assessment_invitations.candidate_seq_no and candidate_display_id columns exist")
+        except Exception as e:
+            print(f"[MIGRATION] Warning during candidate_display_id column check: {e}")
 
         # Add is_locked column to assessment_quiz_ans for answer submission tracking
         try:
