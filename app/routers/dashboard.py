@@ -86,6 +86,7 @@ class DashboardResponse(BaseModel):
     # JD02A: Additional fields
     subscription_units: Optional[SubscriptionUnits] = None
     jd_recent_activity: List[JDActivity] = []  # JD-specific activities
+    user_recent_activity: List[RecentActivity] = []  # Current user's own activities
 
 
 def get_time_ago(dt: datetime) -> str:
@@ -509,9 +510,38 @@ async def get_dashboard(
         assessment_average_score=assessment_average_score,
     )
 
+    # Fetch current user's own recent activity (last 10 entries)
+    user_activity_result = await db.execute(
+        text("""
+            SELECT id, tenant_id, user_id, action, entity_type, entity_id, details, created_at
+            FROM audit_logs
+            WHERE user_id = CAST(:user_id AS uuid)
+            ORDER BY created_at DESC
+            LIMIT 10
+        """),
+        {"user_id": str(current_user.id)}
+    )
+    user_activities = user_activity_result.fetchall()
+
+    user_recent_activity = [
+        RecentActivity(
+            id=str(a.id),
+            action=a.action if isinstance(a.action, str) else str(a.action),
+            action_display=get_action_display(a.action if isinstance(a.action, str) else str(a.action)),
+            user_name=user_names.get(str(current_user.id)) or current_user.name or "You",
+            entity_type=a.entity_type,
+            entity_id=str(a.entity_id) if a.entity_id else None,
+            details=a.details or {},
+            time_ago=get_time_ago(a.created_at),
+            created_at=a.created_at,
+        )
+        for a in user_activities
+    ]
+
     return DashboardResponse(
         stats=stats,
         recent_activity=recent_activity,
         subscription_units=subscription_units,  # JD02A: Added
         jd_recent_activity=jd_recent_activity,  # JD02A: Added
+        user_recent_activity=user_recent_activity,
     )

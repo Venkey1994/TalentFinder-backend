@@ -210,18 +210,30 @@ async def export_assessment_report(
     assessment_id: UUID,
     request: Request,
     format: str = Query("pdf", description="pdf or excel"),
+    attempt_id: Optional[UUID] = Query(None, description="Optional attempt ID for per-candidate PDF"),
     current_user: User = Depends(require_permission("can_view_analytics")),  # ✅ FIX: Add permission check
     db: AsyncSession = Depends(get_tenant_db),  # ✅ FIX: Use tenant DB instead of landlord DB
 ):
     """
     Export assessment report with all results.
     AS-25: Individual PDF report generation.
+    If attempt_id is provided, generates PDF for that specific candidate only.
 
     **Permissions**: Requires can_view_analytics permission
     **Allowed Roles**: Tenant Admin, Admin, Recruiter
     **Blocked Roles**: Viewer, Billing Manager, Standard User, Candidates (not authenticated)
     """
     report_service = ReportService(db)
+
+    # If attempt_id provided, look up the corresponding result_id
+    result_id = None
+    if attempt_id:
+        from sqlalchemy import select
+        from app.models.assessment import AssessmentResult
+        result_query = await db.execute(
+            select(AssessmentResult.id).where(AssessmentResult.attempt_id == attempt_id)
+        )
+        result_id = result_query.scalar_one_or_none()
 
     try:
         # Generate PDF with enhanced content and metadata
@@ -230,6 +242,7 @@ async def export_assessment_report(
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
             format=format,
+            result_id=result_id,
         )
 
         if not pdf_result or not pdf_result.get("pdf_bytes"):

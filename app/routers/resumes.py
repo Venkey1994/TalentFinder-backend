@@ -158,6 +158,7 @@ async def list_resumes(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
+    include_archived: bool = Query(False, description="Include archived resumes in results"),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -215,6 +216,7 @@ async def list_resumes(
             sort_by=sort_by,
             page=page,
             page_size=page_size,
+            include_archived=include_archived,
         )
 
         # Build filters dict for logging
@@ -1124,6 +1126,17 @@ async def upload_single_resume(
     except Exception as e:
         logger.warning(f"Duplicate pre-check failed for {file.filename}: {e}")
 
+    # Fetch tenant name for readable MinIO folder naming
+    _single_company_name = None
+    try:
+        from app.models.tenant import Tenant
+        _tn2 = await main_db.execute(
+            select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+        )
+        _single_company_name = _tn2.scalar_one_or_none()
+    except Exception:
+        pass
+
     # NO DUPLICATE - Process resume synchronously
     try:
         resume_dict, resume_id = await resume_service.upload_resume(
@@ -1136,6 +1149,7 @@ async def upload_single_resume(
             generate_embedding=True,
             database_name=current_user.database_name,
             parsed_data=parsed_data,  # Pass pre-parsed data to avoid double parsing
+            tenant_name=_single_company_name,
         )
 
         # Track usage (use main_db for usage tracking in landlord database)
@@ -1502,6 +1516,17 @@ async def upload_bulk_resumes(
     # Initialize storage helper (handles both local and MinIO)
     storage_helper = get_storage_helper()
 
+    # Fetch tenant name for readable MinIO folder naming
+    tenant_company_name = None
+    try:
+        from app.models.tenant import Tenant
+        _tn = await main_db.execute(
+            select(Tenant.name).where(Tenant.id == current_user.tenant_id)
+        )
+        tenant_company_name = _tn.scalar_one_or_none()
+    except Exception:
+        pass  # Falls back to tenant_id-only folder
+
     # Ensure upload directory exists (only needed for local storage)
     if not settings.USE_MINIO:
         upload_dir = os.path.join(settings.UPLOAD_DIR, str(current_user.tenant_id))
@@ -1529,15 +1554,12 @@ async def upload_bulk_resumes(
         # This keeps bulk upload fast - files are queued immediately
         # Celery worker validates each file asynchronously
 
-        # Save file to storage (local or MinIO based on settings.USE_MINIO)
-        file_ext = os.path.splitext(file.filename)[1]
-        unique_name = f"{uuid4()}{file_ext}"
-
         # Use storage helper to save file (automatically handles local vs MinIO)
         file_path = storage_helper.save_file(
             file_content=file_content,
             tenant_id=str(current_user.tenant_id),
-            file_name=unique_name,
+            file_name=file.filename,
+            tenant_name=tenant_company_name,
         )
 
         print(f"[BULK-UPLOAD] Saved to storage: {file_path} (MinIO: {settings.USE_MINIO})")
@@ -1995,6 +2017,17 @@ async def resolve_duplicate_and_upload(
                 }
             )
 
+        # Fetch tenant name for readable MinIO folder naming
+        _version_company_name = None
+        try:
+            from app.models.tenant import Tenant as _T
+            _tn3 = await main_db.execute(
+                select(_T.name).where(_T.id == current_user.tenant_id)
+            )
+            _version_company_name = _tn3.scalar_one_or_none()
+        except Exception:
+            pass
+
         # Upload as new version (linked to existing resume)
         resume_data, resume_id = await resume_service.upload_resume_version(
             tenant_id=current_user.tenant_id,
@@ -2004,6 +2037,7 @@ async def resolve_duplicate_and_upload(
             parent_resume_id=existing_resume_id,
             folder_id=folder_id or existing.folder_id,
             database_name=current_user.database_name,
+            tenant_name=_version_company_name,
         )
 
     # Track usage (already using main_db - correct)
@@ -2401,7 +2435,8 @@ async def download_resume(
     Download/preview the resume file.
     Opens inline in browser for preview.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
 
     resume_service = ResumeService(db)
@@ -2417,7 +2452,8 @@ async def download_resume(
         )
 
     # Get filename for content disposition
-    filename = os.path.basename(file_path)
+    resume = await resume_service.get_resume_by_id(resume_id, current_user.tenant_id)
+    filename = resume.file_name if resume and resume.file_name else os.path.basename(file_path)
 
     # Determine content type based on file extension
     ext = os.path.splitext(filename)[1].lower()
@@ -2447,6 +2483,22 @@ async def download_resume(
         )
     except Exception as e:
         logger.warning(f"[AUDIT] Failed to log resume download: {e}")
+
+    # For MinIO paths, read the file content and stream it
+    if file_path.startswith("s3://"):
+        storage_helper = get_storage_helper()
+        file_content = storage_helper.read_file(file_path)
+        return RawResponse(
+            content=file_content,
+            media_type=content_type,
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{filename}\"",
+                "Content-Type": content_type,
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Allow-Methods": "GET, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With, Accept, Origin",
+            }
+        )
 
     # Return file with attachment disposition to force download with original extension
     # CORS FIX: Add CORS headers for cross-origin downloads
@@ -2491,7 +2543,8 @@ async def preview_resume(
     """
     Preview resume file - converts DOCX/DOC to PDF for inline viewing.
     """
-    from fastapi.responses import FileResponse
+    from fastapi.responses import FileResponse, Response as RawResponse
+    from app.utils.storage_helper import get_storage_helper
     import os
     import subprocess
     import tempfile
@@ -2515,11 +2568,34 @@ async def preview_resume(
     if not file_path:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Resume file not found on disk. Stored path: {resume.file_path}",
+            detail=f"Resume file not found. Stored path: {resume.file_path}",
         )
 
-    filename = os.path.basename(file_path)
+    filename = resume.file_name if resume.file_name else os.path.basename(file_path)
     ext = os.path.splitext(filename)[1].lower()
+
+    # For MinIO paths, download content first then write to temp file for processing
+    storage_helper = get_storage_helper()
+    if file_path.startswith("s3://"):
+        file_content = storage_helper.read_file(file_path)
+        # If already PDF, stream directly
+        if ext == ".pdf":
+            return RawResponse(
+                content=file_content,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"inline; filename=\"{filename}\"",
+                    "Content-Type": "application/pdf",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Allow-Methods": "GET, OPTIONS",
+                    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                }
+            )
+        # For DOCX/DOC, write to temp file so LibreOffice can convert it
+        temp_dir = tempfile.mkdtemp()
+        file_path = os.path.join(temp_dir, filename)
+        with open(file_path, "wb") as f:
+            f.write(file_content)
 
     # If already PDF, return directly
     if ext == ".pdf":

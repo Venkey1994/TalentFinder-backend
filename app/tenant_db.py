@@ -17,7 +17,7 @@ from app.utils.auto_schema_sync import auto_sync_tenant_schema
 
 # Schema version - increment this when adding new tables or columns
 # This ensures existing tenants get new schema changes applied
-SCHEMA_VERSION = 16  # Bumped to 16 for view permission columns (can_view_scoring, can_view_ai_match)
+SCHEMA_VERSION = 17  # Bumped to 17 for candidate_seq_no and candidate_display_id columns
 
 
 class TenantDatabaseManager:
@@ -161,6 +161,8 @@ class TenantDatabaseManager:
                 refund_rejection_reason TEXT,
                 unit_consumed BOOLEAN DEFAULT FALSE,
                 errors JSONB DEFAULT '[]',
+                candidate_seq_no INTEGER,
+                candidate_display_id VARCHAR(20),
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
@@ -699,6 +701,8 @@ class TenantDatabaseManager:
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS refund_rejection_reason TEXT",
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE",
             "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS errors JSONB DEFAULT '[]'",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS candidate_seq_no INTEGER",
+            "ALTER TABLE assessment_invitations ADD COLUMN IF NOT EXISTS candidate_display_id VARCHAR(20)",
             # assessment_quiz_ans table - answer locking for navigation
             "ALTER TABLE assessment_quiz_ans ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE",
             # resumes table
@@ -1362,6 +1366,8 @@ class TenantDatabaseManager:
                 refund_rejection_reason TEXT,
                 unit_consumed BOOLEAN DEFAULT FALSE,
                 errors JSONB DEFAULT '[]',
+                candidate_seq_no INTEGER,
+                candidate_display_id VARCHAR(20),
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
@@ -1929,6 +1935,8 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS refund_rejection_reason TEXT',
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS unit_consumed BOOLEAN DEFAULT FALSE',
             f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS errors JSONB DEFAULT \'[]\'',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS candidate_seq_no INTEGER',
+            f'ALTER TABLE "{schema_name}".assessment_invitations ADD COLUMN IF NOT EXISTS candidate_display_id VARCHAR(20)',
             # assessment_quiz_ans table - answer locking for navigation
             f'ALTER TABLE "{schema_name}".assessment_quiz_ans ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE',
             # folders table

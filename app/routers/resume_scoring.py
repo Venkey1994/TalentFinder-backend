@@ -365,6 +365,22 @@ async def score_resume(
                 detail="Resume not found"
             )
 
+        if resume.is_archived:
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="BLOCKED",
+                unit_consumed=False,
+                error_message="Archived resumes cannot be scored",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Archived resumes cannot be scored. Please unarchive the resume first."
+            )
+
         if resume.is_duplicate:
             # Duplicate resumes cannot be scored
             await log_scoring_attempt(
@@ -826,6 +842,31 @@ async def score_resume(
         else:
             match_status = "partial_match"
 
+    # Persist the computed match_status to DB so /scoring/all returns consistent data
+    try:
+        from sqlalchemy import text as sql_text
+        stored_ms = (score_scoring_details or {}).get("_match_status")
+        if stored_ms != match_status:
+            await db.execute(
+                sql_text("""
+                    UPDATE resume_scores
+                    SET scoring_details = jsonb_set(
+                        COALESCE(scoring_details, '{}'::jsonb),
+                        '{_match_status}',
+                        to_jsonb(:match_status::text)
+                    )
+                    WHERE id = :score_id
+                """),
+                {"match_status": match_status, "score_id": str(score_id)}
+            )
+            await db.commit()
+            # Update local copy for model property consistency
+            if score_scoring_details is not None:
+                score_scoring_details["_match_status"] = match_status
+            print(f"[SCORING-API] Updated _match_status in DB: {stored_ms} -> {match_status}")
+    except Exception as e:
+        print(f"[SCORING-API] Warning: Failed to persist _match_status to DB: {e}")
+
     # Required criteria (dynamic based on what was evaluated)
     essential_criteria = ["must_have_skills", "must_have_comments"]
     # Preferred criteria (8)
@@ -1237,7 +1278,7 @@ async def list_all_scored_resumes(
     date_from: Optional[str] = Query(None, description="Filter by scored date from (YYYY-MM-DD)"),
     date_to: Optional[str] = Query(None, description="Filter by scored date to (YYYY-MM-DD)"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(50, ge=1, le=100),
+    page_size: int = Query(50, ge=1, le=500),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
@@ -1283,7 +1324,7 @@ async def list_all_scored_resumes(
         )
         .join(Resume, ResumeScore.resume_id == Resume.id)
         .join(JobDescription, ResumeScore.job_description_id == JobDescription.id)
-        .order_by(ResumeScore.overall_score.desc(), ResumeScore.created_at.desc())
+        .order_by(ResumeScore.created_at.desc(), ResumeScore.overall_score.desc())
     )
 
     # Apply filters
@@ -1497,7 +1538,7 @@ async def list_jd_scored_resumes(
     score_max: Optional[float] = None,
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    page_size: int = Query(20, ge=1, le=500),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
     main_db: AsyncSession = Depends(get_main_db),
