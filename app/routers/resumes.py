@@ -158,6 +158,7 @@ async def list_resumes(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
+    include_archived: bool = Query(False, description="Include archived resumes in results"),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -215,6 +216,7 @@ async def list_resumes(
             sort_by=sort_by,
             page=page,
             page_size=page_size,
+            include_archived=include_archived,
         )
 
         # Build filters dict for logging
