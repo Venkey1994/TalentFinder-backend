@@ -424,6 +424,7 @@ class ResumeService:
                     version_number = max_version + 1
 
         # Save file via storage helper (handles both local and MinIO)
+        file_ext = os.path.splitext(file_name)[1]
         from app.utils.storage_helper import get_storage_helper
         storage_helper = get_storage_helper()
         file_path = storage_helper.save_file(
@@ -739,6 +740,7 @@ class ResumeService:
         new_version = max_version + 1
 
         # Save file via storage helper (handles both local and MinIO)
+        file_ext = os.path.splitext(file_name)[1]
         from app.utils.storage_helper import get_storage_helper
         storage_helper = get_storage_helper()
         file_path = storage_helper.save_file(
