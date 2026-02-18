@@ -67,6 +67,8 @@ from app.routers import (
     integrations,
     webhooks,
     disputes,
+    ai_interview,
+    candidate_ai_interview,
 )
 from app.tenant_middleware import TenantMiddleware
 
@@ -530,6 +532,8 @@ app.include_router(api_keys.router, prefix="/api/v1/api-keys", tags=["API Keys"]
 app.include_router(integrations.router, prefix="/api/v1/integrations", tags=["Integrations"])
 app.include_router(webhooks.router, prefix="/api/v1", tags=["Webhooks"])
 app.include_router(disputes.router, prefix="/api/v1", tags=["Disputes"])
+app.include_router(ai_interview.router,            prefix="/api/v1/ai-interview",          tags=["AI Interview"])
+app.include_router(candidate_ai_interview.router,  prefix="/api/v1/candidate",              tags=["Candidate AI Interview (Public)"])
 
 
 # ---------------------------

@@ -2474,3 +2474,317 @@ Reply to: {from_email}
     except Exception as e:
         logger.error(f"Failed to send resume share email: {e}")
         return False, f"Failed to send email: {str(e)}"
+
+
+def send_ai_interview_invite_email(
+    to_email: str,
+    candidate_name: str,
+    position: str,
+    interview_type: str,
+    duration: str,
+    interview_link: str,
+    company_name: str = "TalentFlow",
+    frontend_url: Optional[str] = None,
+    custom_message: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Send AI interview invitation email to candidate.
+    Returns (success, message)
+    """
+    base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    full_link = f"{base_url}{interview_link}"
+
+    # Development mode: if SMTP not configured, log instead of sending
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning("=" * 60)
+        logger.warning("DEVELOPMENT MODE: SMTP not configured")
+        logger.warning(f"AI Interview Invitation Email")
+        logger.warning(f"To: {to_email}")
+        logger.warning(f"Candidate: {candidate_name}")
+        logger.warning(f"Position: {position}")
+        logger.warning(f"Type: {interview_type}")
+        logger.warning(f"Duration: {duration}")
+        logger.warning(f"Link: {full_link}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("AI INTERVIEW INVITATION EMAIL (Dev Mode)")
+        print(f"To: {to_email}")
+        print(f"Candidate: {candidate_name}")
+        print(f"Position: {position}")
+        print(f"Type: {interview_type}")
+        print(f"Duration: {duration}")
+        print(f"Link: {full_link}")
+        print("=" * 60 + "\n")
+        return True, "Invitation email logged (SMTP not configured - check console)"
+
+    if custom_message:
+        email_message = custom_message.replace('[Candidate Name]', candidate_name)
+    else:
+        email_message = f"""You have been invited to an AI-powered video interview for the position of {position}.
+
+Interview Details:
+- Type: {interview_type}
+- Duration: {duration}
+
+Important Instructions:
+- Ensure you have a stable internet connection
+- Find a quiet place without distractions
+- Allow camera and microphone access when prompted
+- The AI interviewer will guide you through the questions
+
+Good luck!"""
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'AI Interview Invitation: {position}'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {candidate_name},
+
+{email_message}
+
+Click here to start your AI interview:
+{full_link}
+
+Best regards,
+{company_name} Recruitment Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #374151 0%, #111827 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">AI Interview Invitation</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9); font-size: 14px;">{company_name}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    Hi <strong>{candidate_name}</strong>,
+                </p>
+                <div style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6; white-space: pre-line;">
+                    {email_message}
+                </div>
+                <div style="background: #F9FAFB; border: 2px solid #374151; border-radius: 12px; padding: 20px; text-align: center; margin-bottom: 24px;">
+                    <div style="font-size: 20px; font-weight: 700; color: #111827;">
+                        {position}
+                    </div>
+                    <div style="font-size: 14px; color: #6B7280; margin-top: 4px;">
+                        {interview_type} - {duration}
+                    </div>
+                </div>
+                <div style="text-align: center; margin-bottom: 24px;">
+                    <a href="{full_link}" style="display: inline-block; background: linear-gradient(135deg, #374151 0%, #111827 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600; font-size: 16px;">
+                        Start AI Interview
+                    </a>
+                </div>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
+                    &copy; 2026 {company_name}. All rights reserved.
+                </p>
+                <p style="margin: 8px 0 0; color: #9CA3AF; font-size: 11px;">
+                    If you did not expect this email, please ignore it.
+                </p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        logger.info(f"Sending AI interview invitation to {to_email}")
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        logger.info(f"AI interview invitation sent to {to_email}")
+        return True, "Invitation email sent successfully"
+
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(f"SMTP authentication failed: {e}")
+        print("\n" + "=" * 60)
+        print("SMTP AUTH FAILED - AI Interview Invitation (Dev Mode)")
+        print(f"To: {to_email}")
+        print(f"Position: {position}")
+        print(f"Link: {full_link}")
+        print("=" * 60 + "\n")
+        return True, "Invitation logged (SMTP auth failed - check console)"
+    except Exception as e:
+        logger.error(f"Email send error: {e}")
+        return False, f"Failed to send invitation email: {str(e)}"
+
+
+def send_ai_interview_reminder_email(
+    to_email: str,
+    candidate_name: str,
+    position: str,
+    interview_type: str,
+    duration: str,
+    interview_link: str,
+    scheduled_at_str: str,
+    company_name: str = "TalentFlow",
+    frontend_url: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """
+    Send AI interview reminder email to candidate (24h before scheduled time).
+    Returns (success, message)
+    """
+    base_url = frontend_url or getattr(settings, 'FRONTEND_URL', None) or "http://localhost:3000"
+    full_link = f"{base_url}{interview_link}"
+
+    # Development mode: if SMTP not configured, log instead of sending
+    if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
+        logger.warning("=" * 60)
+        logger.warning("DEVELOPMENT MODE: SMTP not configured")
+        logger.warning(f"AI Interview Reminder Email")
+        logger.warning(f"To: {to_email}")
+        logger.warning(f"Candidate: {candidate_name}")
+        logger.warning(f"Position: {position}")
+        logger.warning(f"Scheduled: {scheduled_at_str}")
+        logger.warning(f"Link: {full_link}")
+        logger.warning("=" * 60)
+        print("\n" + "=" * 60)
+        print("AI INTERVIEW REMINDER EMAIL (Dev Mode)")
+        print(f"To: {to_email}")
+        print(f"Candidate: {candidate_name}")
+        print(f"Position: {position}")
+        print(f"Scheduled: {scheduled_at_str}")
+        print(f"Link: {full_link}")
+        print("=" * 60 + "\n")
+        return True, "Reminder email logged (SMTP not configured - check console)"
+
+    try:
+        msg = MIMEMultipart('alternative')
+        msg['Subject'] = f'Reminder: Your AI Interview for {position} is tomorrow'
+        msg['From'] = f'{settings.SMTP_FROM_NAME} <{settings.SMTP_FROM_EMAIL}>'
+        msg['To'] = to_email
+
+        text_content = f"""
+Hi {candidate_name},
+
+This is a friendly reminder that your AI interview for the position of {position} is scheduled for {scheduled_at_str}.
+
+Interview Details:
+- Position: {position}
+- Type: {interview_type}
+- Duration: {duration}
+- Scheduled: {scheduled_at_str}
+
+Tips for a great interview:
+- Find a quiet, well-lit space
+- Test your camera and microphone beforehand
+- Ensure a stable internet connection
+- Have a glass of water nearby
+
+Click here to access your AI interview:
+{full_link}
+
+Best regards,
+{company_name} Recruitment Team
+"""
+
+        html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f4f6f9;">
+    <div style="max-width: 600px; margin: 0 auto; padding: 40px 20px;">
+        <div style="background-color: #ffffff; border-radius: 16px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08); overflow: hidden;">
+            <div style="background: linear-gradient(135deg, #374151 0%, #111827 100%); padding: 32px; text-align: center;">
+                <h1 style="margin: 0; color: #ffffff; font-size: 24px; font-weight: 700;">Interview Reminder</h1>
+                <p style="margin: 8px 0 0; color: rgba(255, 255, 255, 0.9); font-size: 14px;">{company_name}</p>
+            </div>
+            <div style="padding: 40px 32px;">
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    Hi <strong>{candidate_name}</strong>,
+                </p>
+                <p style="margin: 0 0 24px; color: #374151; font-size: 16px; line-height: 1.6;">
+                    This is a friendly reminder that your AI interview is coming up tomorrow. Please make sure you're prepared!
+                </p>
+                <div style="background: #F9FAFB; border: 2px solid #374151; border-radius: 12px; padding: 20px; margin-bottom: 24px;">
+                    <div style="font-size: 20px; font-weight: 700; color: #111827; text-align: center;">
+                        {position}
+                    </div>
+                    <div style="font-size: 14px; color: #6B7280; margin-top: 4px; text-align: center;">
+                        {interview_type} &bull; {duration}
+                    </div>
+                    <div style="font-size: 14px; color: #374151; margin-top: 12px; text-align: center; font-weight: 600;">
+                        Scheduled: {scheduled_at_str}
+                    </div>
+                </div>
+                <div style="background: #FFFBEB; border: 1px solid #FDE68A; border-radius: 8px; padding: 16px; margin-bottom: 24px;">
+                    <p style="margin: 0 0 8px; color: #92400E; font-weight: 600; font-size: 14px;">Tips for a great interview:</p>
+                    <ul style="margin: 0; padding-left: 20px; color: #92400E; font-size: 13px; line-height: 1.8;">
+                        <li>Find a quiet, well-lit space</li>
+                        <li>Test your camera and microphone beforehand</li>
+                        <li>Ensure a stable internet connection</li>
+                        <li>Have a glass of water nearby</li>
+                    </ul>
+                </div>
+                <div style="text-align: center; margin-bottom: 24px;">
+                    <a href="{full_link}" style="display: inline-block; background: linear-gradient(135deg, #374151 0%, #111827 100%); color: #ffffff; text-decoration: none; padding: 16px 32px; border-radius: 8px; font-weight: 600; font-size: 16px;">
+                        Go to Interview
+                    </a>
+                </div>
+            </div>
+            <div style="background-color: #F9FAFB; padding: 24px 32px; text-align: center; border-top: 1px solid #E5E7EB;">
+                <p style="margin: 0; color: #9CA3AF; font-size: 12px;">
+                    &copy; 2026 {company_name}. All rights reserved.
+                </p>
+                <p style="margin: 8px 0 0; color: #9CA3AF; font-size: 11px;">
+                    If you did not expect this email, please ignore it.
+                </p>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
+"""
+
+        part1 = MIMEText(text_content, 'plain')
+        part2 = MIMEText(html_content, 'html')
+        msg.attach(part1)
+        msg.attach(part2)
+
+        logger.info(f"Sending AI interview reminder to {to_email}")
+
+        with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT) as server:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            server.sendmail(settings.SMTP_FROM_EMAIL, to_email, msg.as_string())
+
+        logger.info(f"AI interview reminder sent to {to_email}")
+        return True, "Reminder email sent successfully"
+
+    except smtplib.SMTPAuthenticationError as e:
+        logger.error(f"SMTP authentication failed: {e}")
+        print("\n" + "=" * 60)
+        print("SMTP AUTH FAILED - AI Interview Reminder (Dev Mode)")
+        print(f"To: {to_email}")
+        print(f"Position: {position}")
+        print(f"Scheduled: {scheduled_at_str}")
+        print(f"Link: {full_link}")
+        print("=" * 60 + "\n")
+        return True, "Reminder logged (SMTP auth failed - check console)"
+    except Exception as e:
+        logger.error(f"Reminder email send error: {e}")
+        return False, f"Failed to send reminder email: {str(e)}"

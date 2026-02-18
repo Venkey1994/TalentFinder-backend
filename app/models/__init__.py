@@ -50,6 +50,13 @@ from app.models.user_settings import UserSettings
 from app.models.api_key import ApiKey
 from app.models.integration import Integration, DEFAULT_INTEGRATIONS
 from app.models.chat import ChatChannel, ChatChannelMember, ChatMessage, ChatMessageReaction
+from app.models.ai_interview import (
+    AIInterviewSession,
+    AIInterviewInvitation,
+    AIInterviewSettings,
+    AIInterviewStatus,
+    AIInterviewType,
+)
 
 __all__ = [
     # Tenant
@@ -133,4 +140,10 @@ __all__ = [
     "ChatChannelMember",
     "ChatMessage",
     "ChatMessageReaction",
+    # AI Interview
+    "AIInterviewSession",
+    "AIInterviewInvitation",
+    "AIInterviewSettings",
+    "AIInterviewStatus",
+    "AIInterviewType",
 ]

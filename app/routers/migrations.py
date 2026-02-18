@@ -1974,6 +1974,74 @@ MIGRATION_TABLES = {
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """,
+
+    "ai_interview_sessions": """
+        CREATE TABLE IF NOT EXISTS ai_interview_sessions (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL,
+            candidate_name VARCHAR(255) NOT NULL,
+            candidate_email VARCHAR(255) NOT NULL,
+            position VARCHAR(255) NOT NULL,
+            interview_type VARCHAR(50) DEFAULT 'technical',
+            duration_minutes INTEGER DEFAULT 30,
+            total_questions INTEGER DEFAULT 15,
+            status VARCHAR(50) DEFAULT 'draft',
+            interview_token UUID DEFAULT gen_random_uuid(),
+            interview_link TEXT,
+            consent_video BOOLEAN DEFAULT FALSE,
+            consent_audio BOOLEAN DEFAULT FALSE,
+            consent_biometric BOOLEAN DEFAULT FALSE,
+            consent_ai_analysis BOOLEAN DEFAULT FALSE,
+            consent_terms BOOLEAN DEFAULT FALSE,
+            consent_accepted_at TIMESTAMP,
+            consent_ip VARCHAR(50),
+            system_check_passed BOOLEAN DEFAULT FALSE,
+            system_check_results JSONB DEFAULT '{}'::jsonb,
+            recording_enabled BOOLEAN DEFAULT TRUE,
+            send_email_reminder BOOLEAN DEFAULT TRUE,
+            enable_ai_analysis BOOLEAN DEFAULT TRUE,
+            ai_voice_language VARCHAR(50) DEFAULT 'English (US)',
+            custom_questions JSONB DEFAULT '[]'::jsonb,
+            special_instructions TEXT,
+            score DECIMAL(5,2),
+            ai_evaluation JSONB DEFAULT '{}'::jsonb,
+            invitation_sent BOOLEAN DEFAULT FALSE,
+            created_by UUID NOT NULL,
+            scheduled_at TIMESTAMP,
+            started_at TIMESTAMP,
+            completed_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "ai_interview_invitations": """
+        CREATE TABLE IF NOT EXISTS ai_interview_invitations (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            session_id UUID NOT NULL,
+            tenant_id UUID NOT NULL,
+            candidate_name VARCHAR(255) NOT NULL,
+            candidate_email VARCHAR(255) NOT NULL,
+            email_sent BOOLEAN DEFAULT FALSE,
+            email_sent_at TIMESTAMP,
+            sent_by UUID,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
+
+    "ai_interview_settings": """
+        CREATE TABLE IF NOT EXISTS ai_interview_settings (
+            id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            tenant_id UUID NOT NULL UNIQUE,
+            default_duration INTEGER DEFAULT 30,
+            ai_voice_language VARCHAR(50) DEFAULT 'English (US)',
+            auto_record BOOLEAN DEFAULT TRUE,
+            send_reminders BOOLEAN DEFAULT TRUE,
+            ai_sentiment_analysis BOOLEAN DEFAULT TRUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """,
 }
 
 # Index definitions
@@ -2201,6 +2269,11 @@ MIGRATION_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_bulk_scoring_items_status ON bulk_scoring_items(status)",
     # User Settings
     "CREATE INDEX IF NOT EXISTS idx_user_settings_user ON user_settings(user_id)",
+    # AI Interview
+    "CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_tenant ON ai_interview_sessions(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session ON ai_interview_invitations(session_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_tenant ON ai_interview_invitations(tenant_id)",
+    "CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant ON ai_interview_settings(tenant_id)",
 ]
 
 
@@ -2722,8 +2795,10 @@ async def run_migrations(database_name: str, schema_name: Optional[str] = None) 
     # Wave 5: Audit enforcement tables (no dependencies)
     WAVE_5_TABLES = ["audit_modification_attempts", "audit_corrections", "compliance_metadata",
                      "candidate_consent_logs", "consent_audit_logs"]
+    # Wave 6: AI Interview tables (no dependencies on other waves)
+    WAVE_6_TABLES = ["ai_interview_sessions", "ai_interview_invitations", "ai_interview_settings"]
 
-    ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES, WAVE_5_TABLES]
+    ALL_WAVES = [WAVE_1_TABLES, WAVE_2_TABLES, WAVE_3_TABLES, WAVE_4_TABLES, WAVE_5_TABLES, WAVE_6_TABLES]
 
     try:
         tenant_url = f"postgresql+asyncpg://{settings.DATABASE_USER}:{settings.DATABASE_PASSWORD}@{settings.DATABASE_HOST}:{settings.DATABASE_PORT}/{database_name}"

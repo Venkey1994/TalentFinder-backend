@@ -137,6 +137,100 @@ async def migrate_database_isolated_tenants():
                     """))
                     print(f"  [MIGRATION] {db_name}: ✅ Created assessment_version_history table")
 
+                    # Create AI Interview tables if they don't exist
+                    ai_sessions_check = await conn.execute(text("""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = 'public' AND table_name = 'ai_interview_sessions'
+                    """))
+                    if not ai_sessions_check.fetchone():
+                        await conn.execute(text("""
+                            CREATE TABLE IF NOT EXISTS ai_interview_sessions (
+                                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                tenant_id UUID NOT NULL,
+                                candidate_name VARCHAR(255) NOT NULL,
+                                candidate_email VARCHAR(255) NOT NULL,
+                                position VARCHAR(255) NOT NULL,
+                                interview_type VARCHAR(50) DEFAULT 'technical',
+                                duration_minutes INTEGER DEFAULT 30,
+                                total_questions INTEGER DEFAULT 15,
+                                status VARCHAR(50) DEFAULT 'draft',
+                                interview_token UUID DEFAULT gen_random_uuid(),
+                                interview_link TEXT,
+                                consent_video BOOLEAN DEFAULT FALSE,
+                                consent_audio BOOLEAN DEFAULT FALSE,
+                                consent_biometric BOOLEAN DEFAULT FALSE,
+                                consent_ai_analysis BOOLEAN DEFAULT FALSE,
+                                consent_terms BOOLEAN DEFAULT FALSE,
+                                consent_accepted_at TIMESTAMP,
+                                consent_ip VARCHAR(50),
+                                system_check_passed BOOLEAN DEFAULT FALSE,
+                                system_check_results JSONB DEFAULT '{}'::jsonb,
+                                recording_enabled BOOLEAN DEFAULT TRUE,
+                                score DECIMAL(5,2),
+                                ai_evaluation JSONB DEFAULT '{}'::jsonb,
+                                invitation_sent BOOLEAN DEFAULT FALSE,
+                                created_by UUID NOT NULL,
+                                scheduled_at TIMESTAMP,
+                                started_at TIMESTAMP,
+                                completed_at TIMESTAMP,
+                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                            )
+                        """))
+                        await conn.execute(text("""
+                            CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_tenant_id
+                            ON ai_interview_sessions(tenant_id)
+                        """))
+                        print(f"  [MIGRATION] {db_name}: ✅ Created ai_interview_sessions table")
+
+                    ai_inv_check = await conn.execute(text("""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = 'public' AND table_name = 'ai_interview_invitations'
+                    """))
+                    if not ai_inv_check.fetchone():
+                        await conn.execute(text("""
+                            CREATE TABLE IF NOT EXISTS ai_interview_invitations (
+                                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                session_id UUID NOT NULL,
+                                tenant_id UUID NOT NULL,
+                                candidate_name VARCHAR(255) NOT NULL,
+                                candidate_email VARCHAR(255) NOT NULL,
+                                email_sent BOOLEAN DEFAULT FALSE,
+                                email_sent_at TIMESTAMP,
+                                sent_by UUID,
+                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                            )
+                        """))
+                        await conn.execute(text("""
+                            CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session_id
+                            ON ai_interview_invitations(session_id)
+                        """))
+                        print(f"  [MIGRATION] {db_name}: ✅ Created ai_interview_invitations table")
+
+                    ai_settings_check = await conn.execute(text("""
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = 'public' AND table_name = 'ai_interview_settings'
+                    """))
+                    if not ai_settings_check.fetchone():
+                        await conn.execute(text("""
+                            CREATE TABLE IF NOT EXISTS ai_interview_settings (
+                                id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                tenant_id UUID NOT NULL UNIQUE,
+                                default_duration INTEGER DEFAULT 30,
+                                ai_voice_language VARCHAR(50) DEFAULT 'English (US)',
+                                auto_record BOOLEAN DEFAULT TRUE,
+                                send_reminders BOOLEAN DEFAULT TRUE,
+                                ai_sentiment_analysis BOOLEAN DEFAULT TRUE,
+                                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                            )
+                        """))
+                        await conn.execute(text("""
+                            CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant_id
+                            ON ai_interview_settings(tenant_id)
+                        """))
+                        print(f"  [MIGRATION] {db_name}: ✅ Created ai_interview_settings table")
+
                 await db_engine.dispose()
 
             except Exception as e:
@@ -433,6 +527,110 @@ async def migrate_schema_based_tenants():
                     except Exception as e:
                         print(f"[MIGRATION] Warning adding user_roles columns in {schema}: {e}")
 
+                    # Create AI Interview tables if they don't exist
+                    try:
+                        savepoint = await conn.begin_nested()
+                        try:
+                            ai_sessions_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema}' AND table_name = 'ai_interview_sessions'
+                            """))
+                            if not ai_sessions_check.fetchone():
+                                await conn.execute(text(f"""
+                                    CREATE TABLE {schema}.ai_interview_sessions (
+                                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                        tenant_id UUID NOT NULL,
+                                        candidate_name VARCHAR(255) NOT NULL,
+                                        candidate_email VARCHAR(255) NOT NULL,
+                                        position VARCHAR(255) NOT NULL,
+                                        interview_type VARCHAR(50) DEFAULT 'technical',
+                                        duration_minutes INTEGER DEFAULT 30,
+                                        total_questions INTEGER DEFAULT 15,
+                                        status VARCHAR(50) DEFAULT 'draft',
+                                        interview_token UUID DEFAULT gen_random_uuid(),
+                                        interview_link TEXT,
+                                        consent_video BOOLEAN DEFAULT FALSE,
+                                        consent_audio BOOLEAN DEFAULT FALSE,
+                                        consent_biometric BOOLEAN DEFAULT FALSE,
+                                        consent_ai_analysis BOOLEAN DEFAULT FALSE,
+                                        consent_terms BOOLEAN DEFAULT FALSE,
+                                        consent_accepted_at TIMESTAMP,
+                                        consent_ip VARCHAR(50),
+                                        system_check_passed BOOLEAN DEFAULT FALSE,
+                                        system_check_results JSONB DEFAULT '{{}}'::jsonb,
+                                        recording_enabled BOOLEAN DEFAULT TRUE,
+                                        score DECIMAL(5,2),
+                                        ai_evaluation JSONB DEFAULT '{{}}'::jsonb,
+                                        invitation_sent BOOLEAN DEFAULT FALSE,
+                                        created_by UUID NOT NULL,
+                                        scheduled_at TIMESTAMP,
+                                        started_at TIMESTAMP,
+                                        completed_at TIMESTAMP,
+                                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                    )
+                                """))
+                                await conn.execute(text(f"""
+                                    CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_tenant_id
+                                        ON {schema}.ai_interview_sessions(tenant_id)
+                                """))
+                                print(f"[MIGRATION] Created ai_interview_sessions table in {schema}")
+
+                            ai_inv_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema}' AND table_name = 'ai_interview_invitations'
+                            """))
+                            if not ai_inv_check.fetchone():
+                                await conn.execute(text(f"""
+                                    CREATE TABLE {schema}.ai_interview_invitations (
+                                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                        session_id UUID NOT NULL,
+                                        tenant_id UUID NOT NULL,
+                                        candidate_name VARCHAR(255) NOT NULL,
+                                        candidate_email VARCHAR(255) NOT NULL,
+                                        email_sent BOOLEAN DEFAULT FALSE,
+                                        email_sent_at TIMESTAMP,
+                                        sent_by UUID,
+                                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                    )
+                                """))
+                                await conn.execute(text(f"""
+                                    CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session_id
+                                        ON {schema}.ai_interview_invitations(session_id)
+                                """))
+                                print(f"[MIGRATION] Created ai_interview_invitations table in {schema}")
+
+                            ai_settings_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema}' AND table_name = 'ai_interview_settings'
+                            """))
+                            if not ai_settings_check.fetchone():
+                                await conn.execute(text(f"""
+                                    CREATE TABLE {schema}.ai_interview_settings (
+                                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                        tenant_id UUID NOT NULL UNIQUE,
+                                        default_duration INTEGER DEFAULT 30,
+                                        ai_voice_language VARCHAR(50) DEFAULT 'English (US)',
+                                        auto_record BOOLEAN DEFAULT TRUE,
+                                        send_reminders BOOLEAN DEFAULT TRUE,
+                                        ai_sentiment_analysis BOOLEAN DEFAULT TRUE,
+                                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                    )
+                                """))
+                                await conn.execute(text(f"""
+                                    CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant_id
+                                        ON {schema}.ai_interview_settings(tenant_id)
+                                """))
+                                print(f"[MIGRATION] Created ai_interview_settings table in {schema}")
+
+                            await savepoint.commit()
+                        except Exception as e:
+                            await savepoint.rollback()
+                            raise e
+                    except Exception as e:
+                        print(f"[MIGRATION] Warning creating AI interview tables in {schema}: {e}")
+
                     migrated_count += 1
                     print(f"[MIGRATION] ✓ Successfully migrated schema {idx}/{len(schemas)}: {schema}")
 
@@ -634,6 +832,110 @@ async def migrate_database_based_tenants():
                     except Exception as e:
                         print(f"[MIGRATION] Warning adding user_roles columns in {database_name}.{schema_name}: {e}")
 
+                    # Create AI Interview tables if they don't exist
+                    try:
+                        savepoint = await conn.begin_nested()
+                        try:
+                            ai_sessions_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'ai_interview_sessions'
+                            """))
+                            if not ai_sessions_check.fetchone():
+                                await conn.execute(text(f"""
+                                    CREATE TABLE {schema_name}.ai_interview_sessions (
+                                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                        tenant_id UUID NOT NULL,
+                                        candidate_name VARCHAR(255) NOT NULL,
+                                        candidate_email VARCHAR(255) NOT NULL,
+                                        position VARCHAR(255) NOT NULL,
+                                        interview_type VARCHAR(50) DEFAULT 'technical',
+                                        duration_minutes INTEGER DEFAULT 30,
+                                        total_questions INTEGER DEFAULT 15,
+                                        status VARCHAR(50) DEFAULT 'draft',
+                                        interview_token UUID DEFAULT gen_random_uuid(),
+                                        interview_link TEXT,
+                                        consent_video BOOLEAN DEFAULT FALSE,
+                                        consent_audio BOOLEAN DEFAULT FALSE,
+                                        consent_biometric BOOLEAN DEFAULT FALSE,
+                                        consent_ai_analysis BOOLEAN DEFAULT FALSE,
+                                        consent_terms BOOLEAN DEFAULT FALSE,
+                                        consent_accepted_at TIMESTAMP,
+                                        consent_ip VARCHAR(50),
+                                        system_check_passed BOOLEAN DEFAULT FALSE,
+                                        system_check_results JSONB DEFAULT '{{}}'::jsonb,
+                                        recording_enabled BOOLEAN DEFAULT TRUE,
+                                        score DECIMAL(5,2),
+                                        ai_evaluation JSONB DEFAULT '{{}}'::jsonb,
+                                        invitation_sent BOOLEAN DEFAULT FALSE,
+                                        created_by UUID NOT NULL,
+                                        scheduled_at TIMESTAMP,
+                                        started_at TIMESTAMP,
+                                        completed_at TIMESTAMP,
+                                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                    )
+                                """))
+                                await conn.execute(text(f"""
+                                    CREATE INDEX IF NOT EXISTS idx_ai_interview_sessions_tenant_id
+                                        ON {schema_name}.ai_interview_sessions(tenant_id)
+                                """))
+                                print(f"[MIGRATION] Created ai_interview_sessions table in {database_name}.{schema_name}")
+
+                            ai_inv_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'ai_interview_invitations'
+                            """))
+                            if not ai_inv_check.fetchone():
+                                await conn.execute(text(f"""
+                                    CREATE TABLE {schema_name}.ai_interview_invitations (
+                                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                        session_id UUID NOT NULL,
+                                        tenant_id UUID NOT NULL,
+                                        candidate_name VARCHAR(255) NOT NULL,
+                                        candidate_email VARCHAR(255) NOT NULL,
+                                        email_sent BOOLEAN DEFAULT FALSE,
+                                        email_sent_at TIMESTAMP,
+                                        sent_by UUID,
+                                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                    )
+                                """))
+                                await conn.execute(text(f"""
+                                    CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session_id
+                                        ON {schema_name}.ai_interview_invitations(session_id)
+                                """))
+                                print(f"[MIGRATION] Created ai_interview_invitations table in {database_name}.{schema_name}")
+
+                            ai_settings_check = await conn.execute(text(f"""
+                                SELECT 1 FROM information_schema.tables
+                                WHERE table_schema = '{schema_name}' AND table_name = 'ai_interview_settings'
+                            """))
+                            if not ai_settings_check.fetchone():
+                                await conn.execute(text(f"""
+                                    CREATE TABLE {schema_name}.ai_interview_settings (
+                                        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+                                        tenant_id UUID NOT NULL UNIQUE,
+                                        default_duration INTEGER DEFAULT 30,
+                                        ai_voice_language VARCHAR(50) DEFAULT 'English (US)',
+                                        auto_record BOOLEAN DEFAULT TRUE,
+                                        send_reminders BOOLEAN DEFAULT TRUE,
+                                        ai_sentiment_analysis BOOLEAN DEFAULT TRUE,
+                                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                                    )
+                                """))
+                                await conn.execute(text(f"""
+                                    CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant_id
+                                        ON {schema_name}.ai_interview_settings(tenant_id)
+                                """))
+                                print(f"[MIGRATION] Created ai_interview_settings table in {database_name}.{schema_name}")
+
+                            await savepoint.commit()
+                        except Exception as e:
+                            await savepoint.rollback()
+                            raise e
+                    except Exception as e:
+                        print(f"[MIGRATION] Warning creating AI interview tables in {database_name}.{schema_name}: {e}")
+
                     migrated_count += 1
                     print(f"[MIGRATION] ✓ Successfully migrated dedicated DB {idx}/{len(dedicated_tenants)}: {database_name}.{schema_name}")
 
@@ -665,6 +967,7 @@ async def init_db():
         AuditLog, EmailVerification, PendingRegistration,
         TenantUnitPool, UnitConsumptionLog, UnitAdjustmentLog, UnitPoolSummary,  # UN01
         Team,  # Team Management
+        AIInterviewSession, AIInterviewInvitation, AIInterviewSettings,  # AI Interview
     )
 
     async with engine.begin() as conn:

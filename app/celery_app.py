@@ -16,7 +16,7 @@ celery_app = Celery(
     "talentflow",
     broker=broker_url,
     backend=backend_url,
-    include=["app.tasks.resume_tasks", "app.tasks.scoring_tasks"],
+    include=["app.tasks.resume_tasks", "app.tasks.scoring_tasks", "app.tasks.reminder_tasks"],
 )
 
 # Celery configuration
@@ -34,4 +34,10 @@ celery_app.conf.update(
     task_reject_on_worker_lost=True,  # Retry if worker dies
     result_expires=86400,  # Results expire after 24 hours
     broker_connection_retry_on_startup=True,
+    beat_schedule={
+        "send-ai-interview-reminders": {
+            "task": "app.tasks.reminder_tasks.send_interview_reminders",
+            "schedule": 1800.0,  # every 30 minutes
+        },
+    },
 )
