@@ -102,3 +102,12 @@ class MarkReadResponse(BaseModel):
     """Response after marking notifications as read"""
     marked_count: int
     unread_remaining: int
+
+
+class WelcomeNotificationRequest(BaseModel):
+    """Request to ensure welcome notification exists"""
+    plan_name: Optional[str] = None
+    is_trial: bool = False
+    days_remaining: Optional[int] = None
+    plan_tier: Optional[str] = None
+    billing_period: Optional[str] = None
