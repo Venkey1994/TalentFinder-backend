@@ -310,7 +310,11 @@ class AuthService:
         return matching_tenants
 
     async def _detect_password_column(self, tenant_db: AsyncSession, schema_name: str = None) -> str:
-        """Detect which password column exists in the users table"""
+        """
+        Detect which password column(s) exist in the users table.
+        Returns a SQL expression (may be a COALESCE if multiple columns exist)
+        so that whichever column has an actual hash value is used.
+        """
         table_schema = schema_name if schema_name else 'public'
         try:
             result = await tenant_db.execute(text("""
@@ -323,13 +327,19 @@ class AuthService:
             cols = [row[0] for row in result.fetchall()]
             print(f"[DEBUG] Login - Found password columns: {cols}")
 
-            # Prefer password_hash, then hashed_password, then password
-            if 'password_hash' in cols:
-                return 'password_hash'
-            elif 'hashed_password' in cols:
-                return 'hashed_password'
-            elif 'password' in cols:
-                return 'password'
+            # Build a COALESCE expression so the first non-NULL hash wins,
+            # regardless of which column was populated during user creation.
+            candidates = []
+            for preferred in ('password_hash', 'hashed_password', 'password'):
+                if preferred in cols:
+                    candidates.append(preferred)
+
+            if len(candidates) > 1:
+                expr = f"COALESCE({', '.join(candidates)})"
+                print(f"[DEBUG] Login - Using COALESCE expression: {expr}")
+                return expr
+            elif len(candidates) == 1:
+                return candidates[0]
         except Exception as e:
             print(f"[DEBUG] Login - Error detecting password column: {e}")
 
