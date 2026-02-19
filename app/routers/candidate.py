@@ -3773,6 +3773,32 @@ async def run_background_scoring(
                     await db.commit()
                     print(f"[BACKGROUND_SCORING] Created fallback error result for attempt {attempt_id}")
 
+                    # Log scoring failure to audit trail
+                    try:
+                        assessment_for_audit = await db.execute(
+                            select(Assessment).where(Assessment.id == assessment_id)
+                        )
+                        assessment_obj = assessment_for_audit.scalar_one_or_none()
+                        if assessment_obj:
+                            await log_audit(
+                                db=db,
+                                tenant_id=assessment_obj.tenant_id,
+                                user_id=assessment_obj.created_by,
+                                action=AuditAction.SCORING_FAILED,
+                                entity_type="assessment_attempt",
+                                entity_id=attempt_id,
+                                details={
+                                    "assessment_id": str(assessment_id),
+                                    "attempt_id": str(attempt_id),
+                                    "error": str(scoring_error)[:500],
+                                    "retries_exhausted": max_task_retries,
+                                    "status": "manual_review_required",
+                                },
+                                auto_commit=True,
+                            )
+                    except Exception as audit_err:
+                        print(f"[BACKGROUND_SCORING] Failed to log scoring failure to audit: {audit_err}")
+
             except Exception as fallback_error:
                 print(f"[BACKGROUND_SCORING] Failed to create fallback result: {fallback_error}")
 
@@ -4340,27 +4366,38 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                 )
             )
 
-            # AS-27: Log audit trail for assessment completion
+            # AS-27: Log audit trail for assessment submission
             # GDPR/DPDP Compliance: Mask candidate PII in audit logs
-            await log_audit(
-                db=db,
-                tenant_id=invitation.tenant_id,
-                user_id=None,  # Candidate has no user_id
-                action=AuditAction.ASSESSMENT_COMPLETE,
-                entity_type="assessment_attempt",
-                entity_id=attempt.id,
-                details={
-                    "assessment_id": str(invitation.assessment_id),
-                    "assessment_title": invitation.assessment.title if invitation.assessment else "Unknown",
-                    "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
-                    "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
-                    "time_spent_seconds": attempt.time_spent_seconds,
-                    "questions_answered": attempt.current_question_index or 0,
-                },
-                ip_address=get_client_ip(request),
-                user_agent=request.headers.get("user-agent"),
-                auto_commit=False,  # Flush only, will be committed when context exits
-            )
+            try:
+                total_units_consumed = float(invitation.units_consumed_amount or 0)
+                await log_audit(
+                    db=db,
+                    tenant_id=invitation.tenant_id,
+                    user_id=None,  # Candidate has no user_id
+                    action=AuditAction.ASSESSMENT_COMPLETE,
+                    entity_type="assessment_attempt",
+                    entity_id=attempt.id,
+                    details={
+                        "assessment_id": str(invitation.assessment_id),
+                        "assessment_title": assessment.title if assessment else "Unknown",
+                        "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
+                        "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
+                        "assessment_status": "completed",
+                        "end_time": attempt.completed_at.isoformat() if attempt.completed_at else None,
+                        "time_spent_seconds": attempt.time_spent_seconds,
+                        "completion_percentage": round(completion_percentage, 2),
+                        "questions_answered": answered_questions,
+                        "total_questions": total_questions,
+                        "units_deducted": total_units_consumed,
+                        "unit_type": "AS",
+                        "scores_captured": False,  # Scoring is async — scores not yet available
+                    },
+                    ip_address=get_client_ip(request),
+                    user_agent=request.headers.get("user-agent"),
+                    auto_commit=True,  # Must commit — no further db.commit() in this block
+                )
+            except Exception as audit_err:
+                print(f"[AUDIT] Failed to log assessment submission: {audit_err}")
 
             print(f"[CANDIDATE] ========== COMPLETE_ASSESSMENT FINISHED SUCCESSFULLY ==========")
             print(f"[UNIT-TRACKING] Assessment completion flow finished")
