@@ -497,7 +497,7 @@ async def track_resume_delete(
         print(f"[USAGE] Resume delete refund tracked externally: {external_result}")
     except Exception as e:
         print(f"[USAGE] EXCEPTION - Failed to track resume delete refund externally: {e}")
-kanimozhi
+
     # Record locally with negative amount to offset the original upload deduction
     local_result = await service.record_usage(
         tenant_id=tenant_id,
