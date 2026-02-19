@@ -2900,30 +2900,47 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
 
                 if not question:
                     # No more questions in current round or questions not generated yet
-                    # Check if ANY questions exist for this attempt
-                    any_question_result = await db.execute(
+                    # This can happen when auto-save (draft) advanced the tracking index
+                    # past the last question in the round (e.g., last coding question)
+
+                    # First, try to get the LAST question in the current round
+                    # This handles the case where candidate refreshes after auto-save on the last question
+                    last_in_round_result = await db.execute(
                         select(AssessmentQuizAns)
-                        .where(AssessmentQuizAns.attempt_id == attempt.id)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type == attempt.current_round,
+                        )
+                        .order_by(AssessmentQuizAns.question_order.desc())
                         .limit(1)
                     )
-                    any_question = any_question_result.scalar_one_or_none()
+                    question = last_in_round_result.scalar_one_or_none()
 
-                    if not any_question:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Questions not yet generated. Please restart the assessment."
-                        )
-                    else:
-                        # Questions exist but current round/index is invalid - reset to first question
-                        first_question_result = await db.execute(
+                    if not question:
+                        # No questions in current round - check if ANY questions exist
+                        any_question_result = await db.execute(
                             select(AssessmentQuizAns)
                             .where(AssessmentQuizAns.attempt_id == attempt.id)
-                            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
                             .limit(1)
                         )
-                        question = first_question_result.scalar_one_or_none()
-                        if not question:
-                            raise HTTPException(status_code=400, detail="No questions available")
+                        any_question = any_question_result.scalar_one_or_none()
+
+                        if not any_question:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Questions not yet generated. Please restart the assessment."
+                            )
+                        else:
+                            # Questions exist but current round has none - reset to first question
+                            first_question_result = await db.execute(
+                                select(AssessmentQuizAns)
+                                .where(AssessmentQuizAns.attempt_id == attempt.id)
+                                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                                .limit(1)
+                            )
+                            question = first_question_result.scalar_one_or_none()
+                            if not question:
+                                raise HTTPException(status_code=400, detail="No questions available")
 
                 # Get overall question number by counting questions before current one
                 # This ensures the counter doesn't reset between rounds
@@ -3199,8 +3216,13 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         round_start_times[next_round] = datetime.utcnow().isoformat()
                         attempt.round_start_times = round_start_times
                 else:
-                    # All rounds completed - only mark as complete if not editing
-                    if not is_editing_previous:
+                    # All rounds completed - only mark as complete if:
+                    # 1. Not editing a previous answer
+                    # 2. Answer is explicitly submitted (locked), NOT a draft/auto-save
+                    # Draft saves (is_draft=True) should never complete the assessment
+                    # This prevents browser refresh from showing "completed" when candidate
+                    # is still working on the last question
+                    if not is_editing_previous and should_lock:
                         assessment_completed = True
 
                         # Mark round end time

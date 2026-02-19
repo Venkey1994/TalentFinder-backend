@@ -1254,14 +1254,15 @@ class JDService:
         if assessment_status["has_active_assessments"]:
             assessment_word = "assessment" if assessment_status["active_count"] == 1 else "assessments"
             return {
-                "success": False,
-                "error": f"Cannot delete this JD as it is linked to {assessment_status['active_count']} active {assessment_word}. Once the {assessment_word} {'is' if assessment_status['active_count'] == 1 else 'are'} completed, you can delete the JD.",
-                "error_code": "HAS_ACTIVE_ASSESSMENTS",
-                "details": {
-                    "active_count": assessment_status["active_count"],
-                    "status_breakdown": assessment_status["status_breakdown"]
-                }
-            }
+    "success": False,
+    "error": "You have assigned the assessment for this JD. So you will not be able to delete this JD.",
+    "error_code": "HAS_ACTIVE_ASSESSMENTS",
+    "details": {
+        "active_count": assessment_status["active_count"],
+        "status_breakdown": assessment_status["status_breakdown"]
+    }
+}
+
 
         # RULE 2 & 3: ALLOW deletion if:
         # - JD has only COMPLETED assessments (closed/archived), OR

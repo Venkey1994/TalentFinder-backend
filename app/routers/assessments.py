@@ -2952,7 +2952,7 @@ async def export_assessment_results(
     - include_details: Include individual question responses (default: false)
     - columns: Comma-separated column IDs (e.g., "candidate,email,techScore,status")
                If not provided, all columns are exported.
-               Available: candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, completed, duration
+               Available: cid, candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, timeline, completed, duration
 
     Filters:
     - search: Search by candidate name or email
@@ -2970,12 +2970,26 @@ async def export_assessment_results(
         enabled_columns = [col.strip() for col in columns.split(',') if col.strip()]
         logger.info(f"[EXPORT] Enabled columns for assessment {assessment_id}: {enabled_columns}")
 
+    # Fetch tenant name from landlord DB
+    tenant_name = None
+    try:
+        from app.models.tenant import Tenant
+        from app.database import AsyncSessionLocal as LandlordSessionLocal
+        async with LandlordSessionLocal() as landlord_db:
+            tenant_row = await landlord_db.execute(
+                select(Tenant.admin_name).where(Tenant.id == current_user.tenant_id)
+            )
+            tenant_name = tenant_row.scalar_one_or_none()
+    except Exception as e:
+        logger.warning(f"[EXPORT] Could not fetch tenant name: {e}")
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     try:
         content_type, data = await assessment_service.export_results(
             assessment_id=assessment_id,
             tenant_id=current_user.tenant_id,
+            tenant_name=tenant_name,
             format=format.value,
             include_details=include_details,
             enabled_columns=enabled_columns,
@@ -3042,7 +3056,7 @@ async def get_result_details(
     """
     from sqlalchemy.orm import joinedload
 
-    # Get the attempt with invitation
+    # Get the attempt with invitation - try by attempt ID first
     result = await db.execute(
         select(AssessmentAttempt)
         .options(joinedload(AssessmentAttempt.invitation))
@@ -3052,6 +3066,18 @@ async def get_result_details(
         )
     )
     attempt = result.unique().scalar_one_or_none()
+
+    # Fallback: try by invitation_id (for cases where invitation_id was passed instead of attempt_id)
+    if not attempt:
+        result = await db.execute(
+            select(AssessmentAttempt)
+            .options(joinedload(AssessmentAttempt.invitation))
+            .where(
+                AssessmentAttempt.invitation_id == result_id,
+                AssessmentAttempt.assessment_id == assessment_id,
+            )
+        )
+        attempt = result.unique().scalar_one_or_none()
 
     if not attempt:
         raise HTTPException(status_code=404, detail="Result not found")

@@ -235,6 +235,20 @@ async def export_assessment_report(
         )
         result_id = result_query.scalar_one_or_none()
 
+    # Fetch owner name (admin_name) from landlord DB
+    tenant_name = None
+    try:
+        from sqlalchemy import select as sa_select
+        from app.models.tenant import Tenant
+        from app.database import AsyncSessionLocal as LandlordSessionLocal
+        async with LandlordSessionLocal() as landlord_db:
+            tenant_row = await landlord_db.execute(
+                sa_select(Tenant.admin_name).where(Tenant.id == current_user.tenant_id)
+            )
+            tenant_name = tenant_row.scalar_one_or_none()
+    except Exception as e:
+        print(f"[REPORTS] Could not fetch owner name: {e}")
+
     try:
         # Generate PDF with enhanced content and metadata
         pdf_result = await report_service.export_assessment_report(
@@ -243,6 +257,7 @@ async def export_assessment_report(
             user_id=current_user.id,
             format=format,
             result_id=result_id,
+            tenant_name=tenant_name,
         )
 
         if not pdf_result or not pdf_result.get("pdf_bytes"):
@@ -330,6 +345,20 @@ async def export_assessment_results_bulk(
     # Generate one PDF per selected result
     report_service = ReportService(db)
 
+    # Fetch owner name (admin_name) from landlord DB
+    tenant_name = None
+    try:
+        from sqlalchemy import select as sa_select
+        from app.models.tenant import Tenant
+        from app.database import AsyncSessionLocal as LandlordSessionLocal
+        async with LandlordSessionLocal() as landlord_db:
+            tenant_row = await landlord_db.execute(
+                sa_select(Tenant.admin_name).where(Tenant.id == current_user.tenant_id)
+            )
+            tenant_name = tenant_row.scalar_one_or_none()
+    except Exception as e:
+        print(f"[BULK PDF] Could not fetch owner name: {e}")
+
     try:
         import io
         import zipfile
@@ -372,6 +401,7 @@ async def export_assessment_results_bulk(
                         user_id=current_user.id,
                         format="pdf",
                         result_id=actual_result_id,  # Use the actual result ID
+                        tenant_name=tenant_name,
                     )
 
                     if pdf_result and pdf_result.get("pdf_bytes"):
@@ -467,11 +497,26 @@ async def export_assessments_bulk(
 
     report_service = ReportService(db)
 
+    # Fetch owner name (admin_name) from landlord DB
+    tenant_name = None
+    try:
+        from sqlalchemy import select as sa_select
+        from app.models.tenant import Tenant
+        from app.database import AsyncSessionLocal as LandlordSessionLocal
+        async with LandlordSessionLocal() as landlord_db:
+            tenant_row = await landlord_db.execute(
+                sa_select(Tenant.admin_name).where(Tenant.id == current_user.tenant_id)
+            )
+            tenant_name = tenant_row.scalar_one_or_none()
+    except Exception as e:
+        print(f"[BULK ASSESSMENTS PDF] Could not fetch owner name: {e}")
+
     try:
         zip_bytes = await report_service.export_assessment_reports_bulk(
             tenant_id=current_user.tenant_id,
             assessment_ids=assessment_ids,
             user_id=current_user.id,
+            tenant_name=tenant_name,
         )
 
         if not zip_bytes:

@@ -35,6 +35,7 @@ from app.models.audit import AuditAction
 from app.dependencies import get_current_user, get_tenant_db, CurrentUser, get_client_ip
 from app.services.activity_logging import log_login, log_logout, log_activity_async
 from app.tenant_db import TenantDatabaseManager
+from app.config import settings
 
 
 def log_login_failed(email: str, reason: str, error_message: str, ip_address: str = None):
@@ -365,6 +366,38 @@ async def check_user_2fa_status(tenant, user_id) -> tuple:
         return (False, None)
 
 
+@router.get("/validate-subdomain/{subdomain}")
+async def validate_subdomain(
+    subdomain: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Public endpoint: verify that a subdomain belongs to an active tenant.
+    Called by Next.js middleware on every subdomain request to gate access.
+    Returns 200 if valid and active, 404 if not found, 403 if inactive.
+    """
+    from app.models.tenant import Tenant
+    from sqlalchemy import select
+
+    if not subdomain or len(subdomain) < 1:
+        raise HTTPException(status_code=400, detail="Invalid subdomain")
+
+    result = await db.execute(
+        select(Tenant.id, Tenant.name, Tenant.subdomain, Tenant.status).where(
+            Tenant.subdomain == subdomain.lower()
+        )
+    )
+    row = result.fetchone()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Organization not found")
+
+    if row.status not in ("ACTIVE", "PROVISIONING"):
+        raise HTTPException(status_code=403, detail="Organization is not active")
+
+    return {"valid": True, "tenant_name": row.name, "subdomain": row.subdomain}
+
+
 @router.post("/login")
 async def login(
     request: LoginRequest,
@@ -375,9 +408,20 @@ async def login(
     Login with email and password.
     Returns user info, tenant info, and JWT tokens.
     Optional subdomain parameter to specify which tenant to login to (required if user exists in multiple tenants).
+    Subdomain is also auto-detected from the Host header (e.g. acme.talentflow.io → 'acme').
     """
+    # Resolve subdomain: body takes priority, then fall back to Host header
+    subdomain = request.subdomain
+    if not subdomain:
+        host = req.headers.get("host", "")
+        hostname = host.split(":")[0]  # strip port
+        base = settings.BASE_DOMAIN
+        # Match: acme.talentflow.io but NOT talentflow.io or www.talentflow.io
+        if hostname and hostname not in (base, f"www.{base}") and hostname.endswith(f".{base}"):
+            subdomain = hostname[: -(len(base) + 1)]  # strip ".talentflow.io"
+
     auth_service = AuthService(db)
-    result = await auth_service.login(request.email, request.password, subdomain=request.subdomain)
+    result = await auth_service.login(request.email, request.password, subdomain=subdomain)
 
     # Check if result is a LoginError
     if isinstance(result, LoginError):

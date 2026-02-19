@@ -24,7 +24,7 @@ from app.schemas.resume import (
 from app.services.resume import ResumeService
 from app.services.folder import FolderService
 from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
-from app.services.usage_tracking import track_resume_upload
+from app.services.usage_tracking import track_resume_upload, track_resume_delete
 from app.services.upload_audit import UploadAuditService
 from app.services.resume_upload_eligibility import ResumeUploadEligibilityService
 from app.services.resume_actions import ResumeActionsService
@@ -156,7 +156,7 @@ async def list_resumes(
     source_type: Optional[str] = Query(None, description="Source type filter"),
     sort_by: Optional[str] = Query("date-desc", description="Sort order: date-desc, date-asc, name-asc, name-desc"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    page_size: int = Query(20, ge=1, le=500),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
     include_archived: bool = Query(False, description="Include archived resumes in results"),
     current_user: CurrentUser = Depends(get_current_user),
@@ -2245,6 +2245,18 @@ async def delete_resume(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resume not found or cannot be deleted",
         )
+
+    # Refund 1 RU unit for the deleted resume (fire-and-forget, won't block deletion)
+    try:
+        await track_resume_delete(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            resume_id=str(resume_id),
+            user_id=current_user.id,
+        )
+        print(f"[RESUME-DELETE] Refunded 1 RU unit for resume {resume_id}")
+    except Exception as refund_err:
+        print(f"[RESUME-DELETE] Failed to refund unit for resume {resume_id}: {refund_err}")
 
     # Audit logging for resume deletion
     from app.services.audit import AuditService

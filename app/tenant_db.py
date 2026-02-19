@@ -58,7 +58,15 @@ class TenantDatabaseManager:
                 pool_pre_ping=True,
                 pool_recycle=1800,
                 # Disable asyncpg prepared statement cache to prevent InvalidCachedStatementError
-                connect_args={"prepared_statement_cache_size": 0},
+                connect_args={
+                    "prepared_statement_cache_size": 0,
+                    # Auto-terminate sessions idle in transaction for >60 seconds
+                    # Prevents lock accumulation from abandoned transactions
+                    "server_settings": {
+                        "idle_in_transaction_session_timeout": "60000",  # 60 seconds in ms
+                        "lock_timeout": "30000",  # 30 seconds default lock timeout
+                    },
+                },
             )
 
         return cls._engines[cache_key]
@@ -888,6 +896,11 @@ class TenantDatabaseManager:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
             async with engine.begin() as conn:
+                # Set lock_timeout to prevent indefinite waits on ALTER TABLE / CREATE INDEX
+                # If a lock can't be acquired within 10 seconds, the statement fails gracefully
+                # instead of blocking all subsequent queries on the same table
+                await conn.execute(text("SET lock_timeout = '10s'"))
+
                 # NOTE: Each potentially-failing block uses conn.begin_nested() (SAVEPOINT)
                 # so that individual failures don't abort the entire PostgreSQL transaction.
 
@@ -1188,6 +1201,7 @@ class TenantDatabaseManager:
             # This eliminates the need to manually add ALTER TABLE statements
             try:
                 async with engine.begin() as sync_conn:
+                    await sync_conn.execute(text("SET lock_timeout = '10s'"))
                     sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=None)
                     tables_created = sync_result.get('total_tables_created', 0)
                     columns_added = sync_result.get('total_columns_added', 0)
@@ -2038,6 +2052,11 @@ class TenantDatabaseManager:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
             async with engine.begin() as conn:
+                # Set lock_timeout to prevent indefinite waits on ALTER TABLE / CREATE INDEX
+                # If a lock can't be acquired within 10 seconds, the statement fails gracefully
+                # instead of blocking all subsequent queries on the same table
+                await conn.execute(text("SET lock_timeout = '10s'"))
+
                 # NOTE: Each potentially-failing block uses conn.begin_nested() (SAVEPOINT)
                 # so that individual failures don't abort the entire PostgreSQL transaction.
 
@@ -2211,6 +2230,7 @@ class TenantDatabaseManager:
             # This eliminates the need to manually add ALTER TABLE statements
             try:
                 async with engine.begin() as sync_conn:
+                    await sync_conn.execute(text("SET lock_timeout = '10s'"))
                     # Set search_path for schema isolation before sync
                     await sync_conn.execute(text(f'SET search_path TO "{schema_name}", public'))
                     sync_result = await auto_sync_tenant_schema(sync_conn, schema_name=schema_name)
