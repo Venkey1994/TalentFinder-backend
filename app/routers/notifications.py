@@ -14,7 +14,9 @@ from app.schemas.notification import (
     MarkReadRequest,
     MarkReadResponse,
     CreateNotificationRequest,
+    WelcomeNotificationRequest,
 )
+from app.services.websocket_manager import ws_manager
 
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
 
@@ -127,6 +129,38 @@ async def delete_notification(
             detail="Notification not found",
         )
     return {"message": "Notification deleted"}
+
+
+@router.post("/welcome")
+async def ensure_welcome_notification(
+    request: WelcomeNotificationRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Ensure welcome notification exists for the current user (idempotent).
+    Called by the frontend on first dashboard login after signup.
+    Returns { status: "created" } or { status: "already_exists" }.
+    """
+    service = NotificationService(db)
+    notification_id = await service.ensure_welcome_notification(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        request=request,
+    )
+    if notification_id:
+        # Broadcast via WebSocket for real-time bell icon update
+        await ws_manager.broadcast_notification(
+            user_id=str(current_user.id),
+            notification_data={
+                "id": str(notification_id),
+                "title": "Welcome to TalentFlow!",
+                "type": "success",
+                "category": "system",
+            }
+        )
+        return {"status": "created", "id": str(notification_id)}
+    return {"status": "already_exists"}
 
 
 # Admin endpoint for creating notifications (internal use)

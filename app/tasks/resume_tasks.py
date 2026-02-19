@@ -804,6 +804,36 @@ def process_resume_task(
             )
             print(f"[CELERY-QUOTA] {file_name}: {usage_result}")
 
+            # Save consumption_id to usage_records so delete refund can look it up
+            try:
+                cp_consumption_id = None
+                if usage_result.get("status") == "success":
+                    cp_consumption_id = str(usage_result.get("data", {}).get("consumption_id", ""))  or None
+                main_db_ur = get_sync_session(settings.DATABASE_NAME)
+                try:
+                    main_db_ur.execute(
+                        text("""
+                            INSERT INTO usage_records
+                            (tenant_id, quota_type, amount, operation_type, resource_id, user_id, control_plane_consumption_id, created_at)
+                            VALUES (CAST(:tenant_id AS uuid), 'RU', 1, 'resume_upload', :resource_id, CAST(:user_id AS uuid), :consumption_id, CURRENT_TIMESTAMP)
+                        """),
+                        {
+                            "tenant_id": tenant_id,
+                            "resource_id": str(resume_id),
+                            "user_id": user_id,
+                            "consumption_id": cp_consumption_id,
+                        }
+                    )
+                    main_db_ur.commit()
+                    print(f"[CELERY-QUOTA] Saved consumption_id={cp_consumption_id} to usage_records for resume {resume_id}")
+                except Exception as ur_err:
+                    print(f"[CELERY-QUOTA] Failed to save to usage_records: {ur_err}")
+                    main_db_ur.rollback()
+                finally:
+                    main_db_ur.close()
+            except Exception as ur_outer:
+                print(f"[CELERY-QUOTA] usage_records save outer error: {ur_outer}")
+
             # Write consumption record to unit_consumption_logs (main DB)
             # so it appears in the dispute/billing page
             log_consumption_sync(

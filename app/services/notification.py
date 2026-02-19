@@ -1,6 +1,7 @@
 """
 Notification Service - Business logic for notifications
 """
+import json
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any, Tuple
 from uuid import UUID
@@ -15,6 +16,7 @@ from app.schemas.notification import (
     NotificationCountResponse,
     NotificationType,
     NotificationCategory,
+    WelcomeNotificationRequest,
 )
 
 
@@ -89,7 +91,7 @@ class NotificationService:
                 "action_url": action_url,
                 "entity_type": entity_type,
                 "entity_id": entity_id,
-                "extra_data": extra_data,
+                "extra_data": json.dumps(extra_data) if extra_data is not None else None,
                 "expires_at": expires_at,
             }
         )
@@ -135,13 +137,66 @@ class NotificationService:
                     "action_url": action_url,
                     "entity_type": entity_type,
                     "entity_id": entity_id,
-                    "extra_data": extra_data,
+                    "extra_data": json.dumps(extra_data) if extra_data is not None else None,
                 }
             )
             created_count += 1
 
         await self.db.commit()
         return created_count
+
+    async def ensure_welcome_notification(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        request: WelcomeNotificationRequest,
+    ) -> Optional[UUID]:
+        """Create welcome notification if one doesn't already exist (idempotent).
+        Returns notification ID if created, None if already exists."""
+        # Check if welcome notification already exists
+        existing = await self.db.execute(
+            text("""
+                SELECT id FROM notifications
+                WHERE user_id = :user_id AND category = 'system'
+                AND title = 'Welcome to TalentFlow!'
+                LIMIT 1
+            """),
+            {"user_id": user_id}
+        )
+        if existing.fetchone():
+            return None
+
+        # Build message based on trial vs paid
+        if request.is_trial:
+            days_text = f" ({request.days_remaining} days remaining)" if request.days_remaining else ""
+            message = f"Your free trial is now active{days_text}. Start exploring TalentFlow's features — upload resumes, create job descriptions, and score candidates!"
+            action_label = "Get Started"
+            action_url = "/dashboard"
+            notif_type = "success"
+        else:
+            plan_display = request.plan_name or "your plan"
+            message = f"Welcome! Your {plan_display} plan is active. You're all set to start hiring smarter with TalentFlow."
+            action_label = "Explore Dashboard"
+            action_url = "/dashboard"
+            notif_type = "success"
+
+        notification_id = await self.create_notification(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            title="Welcome to TalentFlow!",
+            message=message,
+            type=notif_type,
+            category="system",
+            action_label=action_label,
+            action_url=action_url,
+            extra_data={
+                "plan_name": request.plan_name,
+                "is_trial": request.is_trial,
+                "plan_tier": request.plan_tier,
+                "billing_period": request.billing_period,
+            },
+        )
+        return notification_id
 
     async def get_notifications(
         self,
