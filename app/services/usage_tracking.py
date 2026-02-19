@@ -474,6 +474,43 @@ async def track_resume_upload(
     return local_result
 
 
+async def track_resume_delete(
+    db: AsyncSession,
+    tenant_id: UUID,
+    resume_id: str,
+    user_id: Optional[UUID] = None,
+) -> Dict[str, Any]:
+    """Refund 1 RU unit when a resume is deleted - calls external API with amount=-1 + local record"""
+    service = UsageTrackingService(db)
+
+    # Call external API to refund 1 RU (negative amount now supported)
+    try:
+        print(f"[USAGE] Calling track_usage_external for resume delete refund: tenant={tenant_id}, resume={resume_id}")
+        external_result = await track_usage_external(
+            api_key=str(tenant_id),
+            quota_type="RU",
+            amount=-1,
+            operation_type="resume_delete",
+            resource_id=resume_id,
+            tenant_id=str(tenant_id),
+        )
+        print(f"[USAGE] Resume delete refund tracked externally: {external_result}")
+    except Exception as e:
+        print(f"[USAGE] EXCEPTION - Failed to track resume delete refund externally: {e}")
+
+    # Record locally with negative amount to offset the original upload deduction
+    local_result = await service.record_usage(
+        tenant_id=tenant_id,
+        quota_type=QuotaType.RESUME_UPLOAD,
+        amount=-1,
+        operation_type="resume_delete",
+        resource_id=resume_id,
+        user_id=user_id,
+    )
+
+    return local_result
+
+
 async def track_resume_scoring(
     db: AsyncSession,
     tenant_id: UUID,

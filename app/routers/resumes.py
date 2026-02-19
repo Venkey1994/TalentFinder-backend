@@ -24,7 +24,7 @@ from app.schemas.resume import (
 from app.services.resume import ResumeService
 from app.services.folder import FolderService
 from app.services.knowledge_base import get_knowledge_base_service, is_knowledge_base_available
-from app.services.usage_tracking import track_resume_upload
+from app.services.usage_tracking import track_resume_upload, track_resume_delete
 from app.services.upload_audit import UploadAuditService
 from app.services.resume_upload_eligibility import ResumeUploadEligibilityService
 from app.services.resume_actions import ResumeActionsService
@@ -2301,6 +2301,18 @@ async def delete_resume(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resume not found or cannot be deleted",
         )
+
+    # Refund 1 RU unit for the deleted resume (fire-and-forget, won't block deletion)
+    try:
+        await track_resume_delete(
+            db=main_db,
+            tenant_id=current_user.tenant_id,
+            resume_id=str(resume_id),
+            user_id=current_user.id,
+        )
+        print(f"[RESUME-DELETE] Refunded 1 RU unit for resume {resume_id}")
+    except Exception as refund_err:
+        print(f"[RESUME-DELETE] Failed to refund unit for resume {resume_id}: {refund_err}")
 
     # Audit logging for resume deletion
     from app.services.audit import AuditService
