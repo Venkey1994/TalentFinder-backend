@@ -15,6 +15,7 @@ from app.schemas.notification import (
     MarkReadResponse,
     CreateNotificationRequest,
     WelcomeNotificationRequest,
+    CheckStatusRequest,
 )
 from app.services.websocket_manager import ws_manager
 
@@ -161,6 +162,36 @@ async def ensure_welcome_notification(
         )
         return {"status": "created", "id": str(notification_id)}
     return {"status": "already_exists"}
+
+
+@router.post("/check-status")
+async def check_status_notifications(
+    request: CheckStatusRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Check subscription and quota status, create notifications as needed (idempotent).
+    Handles: pre-expiry warnings, expired alerts, quota exhausted, quota low.
+    Called by the frontend on each dashboard session.
+    """
+    service = NotificationService(db)
+    created = await service.check_status_notifications(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        request=request,
+    )
+    # Broadcast via WebSocket for each created notification
+    for notif in created:
+        await ws_manager.broadcast_notification(
+            user_id=str(current_user.id),
+            notification_data={
+                "id": notif["id"],
+                "type": "warning" if "low" in notif["type"] or "pre_expiry" in notif["type"] else "error",
+                "category": "billing",
+            }
+        )
+    return {"status": "ok", "created": created, "count": len(created)}
 
 
 # Admin endpoint for creating notifications (internal use)

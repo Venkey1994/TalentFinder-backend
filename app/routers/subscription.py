@@ -919,6 +919,58 @@ async def select_plan(
             except Exception as notif_err:
                 print(f"[SELECT-PLAN] Warning: Could not send queued upgrade notification: {notif_err}")
 
+            # Log audit entry for queued plan upgrade (tenant DB)
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    current_user.database_name,
+                    current_user.schema_name,
+                    current_user.database_host,
+                    current_user.database_port,
+                    current_user.isolation_type or "DATABASE",
+                ) as audit_db:
+                    import uuid as audit_uuid
+                    audit_details = {
+                        "event": "plan_purchase_queued",
+                        "current_plan_id": current_plan_id,
+                        "current_plan_name": current_plan_name,
+                        "new_plan_id": request.plan_id,
+                        "new_plan_name": plan_data["plan_name"],
+                        "billing_interval": request.billing_interval,
+                        "total_amount": total_amount,
+                        "currency": plan_data["currency"],
+                        "invoice_number": invoice_number,
+                        "payment_intent_id": stripe_payment_intent,
+                        "queued_upgrade_id": str(queued_id),
+                        "auto_apply_date": plan_expiry_date.isoformat() if plan_expiry_date else None,
+                        "source": "select_plan",
+                    }
+                    await audit_db.execute(
+                        text("""
+                            INSERT INTO audit_logs (
+                                id, tenant_id, user_id, action, entity_type, entity_id,
+                                details, units_consumed, unit_type, created_at
+                            ) VALUES (
+                                CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
+                                'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                                CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                            )
+                        """),
+                        {
+                            "id": str(audit_uuid.uuid4()),
+                            "tenant_id": str(current_user.tenant_id),
+                            "user_id": str(current_user.id),
+                            "entity_id": str(current_user.tenant_id),
+                            "details": json.dumps(audit_details),
+                        }
+                    )
+                    await audit_db.commit()
+                    print(f"[SELECT-PLAN] Logged queued upgrade audit to tenant DB")
+            except Exception as audit_err:
+                print(f"[SELECT-PLAN] Audit log to tenant DB failed (non-fatal): {audit_err}")
+                import traceback
+                traceback.print_exc()
+
             # Return queued response
             return {
                 "status": "success",
@@ -1141,6 +1193,50 @@ async def select_plan(
         except Exception as tenant_err:
             print(f"[SELECT-PLAN] Warning: Could not update tenant DB: {tenant_err}")
 
+        # PS02: Send dashboard activation notification EARLY (before external API calls)
+        # This must happen before admin API sync which can raise HTTPException on 400
+        print(f"[SELECT-PLAN] Creating activation notification for tenant {tenant_id}...")
+        try:
+            from app.tenant_db import TenantDatabaseManager as _NotifTDB
+
+            async with _NotifTDB.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            ) as notif_db:
+                notification_service = NotificationService(notif_db)
+                activation_notification_id = await notification_service.create_notification(
+                    tenant_id=UUID(tenant_id),
+                    user_id=current_user.id,
+                    title="Subscription Activated",
+                    message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    type="success",
+                    category="billing",
+                    action_label="View Subscription",
+                    action_url="/subscription/current-plan",
+                )
+                logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
+                print(f"[PS02] Created activation notification {activation_notification_id} in {current_user.database_name}.{current_user.schema_name}")
+
+            # Broadcast via WebSocket for real-time update
+            await ws_manager.broadcast_notification(
+                user_id=str(current_user.id),
+                notification_data={
+                    "id": str(activation_notification_id),
+                    "title": "Subscription Activated",
+                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    "type": "success",
+                    "category": "billing",
+                }
+            )
+        except Exception as notif_err:
+            logger.error(f"[PS02] Failed to create activation notification: {notif_err}")
+            print(f"[PS02] Failed to create activation notification: {notif_err}")
+            import traceback
+            traceback.print_exc()
+
         # POST to external admin API to update subscription there too
         if ADMIN_API_URL:
             try:
@@ -1281,6 +1377,56 @@ async def select_plan(
         except Exception as audit_err:
             logger.error(f"[PS02] Failed to log audit events: {audit_err}")
 
+        # Log audit entry for plan purchase to tenant DB (the ProvisioningService logs go to landlord DB)
+        try:
+            from app.tenant_db import TenantDatabaseManager
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            ) as audit_db:
+                import uuid as audit_uuid
+                audit_details = {
+                    "event": "plan_purchase",
+                    "plan_id": request.plan_id,
+                    "plan_name": plan_data["plan_name"],
+                    "plan_tier": plan_data["plan_tier"],
+                    "billing_interval": request.billing_interval,
+                    "total_amount": total_amount,
+                    "currency": plan_data["currency"],
+                    "invoice_number": invoice_number,
+                    "payment_intent_id": stripe_payment_intent,
+                    "provisioned_resources": provisioned_resources,
+                    "source": "select_plan",
+                }
+                await audit_db.execute(
+                    text("""
+                        INSERT INTO audit_logs (
+                            id, tenant_id, user_id, action, entity_type, entity_id,
+                            details, units_consumed, unit_type, created_at
+                        ) VALUES (
+                            CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
+                            'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                            CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                        )
+                    """),
+                    {
+                        "id": str(audit_uuid.uuid4()),
+                        "tenant_id": str(current_user.tenant_id),
+                        "user_id": str(current_user.id),
+                        "entity_id": str(current_user.tenant_id),
+                        "details": json.dumps(audit_details),
+                    }
+                )
+                await audit_db.commit()
+                print(f"[SELECT-PLAN] Logged plan purchase audit to tenant DB")
+        except Exception as audit_err:
+            print(f"[SELECT-PLAN] Audit log to tenant DB failed (non-fatal): {audit_err}")
+            import traceback
+            traceback.print_exc()
+
         # PS02: Send activation email notification
         try:
             # Get tenant admin details
@@ -1303,47 +1449,7 @@ async def select_plan(
         except Exception as email_err:
             logger.error(f"[PS02] Failed to send activation email: {email_err}")
 
-        # PS02: Send dashboard activation notification (must use TENANT DB, not landlord)
-        try:
-            from app.tenant_db import TenantDatabaseManager
-
-            # Use current_user attributes instead of querying landlord DB
-            # (landlord session may be in failed transaction state from earlier errors)
-            async with TenantDatabaseManager.get_tenant_session_with_schema(
-                current_user.database_name,
-                current_user.schema_name,
-                current_user.database_host,
-                current_user.database_port,
-                current_user.isolation_type or "DATABASE",
-            ) as tenant_db:
-                notification_service = NotificationService(tenant_db)
-                notification_id = await notification_service.create_notification(
-                    tenant_id=UUID(tenant_id),
-                    user_id=current_user.id,
-                    title="Subscription Activated",
-                    message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
-                    type="success",
-                    category="billing",
-                    action_label="View Subscription",
-                    action_url="/subscription/current-plan",
-                )
-                logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
-                print(f"[PS02] Created activation notification in {current_user.database_name}.{current_user.schema_name}")
-
-            # Broadcast via WebSocket for real-time update
-            await ws_manager.broadcast_notification(
-                user_id=str(current_user.id),
-                notification_data={
-                    "id": str(notification_id),
-                    "title": "Subscription Activated",
-                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
-                    "type": "success",
-                    "category": "billing",
-                }
-            )
-        except Exception as notif_err:
-            logger.error(f"[PS02] Failed to create activation notification: {notif_err}")
-            print(f"[PS02] Failed to create activation notification: {notif_err}")
+        # (Activation notification already created earlier, before external API calls)
 
         # PS02: Initialize shared unit pools (RS, AS, AIU)
         try:
@@ -1891,6 +1997,58 @@ async def apply_queued_upgrade(
         print(f"[APPLY-UPGRADE] Sent upgrade applied notification for tenant {tenant_id}")
     except Exception as notif_err:
         print(f"[APPLY-UPGRADE] Warning: Could not send upgrade notification: {notif_err}")
+
+    # Log audit entry for applied upgrade to tenant DB
+    try:
+        from app.tenant_db import TenantDatabaseManager as _TDB3
+        async with _TDB3.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as audit_db:
+            import uuid as audit_uuid
+            import json
+            audit_details = {
+                "event": "plan_upgrade_applied",
+                "upgrade_id": upgrade_id,
+                "from_plan_id": from_plan_id,
+                "from_plan_name": pending_upgrade.get("from_plan_name"),
+                "new_plan_id": new_plan_id,
+                "new_plan_name": new_plan_name,
+                "billing_interval": billing_interval,
+                "payment_amount": pending_upgrade.get("payment_amount"),
+                "currency": pending_upgrade.get("currency"),
+                "plan_quotas": plan_quotas,
+                "admin_synced": admin_api_synced,
+                "source": "apply_queued_upgrade",
+            }
+            await audit_db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action, entity_type, entity_id,
+                        details, units_consumed, unit_type, created_at
+                    ) VALUES (
+                        CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
+                        'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                        CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                    )
+                """),
+                {
+                    "id": str(audit_uuid.uuid4()),
+                    "tenant_id": str(current_user.tenant_id),
+                    "user_id": str(current_user.id),
+                    "entity_id": str(current_user.tenant_id),
+                    "details": json.dumps(audit_details),
+                }
+            )
+            await audit_db.commit()
+            print(f"[APPLY-UPGRADE] Logged upgrade applied audit to tenant DB")
+    except Exception as audit_err:
+        print(f"[APPLY-UPGRADE] Audit log to tenant DB failed (non-fatal): {audit_err}")
+        import traceback
+        traceback.print_exc()
 
     # Return appropriate status based on admin API sync result
     if admin_api_error:

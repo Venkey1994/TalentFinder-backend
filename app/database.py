@@ -13,7 +13,15 @@ engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.SQL_ECHO,
     poolclass=NullPool,
-    connect_args={"prepared_statement_cache_size": 0},
+    connect_args={
+        "prepared_statement_cache_size": 0,
+        # Auto-terminate sessions idle in transaction for >60 seconds
+        # Prevents lock accumulation from abandoned transactions
+        "server_settings": {
+            "idle_in_transaction_session_timeout": "60000",  # 60 seconds in ms
+            "lock_timeout": "30000",  # 30 seconds default lock timeout
+        },
+    },
 )
 
 # Create async session factory

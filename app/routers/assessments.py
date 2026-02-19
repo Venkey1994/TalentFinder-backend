@@ -2985,7 +2985,7 @@ async def export_assessment_results(
     - include_details: Include individual question responses (default: false)
     - columns: Comma-separated column IDs (e.g., "candidate,email,techScore,status")
                If not provided, all columns are exported.
-               Available: candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, completed, duration
+               Available: cid, candidate, email, jdTitle, phone, inviteSource, techScore, codingScore, status, timeline, completed, duration
 
     Filters:
     - search: Search by candidate name or email
@@ -3003,12 +3003,26 @@ async def export_assessment_results(
         enabled_columns = [col.strip() for col in columns.split(',') if col.strip()]
         logger.info(f"[EXPORT] Enabled columns for assessment {assessment_id}: {enabled_columns}")
 
+    # Fetch tenant name from landlord DB
+    tenant_name = None
+    try:
+        from app.models.tenant import Tenant
+        from app.database import AsyncSessionLocal as LandlordSessionLocal
+        async with LandlordSessionLocal() as landlord_db:
+            tenant_row = await landlord_db.execute(
+                select(Tenant.admin_name).where(Tenant.id == current_user.tenant_id)
+            )
+            tenant_name = tenant_row.scalar_one_or_none()
+    except Exception as e:
+        logger.warning(f"[EXPORT] Could not fetch tenant name: {e}")
+
     assessment_service = AssessmentService(db, isolation_type=current_user.isolation_type)
 
     try:
         content_type, data = await assessment_service.export_results(
             assessment_id=assessment_id,
             tenant_id=current_user.tenant_id,
+            tenant_name=tenant_name,
             format=format.value,
             include_details=include_details,
             enabled_columns=enabled_columns,
@@ -3075,7 +3089,7 @@ async def get_result_details(
     """
     from sqlalchemy.orm import joinedload
 
-    # Get the attempt with invitation
+    # Get the attempt with invitation - try by attempt ID first
     result = await db.execute(
         select(AssessmentAttempt)
         .options(joinedload(AssessmentAttempt.invitation))
@@ -3085,6 +3099,18 @@ async def get_result_details(
         )
     )
     attempt = result.unique().scalar_one_or_none()
+
+    # Fallback: try by invitation_id (for cases where invitation_id was passed instead of attempt_id)
+    if not attempt:
+        result = await db.execute(
+            select(AssessmentAttempt)
+            .options(joinedload(AssessmentAttempt.invitation))
+            .where(
+                AssessmentAttempt.invitation_id == result_id,
+                AssessmentAttempt.assessment_id == assessment_id,
+            )
+        )
+        attempt = result.unique().scalar_one_or_none()
 
     if not attempt:
         raise HTTPException(status_code=404, detail="Result not found")
@@ -4228,6 +4254,32 @@ async def complete_candidate_assessment(
     print(f"[UN04] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
     print(f"[UN04] Units to deduct: {units_to_deduct} AS")
 
+    # Look up assessment creator's team for consumption tracking
+    _as_team_id = None
+    _as_team_name = None
+    try:
+        from app.middleware.unit_visibility import get_user_team
+        from app.tenant_db import TenantDatabaseManager
+        from app.models.tenant import Tenant
+        tenant_info = await db.execute(
+            select(Tenant).where(Tenant.id == assessment.tenant_id)
+        )
+        tenant_obj = tenant_info.scalar_one_or_none()
+        if tenant_obj and tenant_obj.database_name:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                database_name=tenant_obj.database_name,
+                schema_name=tenant_obj.schema_name,
+                database_host=tenant_obj.database_host,
+                database_port=tenant_obj.database_port,
+                isolation_type=tenant_obj.isolation_type or "DATABASE",
+            ) as tenant_session:
+                user_team = await get_user_team(tenant_session, assessment.tenant_id, assessment.created_by)
+                if user_team:
+                    _as_team_id = user_team["team_id"]
+                    _as_team_name = user_team["team_name"]
+    except Exception as e:
+        print(f"[UN04] Warning: Could not look up team for assessment creator: {e}")
+
     # UN04 AC3 & AC5: Consume units AFTER completion evaluation (atomic)
     if units_to_deduct > 0:
         unit_consumed, remaining_units = await consume_assessment_units(
@@ -4242,6 +4294,8 @@ async def complete_candidate_assessment(
             units_to_deduct=units_to_deduct,
             overall_score=float(result.overall_score) if result.overall_score else None,
             passed=result.passed,
+            team_id=_as_team_id,
+            team_name=_as_team_name,
         )
     else:
         # UN04 AC4: No deduction on zero completion

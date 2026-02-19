@@ -175,6 +175,8 @@ class AssessmentPDFTemplate:
             el.extend(self._evaluations(data))
 
         el.append(Spacer(1, 4))
+        el.extend(self._ai_evaluation(data))
+        el.append(Spacer(1, 4))
         el.extend(self._final_outcome(data))
         el.append(Spacer(1, 8))
         el.extend(self._footer(data))
@@ -201,10 +203,18 @@ class AssessmentPDFTemplate:
         jd = data.get('jd_title', '')
         candidate = data.get('candidate', {})
         name = candidate.get('name', '')
+        assessment_id = data.get('assessment_id', '')
+        tenant_name = data.get('tenant_name', '')
 
-        rows = [[Paragraph("<b>ASSESSMENT REPORT</b>", ParagraphStyle(
+        rows = []
+        # Tenant name at the top of the banner
+        if tenant_name and tenant_name != 'Unknown Organization':
+            rows.append([Paragraph(tenant_name, ParagraphStyle(
+                'HdrTenant', parent=self.s_body, fontSize=9, textColor=colors.HexColor('#a0b4cc'),
+                fontName='Helvetica-Bold', alignment=TA_CENTER))])
+        rows.append([Paragraph("<b>ASSESSMENT REPORT</b>", ParagraphStyle(
             'HdrTitle', parent=self.s_body, fontSize=14, textColor=WHITE,
-            fontName='Helvetica-Bold', alignment=TA_CENTER, leading=18))]]
+            fontName='Helvetica-Bold', alignment=TA_CENTER, leading=18))])
         if name:
             rows.append([Paragraph(name, ParagraphStyle(
                 'HdrName', parent=self.s_body, fontSize=10, textColor=colors.HexColor('#c5d5e8'),
@@ -212,6 +222,10 @@ class AssessmentPDFTemplate:
         if jd:
             rows.append([Paragraph(f"{jd}  |  {title}", ParagraphStyle(
                 'HdrSub', parent=self.s_body, fontSize=8.5, textColor=colors.HexColor('#a0b4cc'),
+                alignment=TA_CENTER))])
+        if assessment_id:
+            rows.append([Paragraph(f"Assessment ID: {assessment_id}", ParagraphStyle(
+                'HdrId', parent=self.s_body, fontSize=7, textColor=colors.HexColor('#8aa8c8'),
                 alignment=TA_CENTER))])
 
         t = Table(rows, colWidths=[self.pw])
@@ -224,27 +238,41 @@ class AssessmentPDFTemplate:
             ('BOTTOMPADDING', (0, 0), (0, 0), 2),
         ]))
 
+        # Meta line below banner: Generated timestamp + Tenant ID
         ts = data.get('generated_at', datetime.utcnow())
         if isinstance(ts, datetime):
             ts = ts.strftime('%B %d, %Y  %H:%M UTC')
-        meta = Paragraph(f"Generated: {ts}", ParagraphStyle(
+        tenant_id = data.get('tenant_id', '')
+        meta_text = f"Generated: {ts}"
+        if tenant_id:
+            meta_text += f"  |  Tenant ID: {tenant_id}"
+        meta = Paragraph(meta_text, ParagraphStyle(
             'Meta', parent=self.s_muted, alignment=TA_RIGHT))
 
         return [t, Spacer(1, 3), meta]
 
     def _scores_summary(self, data):
-        """Compact score row — blue only, no giant numbers."""
+        """Compact score row — blue only, no giant numbers. Shows all scores including 0%."""
         stats = data.get('summary_stats', {})
         outcome = data.get('final_outcome', {})
+        hr = _f(stats.get('hr_score'))
         tech = _f(stats.get('technical_score'))
         code = _f(stats.get('coding_score'))
         passed = outcome.get('passed', False)
 
         cells = []
         widths = []
-        for label, score in [('Technical', tech), ('Coding', code)]:
-            if score <= 0:
-                continue
+        # Show all section scores (including 0%) — only skip if section didn't exist
+        score_items = []
+        if 'hr_score' in stats:
+            score_items.append(('HR', hr))
+        if 'technical_score' in stats:
+            score_items.append(('Technical', tech))
+        if 'coding_score' in stats:
+            score_items.append(('Coding', code))
+        # Calculate column width based on number of score items (reserve space for badge)
+        score_col_width = self.pw * 0.22 if len(score_items) >= 3 else self.pw * 0.3
+        for label, score in score_items:
             cell_content = [
                 Paragraph(f"<b>{score:.0f}%</b>", ParagraphStyle(
                     'ScNum', parent=self.s_body, fontSize=18, fontName='Helvetica-Bold',
@@ -262,7 +290,7 @@ class AssessmentPDFTemplate:
                 ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
             ]))
             cells.append(inner)
-            widths.append(self.pw * 0.3)
+            widths.append(score_col_width)
 
         # Result badge
         badge_text = "PASSED" if passed else "FAILED"
@@ -326,11 +354,35 @@ class AssessmentPDFTemplate:
         items = [(k, v) for k, v in [
             ("Title", jd.get('title')), ("Department", jd.get('department')),
             ("Location", jd.get('location')), ("Experience", jd.get('experience')),
+            ("JD Version", jd.get('version')),
         ] if v and v != 'N/A']
         if not items:
             return []
         hdr = self._section_header("Job Description")
-        return hdr + [self._kv_table(items)]
+        el = hdr + [self._kv_table(items)]
+
+        # Description summary (truncate to ~300 chars for PDF)
+        desc = jd.get('description', '')
+        if desc:
+            desc_text = str(desc).strip()
+            if len(desc_text) > 300:
+                desc_text = desc_text[:300] + '...'
+            el.append(Spacer(1, 3))
+            el.append(Paragraph(f"<b>Description:</b> {desc_text}", self.s_body_sm))
+
+        # Key Skills
+        must_have = jd.get('must_have_skills', [])
+        nice_to_have = jd.get('nice_to_have_skills', [])
+        if must_have or nice_to_have:
+            el.append(Spacer(1, 3))
+            if must_have:
+                skills_list = must_have if isinstance(must_have, list) else [must_have]
+                el.append(Paragraph(f"<b>Must-Have Skills:</b> {', '.join(str(s) for s in skills_list)}", self.s_body_sm))
+            if nice_to_have:
+                skills_list = nice_to_have if isinstance(nice_to_have, list) else [nice_to_have]
+                el.append(Paragraph(f"<b>Nice-to-Have Skills:</b> {', '.join(str(s) for s in skills_list)}", self.s_body_sm))
+
+        return el
 
     def _overview(self, data):
         ov = data.get('assessment_overview', {})
@@ -405,6 +457,56 @@ class AssessmentPDFTemplate:
 
         return el
 
+    def _ai_evaluation(self, data):
+        """AI Evaluation section — summary, strengths, weaknesses, skill assessment."""
+        ai = data.get('ai_evaluation', {})
+        if not ai:
+            return []
+
+        summary = ai.get('summary', '')
+        strengths = ai.get('strengths', [])
+        weaknesses = ai.get('weaknesses', [])
+        recommendation = ai.get('recommendation', '')
+        reason = ai.get('recommendation_reason', '')
+        skill_assessment = ai.get('skill_assessment', {})
+
+        # Only show section if there's meaningful content
+        if not summary and not strengths and not weaknesses and not reason:
+            return []
+
+        hdr = self._section_header("AI Evaluation")
+        el = list(hdr)
+
+        if summary:
+            el.append(Paragraph(f"<b>Summary:</b> {summary}", self.s_body))
+            el.append(Spacer(1, 3))
+
+        if strengths:
+            items = strengths if isinstance(strengths, list) else [strengths]
+            bullet_text = ''.join(f'<br/>&bull; {s}' for s in items)
+            el.append(Paragraph(f"<b>Strengths:</b>{bullet_text}", self.s_body))
+            el.append(Spacer(1, 3))
+
+        if weaknesses:
+            items = weaknesses if isinstance(weaknesses, list) else [weaknesses]
+            bullet_text = ''.join(f'<br/>&bull; {s}' for s in items)
+            el.append(Paragraph(f"<b>Areas for Improvement:</b>{bullet_text}", self.s_body))
+            el.append(Spacer(1, 3))
+
+        if skill_assessment and isinstance(skill_assessment, dict):
+            skill_parts = [f"{k}: {v}" for k, v in skill_assessment.items()]
+            el.append(Paragraph(f"<b>Skill Assessment:</b> {', '.join(skill_parts)}", self.s_body))
+            el.append(Spacer(1, 3))
+
+        if recommendation and recommendation != 'N/A':
+            rec_text = _format_recommendation(recommendation)
+            el.append(Paragraph(f"<b>Hiring Recommendation:</b> {rec_text}", self.s_body))
+            if reason:
+                el.append(Paragraph(f"<i>{reason}</i>", self.s_body_sm))
+            el.append(Spacer(1, 3))
+
+        return el
+
     def _final_outcome(self, data):
         outcome = data.get('final_outcome', {})
         passed = outcome.get('passed', False)
@@ -413,12 +515,14 @@ class AssessmentPDFTemplate:
 
         status_text = "PASSED" if passed else "FAILED"
 
-        # Score line
+        # Score line — show all scores including 0%
         parts = []
-        for label, key in [("Technical", 'technical_score'), ("Coding", 'coding_score')]:
-            v = _f(stats.get(key))
-            if v > 0:
+        for label, key in [("HR", 'hr_score'), ("Technical", 'technical_score'), ("Coding", 'coding_score')]:
+            if key in stats:
+                v = _f(stats.get(key))
                 parts.append(f"{label}: {v:.1f}%")
+        ov = _f(outcome.get('overall_score'))
+        parts.insert(0, f"Overall: {ov:.1f}%")
         parts.append(f"Threshold: {threshold:.0f}%")
         score_line = "  |  ".join(parts)
 
@@ -461,12 +565,24 @@ class AssessmentPDFTemplate:
         ft = self.tenant_config.get('footer_text',
             "This report is confidential. Unauthorized distribution is prohibited.")
         rid = data.get('report_id', '-')
-        return [
-            HRFlowable(width="100%", thickness=0.4, color=BORDER, spaceBefore=4, spaceAfter=4),
-            Paragraph(ft, ParagraphStyle('Ft', parent=self.s_muted, alignment=TA_CENTER)),
-            Paragraph(f"Report ID: {rid}  |  TalentFlow", ParagraphStyle(
-                'FtId', parent=self.s_muted, alignment=TA_CENTER, fontSize=7)),
-        ]
+        tenant_name = data.get('tenant_name', '')
+        result_ts = data.get('result_timestamp', '')
+
+        el = [HRFlowable(width="100%", thickness=0.4, color=BORDER, spaceBefore=4, spaceAfter=4)]
+        el.append(Paragraph(ft, ParagraphStyle('Ft', parent=self.s_muted, alignment=TA_CENTER)))
+
+        # Footer meta line: tenant name, report ID, result timestamp
+        meta_parts = []
+        if tenant_name:
+            meta_parts.append(tenant_name)
+        meta_parts.append(f"Report ID: {rid}")
+        if result_ts and result_ts != 'N/A':
+            meta_parts.append(f"Evaluated: {result_ts}")
+        meta_parts.append("TalentFlow")
+
+        el.append(Paragraph("  |  ".join(meta_parts), ParagraphStyle(
+            'FtId', parent=self.s_muted, alignment=TA_CENTER, fontSize=7)))
+        return el
 
     # backward compat
     def _get_score_status(self, score):

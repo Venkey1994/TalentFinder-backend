@@ -2900,30 +2900,47 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
 
                 if not question:
                     # No more questions in current round or questions not generated yet
-                    # Check if ANY questions exist for this attempt
-                    any_question_result = await db.execute(
+                    # This can happen when auto-save (draft) advanced the tracking index
+                    # past the last question in the round (e.g., last coding question)
+
+                    # First, try to get the LAST question in the current round
+                    # This handles the case where candidate refreshes after auto-save on the last question
+                    last_in_round_result = await db.execute(
                         select(AssessmentQuizAns)
-                        .where(AssessmentQuizAns.attempt_id == attempt.id)
+                        .where(
+                            AssessmentQuizAns.attempt_id == attempt.id,
+                            AssessmentQuizAns.round_type == attempt.current_round,
+                        )
+                        .order_by(AssessmentQuizAns.question_order.desc())
                         .limit(1)
                     )
-                    any_question = any_question_result.scalar_one_or_none()
+                    question = last_in_round_result.scalar_one_or_none()
 
-                    if not any_question:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Questions not yet generated. Please restart the assessment."
-                        )
-                    else:
-                        # Questions exist but current round/index is invalid - reset to first question
-                        first_question_result = await db.execute(
+                    if not question:
+                        # No questions in current round - check if ANY questions exist
+                        any_question_result = await db.execute(
                             select(AssessmentQuizAns)
                             .where(AssessmentQuizAns.attempt_id == attempt.id)
-                            .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
                             .limit(1)
                         )
-                        question = first_question_result.scalar_one_or_none()
-                        if not question:
-                            raise HTTPException(status_code=400, detail="No questions available")
+                        any_question = any_question_result.scalar_one_or_none()
+
+                        if not any_question:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="Questions not yet generated. Please restart the assessment."
+                            )
+                        else:
+                            # Questions exist but current round has none - reset to first question
+                            first_question_result = await db.execute(
+                                select(AssessmentQuizAns)
+                                .where(AssessmentQuizAns.attempt_id == attempt.id)
+                                .order_by(AssessmentQuizAns.round_order, AssessmentQuizAns.question_order)
+                                .limit(1)
+                            )
+                            question = first_question_result.scalar_one_or_none()
+                            if not question:
+                                raise HTTPException(status_code=400, detail="No questions available")
 
                 # Get overall question number by counting questions before current one
                 # This ensures the counter doesn't reset between rounds
@@ -3199,8 +3216,13 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                         round_start_times[next_round] = datetime.utcnow().isoformat()
                         attempt.round_start_times = round_start_times
                 else:
-                    # All rounds completed - only mark as complete if not editing
-                    if not is_editing_previous:
+                    # All rounds completed - only mark as complete if:
+                    # 1. Not editing a previous answer
+                    # 2. Answer is explicitly submitted (locked), NOT a draft/auto-save
+                    # Draft saves (is_draft=True) should never complete the assessment
+                    # This prevents browser refresh from showing "completed" when candidate
+                    # is still working on the last question
+                    if not is_editing_previous and should_lock:
                         assessment_completed = True
 
                         # Mark round end time
@@ -4245,6 +4267,34 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             print(f"[UNIT-TRACKING] ========================================")
 
             if units_to_deduct > 0:
+                # Look up inviter's team for consumption tracking
+                _cand_team_id = None
+                _cand_team_name = None
+                try:
+                    from app.middleware.unit_visibility import get_user_team
+                    from app.tenant_db import TenantDatabaseManager
+                    from app.models.tenant import Tenant
+                    from sqlalchemy import select as sa_select
+                    tenant_info_result = await db.execute(
+                        sa_select(Tenant).where(Tenant.id == invitation.tenant_id)
+                    )
+                    _tenant_obj = tenant_info_result.scalar_one_or_none()
+                    if _tenant_obj and _tenant_obj.database_name:
+                        _inviter_id = invitation.invited_by or invitation.tenant_id
+                        async with TenantDatabaseManager.get_tenant_session_with_schema(
+                            database_name=_tenant_obj.database_name,
+                            schema_name=_tenant_obj.schema_name,
+                            database_host=_tenant_obj.database_host,
+                            database_port=_tenant_obj.database_port,
+                            isolation_type=_tenant_obj.isolation_type or "DATABASE",
+                        ) as _tenant_session:
+                            _inviter_team = await get_user_team(_tenant_session, invitation.tenant_id, _inviter_id)
+                            if _inviter_team:
+                                _cand_team_id = _inviter_team["team_id"]
+                                _cand_team_name = _inviter_team["team_name"]
+                except Exception as _team_err:
+                    print(f"[UN04] Warning: Could not look up team for assessment inviter: {_team_err}")
+
                 # Use landlord DB for unit consumption (unit pools are in landlord DB)
                 async with AsyncSessionLocal() as landlord_db:
                     try:
@@ -4258,6 +4308,8 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                             candidate_email=invitation.candidate_email,
                             completion_percentage=completion_percentage,
                             units_to_deduct=units_to_deduct,
+                            team_id=_cand_team_id,
+                            team_name=_cand_team_name,
                         )
 
                         if unit_consumed:
