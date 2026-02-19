@@ -4221,6 +4221,32 @@ async def complete_candidate_assessment(
     print(f"[UN04] Assessment completion: {completion_percentage}% ({answered_questions}/{total_questions} questions)")
     print(f"[UN04] Units to deduct: {units_to_deduct} AS")
 
+    # Look up assessment creator's team for consumption tracking
+    _as_team_id = None
+    _as_team_name = None
+    try:
+        from app.middleware.unit_visibility import get_user_team
+        from app.tenant_db import TenantDatabaseManager
+        from app.models.tenant import Tenant
+        tenant_info = await db.execute(
+            select(Tenant).where(Tenant.id == assessment.tenant_id)
+        )
+        tenant_obj = tenant_info.scalar_one_or_none()
+        if tenant_obj and tenant_obj.database_name:
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                database_name=tenant_obj.database_name,
+                schema_name=tenant_obj.schema_name,
+                database_host=tenant_obj.database_host,
+                database_port=tenant_obj.database_port,
+                isolation_type=tenant_obj.isolation_type or "DATABASE",
+            ) as tenant_session:
+                user_team = await get_user_team(tenant_session, assessment.tenant_id, assessment.created_by)
+                if user_team:
+                    _as_team_id = user_team["team_id"]
+                    _as_team_name = user_team["team_name"]
+    except Exception as e:
+        print(f"[UN04] Warning: Could not look up team for assessment creator: {e}")
+
     # UN04 AC3 & AC5: Consume units AFTER completion evaluation (atomic)
     if units_to_deduct > 0:
         unit_consumed, remaining_units = await consume_assessment_units(
@@ -4235,6 +4261,8 @@ async def complete_candidate_assessment(
             units_to_deduct=units_to_deduct,
             overall_score=float(result.overall_score) if result.overall_score else None,
             passed=result.passed,
+            team_id=_as_team_id,
+            team_name=_as_team_name,
         )
     else:
         # UN04 AC4: No deduction on zero completion

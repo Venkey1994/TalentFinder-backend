@@ -260,7 +260,39 @@ async def purchase_addon(
                 auto_commit=True,
             )
         except Exception as audit_err:
-            print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+            print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
+            try:
+                import uuid as audit_uuid
+                import json as audit_json
+                await db.execute(
+                    text("""
+                        INSERT INTO audit_logs (
+                            id, tenant_id, user_id, action, entity_type, entity_id,
+                            details, units_consumed, unit_type, created_at
+                        ) VALUES (
+                            :id, :tenant_id, :user_id, 'addon_purchase_failed',
+                            'addon', :entity_id, :details, 0, NULL, :created_at
+                        )
+                    """),
+                    {
+                        "id": audit_uuid.uuid4(),
+                        "tenant_id": str(current_user.tenant_id),
+                        "user_id": str(current_user.id),
+                        "entity_id": str(current_user.tenant_id),
+                        "details": audit_json.dumps({
+                            "addon_id": request.addon_id,
+                            "quantity": request.quantity,
+                            "error_code": "ADDON_NOT_FOUND",
+                            "error_message": f"Addon {request.addon_id} not found",
+                            "http_status": 404,
+                        }),
+                        "created_at": datetime.utcnow(),
+                    }
+                )
+                await db.commit()
+                print(f"[ADDON-PURCHASE] Raw SQL fallback succeeded")
+            except Exception as fallback_err:
+                print(f"[ADDON-PURCHASE] Raw SQL fallback also failed: {fallback_err}")
 
         raise HTTPException(status_code=404, detail=f"Addon {request.addon_id} not found")
 
@@ -329,7 +361,44 @@ async def purchase_addon(
                         auto_commit=True,
                     )
                 except Exception as audit_err:
-                    print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+                    print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
+                    try:
+                        import uuid as audit_uuid
+                        import json as audit_json
+                        await db.execute(
+                            text("""
+                                INSERT INTO audit_logs (
+                                    id, tenant_id, user_id, action, entity_type, entity_id,
+                                    details, units_consumed, unit_type, created_at
+                                ) VALUES (
+                                    :id, :tenant_id, :user_id, 'addon_purchase',
+                                    'addon', :entity_id, :details, :units_consumed, :unit_type, :created_at
+                                )
+                            """),
+                            {
+                                "id": audit_uuid.uuid4(),
+                                "tenant_id": str(current_user.tenant_id),
+                                "user_id": str(current_user.id),
+                                "entity_id": str(current_user.tenant_id),
+                                "details": audit_json.dumps({
+                                    "addon_id": request.addon_id,
+                                    "addon_name": addon["name"],
+                                    "quantity": request.quantity,
+                                    "credits_added": total_credits,
+                                    "credit_type": addon["credit_type"],
+                                    "total_amount": total_price,
+                                    "currency": "INR",
+                                    "payment_reference": result.get("payment_reference", payment_ref),
+                                }),
+                                "units_consumed": total_credits,
+                                "unit_type": addon["credit_type"],
+                                "created_at": datetime.utcnow(),
+                            }
+                        )
+                        await db.commit()
+                        print(f"[ADDON-PURCHASE] Raw SQL fallback succeeded")
+                    except Exception as fallback_err:
+                        print(f"[ADDON-PURCHASE] Raw SQL fallback also failed: {fallback_err}")
 
                 # Send in-app notification for successful add-on purchase
                 try:
@@ -387,7 +456,41 @@ async def purchase_addon(
                         auto_commit=True,
                     )
                 except Exception as audit_err:
-                    print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+                    print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
+                    try:
+                        import uuid as audit_uuid
+                        import json as audit_json
+                        await db.execute(
+                            text("""
+                                INSERT INTO audit_logs (
+                                    id, tenant_id, user_id, action, entity_type, entity_id,
+                                    details, units_consumed, unit_type, created_at
+                                ) VALUES (
+                                    :id, :tenant_id, :user_id, 'addon_purchase_failed',
+                                    'addon', :entity_id, :details, 0, NULL, :created_at
+                                )
+                            """),
+                            {
+                                "id": audit_uuid.uuid4(),
+                                "tenant_id": str(current_user.tenant_id),
+                                "user_id": str(current_user.id),
+                                "entity_id": str(current_user.tenant_id),
+                                "details": audit_json.dumps({
+                                    "addon_id": request.addon_id,
+                                    "addon_name": addon.get("name") if addon else "Unknown",
+                                    "quantity": request.quantity,
+                                    "credit_type": addon.get("credit_type") if addon else None,
+                                    "error_code": "TRIAL_USER_RESTRICTION",
+                                    "error_message": "Addon purchases are only available for paid plans",
+                                    "http_status": 403,
+                                }),
+                                "created_at": datetime.utcnow(),
+                            }
+                        )
+                        await db.commit()
+                        print(f"[ADDON-PURCHASE] Raw SQL fallback succeeded")
+                    except Exception as fallback_err:
+                        print(f"[ADDON-PURCHASE] Raw SQL fallback also failed: {fallback_err}")
 
                 raise HTTPException(
                     status_code=403,
@@ -422,7 +525,41 @@ async def purchase_addon(
                         auto_commit=True,
                     )
                 except Exception as audit_err:
-                    print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+                    print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
+                    try:
+                        import uuid as audit_uuid
+                        import json as audit_json
+                        await db.execute(
+                            text("""
+                                INSERT INTO audit_logs (
+                                    id, tenant_id, user_id, action, entity_type, entity_id,
+                                    details, units_consumed, unit_type, created_at
+                                ) VALUES (
+                                    :id, :tenant_id, :user_id, 'addon_purchase_failed',
+                                    'addon', :entity_id, :details, 0, NULL, :created_at
+                                )
+                            """),
+                            {
+                                "id": audit_uuid.uuid4(),
+                                "tenant_id": str(current_user.tenant_id),
+                                "user_id": str(current_user.id),
+                                "entity_id": str(current_user.tenant_id),
+                                "details": audit_json.dumps({
+                                    "addon_id": request.addon_id,
+                                    "addon_name": addon.get("name") if addon else "Unknown",
+                                    "quantity": request.quantity,
+                                    "credit_type": addon.get("credit_type") if addon else None,
+                                    "error_code": "PURCHASE_FAILED",
+                                    "error_message": str(error_detail),
+                                    "http_status": response.status_code,
+                                }),
+                                "created_at": datetime.utcnow(),
+                            }
+                        )
+                        await db.commit()
+                        print(f"[ADDON-PURCHASE] Raw SQL fallback succeeded")
+                    except Exception as fallback_err:
+                        print(f"[ADDON-PURCHASE] Raw SQL fallback also failed: {fallback_err}")
 
                 raise HTTPException(
                     status_code=response.status_code,
@@ -450,7 +587,39 @@ async def purchase_addon(
                 auto_commit=True,
             )
         except Exception as audit_err:
-            print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+            print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
+            try:
+                import uuid as audit_uuid
+                import json as audit_json
+                await db.execute(
+                    text("""
+                        INSERT INTO audit_logs (
+                            id, tenant_id, user_id, action, entity_type, entity_id,
+                            details, units_consumed, unit_type, created_at
+                        ) VALUES (
+                            :id, :tenant_id, :user_id, 'addon_purchase_failed',
+                            'addon', :entity_id, :details, 0, NULL, :created_at
+                        )
+                    """),
+                    {
+                        "id": audit_uuid.uuid4(),
+                        "tenant_id": str(current_user.tenant_id),
+                        "user_id": str(current_user.id),
+                        "entity_id": str(current_user.tenant_id),
+                        "details": audit_json.dumps({
+                            "addon_id": request.addon_id,
+                            "quantity": request.quantity,
+                            "error_code": "API_CONNECTION_ERROR",
+                            "error_message": str(e),
+                            "http_status": 503,
+                        }),
+                        "created_at": datetime.utcnow(),
+                    }
+                )
+                await db.commit()
+                print(f"[ADDON-PURCHASE] Raw SQL fallback succeeded")
+            except Exception as fallback_err:
+                print(f"[ADDON-PURCHASE] Raw SQL fallback also failed: {fallback_err}")
 
         raise HTTPException(status_code=503, detail=f"Admin API unavailable: {str(e)}")
     except HTTPException:
@@ -476,7 +645,39 @@ async def purchase_addon(
                 auto_commit=True,
             )
         except Exception as audit_err:
-            print(f"[ADDON-PURCHASE] Audit log failed (non-fatal): {audit_err}")
+            print(f"[ADDON-PURCHASE] log_audit failed, trying raw SQL fallback: {audit_err}")
+            try:
+                import uuid as audit_uuid
+                import json as audit_json
+                await db.execute(
+                    text("""
+                        INSERT INTO audit_logs (
+                            id, tenant_id, user_id, action, entity_type, entity_id,
+                            details, units_consumed, unit_type, created_at
+                        ) VALUES (
+                            :id, :tenant_id, :user_id, 'addon_purchase_failed',
+                            'addon', :entity_id, :details, 0, NULL, :created_at
+                        )
+                    """),
+                    {
+                        "id": audit_uuid.uuid4(),
+                        "tenant_id": str(current_user.tenant_id),
+                        "user_id": str(current_user.id),
+                        "entity_id": str(current_user.tenant_id),
+                        "details": audit_json.dumps({
+                            "addon_id": request.addon_id,
+                            "quantity": request.quantity,
+                            "error_code": "UNEXPECTED_ERROR",
+                            "error_message": str(e),
+                            "http_status": 500,
+                        }),
+                        "created_at": datetime.utcnow(),
+                    }
+                )
+                await db.commit()
+                print(f"[ADDON-PURCHASE] Raw SQL fallback succeeded")
+            except Exception as fallback_err:
+                print(f"[ADDON-PURCHASE] Raw SQL fallback also failed: {fallback_err}")
 
         raise HTTPException(status_code=500, detail=str(e))
 
