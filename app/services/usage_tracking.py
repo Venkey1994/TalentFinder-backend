@@ -507,7 +507,7 @@ kanimozhi
         resource_id=resume_id,
         user_id=user_id,
     )
-dsadsadsada
+
     return local_result
 
 
