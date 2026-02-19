@@ -156,7 +156,7 @@ async def list_resumes(
     source_type: Optional[str] = Query(None, description="Source type filter"),
     sort_by: Optional[str] = Query("date-desc", description="Sort order: date-desc, date-asc, name-asc, name-desc"),
     page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
+    page_size: int = Query(20, ge=1, le=500),
     include_actions: bool = Query(False, description="Include available actions for each resume"),
     include_archived: bool = Query(False, description="Include archived resumes in results"),
     current_user: CurrentUser = Depends(get_current_user),
