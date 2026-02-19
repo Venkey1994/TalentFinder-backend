@@ -73,7 +73,6 @@ class ActivityType(str, Enum):
     RESUME_VERSION_CREATED = "RESUME_VERSION_CREATED"
     RESUME_OVERWRITTEN = "RESUME_OVERWRITTEN"
     RESUME_DUPLICATE_SKIPPED = "RESUME_DUPLICATE_SKIPPED"
-    RESUME_SEARCHED = "RESUME_SEARCHED"
     RESUME_EMBEDDING_GENERATED = "RESUME_EMBEDDING_GENERATED"
     RESUME_EMBEDDING_FAILED = "RESUME_EMBEDDING_FAILED"
     FOLDER_CREATED = "FOLDER_CREATED"
@@ -186,7 +185,6 @@ ACTIVITY_TO_RESOURCE: Dict[str, str] = {
     "RESUME_VERSION_CREATED": "RESUME_MANAGEMENT",
     "RESUME_OVERWRITTEN": "RESUME_MANAGEMENT",
     "RESUME_DUPLICATE_SKIPPED": "RESUME_MANAGEMENT",
-    "RESUME_SEARCHED": "RESUME_MANAGEMENT",
     "RESUME_EMBEDDING_GENERATED": "RESUME_MANAGEMENT",
     "RESUME_EMBEDDING_FAILED": "RESUME_MANAGEMENT",
     "FOLDER_CREATED": "RESUME_MANAGEMENT",
@@ -639,6 +637,79 @@ def log_resume_scored(tenant_id: UUID, user_id: UUID, user_email: str, resume_id
     )
 
 
+def log_bulk_scoring_started(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    jd_id: str,
+    jd_title: str,
+    resume_count: int,
+):
+    """Log bulk scoring started activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="BULK_SCORING_STARTED",
+        resource_id=jd_id,
+        resource_name=jd_title,
+        metadata={
+            "jd_id": jd_id,
+            "jd_title": jd_title,
+            "resume_count": resume_count,
+            "title": f"Bulk scoring started: {resume_count} resumes for {jd_title}",
+        }
+    )
+
+
+def log_bulk_scoring_completed(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    jd_id: str,
+    jd_title: str,
+    resume_count: int,
+    total_units_consumed: int,
+):
+    """Log bulk scoring completed activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="BULK_SCORING_COMPLETED",
+        resource_id=jd_id,
+        resource_name=jd_title,
+        metadata={
+            "jd_id": jd_id,
+            "jd_title": jd_title,
+            "resume_count": resume_count,
+            "total_units_consumed": total_units_consumed,
+            "title": f"Bulk scoring completed: {resume_count} resumes for {jd_title}",
+        }
+    )
+
+
+def log_scoring_criteria_updated(
+    tenant_id: UUID,
+    user_id: UUID,
+    user_email: str,
+    criteria_id: str = None,
+    changes: list = None,
+):
+    """Log scoring criteria update activity"""
+    log_activity_async(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        user_email=user_email,
+        activity_type="SCORING_CRITERIA_UPDATED",
+        resource_id=criteria_id,
+        metadata={
+            "changes": changes or [],
+            "title": "Scoring criteria updated",
+        }
+    )
+
+
 def log_assessment_created(tenant_id: UUID, user_id: UUID, user_email: str, assessment_id: str, title: str, assessment_number: str = None, jd_title: str = None, jd_number: str = None):
     """Log assessment creation activity"""
     log_activity_async(
@@ -807,42 +878,6 @@ def log_resume_duplicate_skipped(
             "candidate_name": candidate_name,
             "action": "discard",
             "title": f"Duplicate resume skipped for {candidate_name}",
-        }
-    )
-
-
-def log_resume_searched(
-    tenant_id: UUID,
-    user_id: UUID,
-    user_email: str,
-    search_scope: str,
-    search_query: Optional[str] = None,
-    filters: Optional[Dict[str, Any]] = None,
-    results_count: int = 0,
-):
-    """
-    Log resume search activity.
-
-    Args:
-        tenant_id: Tenant UUID
-        user_id: User UUID
-        user_email: User email
-        search_scope: Search scope (My Resumes / Internal DB / All)
-        search_query: Search query string
-        filters: Applied filters (date, recruiter, version, etc.)
-        results_count: Number of results returned
-    """
-    log_activity_async(
-        tenant_id=tenant_id,
-        user_id=user_id,
-        user_email=user_email,
-        activity_type="RESUME_SEARCHED",
-        metadata={
-            "search_scope": search_scope,
-            "search_query": search_query,
-            "filters": filters or {},
-            "results_count": results_count,
-            "title": f"Searched resumes: {search_query or 'All'}" if search_query else "Resume search",
         }
     )
 

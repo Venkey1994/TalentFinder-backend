@@ -17,7 +17,18 @@ from app.schemas.notification import (
     NotificationType,
     NotificationCategory,
     WelcomeNotificationRequest,
+    CheckStatusRequest,
 )
+
+QUOTA_DISPLAY_NAMES = {
+    "RU": "Resume Upload",
+    "RS": "Resume Scoring",
+    "AS": "Assessment",
+    "AIU": "AI Interview",
+    "max_seats": "Team Seat",
+    "max_jobs": "Job Posting",
+    "storage_gb": "Storage",
+}
 
 
 class NotificationService:
@@ -197,6 +208,134 @@ class NotificationService:
             },
         )
         return notification_id
+
+    async def _notification_exists_recent(
+        self,
+        user_id: UUID,
+        title: str,
+        days: int = 30,
+    ) -> bool:
+        """Check if a notification with this title was created recently."""
+        cutoff = datetime.utcnow() - timedelta(days=days)
+        result = await self.db.execute(
+            text("""
+                SELECT id FROM notifications
+                WHERE user_id = :user_id AND title = :title
+                AND created_at > :cutoff
+                LIMIT 1
+            """),
+            {"user_id": user_id, "title": title, "cutoff": cutoff}
+        )
+        return result.fetchone() is not None
+
+    async def check_status_notifications(
+        self,
+        tenant_id: UUID,
+        user_id: UUID,
+        request: CheckStatusRequest,
+    ) -> List[Dict[str, str]]:
+        """Check subscription/quota status and create notifications as needed.
+        Returns list of created notifications with type and id."""
+        created: List[Dict[str, str]] = []
+        now = datetime.utcnow()
+
+        plan_label = "free trial" if request.is_trial else (request.plan_name or "plan")
+
+        # --- Plan / trial expiry checks ---
+        expiry_str = request.trial_end_date if request.is_trial else request.plan_expiry_date
+        days_until_expiry = None
+
+        if expiry_str:
+            try:
+                expiry_date = datetime.fromisoformat(
+                    expiry_str.replace("Z", "").split("+")[0]
+                )
+                days_until_expiry = (expiry_date - now).days
+            except Exception:
+                pass
+
+        # Pre-expiry: 1-3 days before
+        if days_until_expiry is not None and 0 < days_until_expiry <= 3:
+            title = "Plan Expiring Soon"
+            if not await self._notification_exists_recent(user_id, title, days=7):
+                day_word = "day" if days_until_expiry == 1 else "days"
+                nid = await self.create_notification(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    title=title,
+                    message=f"Your {plan_label} expires in {days_until_expiry} {day_word}. Renew now to avoid service interruption.",
+                    type="warning",
+                    category="billing",
+                    action_label="Renew Plan",
+                    action_url="/subscription/current-plan",
+                )
+                created.append({"type": "pre_expiry", "id": str(nid)})
+
+        # Expired: days <= 0 or subscription_status is expired
+        is_expired = (
+            (days_until_expiry is not None and days_until_expiry <= 0)
+            or request.subscription_status == "expired"
+        )
+        if is_expired:
+            title = "Plan Expired"
+            if not await self._notification_exists_recent(user_id, title, days=30):
+                nid = await self.create_notification(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    title=title,
+                    message=f"Your {plan_label} has expired. Renew your subscription to continue using TalentFlow features.",
+                    type="error",
+                    category="billing",
+                    action_label="Renew Now",
+                    action_url="/subscription/current-plan",
+                )
+                created.append({"type": "expired", "id": str(nid)})
+
+        # --- Quota checks (only when subscription is active/trial) ---
+        if request.quotas and request.subscription_status in ("active", "trial"):
+            for quota_type, qs in request.quotas.items():
+                if qs.is_unlimited:
+                    continue
+
+                display_name = QUOTA_DISPLAY_NAMES.get(quota_type, quota_type)
+
+                # Quota exhausted
+                if qs.total_remaining <= 0 and qs.total_limit > 0:
+                    title = f"{display_name} Quota Exhausted"
+                    if not await self._notification_exists_recent(user_id, title, days=30):
+                        nid = await self.create_notification(
+                            tenant_id=tenant_id,
+                            user_id=user_id,
+                            title=title,
+                            message=f"You've used all your {display_name} credits. Purchase an add-on pack for uninterrupted usage.",
+                            type="error",
+                            category="billing",
+                            action_label="Buy Add-on",
+                            action_url="/subscription/current-plan",
+                            extra_data={"quota_type": quota_type},
+                        )
+                        created.append({"type": f"quota_exhausted_{quota_type}", "id": str(nid)})
+
+                # Quota running low (≤10% remaining)
+                elif qs.total_limit > 0:
+                    pct = (qs.total_remaining / qs.total_limit) * 100
+                    if pct <= 10:
+                        title = f"{display_name} Quota Running Low"
+                        if not await self._notification_exists_recent(user_id, title, days=7):
+                            nid = await self.create_notification(
+                                tenant_id=tenant_id,
+                                user_id=user_id,
+                                title=title,
+                                message=f"Only {qs.total_remaining} {display_name} credits remaining. Consider purchasing an add-on pack.",
+                                type="warning",
+                                category="billing",
+                                action_label="Buy Add-on",
+                                action_url="/subscription/current-plan",
+                                extra_data={"quota_type": quota_type, "remaining": qs.total_remaining},
+                            )
+                            created.append({"type": f"quota_low_{quota_type}", "id": str(nid)})
+
+        return created
 
     async def get_notifications(
         self,

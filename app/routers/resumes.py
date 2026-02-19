@@ -249,42 +249,6 @@ async def list_resumes(
         filters["page"] = page
         filters["page_size"] = page_size
 
-        # Log to LOCAL audit trail (tenant database) - visible in audit UI
-        from app.services.audit import log_audit
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_SEARCHED,
-                entity_type="resume",
-                details={
-                    "search_scope": source or "all",
-                    "search_query": search,
-                    "filters": filters,
-                    "results_count": total,
-                },
-                auto_commit=True,
-            )
-        except Exception as log_err:
-            print(f"[AUDIT] Failed to log resume search to local audit: {log_err}")
-
-        # Log to CONTROL PLANE (activity logging) - for centralized tracking
-        from app.services.activity_logging import log_resume_searched
-        try:
-            log_resume_searched(
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                user_email=current_user.email,
-                search_scope=source or "all",
-                search_query=search,
-                filters=filters,
-                results_count=total,
-            )
-        except Exception as log_err:
-            print(f"[ACTIVITY] Failed to log resume search to control plane: {log_err}")
-
     except Exception as search_err:
         # Audit log: search failure
         try:
@@ -428,36 +392,6 @@ async def list_resumes(
                 "updated_at": item.updated_at,
             }
             response_items.append(item_dict)
-
-    # Log resume search audit (RESUME_STORAGE_CONTROLS) - only log when search is performed
-    if search or skills or experience_min or experience_max or location or education or current_company or previous_company or notice_period:
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_SEARCHED,
-                entity_type="resume",
-                entity_id=None,
-                details={
-                    "search_query": search,
-                    "source": source,
-                    "filters": {
-                        "skills": skills,
-                        "experience_min": experience_min,
-                        "experience_max": experience_max,
-                        "location": location,
-                        "education": education,
-                        "current_company": current_company,
-                        "previous_company": previous_company,
-                        "notice_period": notice_period,
-                    },
-                    "results_count": total,
-                },
-            )
-        except Exception as e:
-            logger.warning(f"[AUDIT] Failed to log resume search: {e}")
 
     return ResumeListResponse(
         items=response_items,
@@ -1166,9 +1100,12 @@ async def upload_single_resume(
             from app.services.unit_pool import UnitPoolService
             from app.database import get_db as _get_main_db
             from sqlalchemy.ext.asyncio import AsyncSession as _AsyncSession
+            from app.middleware.unit_visibility import get_user_team
 
             # FIX: unit_consumption_logs is in landlord DB, so use main_db session
             pool_service = UnitPoolService(main_db)
+            # Team-Level Usage Visibility: Look up user's team
+            _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
             await pool_service._log_consumption(
                 tenant_id=current_user.tenant_id,
                 unit_type="RU",
@@ -1177,6 +1114,8 @@ async def upload_single_resume(
                 user_id=current_user.id,
                 user_email=current_user.email,
                 user_name=current_user.name,
+                team_id=_user_team["team_id"] if _user_team else None,
+                team_name=_user_team["team_name"] if _user_team else None,
                 entity_type="resume",
                 entity_id=resume_id,
                 entity_name=resume_dict.get("candidate_name", file.filename),
@@ -2073,7 +2012,10 @@ async def resolve_duplicate_and_upload(
     # Log SUCCESS consumption record to unit_consumption_logs for dispute/history visibility
     try:
         from app.services.unit_pool import UnitPoolService
+        from app.middleware.unit_visibility import get_user_team
         pool_service = UnitPoolService(main_db)
+        # Team-Level Usage Visibility: Look up user's team
+        _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
         await pool_service._log_consumption(
             tenant_id=current_user.tenant_id,
             unit_type="RU",
@@ -2082,6 +2024,8 @@ async def resolve_duplicate_and_upload(
             user_id=current_user.id,
             user_email=current_user.email,
             user_name=current_user.name,
+            team_id=_user_team["team_id"] if _user_team else None,
+            team_name=_user_team["team_name"] if _user_team else None,
             entity_type="resume",
             entity_id=resume_id,
             entity_name=existing.candidate_name or file.filename,
@@ -2853,42 +2797,6 @@ async def semantic_search_resumes(
         )
 
         results_count = len(result.get("results", [])) if isinstance(result, dict) else 0
-
-        # Log to LOCAL audit trail (tenant database) - visible in audit UI
-        from app.services.audit import log_audit
-        from app.models.audit import AuditAction
-        try:
-            await log_audit(
-                db=db,
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                action=AuditAction.RESUME_SEARCHED,
-                entity_type="resume",
-                details={
-                    "search_scope": "semantic",
-                    "search_query": query,
-                    "filters": {"search_type": "semantic", "num_results": num_results},
-                    "results_count": results_count,
-                },
-                auto_commit=True,
-            )
-        except Exception as log_err:
-            print(f"[AUDIT] Failed to log semantic search to local audit: {log_err}")
-
-        # Log to CONTROL PLANE (activity logging) - for centralized tracking
-        from app.services.activity_logging import log_resume_searched
-        try:
-            log_resume_searched(
-                tenant_id=current_user.tenant_id,
-                user_id=current_user.id,
-                user_email=current_user.email,
-                search_scope="semantic",
-                search_query=query,
-                filters={"search_type": "semantic", "num_results": num_results},
-                results_count=results_count,
-            )
-        except Exception as log_err:
-            print(f"[ACTIVITY] Failed to log semantic search to control plane: {log_err}")
 
         return result
     except Exception as e:

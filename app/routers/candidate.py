@@ -4219,6 +4219,34 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
             print(f"[UNIT-TRACKING] ========================================")
 
             if units_to_deduct > 0:
+                # Look up inviter's team for consumption tracking
+                _cand_team_id = None
+                _cand_team_name = None
+                try:
+                    from app.middleware.unit_visibility import get_user_team
+                    from app.tenant_db import TenantDatabaseManager
+                    from app.models.tenant import Tenant
+                    from sqlalchemy import select as sa_select
+                    tenant_info_result = await db.execute(
+                        sa_select(Tenant).where(Tenant.id == invitation.tenant_id)
+                    )
+                    _tenant_obj = tenant_info_result.scalar_one_or_none()
+                    if _tenant_obj and _tenant_obj.database_name:
+                        _inviter_id = invitation.invited_by or invitation.tenant_id
+                        async with TenantDatabaseManager.get_tenant_session_with_schema(
+                            database_name=_tenant_obj.database_name,
+                            schema_name=_tenant_obj.schema_name,
+                            database_host=_tenant_obj.database_host,
+                            database_port=_tenant_obj.database_port,
+                            isolation_type=_tenant_obj.isolation_type or "DATABASE",
+                        ) as _tenant_session:
+                            _inviter_team = await get_user_team(_tenant_session, invitation.tenant_id, _inviter_id)
+                            if _inviter_team:
+                                _cand_team_id = _inviter_team["team_id"]
+                                _cand_team_name = _inviter_team["team_name"]
+                except Exception as _team_err:
+                    print(f"[UN04] Warning: Could not look up team for assessment inviter: {_team_err}")
+
                 # Use landlord DB for unit consumption (unit pools are in landlord DB)
                 async with AsyncSessionLocal() as landlord_db:
                     try:
@@ -4232,6 +4260,8 @@ async def complete_assessment(token: str, request: Request, _: None = Depends(bl
                             candidate_email=invitation.candidate_email,
                             completion_percentage=completion_percentage,
                             units_to_deduct=units_to_deduct,
+                            team_id=_cand_team_id,
+                            team_name=_cand_team_name,
                         )
 
                         if unit_consumed:
