@@ -157,6 +157,121 @@ class EmailVerificationService:
         return result.rowcount
 
 
+def send_user_invite_email(
+    to_email: str,
+    full_name: str,
+    temp_password: str,
+    workspace_url: str,
+    org_name: str = "Your Organization",
+) -> Tuple[bool, str]:
+    """
+    Send a workspace invite email to a newly created user.
+    Contains their temporary password and a link to the workspace login.
+    """
+    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
+    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user = os.getenv("SMTP_USER", "")
+    smtp_password = os.getenv("SMTP_PASSWORD", "")
+    from_email = os.getenv("FROM_EMAIL", smtp_user)
+
+    if not smtp_user or not smtp_password:
+        logger.warning("SMTP credentials not configured — invite email not sent")
+        return False, "SMTP not configured"
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = f"You've been invited to {org_name} on TalentFlow"
+    msg["From"] = f"TalentFlow <{from_email}>"
+    msg["To"] = to_email
+
+    greeting = f"Hello {full_name}," if full_name else "Hello,"
+
+    text_content = f"""
+{greeting}
+
+You have been added to {org_name} on TalentFlow.
+
+Your login details:
+  Email: {to_email}
+  Temporary Password: {temp_password}
+
+Login here: {workspace_url}
+
+When you first log in you will be asked to set a new password.
+
+If you did not expect this invitation, please ignore this email.
+
+— The TalentFlow Team
+"""
+
+    html_content = f"""
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+</head>
+<body style="margin:0;padding:0;font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background-color:#f4f6f9;">
+  <div style="max-width:600px;margin:0 auto;padding:40px 20px;">
+    <div style="background:#fff;border-radius:16px;box-shadow:0 4px 20px rgba(0,0,0,0.08);overflow:hidden;">
+      <div style="background:linear-gradient(135deg,#2563EB 0%,#4338CA 100%);padding:32px;text-align:center;">
+        <h1 style="margin:0;color:#fff;font-size:28px;font-weight:700;">TalentFlow</h1>
+        <p style="margin:8px 0 0;color:rgba(255,255,255,0.9);font-size:14px;">Recruitment Platform</p>
+      </div>
+      <div style="padding:40px 32px;">
+        <p style="margin:0 0 16px;color:#374151;font-size:16px;line-height:1.6;">{greeting}</p>
+        <p style="margin:0 0 24px;color:#374151;font-size:16px;line-height:1.6;">
+          You've been invited to join <strong>{org_name}</strong> on TalentFlow.
+        </p>
+        <div style="background:#F0F9FF;border:1px solid #BFDBFE;border-radius:12px;padding:24px;margin-bottom:24px;">
+          <p style="margin:0 0 8px;color:#1E40AF;font-size:14px;font-weight:600;">Your Login Details</p>
+          <p style="margin:4px 0;color:#374151;font-size:15px;">
+            <strong>Email:</strong> {to_email}
+          </p>
+          <p style="margin:4px 0;color:#374151;font-size:15px;">
+            <strong>Temporary Password:</strong>
+            <span style="font-family:monospace;background:#E5E7EB;padding:2px 8px;border-radius:4px;">{temp_password}</span>
+          </p>
+        </div>
+        <p style="margin:0 0 24px;color:#374151;font-size:14px;line-height:1.6;">
+          You will be prompted to set a new password on your first login.
+        </p>
+        <div style="text-align:center;margin-bottom:24px;">
+          <a href="{workspace_url}"
+             style="display:inline-block;background:linear-gradient(135deg,#2563EB 0%,#4338CA 100%);
+                    color:#fff;text-decoration:none;padding:14px 32px;border-radius:8px;
+                    font-size:16px;font-weight:600;">
+            Login to Workspace
+          </a>
+        </div>
+        <p style="margin:0;color:#9CA3AF;font-size:13px;line-height:1.6;">
+          If you didn't expect this invitation, you can safely ignore this email.
+        </p>
+      </div>
+      <div style="background:#F9FAFB;padding:24px 32px;text-align:center;border-top:1px solid #E5E7EB;">
+        <p style="margin:0;color:#9CA3AF;font-size:12px;">&copy; 2026 TalentFlow. All rights reserved.</p>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
+"""
+
+    msg.attach(MIMEText(text_content, "plain"))
+    msg.attach(MIMEText(html_content, "html"))
+
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port) as server:
+            server.ehlo()
+            server.starttls()
+            server.login(smtp_user, smtp_password)
+            server.sendmail(from_email, to_email, msg.as_string())
+        logger.info(f"Invite email sent to {to_email}")
+        return True, "Invite email sent successfully"
+    except Exception as e:
+        logger.error(f"Failed to send invite email to {to_email}: {e}")
+        return False, str(e)
+
+
 def send_verification_email(to_email: str, otp: str, full_name: str = "") -> Tuple[bool, str]:
     """
     Send verification email with OTP code

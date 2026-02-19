@@ -682,6 +682,19 @@ class AuthService:
                 except Exception:
                     pass
 
+                # Check if user must reset password (invite flow)
+                must_reset_password = False
+                try:
+                    mrp_result = await tenant_db.execute(
+                        text("SELECT must_reset_password FROM users WHERE id = :uid"),
+                        {"uid": user_id},
+                    )
+                    mrp_row = mrp_result.fetchone()
+                    if mrp_row and mrp_row[0]:
+                        must_reset_password = True
+                except Exception:
+                    must_reset_password = False  # column may not exist yet on older tenant DBs
+
                 # Map role
                 role_str = (user_role or 'recruiter').lower()
                 # Valid roles: tenant_admin (full access), admin, recruiter, viewer, billing_manager (RBAC-controlled)
@@ -805,6 +818,7 @@ class AuthService:
                     # Check for pending payment - tenant has paid plan but status is PENDING
                     pending_payment=self._check_pending_payment(tenant),
                     pending_payment_redirect=self._get_pending_payment_redirect(tenant) if self._check_pending_payment(tenant) else None,
+                    must_reset_password=must_reset_password,
                 )
         except Exception as e:
             print(f"[DEBUG] Login - Error: {e}")

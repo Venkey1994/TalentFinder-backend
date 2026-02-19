@@ -180,6 +180,8 @@ class LoginResponse(BaseModel):
     # Pending payment info - if set, frontend should redirect to payment page
     pending_payment: Optional[bool] = False
     pending_payment_redirect: Optional[str] = None  # Full redirect URL with query params
+    # First-time login flag - if True, frontend must redirect to /reset-password
+    must_reset_password: bool = False
 
 
 # Union type for login result - either success response or error
@@ -225,6 +227,12 @@ class RefreshTokenRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str
     new_password: str = Field(..., min_length=6)
+
+
+class SetPasswordRequest(BaseModel):
+    """Used by invited users to set their first password after invite-based login."""
+    new_password: str = Field(..., min_length=6)
+    confirm_password: str = Field(..., min_length=6)
 
 
 # Password Reset Schemas

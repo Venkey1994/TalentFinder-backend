@@ -40,6 +40,7 @@ class User(Base):
     avatar_url = Column(Text)
     is_active = Column(Boolean, default=True)
     last_login = Column(DateTime)
+    must_reset_password = Column(Boolean, default=False)  # True for invite-created users
 
     # ========================================================================
     # LEGACY PERMISSIONS (Kept for backward compatibility)
