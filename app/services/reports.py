@@ -533,7 +533,7 @@ class ReportService:
         return b""
 
     async def export_assessment_report(
-        self, tenant_id: UUID, assessment_id: UUID, user_id: UUID, format: str = "pdf", result_id: Optional[UUID] = None
+        self, tenant_id: UUID, assessment_id: UUID, user_id: UUID, format: str = "pdf", result_id: Optional[UUID] = None, tenant_name: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Export comprehensive assessment report with all results.
@@ -577,7 +577,8 @@ class ReportService:
                     text("""
                         SELECT id, title, description, department, location,
                                must_have_skills, nice_to_have_skills,
-                               experience_min, experience_max, job_level
+                               experience_min, experience_max, job_level,
+                               current_version
                         FROM job_descriptions
                         WHERE id = :jd_id
                     """),
@@ -597,6 +598,7 @@ class ReportService:
                         'experience_min': jd_row.experience_min,
                         'experience_max': jd_row.experience_max,
                         'job_level': jd_row.job_level,
+                        'current_version': jd_row.current_version,
                     }
                     print(f"[PDF GENERATION] ✓ Job description loaded: {jd_row.title}")
 
@@ -715,6 +717,8 @@ class ReportService:
                 'points_earned': float(quiz.points_earned) if quiz.points_earned is not None else 0.0,  # Actual points earned (0-10)
                 'points_possible': float(quiz.points) if quiz.points else 10.0,  # Maximum points (default 10)
                 'ai_feedback': quiz.feedback,
+                'strengths': quiz.strengths if quiz.strengths else [],
+                'improvements': quiz.improvements if quiz.improvements else [],
             })
 
         # Calculate scores from quiz answers as fallback
@@ -745,17 +749,49 @@ class ReportService:
                 'questions': data['questions'],
             })
 
+        # Parse candidate_insights JSONB
+        candidate_insights = {}
+        if primary_result.candidate_insights:
+            if isinstance(primary_result.candidate_insights, dict):
+                candidate_insights = primary_result.candidate_insights
+            elif isinstance(primary_result.candidate_insights, str):
+                try:
+                    import json as _json
+                    candidate_insights = _json.loads(primary_result.candidate_insights)
+                except Exception:
+                    candidate_insights = {}
+
+        # Aggregate question-level strengths and improvements across all sections
+        all_strengths = []
+        all_improvements = []
+        for _rt, _rd in rounds_data.items():
+            for _q in _rd['questions']:
+                if _q.get('strengths'):
+                    all_strengths.extend(_q['strengths'])
+                if _q.get('improvements'):
+                    all_improvements.extend(_q['improvements'])
+
+        # Use overall score from result, fallback to calculated weighted average
+        overall_score = float(primary_result.overall_score) if primary_result.overall_score else 0
+        if overall_score == 0 and calculated_scores:
+            total_calc = sum(calculated_scores.values())
+            if total_calc > 0:
+                overall_score = total_calc / len(calculated_scores)
+
         # Build comprehensive data structure for PDF
         assessment_data = {
             # Header
             'assessment_title': assessment.title,
+            'assessment_id': f"AS-{assessment.sequence_number:03d}" if assessment.sequence_number else str(assessment_id)[:8],
             'jd_title': jd_title,
 
             # Metadata
-            'tenant_name': tenant.name if tenant else 'Unknown Organization',
-            'generated_by': user.full_name if user else 'System',
+            'tenant_name': tenant_name or 'Unknown Organization',
+            'tenant_id': str(tenant_id),
+            'generated_by': 'System',
             'generated_at': datetime.utcnow(),
             'report_id': str(assessment_id)[:8],
+            'result_timestamp': format_ist(primary_result.evaluated_at),
 
             # Candidate Information
             'candidate': {
@@ -774,7 +810,11 @@ class ReportService:
                 'department': jd_data['department'] if jd_data else 'N/A',
                 'location': jd_data['location'] if jd_data else 'N/A',
                 'experience': f"{jd_data.get('experience_min', 0)}-{jd_data.get('experience_max', 0)} years" if jd_data else 'N/A',
-                'employment_type': 'N/A',  # Not in jd_data, keep as N/A
+                'employment_type': 'N/A',
+                'version': jd_data.get('current_version', assessment.jd_version) if jd_data else (assessment.jd_version or 'N/A'),
+                'description': jd_data.get('description', '') if jd_data else '',
+                'must_have_skills': jd_data.get('must_have_skills', []) if jd_data else [],
+                'nice_to_have_skills': jd_data.get('nice_to_have_skills', []) if jd_data else [],
             },
 
             # Assessment Overview
@@ -789,28 +829,38 @@ class ReportService:
 
             # Summary Statistics (use stored scores, fall back to calculated from quiz answers)
             'summary_stats': {
-                'overall_score': primary_result.overall_score or 0,
-                'hr_score': primary_result.hr_score or calculated_scores.get('hr', 0),
-                'technical_score': primary_result.technical_score or calculated_scores.get('technical', 0),
-                'coding_score': primary_result.coding_score or calculated_scores.get('coding', 0),
+                'overall_score': overall_score,
+                'hr_score': float(primary_result.hr_score) if primary_result.hr_score else calculated_scores.get('hr', 0),
+                'technical_score': float(primary_result.technical_score) if primary_result.technical_score else calculated_scores.get('technical', 0),
+                'coding_score': float(primary_result.coding_score) if primary_result.coding_score else calculated_scores.get('coding', 0),
                 'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
             },
 
             # Detailed Section Results
             'detailed_results': detailed_sections,
 
-            # AI Feedback
+            # AI Evaluation (from candidate_insights, summary, recommendation_reason)
+            'ai_evaluation': {
+                'summary': primary_result.summary or candidate_insights.get('summary', ''),
+                'strengths': candidate_insights.get('strengths', []) or all_strengths,
+                'weaknesses': candidate_insights.get('weaknesses', []) or all_improvements,
+                'recommendation': primary_result.hiring_recommendation or 'N/A',
+                'recommendation_reason': primary_result.recommendation_reason or '',
+                'skill_assessment': primary_result.skill_assessment if primary_result.skill_assessment else {},
+            },
+
+            # AI Feedback (kept for backward compatibility)
             'ai_feedback': {
-                'overall_assessment': primary_result.ai_summary if hasattr(primary_result, 'ai_summary') else None,
-                'strengths': primary_result.strengths.split(';') if hasattr(primary_result, 'strengths') and primary_result.strengths else [],
-                'weaknesses': primary_result.weaknesses.split(';') if hasattr(primary_result, 'weaknesses') and primary_result.weaknesses else [],
-                'recommendations': primary_result.recommendations if hasattr(primary_result, 'recommendations') else None,
+                'overall_assessment': primary_result.summary or None,
+                'strengths': candidate_insights.get('strengths', []) or all_strengths,
+                'weaknesses': candidate_insights.get('weaknesses', []) or all_improvements,
+                'recommendations': primary_result.recommendation_reason or None,
             },
 
             # Final Outcome
             'final_outcome': {
                 'passed': primary_result.pass_status == 'passed' if primary_result.pass_status else False,
-                'overall_score': primary_result.overall_score or 0,
+                'overall_score': overall_score,
                 'threshold': primary_result.passing_threshold or 70,
                 'recommendation': primary_result.hiring_recommendation if hasattr(primary_result, 'hiring_recommendation') else 'N/A',
                 'reasoning': primary_result.recommendation_reason if hasattr(primary_result, 'recommendation_reason') and primary_result.recommendation_reason else 'Score-based evaluation',
@@ -820,7 +870,7 @@ class ReportService:
 
         # Generate PDF using template
         template = AssessmentPDFTemplate(tenant_config={
-            'footer_text': f'© {datetime.utcnow().year} {tenant.name if tenant else "TalentFlow"}. All rights reserved.'
+            'footer_text': f'© {datetime.utcnow().year} {tenant_name or "TalentFlow"}. All rights reserved.'
         })
 
         print(f"[PDF GENERATION] Generating PDF for assessment {assessment_id}...")
@@ -861,7 +911,7 @@ class ReportService:
         }
 
     async def export_assessment_reports_bulk(
-        self, tenant_id: UUID, assessment_ids: List[UUID], user_id: UUID
+        self, tenant_id: UUID, assessment_ids: List[UUID], user_id: UUID, tenant_name: Optional[str] = None
     ) -> bytes:
         """Export multiple assessment reports as a ZIP file - AS-26 Implementation"""
         import zipfile
@@ -878,7 +928,8 @@ class ReportService:
                         tenant_id=tenant_id,
                         assessment_id=assessment_id,
                         user_id=user_id,
-                        format="pdf"
+                        format="pdf",
+                        tenant_name=tenant_name,
                     )
 
                     pdf_bytes = pdf_result["pdf_bytes"]
