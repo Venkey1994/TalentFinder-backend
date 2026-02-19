@@ -365,6 +365,22 @@ async def score_resume(
                 detail="Resume not found"
             )
 
+        if resume.is_archived:
+            await log_scoring_attempt(
+                db=main_db,
+                tenant_id=current_user.tenant_id,
+                user_id=current_user.id,
+                resume_id=request.resume_id,
+                jd_id=request.jd_id,
+                scoring_status="BLOCKED",
+                unit_consumed=False,
+                error_message="Archived resumes cannot be scored",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Archived resumes cannot be scored. Please unarchive the resume first."
+            )
+
         if resume.is_duplicate:
             # Duplicate resumes cannot be scored
             await log_scoring_attempt(

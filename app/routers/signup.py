@@ -622,6 +622,8 @@ async def complete_registration(
             )
 
         # After successful registration, create tables and copy admin user
+        tenant_row = None
+        tenant_uuid = None
         try:
             data = response.json()
             tenant_id_str = data.get("data", {}).get("tenant_id") or data.get("tenant_id")
@@ -821,76 +823,48 @@ async def complete_registration(
                                     await tenant_db.commit()
                                     print(f"[SIGNUP] Updated company_settings with selected plan (payment pending)")
 
-                                # Log audit entry for paid signup (payment pending)
-                                try:
-                                    # Get admin user ID for audit log
-                                    user_result = await tenant_db.execute(
-                                        text("SELECT id FROM users WHERE email = :email LIMIT 1"),
-                                        {"email": admin_email}
-                                    )
-                                    user_row = user_result.fetchone()
-
-                                    if user_row:
-                                        user_id = user_row[0]
-                                        from app.services.audit import log_audit
-                                        from app.models.audit import AuditAction
-                                        await log_audit(
-                                            db=tenant_db,
-                                            tenant_id=tenant_uuid,
-                                            user_id=user_id,
-                                            action=AuditAction.TENANT_SIGNUP,
-                                            entity_type="subscription",
-                                            entity_id=tenant_uuid,
-                                            details={
-                                                "event": "tenant_signup",
-                                                "signup_type": "paid",
-                                                "plan_id": selected_plan_id,
-                                                "plan_name": plan_data.get("plan_name", "Unknown"),
-                                                "plan_tier": plan_data.get("plan_tier", "STANDARD"),
-                                                "billing_interval": billing_interval,
-                                                "plan_price": total_amount,
-                                                "currency": plan_data.get("currency", "INR"),
-                                                "payment_status": "pending",
-                                                "admin_email": admin_email,
-                                                "admin_name": admin_name,
-                                                "company_name": actual_company_name,
-                                                "source": "complete_registration",
-                                            },
-                                            auto_commit=True,
+                                    # Log audit entry for paid signup (payment pending)
+                                    try:
+                                        # Get admin user ID for audit log
+                                        user_result = await tenant_db.execute(
+                                            text("SELECT id FROM users WHERE email = :email LIMIT 1"),
+                                            {"email": admin_email}
                                         )
-                                        logger.info(f"[SIGNUP] Logged tenant_signup audit for paid signup")
+                                        user_row = user_result.fetchone()
 
-                                        # Create welcome notification for paid signup
-                                        try:
-                                            from app.services.notification import NotificationService
-                                            notification_service = NotificationService(tenant_db)
-                                            notification_id = await notification_service.create_notification(
+                                        if user_row:
+                                            user_id = user_row[0]
+                                            from app.services.audit import log_audit
+                                            from app.models.audit import AuditAction
+                                            await log_audit(
+                                                db=tenant_db,
                                                 tenant_id=tenant_uuid,
                                                 user_id=user_id,
-                                                title="Welcome to TalentFlow!",
-                                                message=f"Your account has been created. Complete payment to activate your {plan_data.get('plan_name', 'selected')} plan.",
-                                                type="info",
-                                                category="billing",
-                                                action_label="Complete Payment",
-                                                action_url="/subscription/current-plan",
+                                                action=AuditAction.TENANT_SIGNUP,
+                                                entity_type="subscription",
+                                                entity_id=tenant_uuid,
+                                                details={
+                                                    "event": "tenant_signup",
+                                                    "signup_type": "paid",
+                                                    "plan_id": selected_plan_id,
+                                                    "plan_name": plan_data.get("plan_name", "Unknown"),
+                                                    "plan_tier": plan_data.get("plan_tier", "STANDARD"),
+                                                    "billing_interval": billing_interval,
+                                                    "plan_price": total_amount,
+                                                    "currency": plan_data.get("currency", "INR"),
+                                                    "payment_status": "pending",
+                                                    "admin_email": admin_email,
+                                                    "admin_name": admin_name,
+                                                    "company_name": actual_company_name,
+                                                    "source": "complete_registration",
+                                                },
+                                                auto_commit=True,
                                             )
-                                            logger.info(f"[SIGNUP] Created paid signup notification for user {user_id}")
+                                            logger.info(f"[SIGNUP] Logged tenant_signup audit for paid signup")
 
-                                            # Broadcast via WebSocket for real-time update
-                                            await ws_manager.broadcast_notification(
-                                                user_id=str(user_id),
-                                                notification_data={
-                                                    "id": str(notification_id),
-                                                    "title": "Welcome to TalentFlow!",
-                                                    "message": f"Your account has been created. Complete payment to activate your {plan_data.get('plan_name', 'selected')} plan.",
-                                                    "type": "info",
-                                                    "category": "billing",
-                                                }
-                                            )
-                                        except Exception as notif_err:
-                                            logger.warning(f"[SIGNUP] Failed to create paid signup notification: {notif_err}")
-                                except Exception as audit_err:
-                                    logger.warning(f"[SIGNUP] Paid signup audit log failed (non-fatal): {audit_err}")
+                                            # Welcome notification created on first dashboard login (see POST /notifications/welcome)
+                                    except Exception as audit_err:
+                                        logger.warning(f"[SIGNUP] Paid signup audit log failed (non-fatal): {audit_err}")
 
                                 logger.info(f"Plan selection stored for tenant {tenant_id_str}, awaiting payment")
                                 print(f"[SIGNUP] Plan selection stored, awaiting payment")
@@ -923,8 +897,8 @@ async def complete_registration(
         await db.commit()
         logger.info(f"Cleaned up pending registration for {email_lower}")
 
-        # Send dashboard activation notification for trial signups
-        # (Paid signups will get notification after payment processing)
+        # Welcome notification created on first dashboard login (see POST /notifications/welcome)
+        # Log audit entry for trial signup
         if not is_paid_signup and tenant_row and tenant_row[0]:
             try:
                 from app.tenant_db import TenantDatabaseManager
@@ -944,32 +918,6 @@ async def complete_registration(
 
                     if user_row:
                         user_id = user_row[0]
-                        notification_service = NotificationService(tenant_db)
-                        notification_id = await notification_service.create_notification(
-                            tenant_id=tenant_uuid,
-                            user_id=user_id,
-                            title="Welcome to TalentFlow!",
-                            message="Your free trial account is now active. Start exploring our features!",
-                            type="success",
-                            category="system",
-                            action_label="Get Started",
-                            action_url="/dashboard",
-                        )
-                        logger.info(f"[SIGNUP] Created trial activation notification for user {user_id}")
-
-                        # Broadcast via WebSocket for real-time update
-                        await ws_manager.broadcast_notification(
-                            user_id=str(user_id),
-                            notification_data={
-                                "id": str(notification_id),
-                                "title": "Welcome to TalentFlow!",
-                                "message": "Your free trial account is now active. Start exploring our features!",
-                                "type": "success",
-                                "category": "system",
-                            }
-                        )
-
-                        # Log audit entry for trial signup (Usage & Billing visibility)
                         try:
                             from app.services.audit import log_audit
                             from app.models.audit import AuditAction
@@ -996,10 +944,8 @@ async def complete_registration(
                             logger.info(f"[SIGNUP] Logged tenant_signup audit for trial")
                         except Exception as audit_err:
                             logger.warning(f"[SIGNUP] Audit log failed (non-fatal): {audit_err}")
-
-            except Exception as notif_err:
-                logger.warning(f"[SIGNUP] Failed to create trial activation notification: {notif_err}")
-                # Don't fail signup if notification fails
+            except Exception as audit_setup_err:
+                logger.warning(f"[SIGNUP] Trial audit log setup failed (non-fatal): {audit_setup_err}")
 
         # Return success with tokens and purchase info
         try:

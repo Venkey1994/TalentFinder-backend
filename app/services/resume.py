@@ -122,18 +122,23 @@ class ResumeService:
         sort_by: Optional[str] = "date-desc",
         page: int = 1,
         page_size: int = 20,
+        include_archived: bool = False,
     ) -> tuple[List[Resume], int]:
         query = select(Resume).where(
             Resume.tenant_id == tenant_id,
             Resume.is_active == True,
-            Resume.is_latest_version == True  # Only show latest version of each resume
+            Resume.is_latest_version == True,  # Only show latest version of each resume
         )
+
+        if folder_id:
+            # Viewing a specific folder (including "Archived Resumes") — show all resumes in it
+            query = query.where(Resume.folder_id == folder_id)
+        elif not include_archived:
+            # Viewing "All Resumes" without archived — exclude archived
+            query = query.where(Resume.is_archived == False)
 
         if source == "my-resumes" and user_id:
             query = query.where(Resume.uploaded_by == user_id)
-
-        if folder_id:
-            query = query.where(Resume.folder_id == folder_id)
 
         if status:
             query = query.where(Resume.status == status)
@@ -419,6 +424,7 @@ class ResumeService:
                     version_number = max_version + 1
 
         # Save file via storage helper (handles both local and MinIO)
+        file_ext = os.path.splitext(file_name)[1]
         from app.utils.storage_helper import get_storage_helper
         storage_helper = get_storage_helper()
         file_path = storage_helper.save_file(
@@ -734,6 +740,7 @@ class ResumeService:
         new_version = max_version + 1
 
         # Save file via storage helper (handles both local and MinIO)
+        file_ext = os.path.splitext(file_name)[1]
         from app.utils.storage_helper import get_storage_helper
         storage_helper = get_storage_helper()
         file_path = storage_helper.save_file(
