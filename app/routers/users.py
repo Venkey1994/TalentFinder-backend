@@ -2377,32 +2377,15 @@ async def create_user(
         import secrets, string as _string
         alphabet = _string.ascii_letters + _string.digits + "!@#$%"
         request.password = ''.join(secrets.choice(alphabet) for _ in range(12))
+        # Flag must_reset_password atomically in the INSERT (via create_user)
+        request.must_reset_password = True
 
     temp_password_plain = request.password  # keep plain copy for invite email before hashing
 
     user = await user_service.create_user(data=request)
 
-    # --- Invite flow: set must_reset_password flag and send welcome email ---
+    # --- Invite flow: send welcome email ---
     if invite_flow:
-        try:
-            await db.execute(
-                text("""
-                    ALTER TABLE users
-                    ADD COLUMN IF NOT EXISTS must_reset_password BOOLEAN DEFAULT FALSE
-                """)
-            )
-            await db.execute(
-                text("UPDATE users SET must_reset_password = true WHERE id = :uid"),
-                {"uid": user.get("id")},
-            )
-            await db.commit()
-        except Exception as _e:
-            print(f"[INVITE] Could not set must_reset_password: {_e}")
-            try:
-                await db.rollback()
-            except Exception:
-                pass
-
         # Get tenant subdomain for the workspace URL and send invite email
         try:
             from app.models.tenant import Tenant as _Tenant
