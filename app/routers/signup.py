@@ -986,11 +986,132 @@ async def complete_registration(
         )
 
 
+class CreateOrderRequest(BaseModel):
+    """Request to create a Razorpay order for signup payment"""
+    tenant_id: str
+    plan_id: int
+    billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+
+
+@router.post("/create-order")
+async def create_signup_order(
+    request_body: CreateOrderRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create a Razorpay order for signup payment.
+    Returns order_id, amount, currency, and key_id for the frontend to open checkout.
+    """
+    import uuid as uuid_module
+    from sqlalchemy import text
+
+    tenant_id = request_body.tenant_id
+    plan_id = request_body.plan_id
+
+    print(f"[SIGNUP-ORDER] Creating order for tenant {tenant_id}, plan {plan_id}")
+
+    try:
+        # Verify tenant exists
+        from uuid import UUID as PyUUID
+        try:
+            tenant_uuid = PyUUID(tenant_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid tenant ID")
+
+        result = await db.execute(
+            text("SELECT id, status FROM tenants WHERE id = :id"),
+            {"id": tenant_uuid}
+        )
+        tenant_row = result.fetchone()
+        if not tenant_row:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+
+        # Get plan details from Admin API
+        plan_data = None
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as plan_client:
+                plans_response = await plan_client.get(f"{settings.ADMIN_API_URL}/public/plans")
+                if plans_response.status_code == 200:
+                    api_data = plans_response.json()
+                    data_obj = api_data.get("data") if api_data else None
+                    if data_obj is None:
+                        data_obj = {}
+                    plans_list = data_obj.get("plans") if isinstance(data_obj, dict) else []
+                    if plans_list is None:
+                        plans_list = []
+
+                    for grouped_plan in plans_list:
+                        if not grouped_plan or not isinstance(grouped_plan, dict):
+                            continue
+                        billing_options = grouped_plan.get("billing_options") or {}
+                        monthly_plan = billing_options.get("monthly") or {}
+                        annual_plan = billing_options.get("annual") or {}
+
+                        if monthly_plan.get("id") == plan_id:
+                            plan_data = dict(monthly_plan)
+                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                            break
+                        elif annual_plan.get("id") == plan_id:
+                            plan_data = dict(annual_plan)
+                            plan_data["plan_name"] = grouped_plan.get("plan_name")
+                            break
+        except Exception as e:
+            logger.error(f"Error fetching plans: {e}")
+
+        if not plan_data:
+            raise HTTPException(status_code=404, detail=f"Plan with ID {plan_id} not found")
+
+        total_amount = int(plan_data.get("base_price", 0))
+        if total_amount <= 0:
+            raise HTTPException(status_code=400, detail="Plan has no price set")
+
+        # Convert to paise (INR smallest unit)
+        amount_paise = total_amount * 100
+        currency = plan_data.get("currency", "INR")
+        receipt = f"signup_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
+
+        # Create Razorpay order
+        from app.services.razorpay_service import get_razorpay_service
+        rz = get_razorpay_service()
+        order = rz.create_order(
+            amount_paise=amount_paise,
+            currency=currency,
+            receipt=receipt,
+            notes={
+                "tenant_id": tenant_id,
+                "plan_id": str(plan_id),
+                "billing_interval": request_body.billing_interval,
+                "flow": "signup",
+            },
+        )
+
+        print(f"[SIGNUP-ORDER] Created order {order['id']} for {amount_paise} paise")
+
+        return {
+            "order_id": order["id"],
+            "amount": amount_paise,
+            "currency": currency,
+            "key_id": rz.key_id,
+            "plan_name": plan_data.get("plan_name"),
+            "plan_id": plan_id,
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error creating order: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to create payment order: {str(e)}")
+
+
 class SignupPaymentRequest(BaseModel):
     """Payment request during signup flow"""
     tenant_id: str
     plan_id: int
     billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+    # Razorpay payment fields
+    razorpay_payment_id: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
+    razorpay_signature: Optional[str] = None
 
 
 @router.post("/process-payment")
@@ -1120,8 +1241,44 @@ async def process_signup_payment(
         now = datetime.utcnow()
         plan_end = now + timedelta(days=365 if billing_interval == "ANNUAL" else 30)
         invoice_number = f"INV-{now.strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
-        stripe_payment_intent = f"pi_{uuid_module.uuid4().hex[:24]}"
         total_amount = int(plan_data.get("base_price", 0))
+
+        # Razorpay payment verification
+        razorpay_payment_id = request_body.razorpay_payment_id
+        razorpay_order_id = request_body.razorpay_order_id
+        razorpay_signature = request_body.razorpay_signature
+
+        if razorpay_payment_id and razorpay_order_id and razorpay_signature:
+            # Verify Razorpay signature (CRITICAL security check)
+            from app.services.razorpay_service import get_razorpay_service
+            rz = get_razorpay_service()
+            is_valid = rz.verify_payment_signature(
+                order_id=razorpay_order_id,
+                payment_id=razorpay_payment_id,
+                signature=razorpay_signature,
+            )
+            if not is_valid:
+                await log_signup_audit(
+                    db=db,
+                    action=AuditAction.PAYMENT_FAILED,
+                    tenant_id=tenant_id,
+                    details={
+                        "error_code": "SIGNATURE_VERIFICATION_FAILED",
+                        "razorpay_order_id": razorpay_order_id,
+                        "razorpay_payment_id": razorpay_payment_id,
+                    },
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment verification failed. Signature is invalid."
+                )
+            payment_ref = razorpay_payment_id
+            print(f"[SIGNUP-PAYMENT] Razorpay signature verified: {razorpay_payment_id}")
+        else:
+            # Fallback for backward compatibility (test/dev mode)
+            payment_ref = f"pay_{uuid_module.uuid4().hex[:24]}"
+            razorpay_order_id = None
+            print(f"[SIGNUP-PAYMENT] No Razorpay fields, using generated ref: {payment_ref}")
 
         # Update tenant's plan in landlord database
         await db.execute(
@@ -1150,7 +1307,7 @@ async def process_signup_payment(
                         "billing_interval": billing_interval,
                         "payment_amount": total_amount,
                         "payment_currency": plan_data.get("currency", "INR"),
-                        "payment_intent_id": stripe_payment_intent,
+                        "payment_intent_id": payment_ref,
                         "invoice_number": invoice_number,
                         "status": "active",
                     },
@@ -1293,7 +1450,7 @@ async def process_signup_payment(
                         "total_amount": total_amount,
                         "currency": plan_data.get("currency", "INR"),
                         "invoice_number": invoice_number,
-                        "payment_intent_id": stripe_payment_intent,
+                        "payment_intent_id": payment_ref,
                         "source": "signup_payment",
                     }
                     await tenant_db.execute(
@@ -1370,7 +1527,8 @@ async def process_signup_payment(
             "total_amount": total_amount,
             "currency": plan_data.get("currency", "INR"),
             "invoice_number": invoice_number,
-            "payment_intent_id": stripe_payment_intent,
+            "razorpay_payment_id": payment_ref,
+            "razorpay_order_id": razorpay_order_id,
         }
 
     except HTTPException:
