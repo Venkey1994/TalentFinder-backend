@@ -22,8 +22,16 @@ from app.schemas.ai_interview import (
     CompleteInterviewRequest,
     AIInterviewSettingsResponse,
     AIInterviewSettingsUpdate,
+    TopicSuggestionRequest,
+    TopicSuggestionResponse,
+    AIInterviewInviteRequest,
+    AIInterviewVersionHistoryListResponse,
+    AIInterviewCloneResponse,
+    AIInterviewCombinedAuditTrailResponse,
 )
 from app.services.ai_interview import AIInterviewService
+from app.services.audit import log_audit
+from app.models.audit import AuditAction
 from app.dependencies import require_rbac_permission, get_tenant_db, CurrentUser
 
 router = APIRouter()
@@ -77,6 +85,110 @@ async def save_settings(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@router.post("/suggest-topics", response_model=TopicSuggestionResponse)
+async def suggest_topics(
+    data: TopicSuggestionRequest,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    try:
+        service = AIInterviewService(db)
+        result = await service.suggest_topics(jd_id=data.jd_id, round_type=data.round_type)
+        return result
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"[AI Interview] suggest_topics error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/jds-for-interview")
+async def list_published_jds(
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    try:
+        service = AIInterviewService(db)
+        jds = await service.list_published_jds(current_user.tenant_id)
+        return {"items": jds, "total": len(jds)}
+    except Exception as e:
+        logger.error(f"[AI Interview] list_published_jds error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/configs", response_model=AIInterviewListResponse)
+async def list_configs(
+    status: Optional[str] = Query(None),
+    search: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """List AI interview configs (parent records, not candidate sessions)."""
+    try:
+        service = AIInterviewService(db)
+        configs, total = await service.list_configs(
+            tenant_id=current_user.tenant_id,
+            status=status,
+            search=search,
+            page=page,
+            page_size=page_size,
+        )
+        return AIInterviewListResponse(
+            items=configs,
+            total=total,
+            page=page,
+            page_size=page_size,
+            total_pages=max(1, math.ceil(total / page_size)),
+        )
+    except Exception as e:
+        logger.error(f"[AI Interview] list_configs error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/configs/stats", response_model=AIInterviewStatsResponse)
+async def get_config_stats(
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Get stats for AI interview configs and their invitations."""
+    try:
+        service = AIInterviewService(db)
+        stats = await service.get_config_stats(current_user.tenant_id)
+        return stats
+    except Exception as e:
+        logger.error(f"[AI Interview] get_config_stats error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/audit-trail/combined", response_model=AIInterviewCombinedAuditTrailResponse)
+async def get_combined_audit_trail(
+    category: Optional[str] = Query(None),
+    config_id: Optional[UUID] = Query(None),
+    search: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Get combined audit trail for AI interviews."""
+    try:
+        service = AIInterviewService(db)
+        result = await service.get_combined_audit_trail(
+            tenant_id=current_user.tenant_id,
+            category=category,
+            config_id=config_id,
+            search=search,
+            page=page,
+            page_size=page_size,
+        )
+        return result
+    except Exception as e:
+        logger.error(f"[AI Interview] get_combined_audit_trail error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ==========================================
 # LIST & CREATE
 # ==========================================
@@ -124,6 +236,12 @@ async def create_interview(
             user_id=current_user.id,
             data=data.model_dump(),
         )
+        await log_audit(
+            db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+            action=AuditAction.AI_INTERVIEW_CREATE,
+            entity_type="ai_interview", entity_id=interview.id,
+            details={"description": "AI Interview config created", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+        )
         return interview
     except Exception as e:
         logger.error(f"[AI Interview] create error: {e}", exc_info=True)
@@ -162,6 +280,15 @@ async def update_interview(
     )
     if not interview:
         raise HTTPException(status_code=404, detail="Interview not found")
+    try:
+        await log_audit(
+            db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+            action=AuditAction.AI_INTERVIEW_UPDATE,
+            entity_type="ai_interview", entity_id=interview_id,
+            details={"description": "AI Interview config updated", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+        )
+    except Exception:
+        pass
     return interview
 
 
@@ -175,11 +302,213 @@ async def delete_interview(
     deleted = await service.delete(interview_id, current_user.tenant_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Interview not found")
+    try:
+        await log_audit(
+            db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+            action=AuditAction.AI_INTERVIEW_DELETE,
+            entity_type="ai_interview", entity_id=interview_id,
+            details={"description": "AI Interview config deleted", "actor_name": getattr(current_user, 'full_name', None)},
+        )
+    except Exception:
+        pass
 
 
 # ==========================================
 # INTERVIEW ACTIONS
 # ==========================================
+
+@router.post("/{interview_id}/publish", response_model=AIInterviewResponse)
+async def publish_config(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Publish an AI interview config so candidates can be invited."""
+    try:
+        service = AIInterviewService(db)
+        interview = await service.publish_config(interview_id, current_user.tenant_id)
+        if not interview:
+            raise HTTPException(status_code=404, detail="Interview config not found")
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_PUBLISH,
+                entity_type="ai_interview", entity_id=interview_id,
+                details={"description": "AI Interview config published", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+            )
+        except Exception:
+            pass
+        return interview
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"[AI Interview] publish_config error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{interview_id}/invite-candidate", response_model=AIInterviewResponse)
+async def invite_candidate_from_config(
+    interview_id: UUID,
+    data: AIInterviewInviteRequest,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Create a candidate interview session from a published config and send invite."""
+    try:
+        service = AIInterviewService(db)
+        # Strip timezone from scheduled_at
+        scheduled_at = data.scheduled_at
+        if scheduled_at and hasattr(scheduled_at, 'tzinfo') and scheduled_at.tzinfo is not None:
+            scheduled_at = scheduled_at.replace(tzinfo=None)
+
+        session = await service.invite_from_config(
+            config_id=interview_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            candidate_name=data.candidate_name,
+            candidate_email=data.candidate_email,
+            scheduled_at=scheduled_at,
+            custom_message=data.custom_message,
+        )
+        return session
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"[AI Interview] invite_candidate error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{interview_id}/archive", response_model=AIInterviewResponse)
+async def archive_config(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Archive an AI interview config."""
+    try:
+        service = AIInterviewService(db)
+        interview = await service.archive_config(interview_id, current_user.tenant_id)
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_ARCHIVE,
+                entity_type="ai_interview", entity_id=interview_id,
+                details={"description": "AI Interview config archived", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+            )
+        except Exception:
+            pass
+        return interview
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"[AI Interview] archive_config error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{interview_id}/unarchive", response_model=AIInterviewResponse)
+async def unarchive_config(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Unarchive an AI interview config (restore to draft)."""
+    try:
+        service = AIInterviewService(db)
+        interview = await service.unarchive_config(interview_id, current_user.tenant_id)
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_UNARCHIVE,
+                entity_type="ai_interview", entity_id=interview_id,
+                details={"description": "AI Interview config unarchived", "config_title": interview.jd_title or interview.position, "actor_name": getattr(current_user, 'full_name', None)},
+            )
+        except Exception:
+            pass
+        return interview
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"[AI Interview] unarchive_config error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/{interview_id}/version-history", response_model=AIInterviewVersionHistoryListResponse)
+async def get_version_history(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Get version history for an AI interview config."""
+    try:
+        service = AIInterviewService(db)
+        versions = await service.get_version_history(interview_id, current_user.tenant_id)
+        return {
+            "items": versions,
+            "total": len(versions),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except Exception as e:
+        logger.error(f"[AI Interview] get_version_history error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/{interview_id}/clone", response_model=AIInterviewCloneResponse)
+async def clone_config(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Duplicate an AI interview config as a new draft."""
+    try:
+        service = AIInterviewService(db)
+        clone = await service.clone_config(
+            config_id=interview_id,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+        )
+        try:
+            await log_audit(
+                db=db, tenant_id=current_user.tenant_id, user_id=current_user.id,
+                action=AuditAction.AI_INTERVIEW_CLONE,
+                entity_type="ai_interview", entity_id=clone.id,
+                details={"description": f"AI Interview config cloned from {interview_id}", "config_title": clone.jd_title, "original_id": str(interview_id), "actor_name": getattr(current_user, 'full_name', None)},
+            )
+        except Exception:
+            pass
+        return {
+            "original_id": interview_id,
+            "cloned_id": clone.id,
+            "cloned_title": clone.jd_title or clone.position or "Untitled",
+            "message": "Config duplicated successfully",
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"[AI Interview] clone_config error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/{interview_id}/invitations")
+async def get_config_invitations(
+    interview_id: UUID,
+    current_user: CurrentUser = Depends(require_rbac_permission("ai_interviews:run")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Get all candidate sessions linked to a config."""
+    try:
+        service = AIInterviewService(db)
+        invitations = await service.get_config_invitations(interview_id, current_user.tenant_id)
+        return {
+            "items": [AIInterviewResponse.model_validate(inv) for inv in invitations],
+            "total": len(invitations),
+        }
+    except Exception as e:
+        logger.error(f"[AI Interview] get_config_invitations error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
 
 @router.post("/{interview_id}/send-invite")
 async def send_invite(

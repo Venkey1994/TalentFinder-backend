@@ -141,6 +141,18 @@ async def create_user_session(
         except:
             pass
 
+    # Ensure location column exists (may be missing on tables created before this column was added)
+    try:
+        await tenant_db.execute(text(
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS location VARCHAR(255)"
+        ))
+        await tenant_db.commit()
+    except Exception:
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
     # Create session record
     session_id = uuid.uuid4()
     insert_sql = text("""
@@ -209,6 +221,19 @@ async def ensure_sessions_table_exists(tenant_db):
         import traceback
         traceback.print_exc()
         # Try to rollback and continue
+        try:
+            await tenant_db.rollback()
+        except:
+            pass
+
+    # Ensure location column exists (may be missing on tables created before this column was added)
+    try:
+        alter_sql = text(
+            "ALTER TABLE user_sessions ADD COLUMN IF NOT EXISTS location VARCHAR(255)"
+        )
+        await tenant_db.execute(alter_sql)
+        await tenant_db.commit()
+    except Exception:
         try:
             await tenant_db.rollback()
         except:

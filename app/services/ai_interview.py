@@ -13,6 +13,7 @@ from app.models.ai_interview import (
     AIInterviewSession,
     AIInterviewInvitation,
     AIInterviewSettings,
+    AIInterviewVersionHistory,
     AIInterviewStatus,
     AIInterviewType,
 )
@@ -40,9 +41,16 @@ class AIInterviewService:
                 "CREATE TABLE IF NOT EXISTS ai_interview_sessions ("
                 "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
                 "tenant_id UUID NOT NULL,"
-                "candidate_name VARCHAR(255) NOT NULL,"
-                "candidate_email VARCHAR(255) NOT NULL,"
-                "position VARCHAR(255) NOT NULL,"
+                "jd_id UUID,"
+                "resume_id UUID,"
+                "jd_title VARCHAR(255),"
+                "jd_experience_level VARCHAR(50),"
+                "jd_must_have_skills JSONB,"
+                "rounds_config JSONB,"
+                "candidate_name VARCHAR(255),"
+                "candidate_email VARCHAR(255),"
+                "config_id UUID,"
+                "position VARCHAR(255),"
                 "interview_type VARCHAR(50) DEFAULT 'technical',"
                 "duration_minutes INTEGER DEFAULT 30,"
                 "total_questions INTEGER DEFAULT 15,"
@@ -66,6 +74,9 @@ class AIInterviewService:
                 "special_instructions TEXT,"
                 "score DECIMAL(5,2),"
                 "ai_evaluation JSONB DEFAULT '{}'::jsonb,"
+                "conversation_transcript JSONB DEFAULT '[]'::jsonb,"
+                "recording_file_path TEXT,"
+                "recording_duration_seconds INTEGER,"
                 "invitation_sent BOOLEAN DEFAULT FALSE,"
                 "reminder_sent_at TIMESTAMP,"
                 "created_by UUID NOT NULL,"
@@ -103,9 +114,74 @@ class AIInterviewService:
             await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_session ON ai_interview_invitations(session_id)"))
             await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_invitations_tenant ON ai_interview_invitations(tenant_id)"))
             await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_settings_tenant ON ai_interview_settings(tenant_id)"))
+            # Version history table
+            await self.db.execute(text(
+                "CREATE TABLE IF NOT EXISTS ai_interview_version_history ("
+                "id UUID PRIMARY KEY DEFAULT gen_random_uuid(),"
+                "config_id UUID NOT NULL REFERENCES ai_interview_sessions(id) ON DELETE CASCADE,"
+                "version INTEGER NOT NULL,"
+                "jd_id UUID,"
+                "jd_title VARCHAR(255),"
+                "position VARCHAR(255),"
+                "interview_type VARCHAR(50),"
+                "duration_minutes INTEGER,"
+                "total_questions INTEGER,"
+                "rounds_config JSONB,"
+                "recording_enabled BOOLEAN,"
+                "ai_voice_language VARCHAR(50),"
+                "custom_questions JSONB,"
+                "special_instructions TEXT,"
+                "status VARCHAR(50),"
+                "changed_by UUID,"
+                "changed_by_name VARCHAR(255),"
+                "change_summary VARCHAR(500),"
+                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)"
+            ))
+            await self.db.execute(text("CREATE INDEX IF NOT EXISTS idx_ai_interview_version_history_config ON ai_interview_version_history(config_id)"))
+            # Add version column to sessions
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS version INTEGER DEFAULT 1"))
+            # Add new columns for JD link + rounds config (idempotent)
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_id UUID"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS rounds_config JSONB"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_title VARCHAR(255)"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_experience_level VARCHAR(50)"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS jd_must_have_skills JSONB"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS resume_id UUID"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS config_id UUID"))
+            # Proctoring columns
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS tab_switch_count INTEGER DEFAULT 0"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS copy_paste_count INTEGER DEFAULT 0"))
+            await self.db.execute(text("ALTER TABLE ai_interview_sessions ADD COLUMN IF NOT EXISTS proctoring_violations JSONB DEFAULT '[]'"))
+            # Make candidate fields nullable for config-first flow (safe — uses PL/pgSQL to ignore errors)
+            await self.db.execute(text("""
+                DO $$ BEGIN
+                    ALTER TABLE ai_interview_sessions ALTER COLUMN candidate_name DROP NOT NULL;
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$
+            """))
+            await self.db.execute(text("""
+                DO $$ BEGIN
+                    ALTER TABLE ai_interview_sessions ALTER COLUMN candidate_email DROP NOT NULL;
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$
+            """))
+            await self.db.execute(text("""
+                DO $$ BEGIN
+                    ALTER TABLE ai_interview_sessions ALTER COLUMN position DROP NOT NULL;
+                EXCEPTION WHEN OTHERS THEN NULL;
+                END $$
+            """))
+            # Commit DDL — PostgreSQL DDL is transactional, so without commit
+            # the tables are rolled back when the session closes (e.g., read-only GET requests)
+            await self.db.commit()
             _tables_ensured.add(schema_key)
         except Exception as e:
+            _tables_ensured.discard(schema_key)
             logger.warning(f"AI Interview table auto-create: {e}")
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
 
     async def list_interviews(
         self,
@@ -232,15 +308,90 @@ class AIInterviewService:
         if scheduled_at and hasattr(scheduled_at, 'tzinfo') and scheduled_at.tzinfo is not None:
             scheduled_at = scheduled_at.replace(tzinfo=None)
 
+        # JD link + rounds config handling
+        jd_id = data.get("jd_id")
+        jd_title = None
+        jd_experience_level = None
+        jd_must_have_skills = None
+        rounds_config = data.get("rounds_config")
+        position = data.get("position", "")
+        duration_minutes = data.get("duration_minutes", 30)
+        total_questions = data.get("total_questions", 15)
+
+        if jd_id:
+            # Validate JD exists and is published
+            from app.models.job_description import JobDescription, JDStatus
+            jd_result = await self.db.execute(
+                select(JobDescription).where(JobDescription.id == jd_id)
+            )
+            jd = jd_result.scalar_one_or_none()
+            if not jd:
+                raise ValueError(f"Job Description with ID {jd_id} not found")
+            if jd.status != JDStatus.PUBLISHED:
+                raise ValueError(
+                    f"Cannot create interview for JD '{jd.title}' (status: {jd.status}). "
+                    f"Only published Job Descriptions can be used."
+                )
+
+            # Snapshot JD metadata
+            jd_title = jd.title
+            jd_experience_level = jd.job_level
+            jd_must_have_skills = jd.must_have_skills
+
+            # Default position from JD title if not provided
+            if not position:
+                position = jd.title
+
+        # Validate rounds_config if provided
+        if rounds_config:
+            # Serialize round config objects to dicts if needed
+            serialized_rounds = []
+            for rc in rounds_config:
+                if hasattr(rc, 'model_dump'):
+                    serialized_rounds.append(rc.model_dump())
+                elif isinstance(rc, dict):
+                    serialized_rounds.append(rc)
+                else:
+                    serialized_rounds.append(dict(rc))
+            rounds_config = serialized_rounds
+
+            # Validate enabled round percentages sum to 100
+            enabled_rounds = [r for r in rounds_config if r.get("enabled", True)]
+            if enabled_rounds:
+                total_pct = sum(r.get("percentage", 0) for r in enabled_rounds)
+                if total_pct != 100:
+                    raise ValueError(
+                        f"Enabled round percentages must total 100%. Current total: {total_pct}%"
+                    )
+
+            # Calculate totals from rounds
+            duration_minutes = sum(r.get("duration_minutes", 10) for r in enabled_rounds)
+            # Proportional question count based on percentage (min 2 per round)
+            total_questions = sum(max(2, round(r.get("percentage", 0) / 10)) for r in enabled_rounds)
+
+        # Ensure position is not empty
+        if not position:
+            position = "General"
+
+        # Default title
+        title = data.get("title")
+        if not title and jd_title:
+            title = f"{jd_title} - AI Interview"
+
         interview = AIInterviewSession(
             tenant_id=tenant_id,
             created_by=user_id,
-            candidate_name=data["candidate_name"],
-            candidate_email=data["candidate_email"],
-            position=data["position"],
+            jd_id=jd_id,
+            jd_title=jd_title,
+            jd_experience_level=jd_experience_level,
+            jd_must_have_skills=jd_must_have_skills,
+            rounds_config=rounds_config,
+            candidate_name=data.get("candidate_name") or "",
+            candidate_email=data.get("candidate_email") or "",
+            position=position,
             interview_type=interview_type,
-            duration_minutes=data.get("duration_minutes", 30),
-            total_questions=data.get("total_questions", 15),
+            duration_minutes=duration_minutes,
+            total_questions=total_questions,
             scheduled_at=scheduled_at,
             recording_enabled=data.get("recording_enabled", True),
             send_email_reminder=data.get("send_email_reminder", True),
@@ -254,7 +405,10 @@ class AIInterviewService:
         )
         self.db.add(interview)
         await self.db.commit()
-        await self.db.refresh(interview)
+
+        # Create initial version history
+        await self._create_version_history(interview, user_id, "Initial config created")
+
         return interview
 
     async def update(
@@ -274,9 +428,17 @@ class AIInterviewService:
                     value = value.replace(tzinfo=None)
                 setattr(interview, key, value)
 
+        # Increment version for config-level records
+        if interview.config_id is None:
+            interview.version = (interview.version or 1) + 1
+
         interview.updated_at = datetime.utcnow()
         await self.db.commit()
-        await self.db.refresh(interview)
+
+        # Create version history for config-level records
+        if interview.config_id is None:
+            await self._create_version_history(interview, None, "Config updated")
+
         return interview
 
     async def delete(self, interview_id: UUID, tenant_id: UUID) -> bool:
@@ -374,7 +536,6 @@ class AIInterviewService:
         interview.updated_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(interview)
         return interview
 
     async def record_system_check(
@@ -400,7 +561,6 @@ class AIInterviewService:
         interview.updated_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(interview)
         return interview
 
     async def start_interview(
@@ -422,7 +582,6 @@ class AIInterviewService:
         interview.updated_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(interview)
         return interview
 
     async def complete_interview(
@@ -448,7 +607,6 @@ class AIInterviewService:
         interview.updated_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(interview)
         return interview
 
     async def cancel_interview(
@@ -467,7 +625,6 @@ class AIInterviewService:
         interview.updated_at = datetime.utcnow()
 
         await self.db.commit()
-        await self.db.refresh(interview)
         return interview
 
     async def get_settings(self, tenant_id: UUID) -> Optional[AIInterviewSettings]:
@@ -497,5 +654,645 @@ class AIInterviewService:
 
         settings.updated_at = datetime.utcnow()
         await self.db.commit()
-        await self.db.refresh(settings)
         return settings
+
+    async def suggest_topics(self, jd_id: UUID, round_type: str) -> Dict[str, Any]:
+        """Suggest topics for a round type based on JD fields."""
+        from app.models.job_description import JobDescription
+
+        jd_result = await self.db.execute(
+            select(JobDescription).where(JobDescription.id == jd_id)
+        )
+        jd = jd_result.scalar_one_or_none()
+        if not jd:
+            raise ValueError(f"Job Description with ID {jd_id} not found")
+
+        must_have = jd.must_have_skills or []
+        nice_to_have = jd.nice_to_have_skills or []
+        description = jd.description or ""
+
+        if round_type == "technical":
+            # Use must_have + nice_to_have skills directly
+            suggested = list(must_have) + list(nice_to_have)
+            source = "jd_skills"
+        elif round_type == "hr":
+            # Extract soft skills / HR-relevant topics
+            hr_keywords = [
+                "teamwork", "communication", "leadership", "motivation",
+                "career goals", "conflict resolution", "time management",
+                "adaptability", "work-life balance", "salary expectations",
+            ]
+            suggested = [kw for kw in hr_keywords if kw.lower() in description.lower()]
+            if not suggested:
+                suggested = ["motivation", "career goals", "teamwork", "communication", "work culture"]
+            source = "jd_description" if any(kw.lower() in description.lower() for kw in hr_keywords) else "generic"
+        elif round_type == "behavioral":
+            behavioral_topics = [
+                "problem solving", "decision making", "conflict resolution",
+                "teamwork", "leadership", "adaptability", "communication",
+                "initiative", "accountability", "time management",
+            ]
+            suggested = behavioral_topics[:7]
+            source = "generic"
+        elif round_type == "culture_fit":
+            suggested = [
+                "values alignment", "team dynamics", "work environment preferences",
+                "collaboration style", "feedback receptiveness", "diversity mindset",
+            ]
+            source = "generic"
+        elif round_type == "leadership":
+            suggested = [
+                "decision making", "team management", "delegation",
+                "strategic thinking", "mentoring", "conflict resolution",
+                "vision setting", "change management",
+            ]
+            source = "generic"
+        elif round_type == "problem_solving":
+            # Mix technical skills with analytical thinking
+            suggested = ["analytical thinking", "case analysis", "logical reasoning"]
+            if must_have:
+                suggested.extend(must_have[:3])
+            source = "jd_skills" if must_have else "generic"
+        else:
+            suggested = list(must_have)[:5] if must_have else ["general knowledge"]
+            source = "jd_skills" if must_have else "generic"
+
+        return {
+            "round_type": round_type,
+            "suggested_topics": suggested,
+            "source": source,
+        }
+
+    async def publish_config(
+        self,
+        interview_id: UUID,
+        tenant_id: UUID,
+    ) -> Optional[AIInterviewSession]:
+        """Publish an AI interview config (makes it available for sharing)."""
+        interview = await self.get_by_id(interview_id, tenant_id)
+        if not interview:
+            return None
+
+        if interview.status not in (AIInterviewStatus.DRAFT,):
+            raise ValueError(f"Cannot publish: interview is in '{interview.status.value}' state")
+
+        # Validate rounds config
+        if interview.rounds_config:
+            enabled_rounds = [r for r in interview.rounds_config if r.get("enabled", True)]
+            if enabled_rounds:
+                total_pct = sum(r.get("percentage", 0) for r in enabled_rounds)
+                if total_pct != 100:
+                    raise ValueError(f"Enabled round percentages must total 100%. Current: {total_pct}%")
+
+        interview.status = AIInterviewStatus.PUBLISHED
+        interview.version = (interview.version or 1) + 1
+        interview.updated_at = datetime.utcnow()
+        await self.db.commit()
+
+        await self._create_version_history(interview, None, "Config published")
+
+        return interview
+
+    async def list_configs(
+        self,
+        tenant_id: UUID,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Tuple[List[AIInterviewSession], int]:
+        """List AI interview configs (records without config_id, i.e., parent configs)."""
+        await self._ensure_tables()
+        query = select(AIInterviewSession).where(
+            and_(
+                AIInterviewSession.tenant_id == tenant_id,
+                AIInterviewSession.config_id.is_(None),
+            )
+        )
+
+        if status:
+            query = query.where(AIInterviewSession.status == status)
+        else:
+            # Exclude archived by default (only show in Archived tab)
+            query = query.where(AIInterviewSession.status != "archived")
+
+        if search:
+            query = query.where(
+                AIInterviewSession.position.ilike(f"%{search}%")
+                | AIInterviewSession.jd_title.ilike(f"%{search}%")
+            )
+
+        count_query = select(func.count()).select_from(query.subquery())
+        total = (await self.db.execute(count_query)).scalar()
+
+        query = query.order_by(AIInterviewSession.created_at.desc())
+        query = query.offset((page - 1) * page_size).limit(page_size)
+
+        result = await self.db.execute(query)
+        configs = result.scalars().all()
+        return configs, total
+
+    async def get_config_stats(self, tenant_id: UUID) -> Dict[str, Any]:
+        """Get stats for AI interview configs and their child sessions."""
+        await self._ensure_tables()
+
+        # Config stats (parent records: config_id IS NULL)
+        config_base = select(AIInterviewSession).where(
+            and_(
+                AIInterviewSession.tenant_id == tenant_id,
+                AIInterviewSession.config_id.is_(None),
+            )
+        )
+        total_configs_result = await self.db.execute(
+            select(func.count()).select_from(config_base.subquery())
+        )
+        total_configs = total_configs_result.scalar() or 0
+
+        published_result = await self.db.execute(
+            select(func.count()).select_from(
+                config_base.where(AIInterviewSession.status == "published").subquery()
+            )
+        )
+        published_configs = published_result.scalar() or 0
+
+        draft_result = await self.db.execute(
+            select(func.count()).select_from(
+                config_base.where(AIInterviewSession.status == "draft").subquery()
+            )
+        )
+        draft_configs = draft_result.scalar() or 0
+
+        archived_result = await self.db.execute(
+            select(func.count()).select_from(
+                config_base.where(AIInterviewSession.status == "archived").subquery()
+            )
+        )
+        archived_configs = archived_result.scalar() or 0
+
+        # Child session stats (config_id IS NOT NULL)
+        child_base = select(AIInterviewSession).where(
+            and_(
+                AIInterviewSession.tenant_id == tenant_id,
+                AIInterviewSession.config_id.isnot(None),
+            )
+        )
+        candidates_invited_result = await self.db.execute(
+            select(func.count()).select_from(child_base.subquery())
+        )
+        candidates_invited = candidates_invited_result.scalar() or 0
+
+        completed_result = await self.db.execute(
+            select(func.count()).select_from(
+                child_base.where(AIInterviewSession.status == "completed").subquery()
+            )
+        )
+        completed = completed_result.scalar() or 0
+
+        avg_score_result = await self.db.execute(
+            select(func.avg(AIInterviewSession.score)).where(
+                and_(
+                    AIInterviewSession.tenant_id == tenant_id,
+                    AIInterviewSession.config_id.isnot(None),
+                    AIInterviewSession.status == "completed",
+                    AIInterviewSession.score.isnot(None),
+                )
+            )
+        )
+        avg_score = avg_score_result.scalar()
+
+        return {
+            "total_interviews": candidates_invited,
+            "total_configs": total_configs,
+            "published_configs": published_configs,
+            "draft_configs": draft_configs,
+            "archived_configs": archived_configs,
+            "scheduled": candidates_invited - completed,
+            "completed": completed,
+            "in_progress": 0,
+            "cancelled": 0,
+            "average_score": round(float(avg_score), 1) if avg_score else None,
+            "candidates_invited": candidates_invited,
+        }
+
+    async def invite_from_config(
+        self,
+        config_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        candidate_name: str,
+        candidate_email: str,
+        scheduled_at: Optional[datetime] = None,
+        custom_message: Optional[str] = None,
+    ) -> AIInterviewSession:
+        """Create a new interview session for a candidate from a published config."""
+        config = await self.get_by_id(config_id, tenant_id)
+        if not config:
+            raise ValueError("AI Interview config not found")
+
+        if config.status != AIInterviewStatus.PUBLISHED:
+            raise ValueError(f"Config must be published to invite candidates. Current status: {config.status.value}")
+
+        await self._ensure_tables()
+        token = uuid4()
+
+        # Strip timezone from scheduled_at
+        if scheduled_at and hasattr(scheduled_at, 'tzinfo') and scheduled_at.tzinfo is not None:
+            scheduled_at = scheduled_at.replace(tzinfo=None)
+
+        # Create child session copying config fields
+        session = AIInterviewSession(
+            tenant_id=tenant_id,
+            created_by=user_id,
+            config_id=config_id,
+            jd_id=config.jd_id,
+            jd_title=config.jd_title,
+            jd_experience_level=config.jd_experience_level,
+            jd_must_have_skills=config.jd_must_have_skills,
+            rounds_config=config.rounds_config,
+            candidate_name=candidate_name,
+            candidate_email=candidate_email,
+            position=config.position,
+            interview_type=config.interview_type,
+            duration_minutes=config.duration_minutes,
+            total_questions=config.total_questions,
+            scheduled_at=scheduled_at,
+            recording_enabled=config.recording_enabled,
+            send_email_reminder=config.send_email_reminder,
+            enable_ai_analysis=config.enable_ai_analysis,
+            ai_voice_language=config.ai_voice_language,
+            custom_questions=config.custom_questions,
+            special_instructions=config.special_instructions,
+            interview_token=token,
+            interview_link=f"/ai-interview/{token}",
+            status=AIInterviewStatus.INVITED,
+            invitation_sent=True,
+        )
+        self.db.add(session)
+        await self.db.commit()
+
+        # Send invite email
+        try:
+            from app.services.email import send_ai_interview_invite_email
+            send_ai_interview_invite_email(
+                to_email=candidate_email,
+                candidate_name=candidate_name,
+                position=config.position or "",
+                interview_type=config.interview_type or "technical",
+                duration=f"{config.duration_minutes} min",
+                interview_link=session.interview_link or "",
+                company_name="TalentFlow",
+                custom_message=custom_message,
+            )
+        except Exception as e:
+            logger.error(f"Failed to send AI interview invite email to {candidate_email}: {e}")
+
+        return session
+
+    async def get_config_invitations(
+        self,
+        config_id: UUID,
+        tenant_id: UUID,
+    ) -> List[AIInterviewSession]:
+        """Get all candidate sessions for a given config."""
+        result = await self.db.execute(
+            select(AIInterviewSession).where(
+                and_(
+                    AIInterviewSession.config_id == config_id,
+                    AIInterviewSession.tenant_id == tenant_id,
+                )
+            ).order_by(AIInterviewSession.created_at.desc())
+        )
+        return list(result.scalars().all())
+
+    async def list_published_jds(self, tenant_id: UUID) -> List[Dict[str, Any]]:
+        """List published JDs for interview creation."""
+        from app.models.job_description import JobDescription, JDStatus
+
+        result = await self.db.execute(
+            select(JobDescription).where(
+                and_(
+                    JobDescription.tenant_id == tenant_id,
+                    JobDescription.status == JDStatus.PUBLISHED,
+                )
+            ).order_by(JobDescription.created_at.desc())
+        )
+        jds = result.scalars().all()
+        return [
+            {
+                "id": str(jd.id),
+                "title": jd.title,
+                "department": jd.department,
+                "location": jd.location,
+                "job_level": jd.job_level,
+                "must_have_skills": jd.must_have_skills or [],
+                "nice_to_have_skills": jd.nice_to_have_skills or [],
+                "experience_min": jd.experience_min,
+                "experience_max": jd.experience_max,
+                "created_at": jd.created_at.isoformat() if jd.created_at else None,
+            }
+            for jd in jds
+        ]
+
+    # ==========================================
+    # VERSION HISTORY
+    # ==========================================
+
+    async def _create_version_history(
+        self,
+        config: AIInterviewSession,
+        user_id: Optional[UUID] = None,
+        change_summary: str = "",
+    ) -> None:
+        """Create a version history snapshot of the current config state."""
+        try:
+            vh = AIInterviewVersionHistory(
+                config_id=config.id,
+                version=config.version or 1,
+                jd_id=config.jd_id,
+                jd_title=config.jd_title,
+                position=config.position,
+                interview_type=config.interview_type.value if hasattr(config.interview_type, 'value') else str(config.interview_type) if config.interview_type else None,
+                duration_minutes=config.duration_minutes,
+                total_questions=config.total_questions,
+                rounds_config=config.rounds_config,
+                recording_enabled=config.recording_enabled,
+                ai_voice_language=config.ai_voice_language,
+                custom_questions=config.custom_questions,
+                special_instructions=config.special_instructions,
+                status=config.status.value if hasattr(config.status, 'value') else str(config.status),
+                changed_by=user_id,
+                change_summary=change_summary,
+            )
+            self.db.add(vh)
+            await self.db.commit()
+        except Exception as e:
+            logger.warning(f"Failed to create version history: {e}")
+            try:
+                await self.db.rollback()
+            except Exception:
+                pass
+
+    async def get_version_history(
+        self,
+        config_id: UUID,
+        tenant_id: UUID,
+    ) -> List[AIInterviewVersionHistory]:
+        """Get version history for a config, ordered by version descending."""
+        # Verify config belongs to tenant
+        config = await self.get_by_id(config_id, tenant_id)
+        if not config:
+            raise ValueError("AI Interview config not found")
+
+        result = await self.db.execute(
+            select(AIInterviewVersionHistory).where(
+                AIInterviewVersionHistory.config_id == config_id
+            ).order_by(AIInterviewVersionHistory.version.desc())
+        )
+        return list(result.scalars().all())
+
+    # ==========================================
+    # ARCHIVE / UNARCHIVE
+    # ==========================================
+
+    async def archive_config(
+        self,
+        config_id: UUID,
+        tenant_id: UUID,
+    ) -> AIInterviewSession:
+        """Archive an AI interview config."""
+        config = await self.get_by_id(config_id, tenant_id)
+        if not config:
+            raise ValueError("AI Interview config not found")
+
+        if config.status == AIInterviewStatus.ARCHIVED:
+            raise ValueError("Config is already archived")
+
+        config.status = AIInterviewStatus.ARCHIVED
+        config.version = (config.version or 1) + 1
+        config.updated_at = datetime.utcnow()
+        await self.db.commit()
+
+        await self._create_version_history(config, None, "Config archived")
+
+        return config
+
+    async def unarchive_config(
+        self,
+        config_id: UUID,
+        tenant_id: UUID,
+    ) -> AIInterviewSession:
+        """Unarchive an AI interview config (restore to draft)."""
+        config = await self.get_by_id(config_id, tenant_id)
+        if not config:
+            raise ValueError("AI Interview config not found")
+
+        if config.status != AIInterviewStatus.ARCHIVED:
+            raise ValueError("Config is not archived")
+
+        config.status = AIInterviewStatus.DRAFT
+        config.version = (config.version or 1) + 1
+        config.updated_at = datetime.utcnow()
+        await self.db.commit()
+
+        await self._create_version_history(config, None, "Config unarchived (restored to draft)")
+
+        return config
+
+    # ==========================================
+    # CLONE
+    # ==========================================
+
+    async def clone_config(
+        self,
+        config_id: UUID,
+        tenant_id: UUID,
+        user_id: UUID,
+        new_title: Optional[str] = None,
+    ) -> AIInterviewSession:
+        """Duplicate an AI interview config as a new draft."""
+        config = await self.get_by_id(config_id, tenant_id)
+        if not config:
+            raise ValueError("AI Interview config not found")
+
+        await self._ensure_tables()
+        token = uuid4()
+
+        title = new_title or f"{config.jd_title or config.position or 'Untitled'} (Copy)"
+
+        clone = AIInterviewSession(
+            tenant_id=tenant_id,
+            created_by=user_id,
+            jd_id=config.jd_id,
+            jd_title=title,
+            jd_experience_level=config.jd_experience_level,
+            jd_must_have_skills=config.jd_must_have_skills,
+            rounds_config=config.rounds_config,
+            candidate_name="",
+            candidate_email="",
+            position=config.position,
+            interview_type=config.interview_type,
+            duration_minutes=config.duration_minutes,
+            total_questions=config.total_questions,
+            recording_enabled=config.recording_enabled,
+            send_email_reminder=config.send_email_reminder,
+            enable_ai_analysis=config.enable_ai_analysis,
+            ai_voice_language=config.ai_voice_language,
+            custom_questions=config.custom_questions,
+            special_instructions=config.special_instructions,
+            interview_token=token,
+            interview_link=f"/ai-interview/{token}",
+            status=AIInterviewStatus.DRAFT,
+            version=1,
+        )
+        self.db.add(clone)
+        await self.db.commit()
+
+        await self._create_version_history(clone, user_id, f"Cloned from config {config_id}")
+
+        return clone
+
+    # ==========================================
+    # COMBINED AUDIT TRAIL
+    # ==========================================
+
+    async def get_combined_audit_trail(
+        self,
+        tenant_id: UUID,
+        category: Optional[str] = None,
+        config_id: Optional[UUID] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 50,
+    ) -> Dict[str, Any]:
+        """Get combined audit trail: lifecycle events from audit_logs + candidate activity from sessions."""
+        from app.models.audit import AuditLog, AuditAction
+
+        activities = []
+        lifecycle_count = 0
+        candidate_count = 0
+
+        # 1. Lifecycle events from audit_logs
+        if category in (None, "all", "config_lifecycle"):
+            ai_actions = [
+                AuditAction.AI_INTERVIEW_CREATE,
+                AuditAction.AI_INTERVIEW_UPDATE,
+                AuditAction.AI_INTERVIEW_DELETE,
+                AuditAction.AI_INTERVIEW_PUBLISH,
+                AuditAction.AI_INTERVIEW_ARCHIVE,
+                AuditAction.AI_INTERVIEW_UNARCHIVE,
+                AuditAction.AI_INTERVIEW_CLONE,
+                AuditAction.AI_INTERVIEW_INVITE,
+            ]
+            audit_query = select(AuditLog).where(
+                and_(
+                    AuditLog.tenant_id == tenant_id,
+                    AuditLog.action.in_(ai_actions),
+                )
+            )
+            if config_id:
+                audit_query = audit_query.where(AuditLog.entity_id == config_id)
+
+            audit_result = await self.db.execute(
+                audit_query.order_by(AuditLog.created_at.desc()).limit(200)
+            )
+            audit_logs = audit_result.scalars().all()
+            lifecycle_count = len(audit_logs)
+
+            action_titles = {
+                "ai_interview_create": "AI Interview Created",
+                "ai_interview_update": "AI Interview Updated",
+                "ai_interview_delete": "AI Interview Deleted",
+                "ai_interview_publish": "AI Interview Published",
+                "ai_interview_archive": "AI Interview Archived",
+                "ai_interview_unarchive": "AI Interview Unarchived",
+                "ai_interview_clone": "AI Interview Cloned",
+                "ai_interview_invite": "Candidate Invited",
+            }
+
+            for log in audit_logs:
+                action_val = log.action.value if hasattr(log.action, 'value') else str(log.action)
+                details = log.details or {}
+                activities.append({
+                    "id": str(log.id),
+                    "category": "config_lifecycle",
+                    "activity_type": action_val,
+                    "title": action_titles.get(action_val, action_val),
+                    "description": details.get("description", f"{action_val} performed"),
+                    "config_id": str(log.entity_id) if log.entity_id else None,
+                    "config_title": details.get("config_title"),
+                    "jd_title": details.get("jd_title"),
+                    "actor_name": details.get("actor_name"),
+                    "candidate_name": details.get("candidate_name"),
+                    "candidate_email": details.get("candidate_email"),
+                    "score": None,
+                    "timestamp": log.created_at.isoformat() if log.created_at else None,
+                    "details": details,
+                })
+
+        # 2. Candidate activity from child sessions
+        if category in (None, "all", "candidate_activity"):
+            child_query = select(AIInterviewSession).where(
+                and_(
+                    AIInterviewSession.tenant_id == tenant_id,
+                    AIInterviewSession.config_id.isnot(None),
+                )
+            )
+            if config_id:
+                child_query = child_query.where(AIInterviewSession.config_id == config_id)
+
+            child_result = await self.db.execute(
+                child_query.order_by(AIInterviewSession.created_at.desc()).limit(200)
+            )
+            children = child_result.scalars().all()
+            candidate_count = len(children)
+
+            for child in children:
+                status_val = child.status.value if hasattr(child.status, 'value') else str(child.status)
+                activity_map = {
+                    "invited": ("candidate_invited", "Candidate Invited"),
+                    "consent_pending": ("candidate_invited", "Candidate Invited"),
+                    "system_check": ("candidate_started", "System Check"),
+                    "in_progress": ("candidate_started", "Interview Started"),
+                    "completed": ("candidate_completed", "Interview Completed"),
+                    "cancelled": ("candidate_cancelled", "Interview Cancelled"),
+                    "expired": ("candidate_expired", "Interview Expired"),
+                }
+                activity_type, title = activity_map.get(status_val, ("candidate_invited", "Candidate Activity"))
+
+                activities.append({
+                    "id": f"session-{child.id}",
+                    "category": "candidate_activity",
+                    "activity_type": activity_type,
+                    "title": title,
+                    "description": f"{child.candidate_name or 'Unknown'} - {title}",
+                    "config_id": str(child.config_id) if child.config_id else None,
+                    "config_title": child.jd_title,
+                    "jd_title": child.jd_title,
+                    "actor_name": None,
+                    "candidate_name": child.candidate_name,
+                    "candidate_email": child.candidate_email,
+                    "score": float(child.score) if child.score is not None else None,
+                    "timestamp": (child.completed_at or child.started_at or child.created_at).isoformat() if (child.completed_at or child.started_at or child.created_at) else None,
+                    "details": {
+                        "status": status_val,
+                        "duration_minutes": child.duration_minutes,
+                    },
+                })
+
+        # Sort combined by timestamp desc
+        activities.sort(key=lambda x: x.get("timestamp") or "", reverse=True)
+
+        # Paginate
+        total = len(activities)
+        start = (page - 1) * page_size
+        end = start + page_size
+        page_items = activities[start:end]
+
+        return {
+            "items": page_items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_lifecycle_events": lifecycle_count,
+            "total_candidate_events": candidate_count,
+        }

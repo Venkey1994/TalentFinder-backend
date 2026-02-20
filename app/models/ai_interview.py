@@ -1,8 +1,9 @@
 """
 AI Interview Models
 """
-from sqlalchemy import Column, String, Boolean, Integer, DateTime, Text, Enum, DECIMAL
+from sqlalchemy import Column, String, Boolean, Integer, ForeignKey, DateTime, Text, Enum, DECIMAL
 from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.orm import relationship
 from datetime import datetime
 import uuid
 import enum
@@ -12,6 +13,7 @@ from app.database import Base
 
 class AIInterviewStatus(str, enum.Enum):
     DRAFT = "draft"
+    PUBLISHED = "published"
     SCHEDULED = "scheduled"
     INVITED = "invited"
     CONSENT_PENDING = "consent_pending"
@@ -20,6 +22,7 @@ class AIInterviewStatus(str, enum.Enum):
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     EXPIRED = "expired"
+    ARCHIVED = "archived"
 
 
 class AIInterviewType(str, enum.Enum):
@@ -38,12 +41,30 @@ class AIInterviewSession(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     tenant_id = Column(UUID(as_uuid=True), nullable=False, index=True)
 
-    candidate_name = Column(String(255), nullable=False)
-    candidate_email = Column(String(255), nullable=False)
-    position = Column(String(255), nullable=False)
+    # JD link (optional for backward compat)
+    jd_id = Column(UUID(as_uuid=True), ForeignKey("job_descriptions.id", ondelete="SET NULL"), nullable=True)
+
+    # Candidate resume link (optional — lookup by email if not set)
+    resume_id = Column(UUID(as_uuid=True), ForeignKey("resumes.id", ondelete="SET NULL"), nullable=True)
+
+    # JD metadata snapshot (captured at creation time)
+    jd_title = Column(String(255), nullable=True)
+    jd_experience_level = Column(String(50), nullable=True)
+    jd_must_have_skills = Column(JSONB, nullable=True)
+
+    # Multi-round configuration (JSONB list of round definitions)
+    rounds_config = Column(JSONB, nullable=True)
+
+    # Config-first support: configs have no candidate, child sessions reference parent config
+    config_id = Column(UUID(as_uuid=True), ForeignKey("ai_interview_sessions.id", ondelete="SET NULL"), nullable=True)
+
+    candidate_name = Column(String(255), nullable=True, default="")
+    candidate_email = Column(String(255), nullable=True, default="")
+    position = Column(String(255), nullable=True, default="")
     interview_type = Column(Enum(AIInterviewType, native_enum=False), default=AIInterviewType.TECHNICAL)
     duration_minutes = Column(Integer, default=30)
     total_questions = Column(Integer, default=15)
+    version = Column(Integer, default=1)
     status = Column(Enum(AIInterviewStatus, native_enum=False), default=AIInterviewStatus.DRAFT)
 
     # Interview link
@@ -77,6 +98,16 @@ class AIInterviewSession(Base):
     score = Column(DECIMAL(5, 2))
     ai_evaluation = Column(JSONB, default=dict)
 
+    # AI Engine results
+    conversation_transcript = Column(JSONB, default=list)
+    recording_file_path = Column(Text)
+    recording_duration_seconds = Column(Integer)
+
+    # Proctoring tracking
+    tab_switch_count = Column(Integer, default=0)
+    copy_paste_count = Column(Integer, default=0)
+    proctoring_violations = Column(JSONB, default=list)
+
     # Invitation tracking
     invitation_sent = Column(Boolean, default=False)
     reminder_sent_at = Column(DateTime)
@@ -89,6 +120,10 @@ class AIInterviewSession(Base):
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # Relationships
+    job_description = relationship("JobDescription")
+    resume = relationship("Resume", foreign_keys=[resume_id])
 
 
 class AIInterviewInvitation(Base):
@@ -105,6 +140,34 @@ class AIInterviewInvitation(Base):
     email_sent_at = Column(DateTime)
     sent_by = Column(UUID(as_uuid=True))
 
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AIInterviewVersionHistory(Base):
+    __tablename__ = "ai_interview_version_history"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    config_id = Column(UUID(as_uuid=True), ForeignKey("ai_interview_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    version = Column(Integer, nullable=False)
+
+    # Snapshot fields
+    jd_id = Column(UUID(as_uuid=True), nullable=True)
+    jd_title = Column(String(255), nullable=True)
+    position = Column(String(255), nullable=True)
+    interview_type = Column(String(50), nullable=True)
+    duration_minutes = Column(Integer, nullable=True)
+    total_questions = Column(Integer, nullable=True)
+    rounds_config = Column(JSONB, nullable=True)
+    recording_enabled = Column(Boolean, nullable=True)
+    ai_voice_language = Column(String(50), nullable=True)
+    custom_questions = Column(JSONB, nullable=True)
+    special_instructions = Column(Text, nullable=True)
+    status = Column(String(50), nullable=True)
+
+    # Metadata
+    changed_by = Column(UUID(as_uuid=True), nullable=True)
+    changed_by_name = Column(String(255), nullable=True)
+    change_summary = Column(String(500), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 

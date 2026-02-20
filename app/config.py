@@ -68,6 +68,40 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "text-embedding-3-large"
     LLM_MODEL: str = "gpt-4o-mini"
 
+    # ── AI Interview Engine ──────────────────────────────────────
+    AI_INTERVIEW_ENABLED: bool = True
+
+    # LLM Provider & Models
+    GROQ_API_KEY: Optional[str] = None
+    AI_LLM_PROVIDER: str = "groq"                        # "groq" or "openai"
+    AI_LLM_MODEL_GROQ: str = "llama-3.3-70b-versatile"
+    AI_LLM_MODEL_OPENAI: str = "gpt-4o"
+    AI_LLM_MAX_TOKENS: int = 300
+    AI_LLM_TEMPERATURE: float = 0.7
+
+    # ASR (Speech-to-Text)
+    AI_ASR_MODEL: str = ""
+    AI_ASR_SAMPLE_RATE: int = 16000                       # Hz — must match frontend capture rate
+    AI_ASR_CHUNK_MS: int = 200                            # Audio chunk duration sent to ASR
+
+    # TTS (Text-to-Speech)
+    AI_TTS_MODEL: str = "tts-1"                           # tts-1, tts-1-hd, gpt-4o-mini-tts
+    AI_TTS_VOICE: str = "nova"                            # alloy, echo, fable, onyx, nova, shimmer
+    AI_TTS_SAMPLE_RATE: int = 24000                       # Hz — playback sample rate
+    AI_TTS_CHUNK_MS: int = 250                            # Audio chunk duration for streaming
+
+    # Voice Activity Detection (sent to frontend microphone)
+    AI_SILENCE_THRESHOLD: float = 0.03                    # Min audio level to count as speech
+    AI_SILENCE_DURATION_MS: int = 2000                    # Silence ms before auto end-turn
+
+    # LLM → TTS Sentence Batching
+    AI_MIN_SENTENCE_LENGTH: int = 20                      # Min chars before sending to TTS
+    AI_MIN_TTS_LENGTH: int = 40                           # Min char buffer for TTS sentence flush
+
+    # Interview Closing Conditions
+    AI_MAX_QUESTIONS: int = 15                            # End interview after N questions
+    AI_MAX_DURATION_MINUTES: int = 30                     # End interview after N minutes
+
     # Redis (for Celery)
     REDIS_URL: str = ""  # Optional: Set in .env for background tasks
 
