@@ -3510,6 +3510,12 @@ async def get_result_details(
         "candidate_insights": assessment_result.candidate_insights if assessment_result else None,
         "hiring_recommendation": assessment_result.hiring_recommendation if assessment_result else None,
         "proctoring_stats": proctoring_stats,  # Violation counts
+        # AS-09/AS-83: AI Generation Audit Trail
+        "ai_generation_audit": {
+            "ai_model_version": attempt.ai_model_version,
+            "questions_generated_at": attempt.questions_generated_at.isoformat() if attempt.questions_generated_at else None,
+            "generation_params": attempt.ai_generation_params,
+        },
     }
 
 

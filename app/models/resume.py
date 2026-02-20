@@ -160,6 +160,7 @@ class ResumeUploadItem(Base):
     batch_id = Column(UUID(as_uuid=True), nullable=False)  # No FK to avoid cross-schema issues
     resume_id = Column(UUID(as_uuid=True))  # No FK to avoid cross-schema issues
     file_name = Column(String(255), nullable=False)
+    file_path = Column(Text)  # S3/local path — used to clean up failed files on next batch
     status = Column(String(20), default="pending")
     error_message = Column(Text)
     candidate_name = Column(String(255))

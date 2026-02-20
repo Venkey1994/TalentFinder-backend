@@ -83,6 +83,7 @@ class UserCreate(BaseModel):
     # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
     can_view_dashboard: bool = True
     can_view_support: bool = True
+    must_reset_password: bool = False  # True for invite-created users (no password supplied)
 
     @field_validator('email', mode='before')
     @classmethod

@@ -1445,6 +1445,51 @@ async def upload_bulk_resumes(
 
     resume_service = ResumeService(db)
 
+    # Clean up previous completed batches:
+    # 1. Delete S3 files for any failed items from old batches
+    # 2. Delete all old completed batch records
+    try:
+        from sqlalchemy import select as sa_select
+        from app.models.resume import ResumeUploadBatch, ResumeUploadItem as UploadItem
+        from app.utils.storage_helper import get_storage_helper as _get_storage_helper
+
+        old_batches_result = await db.execute(
+            sa_select(ResumeUploadBatch).where(
+                ResumeUploadBatch.tenant_id == current_user.tenant_id,
+                ResumeUploadBatch.pending == 0,
+            )
+        )
+        old_batches = old_batches_result.scalars().all()
+        old_batch_ids = [b.id for b in old_batches]
+
+        if old_batch_ids:
+            # Find failed items with stored S3 paths and delete them
+            failed_items_result = await db.execute(
+                sa_select(UploadItem).where(
+                    UploadItem.batch_id.in_(old_batch_ids),
+                    UploadItem.status == "error",
+                    UploadItem.file_path.isnot(None),
+                )
+            )
+            failed_items = failed_items_result.scalars().all()
+            if failed_items:
+                _storage = _get_storage_helper()
+                for item in failed_items:
+                    try:
+                        _storage.delete_file(item.file_path)
+                        print(f"[CLEANUP] Deleted old failed S3 file: {item.file_path}")
+                    except Exception as _e:
+                        print(f"[CLEANUP] Could not delete {item.file_path}: {_e}")
+
+            # Delete old batch items and batch records
+            from sqlalchemy import delete as sa_delete
+            await db.execute(sa_delete(UploadItem).where(UploadItem.batch_id.in_(old_batch_ids)))
+            await db.execute(sa_delete(ResumeUploadBatch).where(ResumeUploadBatch.id.in_(old_batch_ids)))
+            await db.commit()
+            print(f"[CLEANUP] Removed {len(old_batches)} old batch(es) before new upload")
+    except Exception as _cleanup_err:
+        print(f"[CLEANUP] Non-critical cleanup error: {_cleanup_err}")
+
     # Create batch
     batch = await resume_service.create_upload_batch(
         tenant_id=current_user.tenant_id,
@@ -1507,6 +1552,7 @@ async def upload_bulk_resumes(
         batch_item = ResumeUploadItem(
             batch_id=batch.id,
             file_name=file.filename,
+            file_path=file_path,
             status="pending",
         )
         db.add(batch_item)
@@ -1546,13 +1592,15 @@ async def upload_bulk_resumes(
             )
 
     # Log bulk upload batch creation to audit trail
+    # NOTE: units_consumed=0 here because individual Celery tasks log 1 RU each
+    # Setting units here too would cause double-counting in the audit trail UI
     from app.models.audit import AuditAction
     try:
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            action=AuditAction.RESUME_UPLOAD,
+            action=AuditAction.RESUME_BULK_UPLOADED,
             entity_type="resume_batch",
             entity_id=batch.id,
             details={
@@ -1564,8 +1612,8 @@ async def upload_bulk_resumes(
                 "batch_name": f"Bulk Upload - {len(valid_files)} files",
             },
             ip_address=get_client_ip(request),
-            units_consumed=len(valid_files),
-            unit_type="RU",
+            units_consumed=0,
+            unit_type=None,
             auto_commit=True,
         )
     except Exception as e:
