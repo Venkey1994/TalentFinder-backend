@@ -1108,6 +1108,11 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # If attempt is marked completed but candidate never answered any questions,
             # this was a false completion (e.g., from a bug or error during previous flow).
             # Auto-reset so the candidate can actually take the assessment.
+            #
+            # IMPORTANT: Only reset if questions were NEVER generated (has_questions=False).
+            # If questions were generated but none answered, the candidate opened the
+            # assessment and the timer expired — that is a LEGITIMATE completion and
+            # must NOT be reset.
             if attempt and attempt.completed_at and attempt_status == "completed":
                 answered_check = await db.execute(
                     select(AssessmentQuizAns)
@@ -1123,8 +1128,8 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 )
                 has_any_answer = answered_check.scalar_one_or_none() is not None
 
-                if not has_any_answer:
-                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given, resetting")
+                if not has_any_answer and not has_questions:
+                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given and no questions generated, resetting")
                     # Reset the attempt - clear completion and start markers
                     attempt.completed_at = None
                     attempt.time_spent_seconds = None
@@ -4959,7 +4964,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 severity = "medium"
             elif event.event_type in ["camera_disabled", "microphone_disabled", "screen_share_stopped"]:
                 severity = "high"
-            elif event.event_type in ["camera_obstructed", "multiple_voices"]:
+            elif event.event_type in ["camera_obstructed", "multiple_voices", "multiple_faces"]:
                 severity = "high"
             elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
                 severity = "high"
@@ -5021,7 +5026,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 attempt.proctoring_violations = violations
 
             # New proctoring events
-            elif event.event_type in ["voice_detected", "multiple_voices"]:
+            elif event.event_type in ["voice_detected", "multiple_voices", "multiple_faces"]:
                 violations = attempt.proctoring_violations or []
                 violations.append({
                     "type": event.event_type,
