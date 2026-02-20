@@ -886,7 +886,8 @@ class TenantUserService:
                                    can_view_usage_granular, can_manage_usage,
                                    can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db,
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
-                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access)
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access,
+                                   must_reset_password)
                 VALUES (:id, :email, :password_hash, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
@@ -903,7 +904,8 @@ class TenantUserService:
                         :can_view_usage_granular, :can_manage_usage,
                         :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db,
                         :can_view_scoring, :can_run_scoring, :can_run_ai_interviews,
-                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access)
+                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access,
+                        :must_reset_password)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -977,6 +979,7 @@ class TenantUserService:
                 "can_bulk_operations": permissions.get("can_bulk_operations", False),
                 "can_export": permissions.get("can_export", False),
                 "can_api_access": permissions.get("can_api_access", False),
+                "must_reset_password": getattr(data, 'must_reset_password', False),
             }
             print(f"[DEBUG] Storing HASH in BOTH columns: password and password_hash (for compatibility)")
         elif has_password_hash_col:
@@ -999,7 +1002,8 @@ class TenantUserService:
                                    can_view_usage_granular, can_manage_usage,
                                    can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db,
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
-                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access)
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access,
+                                   must_reset_password)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
@@ -1016,7 +1020,8 @@ class TenantUserService:
                         :can_view_usage_granular, :can_manage_usage,
                         :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db,
                         :can_view_scoring, :can_run_scoring, :can_run_ai_interviews,
-                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access)
+                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access,
+                        :must_reset_password)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -1090,6 +1095,7 @@ class TenantUserService:
                 "can_bulk_operations": permissions.get("can_bulk_operations", False),
                 "can_export": permissions.get("can_export", False),
                 "can_api_access": permissions.get("can_api_access", False),
+                "must_reset_password": getattr(data, 'must_reset_password', False),
             }
             print(f"[DEBUG] Storing hash in {pwd_col}")
         else:
@@ -1111,7 +1117,8 @@ class TenantUserService:
                                    can_view_usage_granular, can_manage_usage,
                                    can_view_internal_db, can_create_internal_db, can_update_internal_db, can_delete_internal_db,
                                    can_view_scoring, can_run_scoring, can_run_ai_interviews,
-                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access)
+                                   can_view_ai_match, can_run_ai_match, can_bulk_operations, can_export, can_api_access,
+                                   must_reset_password)
                 VALUES (:id, :email, :password_hash, :full_name, :phone, :role, :permissions, :is_active, :created_at, :updated_at,
                         :can_create_jd, :can_manage_jd, :can_upload_resumes, :can_view_resumes, :can_access_internal_db,
                         :can_create_assessments, :can_view_analytics, :can_manage_settings, :can_manage_users,
@@ -1128,7 +1135,8 @@ class TenantUserService:
                         :can_view_usage_granular, :can_manage_usage,
                         :can_view_internal_db, :can_create_internal_db, :can_update_internal_db, :can_delete_internal_db,
                         :can_view_scoring, :can_run_scoring, :can_run_ai_interviews,
-                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access)
+                        :can_view_ai_match, :can_run_ai_match, :can_bulk_operations, :can_export, :can_api_access,
+                        :must_reset_password)
                 RETURNING id, email, full_name, phone, role, permissions, is_active, created_at
             """
             params = {
@@ -1202,6 +1210,7 @@ class TenantUserService:
                 "can_bulk_operations": permissions.get("can_bulk_operations", False),
                 "can_export": permissions.get("can_export", False),
                 "can_api_access": permissions.get("can_api_access", False),
+                "must_reset_password": getattr(data, 'must_reset_password', False),
             }
             print(f"[DEBUG] Storing hash in password column")
 

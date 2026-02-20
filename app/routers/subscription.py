@@ -501,8 +501,110 @@ async def get_usage_history(
 
 
 # ============================================================
-# PLAN SELECTION / STRIPE SIMULATION ENDPOINT
+# PLAN SELECTION / RAZORPAY PAYMENT ENDPOINT
 # ============================================================
+
+class CreateSubscriptionOrderRequest(BaseModel):
+    """Request to create a Razorpay order for plan upgrade"""
+    plan_id: int
+    billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
+
+
+@router.post("/{tenant_id}/create-order")
+async def create_subscription_order(
+    tenant_id: str,
+    request: CreateSubscriptionOrderRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create a Razorpay order for plan upgrade.
+    Requires authentication — user must own the tenant.
+    """
+    import uuid as uuid_module
+
+    # Verify tenant matches current user
+    if str(current_user.tenant_id) != tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot modify another tenant's subscription"
+        )
+
+    # Get plan details from Admin API
+    plan_data = None
+    if not ADMIN_API_URL:
+        raise HTTPException(status_code=503, detail="Admin API URL not configured")
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+            response = await client.get(f"{ADMIN_API_URL}/public/plans")
+            if response.status_code == 200:
+                api_data = response.json()
+                data = api_data.get("data", api_data)
+                plans_list = data.get("plans", []) if isinstance(data, dict) else data
+
+                for grouped_plan in plans_list:
+                    if not isinstance(grouped_plan, dict):
+                        continue
+                    billing_options = grouped_plan.get("billing_options", {})
+                    monthly_plan = billing_options.get("monthly")
+                    annual_plan = billing_options.get("annual")
+
+                    matched = None
+                    if monthly_plan and monthly_plan.get("id") == request.plan_id:
+                        matched = monthly_plan
+                    elif annual_plan and annual_plan.get("id") == request.plan_id:
+                        matched = annual_plan
+                    elif grouped_plan.get("id") == request.plan_id:
+                        matched = grouped_plan
+
+                    if matched:
+                        plan_data = {
+                            "id": matched["id"],
+                            "plan_name": matched.get("plan_name") or grouped_plan.get("plan_name", "Unknown"),
+                            "base_price": matched.get("base_price") or matched.get("monthly_price") or 0,
+                            "currency": matched.get("currency", "INR"),
+                        }
+                        break
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Failed to fetch plans: {str(e)}")
+
+    if not plan_data:
+        raise HTTPException(status_code=404, detail=f"Plan with ID {request.plan_id} not found")
+
+    total_amount = int(plan_data["base_price"])
+    if total_amount <= 0:
+        raise HTTPException(status_code=400, detail="Plan has no price set")
+
+    amount_paise = total_amount * 100
+    currency = plan_data.get("currency", "INR")
+    receipt = f"upgrade_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
+
+    from app.services.razorpay_service import get_razorpay_service
+    rz = get_razorpay_service()
+    order = rz.create_order(
+        amount_paise=amount_paise,
+        currency=currency,
+        receipt=receipt,
+        notes={
+            "tenant_id": tenant_id,
+            "plan_id": str(request.plan_id),
+            "billing_interval": request.billing_interval,
+            "flow": "upgrade",
+        },
+    )
+
+    print(f"[SUBSCRIPTION-ORDER] Created order {order['id']} for {amount_paise} paise")
+
+    return {
+        "order_id": order["id"],
+        "amount": amount_paise,
+        "currency": currency,
+        "key_id": rz.key_id,
+        "plan_name": plan_data.get("plan_name"),
+        "plan_id": request.plan_id,
+    }
+
 
 class SelectPlanRequest(BaseModel):
     """Request to select/upgrade a plan"""
@@ -512,6 +614,10 @@ class SelectPlanRequest(BaseModel):
     external_transaction_id: Optional[str] = None
     billing_interval: str = "MONTHLY"  # MONTHLY or ANNUAL
     force_immediate: bool = False  # If true with T&C acceptance, apply immediately
+    # Razorpay payment fields
+    razorpay_payment_id: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
+    razorpay_signature: Optional[str] = None
 
 
 class ApplyQueuedUpgradeRequest(BaseModel):
@@ -529,10 +635,10 @@ async def select_plan(
     _: CurrentUser = Depends(block_billing_manager_write),  # RBAC03: Block Billing Manager
 ):
     """
-    Select/Upgrade a plan - Simulates Stripe payment flow.
+    Select/Upgrade a plan - Razorpay payment flow.
 
     This endpoint:
-    1. Simulates a successful Stripe payment
+    1. Verifies Razorpay payment signature (if provided)
     2. If tenant has active paid plan:
        - Queues the upgrade for when current plan expires
        - Returns queued upgrade details
@@ -699,9 +805,34 @@ async def select_plan(
         total_amount = int(plan_data["base_price"])
         print(f"[SELECT-PLAN] Using price from Admin API: {total_amount} {plan_data.get('currency', 'INR')}")
 
+        # Razorpay payment verification
+        razorpay_payment_id = request.razorpay_payment_id
+        razorpay_order_id = request.razorpay_order_id
+        razorpay_signature = request.razorpay_signature
+
+        if razorpay_payment_id and razorpay_order_id and razorpay_signature:
+            from app.services.razorpay_service import get_razorpay_service
+            rz = get_razorpay_service()
+            is_valid = rz.verify_payment_signature(
+                order_id=razorpay_order_id,
+                payment_id=razorpay_payment_id,
+                signature=razorpay_signature,
+            )
+            if not is_valid:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Payment verification failed. Signature is invalid."
+                )
+            payment_ref = razorpay_payment_id
+            print(f"[SELECT-PLAN] Razorpay signature verified: {razorpay_payment_id}")
+        else:
+            # Free plan, trial, or backward compatibility
+            payment_ref = f"pay_{uuid.uuid4().hex[:24]}"
+            razorpay_order_id = None
+            print(f"[SELECT-PLAN] No Razorpay fields, using generated ref: {payment_ref}")
+
         # Generate transaction IDs
-        stripe_payment_intent = f"pi_{uuid.uuid4().hex[:24]}"
-        stripe_subscription_id = f"sub_{uuid.uuid4().hex[:24]}"
+        subscription_ref = f"sub_{uuid.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
         now = datetime.utcnow()
 
@@ -771,7 +902,7 @@ async def select_plan(
                             "payment_amount": total_amount,
                             "payment_currency": plan_data["currency"],
                             "payment_id": f"txn_{uuid.uuid4().hex[:16]}",
-                            "external_payment_id": stripe_payment_intent,
+                            "external_payment_id": payment_ref,
                             "billing_interval": request.billing_interval,
                             "isolation_type": "DATABASE" if request.database_per_tenant else "SCHEMA",
                             "auto_apply_date": plan_expiry_date,
@@ -779,7 +910,7 @@ async def select_plan(
                             "extra_data": json.dumps({
                                 "schema_per_tenant": request.schema_per_tenant,
                                 "database_per_tenant": request.database_per_tenant,
-                                "stripe_subscription_id": stripe_subscription_id,
+                                "subscription_ref": subscription_ref,
                                 "invoice_number": invoice_number,
                             }),
                             "now": now,
@@ -796,7 +927,7 @@ async def select_plan(
                                     "tenant_id": str(tenant_id),
                                     "new_plan_id": request.plan_id,
                                     "reason": f"User upgrade from {current_plan_name} to {plan_data['plan_name']}",
-                                    "notes": f"Payment: {stripe_payment_intent}, Billing: {request.billing_interval}",
+                                    "notes": f"Payment: {payment_ref}, Billing: {request.billing_interval}",
                                     "acknowledged_features": list(plan_data.get("quotas", {}).keys()) if plan_data.get("quotas") else None,
                                     # Payment details for the queued upgrade
                                     "payment_amount": total_amount,
@@ -858,7 +989,7 @@ async def select_plan(
                             "tenant_id": current_user.tenant_id,
                             "invoice_number": invoice_number,
                             "transaction_id": f"txn_{uuid.uuid4().hex[:16]}",
-                            "external_transaction_id": stripe_payment_intent,
+                            "external_transaction_id": payment_ref,
                             "amount": total_amount,
                             "currency": plan_data["currency"],
                             "total_amount": total_amount,
@@ -919,6 +1050,58 @@ async def select_plan(
             except Exception as notif_err:
                 print(f"[SELECT-PLAN] Warning: Could not send queued upgrade notification: {notif_err}")
 
+            # Log audit entry for queued plan upgrade (tenant DB)
+            try:
+                from app.tenant_db import TenantDatabaseManager
+                async with TenantDatabaseManager.get_tenant_session_with_schema(
+                    current_user.database_name,
+                    current_user.schema_name,
+                    current_user.database_host,
+                    current_user.database_port,
+                    current_user.isolation_type or "DATABASE",
+                ) as audit_db:
+                    import uuid as audit_uuid
+                    audit_details = {
+                        "event": "plan_purchase_queued",
+                        "current_plan_id": current_plan_id,
+                        "current_plan_name": current_plan_name,
+                        "new_plan_id": request.plan_id,
+                        "new_plan_name": plan_data["plan_name"],
+                        "billing_interval": request.billing_interval,
+                        "total_amount": total_amount,
+                        "currency": plan_data["currency"],
+                        "invoice_number": invoice_number,
+                        "payment_intent_id": payment_ref,
+                        "queued_upgrade_id": str(queued_id),
+                        "auto_apply_date": plan_expiry_date.isoformat() if plan_expiry_date else None,
+                        "source": "select_plan",
+                    }
+                    await audit_db.execute(
+                        text("""
+                            INSERT INTO audit_logs (
+                                id, tenant_id, user_id, action, entity_type, entity_id,
+                                details, units_consumed, unit_type, created_at
+                            ) VALUES (
+                                CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
+                                'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                                CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                            )
+                        """),
+                        {
+                            "id": str(audit_uuid.uuid4()),
+                            "tenant_id": str(current_user.tenant_id),
+                            "user_id": str(current_user.id),
+                            "entity_id": str(current_user.tenant_id),
+                            "details": json.dumps(audit_details),
+                        }
+                    )
+                    await audit_db.commit()
+                    print(f"[SELECT-PLAN] Logged queued upgrade audit to tenant DB")
+            except Exception as audit_err:
+                print(f"[SELECT-PLAN] Audit log to tenant DB failed (non-fatal): {audit_err}")
+                import traceback
+                traceback.print_exc()
+
             # Return queued response
             return {
                 "status": "success",
@@ -938,12 +1121,11 @@ async def select_plan(
                     "current_plan_expires": plan_expiry_date.isoformat() + "Z" if plan_expiry_date else None,
                     "message": f"Your upgrade to {plan_data['plan_name']} has been queued. It will automatically apply when your current plan expires on {plan_expiry_date.strftime('%B %d, %Y') if plan_expiry_date else 'expiry date'}. You can also apply it immediately by accepting the terms and conditions.",
                     "invoice_number": invoice_number,
-                    "external_transaction_id": stripe_payment_intent,
-                    "stripe": {
-                        "payment_intent_id": stripe_payment_intent,
-                        "subscription_id": stripe_subscription_id,
-                        "status": "succeeded",
-                        "payment_method": "card",
+                    "external_transaction_id": payment_ref,
+                    "razorpay": {
+                        "payment_id": payment_ref,
+                        "order_id": razorpay_order_id,
+                        "status": "captured",
                     }
                 }
             }
@@ -1009,7 +1191,7 @@ async def select_plan(
                                 plan_expiry_date = :plan_end,
                                 payment_status = 'success',
                                 payment_reference = :payment_ref,
-                                payment_method = 'stripe',
+                                payment_method = 'razorpay',
                                 payment_attempted_at = :now,
                                 max_seats = :max_seats,
                                 max_jobs = :max_jobs,
@@ -1026,7 +1208,7 @@ async def select_plan(
                             "plan_name": plan_data["plan_name"],
                             "plan_start": now,
                             "plan_end": plan_end,
-                            "payment_ref": stripe_payment_intent,
+                            "payment_ref": payment_ref,
                             "now": now,
                             "max_seats": plan_data["quotas"]["max_seats"],
                             "max_jobs": plan_data["quotas"]["max_jobs"],
@@ -1051,7 +1233,7 @@ async def select_plan(
                             ) VALUES (
                                 :tenant_id, :plan_id, :plan_name,
                                 'active', 'active', :plan_start, :plan_end,
-                                'success', :payment_ref, 'stripe', :now,
+                                'success', :payment_ref, 'razorpay', :now,
                                 :max_seats, :max_jobs, :max_ru, :max_rs,
                                 :max_as, :max_aiu, :storage_gb,
                                 :now, :now
@@ -1082,7 +1264,7 @@ async def select_plan(
                             "plan_name": plan_data["plan_name"],
                             "plan_start": now,
                             "plan_end": plan_end,
-                            "payment_ref": stripe_payment_intent,
+                            "payment_ref": payment_ref,
                             "now": now,
                             "max_seats": plan_data["quotas"]["max_seats"],
                             "max_jobs": plan_data["quotas"]["max_jobs"],
@@ -1118,7 +1300,7 @@ async def select_plan(
                             "tenant_id": current_user.tenant_id,
                             "invoice_number": invoice_number,
                             "transaction_id": f"txn_{uuid.uuid4().hex[:16]}",
-                            "external_transaction_id": stripe_payment_intent,
+                            "external_transaction_id": payment_ref,
                             "amount": total_amount,
                             "currency": plan_data["currency"],
                             "total_amount": total_amount,
@@ -1141,6 +1323,50 @@ async def select_plan(
         except Exception as tenant_err:
             print(f"[SELECT-PLAN] Warning: Could not update tenant DB: {tenant_err}")
 
+        # PS02: Send dashboard activation notification EARLY (before external API calls)
+        # This must happen before admin API sync which can raise HTTPException on 400
+        print(f"[SELECT-PLAN] Creating activation notification for tenant {tenant_id}...")
+        try:
+            from app.tenant_db import TenantDatabaseManager as _NotifTDB
+
+            async with _NotifTDB.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            ) as notif_db:
+                notification_service = NotificationService(notif_db)
+                activation_notification_id = await notification_service.create_notification(
+                    tenant_id=UUID(tenant_id),
+                    user_id=current_user.id,
+                    title="Subscription Activated",
+                    message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    type="success",
+                    category="billing",
+                    action_label="View Subscription",
+                    action_url="/subscription/current-plan",
+                )
+                logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
+                print(f"[PS02] Created activation notification {activation_notification_id} in {current_user.database_name}.{current_user.schema_name}")
+
+            # Broadcast via WebSocket for real-time update
+            await ws_manager.broadcast_notification(
+                user_id=str(current_user.id),
+                notification_data={
+                    "id": str(activation_notification_id),
+                    "title": "Subscription Activated",
+                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
+                    "type": "success",
+                    "category": "billing",
+                }
+            )
+        except Exception as notif_err:
+            logger.error(f"[PS02] Failed to create activation notification: {notif_err}")
+            print(f"[PS02] Failed to create activation notification: {notif_err}")
+            import traceback
+            traceback.print_exc()
+
         # POST to external admin API to update subscription there too
         if ADMIN_API_URL:
             try:
@@ -1154,7 +1380,7 @@ async def select_plan(
                         "schema_per_tenant": request.schema_per_tenant,
                         "database_per_tenant": request.database_per_tenant,
                         "isolation_type": "DATABASE" if request.database_per_tenant else "SCHEMA",
-                        "external_transaction_id": stripe_payment_intent,
+                        "external_transaction_id": payment_ref,
                         "total_amount": total_amount,
                         "currency": plan_data["currency"],
                         "plan_start_date": now.isoformat() + "Z",
@@ -1214,8 +1440,8 @@ async def select_plan(
                     ],
                     "previous_plan_id": 1,  # From trial/free
                     "new_plan_id": request.plan_id,
-                    "subscription_id": stripe_subscription_id,
-                    "stripe_invoice_id": invoice_number,
+                    "subscription_id": subscription_ref,
+                    "payment_invoice_id": invoice_number,
                     "metadata": {
                         "billing_interval": request.billing_interval,
                         "plan_name": plan_data["plan_name"],
@@ -1254,7 +1480,7 @@ async def select_plan(
                 plan_name=plan_data["plan_name"],
                 amount=float(total_amount),
                 currency=plan_data["currency"],
-                payment_intent_id=stripe_payment_intent,
+                payment_intent_id=payment_ref,
                 invoice_number=invoice_number,
                 status="confirmed",
             )
@@ -1281,6 +1507,56 @@ async def select_plan(
         except Exception as audit_err:
             logger.error(f"[PS02] Failed to log audit events: {audit_err}")
 
+        # Log audit entry for plan purchase to tenant DB (the ProvisioningService logs go to landlord DB)
+        try:
+            from app.tenant_db import TenantDatabaseManager
+            async with TenantDatabaseManager.get_tenant_session_with_schema(
+                current_user.database_name,
+                current_user.schema_name,
+                current_user.database_host,
+                current_user.database_port,
+                current_user.isolation_type or "DATABASE",
+            ) as audit_db:
+                import uuid as audit_uuid
+                audit_details = {
+                    "event": "plan_purchase",
+                    "plan_id": request.plan_id,
+                    "plan_name": plan_data["plan_name"],
+                    "plan_tier": plan_data["plan_tier"],
+                    "billing_interval": request.billing_interval,
+                    "total_amount": total_amount,
+                    "currency": plan_data["currency"],
+                    "invoice_number": invoice_number,
+                    "payment_intent_id": payment_ref,
+                    "provisioned_resources": provisioned_resources,
+                    "source": "select_plan",
+                }
+                await audit_db.execute(
+                    text("""
+                        INSERT INTO audit_logs (
+                            id, tenant_id, user_id, action, entity_type, entity_id,
+                            details, units_consumed, unit_type, created_at
+                        ) VALUES (
+                            CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
+                            'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                            CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                        )
+                    """),
+                    {
+                        "id": str(audit_uuid.uuid4()),
+                        "tenant_id": str(current_user.tenant_id),
+                        "user_id": str(current_user.id),
+                        "entity_id": str(current_user.tenant_id),
+                        "details": json.dumps(audit_details),
+                    }
+                )
+                await audit_db.commit()
+                print(f"[SELECT-PLAN] Logged plan purchase audit to tenant DB")
+        except Exception as audit_err:
+            print(f"[SELECT-PLAN] Audit log to tenant DB failed (non-fatal): {audit_err}")
+            import traceback
+            traceback.print_exc()
+
         # PS02: Send activation email notification
         try:
             # Get tenant admin details
@@ -1303,47 +1579,7 @@ async def select_plan(
         except Exception as email_err:
             logger.error(f"[PS02] Failed to send activation email: {email_err}")
 
-        # PS02: Send dashboard activation notification (must use TENANT DB, not landlord)
-        try:
-            from app.tenant_db import TenantDatabaseManager
-
-            # Use current_user attributes instead of querying landlord DB
-            # (landlord session may be in failed transaction state from earlier errors)
-            async with TenantDatabaseManager.get_tenant_session_with_schema(
-                current_user.database_name,
-                current_user.schema_name,
-                current_user.database_host,
-                current_user.database_port,
-                current_user.isolation_type or "DATABASE",
-            ) as tenant_db:
-                notification_service = NotificationService(tenant_db)
-                notification_id = await notification_service.create_notification(
-                    tenant_id=UUID(tenant_id),
-                    user_id=current_user.id,
-                    title="Subscription Activated",
-                    message=f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
-                    type="success",
-                    category="billing",
-                    action_label="View Subscription",
-                    action_url="/subscription/current-plan",
-                )
-                logger.info(f"[PS02] Created activation notification for tenant {tenant_id}")
-                print(f"[PS02] Created activation notification in {current_user.database_name}.{current_user.schema_name}")
-
-            # Broadcast via WebSocket for real-time update
-            await ws_manager.broadcast_notification(
-                user_id=str(current_user.id),
-                notification_data={
-                    "id": str(notification_id),
-                    "title": "Subscription Activated",
-                    "message": f"Your {plan_data['plan_name']} plan is now active. Welcome to TalentFlow!",
-                    "type": "success",
-                    "category": "billing",
-                }
-            )
-        except Exception as notif_err:
-            logger.error(f"[PS02] Failed to create activation notification: {notif_err}")
-            print(f"[PS02] Failed to create activation notification: {notif_err}")
+        # (Activation notification already created earlier, before external API calls)
 
         # PS02: Initialize shared unit pools (RS, AS, AIU)
         try:
@@ -1389,7 +1625,7 @@ async def select_plan(
             # Don't fail the subscription activation if unit pool init fails
             # This can be retried manually by super admin
 
-        # Return Stripe-like response
+        # Return response with Razorpay details
         return {
             "status": "success",
             "data": {
@@ -1406,22 +1642,21 @@ async def select_plan(
                     "resource_name": f"tenant_{tenant_id[:8]}",
                     "status": "completed"
                 },
-                "subscription_id": stripe_subscription_id,
+                "subscription_id": subscription_ref,
                 "subscription_status": "active",
                 "invoice_id": 1,
                 "invoice_number": invoice_number,
                 "total_amount": total_amount,
                 "currency": plan_data["currency"],
                 "transaction_id": 1,
-                "external_transaction_id": stripe_payment_intent,
+                "external_transaction_id": payment_ref,
                 "billing_interval": request.billing_interval,
                 "plan_start_date": now.isoformat() + "Z",
                 "plan_end_date": plan_end.isoformat() + "Z",
-                "stripe": {
-                    "payment_intent_id": stripe_payment_intent,
-                    "subscription_id": stripe_subscription_id,
-                    "status": "succeeded",
-                    "payment_method": "card",
+                "razorpay": {
+                    "payment_id": payment_ref,
+                    "order_id": razorpay_order_id,
+                    "status": "captured",
                 }
             }
         }
@@ -1892,6 +2127,58 @@ async def apply_queued_upgrade(
     except Exception as notif_err:
         print(f"[APPLY-UPGRADE] Warning: Could not send upgrade notification: {notif_err}")
 
+    # Log audit entry for applied upgrade to tenant DB
+    try:
+        from app.tenant_db import TenantDatabaseManager as _TDB3
+        async with _TDB3.get_tenant_session_with_schema(
+            current_user.database_name,
+            current_user.schema_name,
+            current_user.database_host,
+            current_user.database_port,
+            current_user.isolation_type or "DATABASE",
+        ) as audit_db:
+            import uuid as audit_uuid
+            import json
+            audit_details = {
+                "event": "plan_upgrade_applied",
+                "upgrade_id": upgrade_id,
+                "from_plan_id": from_plan_id,
+                "from_plan_name": pending_upgrade.get("from_plan_name"),
+                "new_plan_id": new_plan_id,
+                "new_plan_name": new_plan_name,
+                "billing_interval": billing_interval,
+                "payment_amount": pending_upgrade.get("payment_amount"),
+                "currency": pending_upgrade.get("currency"),
+                "plan_quotas": plan_quotas,
+                "admin_synced": admin_api_synced,
+                "source": "apply_queued_upgrade",
+            }
+            await audit_db.execute(
+                text("""
+                    INSERT INTO audit_logs (
+                        id, tenant_id, user_id, action, entity_type, entity_id,
+                        details, units_consumed, unit_type, created_at
+                    ) VALUES (
+                        CAST(:id AS uuid), CAST(:tenant_id AS uuid), CAST(:user_id AS uuid),
+                        'subscription_upgrade', 'subscription', CAST(:entity_id AS uuid),
+                        CAST(:details AS jsonb), 0, NULL, CURRENT_TIMESTAMP
+                    )
+                """),
+                {
+                    "id": str(audit_uuid.uuid4()),
+                    "tenant_id": str(current_user.tenant_id),
+                    "user_id": str(current_user.id),
+                    "entity_id": str(current_user.tenant_id),
+                    "details": json.dumps(audit_details),
+                }
+            )
+            await audit_db.commit()
+            print(f"[APPLY-UPGRADE] Logged upgrade applied audit to tenant DB")
+    except Exception as audit_err:
+        print(f"[APPLY-UPGRADE] Audit log to tenant DB failed (non-fatal): {audit_err}")
+        import traceback
+        traceback.print_exc()
+
     # Return appropriate status based on admin API sync result
     if admin_api_error:
         # Local update succeeded but admin API sync failed
@@ -2186,7 +2473,7 @@ async def upgrade_plan(
             )
 
         # Generate transaction IDs
-        stripe_payment_intent = request.external_transaction_id or f"pi_{uuid_module.uuid4().hex[:24]}"
+        payment_ref = request.external_transaction_id or f"pi_{uuid_module.uuid4().hex[:24]}"
         invoice_number = f"INV-{datetime.now().strftime('%Y%m%d')}-{uuid_module.uuid4().hex[:6].upper()}"
         now = datetime.utcnow()
 
@@ -2219,7 +2506,7 @@ async def upgrade_plan(
                 new_plan_quotas=plan_data,
                 billing_interval=request.billing_interval,
                 upgraded_by=current_user.user_id,
-                payment_intent_id=stripe_payment_intent,
+                payment_intent_id=payment_ref,
                 invoice_number=invoice_number,
                 tenant_db_session=tenant_db,
             )
@@ -2322,7 +2609,7 @@ async def upgrade_plan(
                     external_payload = {
                         "plan_id": new_plan_id,
                         "billing_interval": request.billing_interval,
-                        "external_transaction_id": stripe_payment_intent,
+                        "external_transaction_id": payment_ref,
                         "subscription_status": "active",
                         "upgrade_type": "immediate",
                     }
@@ -2350,7 +2637,7 @@ async def upgrade_plan(
                 "plan_end_date": upgrade_details.get("plan_end_date"),
                 "billing_interval": request.billing_interval,
                 "invoice_number": invoice_number,
-                "external_transaction_id": stripe_payment_intent,
+                "external_transaction_id": payment_ref,
                 "workflows_interrupted": False,
             }
         }

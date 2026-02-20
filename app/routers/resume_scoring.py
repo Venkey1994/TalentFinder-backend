@@ -15,7 +15,7 @@ from app.services.resume_scoring import ScoringService as ResumeScoringService
 from app.services.scoring import ScoringService
 from app.services.usage_tracking import track_resume_scoring
 from app.services.pdf_scorecard_service import pdf_scorecard_service
-from app.services.activity_logging import log_resume_scored
+from app.services.activity_logging import log_resume_scored, log_bulk_scoring_started, log_bulk_scoring_completed
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.database import get_db as get_main_db
@@ -716,7 +716,10 @@ async def score_resume(
                 if not unit_consumed:
                     try:
                         from app.services.unit_pool import UnitPoolService
+                        from app.middleware.unit_visibility import get_user_team
                         pool_service = UnitPoolService(main_db)
+                        # Team-Level Usage Visibility: Look up user's team (must use tenant db)
+                        _user_team = await get_user_team(db, current_user.tenant_id, current_user.id)
                         await pool_service._log_consumption(
                             tenant_id=current_user.tenant_id,
                             unit_type="RS",
@@ -725,6 +728,8 @@ async def score_resume(
                             user_id=current_user.id,
                             user_email=current_user.email,
                             user_name=current_user.name,
+                            team_id=_user_team["team_id"] if _user_team else None,
+                            team_name=_user_team["team_name"] if _user_team else None,
                             entity_type="resume_score",
                             entity_id=score_id,
                             entity_name=f"Resume {request.resume_id}",
@@ -1161,6 +1166,16 @@ async def bulk_score_resumes(
         "industry_type": jd.industry_type or "",
     }
 
+    # Log bulk scoring started to control plane
+    log_bulk_scoring_started(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(request.jd_id),
+        jd_title=jd.title,
+        resume_count=len(request.resume_ids),
+    )
+
     scoring_service = ScoringService(db, isolation_type=current_user.isolation_type)
     result = await scoring_service.bulk_score(
         jd_id=request.jd_id,
@@ -1172,6 +1187,10 @@ async def bulk_score_resumes(
 
     # Track usage for each scored resume in tenant database AND external API
     from app.services.usage_tracking import track_usage_external
+
+    # Team-Level Usage Visibility: Look up user's team once before the loop
+    from app.middleware.unit_visibility import get_user_team as _get_user_team_bulk
+    _bulk_user_team = await _get_user_team_bulk(db, current_user.tenant_id, current_user.id)
 
     total_units_consumed = 0
     for resume_id in request.resume_ids:
@@ -1215,6 +1234,8 @@ async def bulk_score_resumes(
                         user_id=current_user.id,
                         user_email=current_user.email,
                         user_name=current_user.name,
+                        team_id=_bulk_user_team["team_id"] if _bulk_user_team else None,
+                        team_name=_bulk_user_team["team_name"] if _bulk_user_team else None,
                         entity_type="resume_score",
                         entity_name=f"Resume {resume_id}",
                         job_description_id=request.jd_id,
@@ -1247,6 +1268,17 @@ async def bulk_score_resumes(
             )
         except Exception as audit_err:
             print(f"[AUDIT] Failed to log bulk scoring: {audit_err}")
+
+    # Log bulk scoring completed to control plane
+    log_bulk_scoring_completed(
+        tenant_id=current_user.tenant_id,
+        user_id=current_user.id,
+        user_email=current_user.email,
+        jd_id=str(request.jd_id),
+        jd_title=jd.title,
+        resume_count=len(request.resume_ids),
+        total_units_consumed=total_units_consumed,
+    )
 
     return result
 

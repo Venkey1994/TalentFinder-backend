@@ -101,6 +101,11 @@ class Settings(BaseSettings):
     SMTP_FROM_NAME: str = "TalentFlow"
     SMTP_FROM_EMAIL: str = ""  # Required: Set in .env
 
+    # Razorpay Payment Gateway
+    RAZORPAY_KEY_ID: str = ""  # Required: Set in .env (rzp_test_* or rzp_live_*)
+    RAZORPAY_KEY_SECRET: str = ""  # Required: Set in .env
+    RAZORPAY_WEBHOOK_SECRET: str = ""  # Optional: For webhook signature verification
+
     # Alembic Configuration
     ALEMBIC_VERSION_TABLE: str = ""  # Required: Set in .env (e.g., "alembic_version_dataplane")
 

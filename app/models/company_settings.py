@@ -111,6 +111,7 @@ class CompanySettings(TenantBase):
     payment_attempted_at = Column(DateTime, nullable=True)
     payment_reference = Column(String(255), nullable=True)
     payment_method = Column(String(100), nullable=True)
+    payment_gateway = Column(String(50), default="razorpay")  # razorpay, stripe, etc.
 
     # Billing information
     cardholder_name = Column(String(255), nullable=True)
@@ -198,6 +199,9 @@ class BillingTransaction(TenantBase):
     payment_method = Column(String(100), nullable=True)  # card, upi, netbanking
     card_last_four = Column(String(4), nullable=True)
     card_brand = Column(String(50), nullable=True)  # visa, mastercard
+
+    # Razorpay integration
+    razorpay_order_id = Column(String(255), nullable=True, index=True)
 
     # Additional data
     description = Column(Text, nullable=True)

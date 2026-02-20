@@ -3,11 +3,10 @@ User Management Router
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import text
+from sqlalchemy import text, select
 from typing import Optional, List, Dict, Any
 from uuid import UUID
 import httpx
-
 from app.database import get_db
 from app.schemas.auth import UserResponse, PermissionsResponse
 from app.schemas.user import UserCreate, UserUpdate
@@ -164,67 +163,26 @@ async def apply_permission_dependencies(permission_ids: List[int], db: AsyncSess
 async def check_email_availability(
     email: str,
     current_user: CurrentUser = Depends(get_current_user),
-    main_db: AsyncSession = Depends(get_db),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
-    Validate email domain matches tenant's registered subdomain/domain.
-    Only allows users to create accounts with email addresses that match
-    their organization's domain.
-
-    Example:
-    - Tenant subdomain: "acme"
-    - Custom domain: "acme.com"
-    - Allowed emails: user@acme.com, admin@acme.com
-    - Blocked emails: user@gmail.com, user@other.com
+    Check if the email address is already registered in this tenant.
+    Any email domain is accepted.
     """
-    from app.models.tenant import Tenant
-    from sqlalchemy import select
-
-    # Get current tenant info
-    result = await main_db.execute(
-        select(Tenant).where(Tenant.id == current_user.tenant_id)
-    )
-    tenant = result.scalar_one_or_none()
-
-    if not tenant:
-        return {
-            "available": False,
-            "error": "Tenant not found"
-        }
-
-    # Extract email domain (everything after @)
     if "@" not in email:
-        return {
-            "available": False,
-            "error": "Invalid email format"
-        }
+        return {"available": False, "error": "Invalid email format"}
 
-    email_domain = email.split("@")[1].lower()
+    try:
+        from app.services.tenant_user import TenantUserService
+        user_service = TenantUserService(db)
+        existing = await user_service.get_user_by_email(email)
+        if existing:
+            return {"available": False, "error": "This email is already registered"}
+    except Exception as e:
+        print(f"[CHECK-EMAIL] Error checking email availability: {e}")
+        return {"available": True, "error": None}  # fail open - don't block user creation
 
-    # Determine allowed domains for this tenant
-    allowed_domains = []
-
-    # 1. If tenant has custom_domain, use that
-    if tenant.custom_domain:
-        allowed_domains.append(tenant.custom_domain.lower())
-
-    # 2. Also allow subdomain + .com (e.g., acme.com from subdomain "acme")
-    if tenant.subdomain:
-        allowed_domains.append(f"{tenant.subdomain.lower()}.com")
-
-    # Check if email domain matches any allowed domain
-    if email_domain not in allowed_domains:
-        allowed_domains_str = " or ".join(f"@{d}" for d in allowed_domains)
-        return {
-            "available": False,
-            "error": f"Email domain must match your organization's domain ({allowed_domains_str})"
-        }
-
-    # Email domain is valid
-    return {
-        "available": True,
-        "error": None
-    }
+    return {"available": True, "error": None}
 
 
 # ============================================
@@ -2413,7 +2371,55 @@ async def create_user(
             request.can_access_internal_db = True
         # Otherwise keep whatever was set by role defaults
 
+    # Generate a temporary password if admin didn't supply one (invite flow)
+    invite_flow = not request.password
+    if invite_flow:
+        import secrets, string as _string
+        alphabet = _string.ascii_letters + _string.digits + "!@#$%"
+        request.password = ''.join(secrets.choice(alphabet) for _ in range(12))
+        # Flag must_reset_password atomically in the INSERT (via create_user)
+        request.must_reset_password = True
+
+    temp_password_plain = request.password  # keep plain copy for invite email before hashing
+
     user = await user_service.create_user(data=request)
+
+    # --- Invite flow: send welcome email ---
+    if invite_flow:
+        # Get tenant subdomain for the workspace URL and send invite email
+        try:
+            from app.models.tenant import Tenant as _Tenant
+            _tenant_result = await main_db.execute(
+                select(_Tenant).where(_Tenant.id == current_user.tenant_id)
+            )
+            _tenant = _tenant_result.scalar_one_or_none()
+            is_dev = settings.ENVIRONMENT == "development" or settings.ENVIRONMENT == "local" or "localhost" in (settings.FRONTEND_URL or "")
+            if is_dev:
+                # Local dev: use localhost with ?org= query param
+                frontend = (settings.FRONTEND_URL or "http://localhost:3000").rstrip("/")
+                workspace_url = (
+                    f"{frontend}/login?org={_tenant.subdomain}"
+                    if _tenant and _tenant.subdomain
+                    else f"{frontend}/login"
+                )
+            else:
+                # Production: use real subdomain URL
+                base_domain = settings.BASE_DOMAIN
+                workspace_url = (
+                    f"https://{_tenant.subdomain}.{base_domain}/login"
+                    if _tenant and _tenant.subdomain
+                    else f"https://{base_domain}/login"
+                )
+            from app.services.email import send_user_invite_email
+            send_user_invite_email(
+                to_email=request.email,
+                full_name=request.name,
+                temp_password=temp_password_plain,
+                workspace_url=workspace_url,
+                org_name=_tenant.name if _tenant else "Your Organization",
+            )
+        except Exception as _e:
+            print(f"[INVITE] Failed to send invite email to {request.email}: {_e}")
 
     # RBAC Integration: Create user_roles entry if role_id is provided
     if request.role_id:

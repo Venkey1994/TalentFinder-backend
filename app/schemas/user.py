@@ -11,7 +11,7 @@ from app.models.user import UserRole
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str
+    password: Optional[str] = None  # If None, backend generates temp password and emails the user
     name: str
     role: str = "standard_user"  # RBAC04: Default to standard_user (zero implicit permissions)
     phone: Optional[str] = None
@@ -83,6 +83,7 @@ class UserCreate(BaseModel):
     # ✅ GRANULAR PERMISSIONS: Dashboard and Support (default for all users)
     can_view_dashboard: bool = True
     can_view_support: bool = True
+    must_reset_password: bool = False  # True for invite-created users (no password supplied)
 
     @field_validator('email', mode='before')
     @classmethod

@@ -12,7 +12,7 @@ from typing import Optional, Dict, List, Any
 from uuid import UUID
 from datetime import datetime
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, func
+from sqlalchemy import select, and_, func, text
 
 from app.models.unit_pool import UnitConsumptionLog
 from app.dependencies import CurrentUser
@@ -394,8 +394,11 @@ async def get_user_team(
     """
     Team-Level Usage Visibility: Get user's current team membership.
 
+    IMPORTANT: Must be called with a tenant DB session (get_tenant_db),
+    since teams/team_members tables are in tenant schemas.
+
     Args:
-        db: Database session
+        db: Tenant database session (NOT landlord DB)
         tenant_id: Tenant ID
         user_id: User ID
 
@@ -404,27 +407,30 @@ async def get_user_team(
     """
     from app.models.team import Team, team_members
 
-    query = select(
-        Team.id,
-        Team.name,
-    ).select_from(
-        team_members.join(Team, team_members.c.team_id == Team.id)
-    ).where(
-        and_(
-            team_members.c.user_id == user_id,
-            Team.tenant_id == tenant_id,
-            Team.is_active == True,
-        )
-    ).limit(1)  # User can be in multiple teams, get primary/first
+    try:
+        query = select(
+            Team.id,
+            Team.name,
+        ).select_from(
+            team_members.join(Team, team_members.c.team_id == Team.id)
+        ).where(
+            and_(
+                team_members.c.user_id == user_id,
+                Team.tenant_id == tenant_id,
+                Team.is_active == True,
+            )
+        ).limit(1)  # User can be in multiple teams, get primary/first
 
-    result = await db.execute(query)
-    row = result.first()
+        result = await db.execute(query)
+        row = result.first()
 
-    if row:
-        return {
-            "team_id": row.id,
-            "team_name": row.name,
-        }
+        if row:
+            return {
+                "team_id": row.id,
+                "team_name": row.name,
+            }
+    except Exception as e:
+        print(f"[TEAM-LOOKUP] Warning: Failed to look up user team: {e}")
     return None
 
 
@@ -437,8 +443,11 @@ async def get_user_teams(
     """
     Team-Level Usage Visibility: Get all teams a user belongs to.
 
+    IMPORTANT: Must be called with a tenant DB session (get_tenant_db),
+    since teams/team_members tables are in tenant schemas.
+
     Args:
-        db: Database session
+        db: Tenant database session (NOT landlord DB)
         tenant_id: Tenant ID
         user_id: User ID
 
@@ -447,23 +456,27 @@ async def get_user_teams(
     """
     from app.models.team import Team, team_members
 
-    query = select(
-        Team.id,
-        Team.name,
-    ).select_from(
-        team_members.join(Team, team_members.c.team_id == Team.id)
-    ).where(
-        and_(
-            team_members.c.user_id == user_id,
-            Team.tenant_id == tenant_id,
-            Team.is_active == True,
+    try:
+        query = select(
+            Team.id,
+            Team.name,
+        ).select_from(
+            team_members.join(Team, team_members.c.team_id == Team.id)
+        ).where(
+            and_(
+                team_members.c.user_id == user_id,
+                Team.tenant_id == tenant_id,
+                Team.is_active == True,
+            )
         )
-    )
 
-    result = await db.execute(query)
-    rows = result.all()
+        result = await db.execute(query)
+        rows = result.all()
 
-    return [{"team_id": row.id, "team_name": row.name} for row in rows]
+        return [{"team_id": row.id, "team_name": row.name} for row in rows]
+    except Exception as e:
+        print(f"[TEAM-LOOKUP] Warning: Failed to look up user teams: {e}")
+        return []
 
 
 # Helper function to check if user can view a specific team's data
@@ -518,6 +531,7 @@ async def get_team_consumption_summary(
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
     include_team_name: bool = True,
+    tenant_db: Optional[AsyncSession] = None,
 ) -> Dict:
     """
     Team-Level Usage Visibility: Get team-level consumption summary.
@@ -526,23 +540,25 @@ async def get_team_consumption_summary(
     Uses team_id stored in consumption logs for historical accuracy.
 
     Args:
-        db: Database session
+        db: Landlord database session (for consumption logs)
         tenant_id: Tenant ID
         team_id: Team ID
         start_date: Optional start date filter
         end_date: Optional end date filter
         include_team_name: Whether to include team name in response
+        tenant_db: Tenant database session (for team tables). Falls back to db if not provided.
 
     Returns:
         Team consumption summary with by_type breakdown
     """
     from app.models.team import Team
 
-    # Get team name for response
+    # Get team name for response (teams are in tenant schema)
     team_name = None
     if include_team_name:
+        team_session = tenant_db or db
         team_query = select(Team.name).where(Team.id == team_id)
-        team_result = await db.execute(team_query)
+        team_result = await team_session.execute(team_query)
         team_name = team_result.scalar_one_or_none()
 
     # Build query for team consumption - filter by team_id in consumption logs
@@ -568,6 +584,48 @@ async def get_team_consumption_summary(
     result = await db.execute(query)
     rows = result.all()
 
+    # Count JDs and Assessments created by team members (from tenant DB)
+    jds_created = 0
+    assessments_created = 0
+    try:
+        from app.models.team import team_members
+        from app.models.job_description import JobDescription
+        from app.models.assessment import Assessment
+
+        creation_session = tenant_db or db
+
+        # Get team member IDs
+        member_ids_query = select(team_members.c.user_id).where(
+            team_members.c.team_id == team_id
+        )
+        member_ids_result = await creation_session.execute(member_ids_query)
+        member_ids = [row[0] for row in member_ids_result.all()]
+
+        if member_ids:
+            # Count JDs created by team members in period
+            jd_count_query = select(func.count(JobDescription.id)).where(
+                JobDescription.created_by.in_(member_ids)
+            )
+            if start_date:
+                jd_count_query = jd_count_query.where(JobDescription.created_at >= start_date)
+            if end_date:
+                jd_count_query = jd_count_query.where(JobDescription.created_at <= end_date)
+            jd_result = await creation_session.execute(jd_count_query)
+            jds_created = jd_result.scalar() or 0
+
+            # Count Assessments created by team members in period
+            as_count_query = select(func.count(Assessment.id)).where(
+                Assessment.created_by.in_(member_ids)
+            )
+            if start_date:
+                as_count_query = as_count_query.where(Assessment.created_at >= start_date)
+            if end_date:
+                as_count_query = as_count_query.where(Assessment.created_at <= end_date)
+            as_result = await creation_session.execute(as_count_query)
+            assessments_created = as_result.scalar() or 0
+    except Exception as e:
+        print(f"[TEAM-USAGE] Warning: Failed to count JDs/Assessments for team {team_id}: {e}")
+
     return {
         "team_id": str(team_id),
         "team_name": team_name,  # Clear User-Facing Indicator
@@ -583,6 +641,8 @@ async def get_team_consumption_summary(
             }
             for row in rows
         },
+        "jds_created": jds_created,
+        "assessments_created": assessments_created,
         "note": "Team summary does not expose individual user consumption",
     }
 
@@ -593,6 +653,7 @@ async def get_all_teams_consumption_summary(
     tenant_id: UUID,
     start_date: Optional[datetime] = None,
     end_date: Optional[datetime] = None,
+    tenant_db: Optional[AsyncSession] = None,
 ) -> List[Dict]:
     """
     Team-Level Usage Visibility: Get consumption summary for all teams (Tenant Admin only).
@@ -600,24 +661,26 @@ async def get_all_teams_consumption_summary(
     Returns aggregated consumption for each team in the tenant.
 
     Args:
-        db: Database session
+        db: Landlord database session (for consumption logs)
         tenant_id: Tenant ID
         start_date: Optional start date filter
         end_date: Optional end date filter
+        tenant_db: Tenant database session (for team tables). Falls back to db if not provided.
 
     Returns:
         List of team consumption summaries
     """
     from app.models.team import Team
 
-    # Get all active teams
+    # Get all active teams (teams are in tenant schema)
+    team_session = tenant_db or db
     teams_query = select(Team.id, Team.name).where(
         and_(
             Team.tenant_id == tenant_id,
             Team.is_active == True,
         )
     )
-    teams_result = await db.execute(teams_query)
+    teams_result = await team_session.execute(teams_query)
     teams = teams_result.all()
 
     summaries = []

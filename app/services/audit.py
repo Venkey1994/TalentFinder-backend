@@ -406,77 +406,83 @@ class AuditService:
             print(f"[AUDIT-DEBUG] Skipping audit log - no tenant_id provided")
             return None
 
-        try:
-            from sqlalchemy import text
+        # Determine category based on action type
+        # Valid values: SYSTEM_OPERATIONS, DATA_ACCESS, AUTHENTICATION
+        if "usage" in action_str.lower() or unit_type:
+            category = "SYSTEM_OPERATIONS"  # Usage tracking is a system operation
+        elif "login" in action_str.lower() or "auth" in action_str.lower():
+            category = "AUTHENTICATION"
+        else:
+            category = "DATA_ACCESS"
 
-            # Audit logs are stored in the tenant database (same DB as users, for FK integrity)
-            # Use the existing session (self.db) which is already connected to the tenant schema
-            print(f"[AUDIT-DEBUG] Inserting audit log into tenant database using existing session")
+        from sqlalchemy import text as _text
 
-            # Insert audit log using raw SQL for schema compatibility
-            # Determine category based on action type
-            # Valid values: SYSTEM_OPERATIONS, DATA_ACCESS, AUTHENTICATION
-            if "usage" in action_str.lower() or unit_type:
-                category = "SYSTEM_OPERATIONS"  # Usage tracking is a system operation
-            elif "login" in action_str.lower() or "auth" in action_str.lower():
-                category = "AUTHENTICATION"
-            else:
-                category = "DATA_ACCESS"
-
-            sql = text("""
-                INSERT INTO audit_logs (
-                    id, tenant_id, user_id, action, entity_type, entity_id,
-                    details, ip_address, user_agent, units_consumed, unit_type, category, created_at
-                ) VALUES (
-                    CAST(:audit_id AS uuid),
-                    CAST(:tenant_id AS uuid),
-                    CAST(:user_id AS uuid),
-                    :action,
-                    :entity_type,
-                    CAST(:entity_id AS uuid),
-                    CAST(:details AS jsonb),
-                    :ip_address,
-                    :user_agent,
-                    :units_consumed,
-                    :unit_type,
-                    :category,
-                    CURRENT_TIMESTAMP
-                )
-            """)
-
-            await self.db.execute(
-                sql,
-                {
-                    "audit_id": str(audit_id),
-                    "tenant_id": str(tenant_id) if tenant_id else None,
-                    "user_id": str(user_id) if user_id else None,
-                    "action": action_str,
-                    "entity_type": entity_type,
-                    "entity_id": str(entity_id) if entity_id else None,
-                    "details": details_json,
-                    "ip_address": ip_address,
-                    "user_agent": user_agent,
-                    "units_consumed": units_consumed or 0,
-                    "unit_type": unit_type,
-                    "category": category,
-                }
+        sql = _text("""
+            INSERT INTO audit_logs (
+                id, tenant_id, user_id, action, entity_type, entity_id,
+                details, ip_address, user_agent, units_consumed, unit_type, category, created_at
+            ) VALUES (
+                CAST(:audit_id AS uuid),
+                CAST(:tenant_id AS uuid),
+                CAST(:user_id AS uuid),
+                :action,
+                :entity_type,
+                CAST(:entity_id AS uuid),
+                CAST(:details AS jsonb),
+                :ip_address,
+                :user_agent,
+                :units_consumed,
+                :unit_type,
+                :category,
+                CURRENT_TIMESTAMP
             )
-            print(f"[AUDIT-DEBUG] Insert executed for action={action_str}")
+        """)
+        sql_params = {
+            "audit_id": str(audit_id),
+            "tenant_id": str(tenant_id) if tenant_id else None,
+            "user_id": str(user_id) if user_id else None,
+            "action": action_str,
+            "entity_type": entity_type,
+            "entity_id": str(entity_id) if entity_id else None,
+            "details": details_json,
+            "ip_address": ip_address,
+            "user_agent": user_agent,
+            "units_consumed": units_consumed or 0,
+            "unit_type": unit_type,
+            "category": category,
+        }
 
-            if auto_commit:
-                await self.db.commit()
-                print(f"[AUDIT-DEBUG] Transaction committed")
-        except Exception as e:
-            print(f"[AUDIT-ERROR] Failed to insert audit log: {type(e).__name__}: {e}")
-            import traceback
-            print(f"[AUDIT-ERROR] Traceback: {traceback.format_exc()}")
-            # Rollback to recover the transaction from aborted state
-            # Without this, all subsequent DB operations in the same request would fail
+        max_retries = 3
+        last_error = None
+        for attempt_num in range(1, max_retries + 1):
             try:
-                await self.db.rollback()
-                print(f"[AUDIT-ERROR] Transaction rolled back to recover session")
-            except Exception as rb_err:
-                print(f"[AUDIT-ERROR] Rollback also failed: {rb_err}")
+                print(f"[AUDIT-DEBUG] Inserting audit log into tenant database (attempt {attempt_num}/{max_retries})")
+                await self.db.execute(sql, sql_params)
+                print(f"[AUDIT-DEBUG] Insert executed for action={action_str}")
+
+                if auto_commit:
+                    await self.db.commit()
+                    print(f"[AUDIT-DEBUG] Transaction committed")
+                last_error = None
+                break  # Success
+            except Exception as e:
+                last_error = e
+                print(f"[AUDIT-ERROR] Attempt {attempt_num}/{max_retries} failed to insert audit log: {type(e).__name__}: {e}")
+                import traceback
+                print(f"[AUDIT-ERROR] Traceback: {traceback.format_exc()}")
+                # Rollback to recover the transaction from aborted state
+                try:
+                    await self.db.rollback()
+                    print(f"[AUDIT-ERROR] Transaction rolled back to recover session (attempt {attempt_num})")
+                except Exception as rb_err:
+                    print(f"[AUDIT-ERROR] Rollback also failed: {rb_err}")
+                    break  # Can't recover session, stop retrying
+                if attempt_num < max_retries:
+                    import asyncio
+                    await asyncio.sleep(0.1 * attempt_num)  # Brief backoff before retry
+
+        if last_error is not None:
+            print(f"[AUDIT-ERROR] All {max_retries} retry attempts failed - audit log dropped for action={action_str}")
             # Don't raise - let the main operation succeed even if audit fails
             return None
 
@@ -560,6 +566,12 @@ class AuditService:
         if ip_address:
             conditions.append("a.ip_address = :ip_address")
             params["ip_address"] = ip_address
+
+        if search:
+            conditions.append(
+                "(a.action ILIKE :search OR a.entity_type ILIKE :search OR a.details::text ILIKE :search)"
+            )
+            params["search"] = f"%{search}%"
 
         where_clause = " AND ".join(conditions)
         # Create a version without table alias for count query
@@ -844,6 +856,7 @@ class AuditService:
             AuditAction.JD_PUBLISH: "Job description published",
             AuditAction.JD_ARCHIVE: "Job description archived",
             AuditAction.RESUME_UPLOAD: "Resume uploaded",
+            AuditAction.RESUME_BULK_UPLOADED: "Resumes bulk uploaded",
             AuditAction.RESUME_UPDATE: "Resume updated",
             AuditAction.RESUME_DELETE: "Resume deleted",
             AuditAction.RESUME_VERSION: "Resume version created",
@@ -912,6 +925,7 @@ class AuditService:
             "jd_publish": "Job description published",
             "jd_archive": "Job description archived",
             "resume_upload": "Resume uploaded",
+            "resume_bulk_uploaded": "Resumes bulk uploaded",
             "resume_update": "Resume updated",
             "resume_delete": "Resume deleted",
             "resume_version": "Resume version created",

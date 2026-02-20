@@ -17,6 +17,7 @@ from app.schemas.auth import (
     UserResponse,
     RefreshTokenRequest,
     ChangePasswordRequest,
+    SetPasswordRequest,
     PermissionsResponse,
     ForgotPasswordRequest,
     ForgotPasswordResponse,
@@ -928,11 +929,12 @@ async def get_current_user_info(
     suspension_reason = None
     suspension_notes = None
     suspended_at = None
+    tenant_subdomain = None
 
     try:
         result = await db.execute(
             text("""
-                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at
+                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain
                 FROM tenants WHERE id = :tenant_id
             """),
             {"tenant_id": current_user.tenant_id}
@@ -945,6 +947,7 @@ async def get_current_user_info(
             db_suspension_reason = row[2]
             suspension_notes = row[3]
             suspended_at = row[4]
+            tenant_subdomain = row[5]
 
             # Map suspension reason code to user-friendly message
             if tenant_status == "SUSPENDED" and db_suspension_reason:
@@ -1096,6 +1099,7 @@ async def get_current_user_info(
         suspension_reason=suspension_reason,
         suspension_notes=suspension_notes,
         suspended_at=suspended_at,
+        tenant_subdomain=tenant_subdomain,
     )
 
 
@@ -1152,6 +1156,98 @@ async def change_password(
         pass
 
     return {"message": "Password changed successfully"}
+
+
+@router.post("/set-password")
+async def set_password(
+    request: SetPasswordRequest,
+    req: Request,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Set a new password for invited users (must_reset_password flow).
+    Requires a valid Bearer token (user is already authenticated with temp password).
+    Clears the must_reset_password flag after successfully updating the password.
+    """
+    if request.new_password != request.confirm_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Passwords do not match",
+        )
+
+    if not current_user.database_name:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Not a tenant user",
+        )
+
+    from app.tenant_db import TenantDatabaseManager
+    from sqlalchemy import text
+    from app.services.auth import AuthService
+
+    auth_service = AuthService(db)
+    new_hash = auth_service.hash_password(request.new_password)
+
+    try:
+        async with TenantDatabaseManager.get_tenant_session(
+            current_user.database_name,
+            current_user.database_host,
+            current_user.database_port,
+        ) as tenant_db:
+            if current_user.schema_name:
+                await tenant_db.execute(
+                    text(f'SET search_path TO "{current_user.schema_name}", public')
+                )
+
+            # Ensure column exists
+            await tenant_db.execute(text(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS must_reset_password BOOLEAN DEFAULT FALSE"
+            ))
+
+            # Detect password column
+            pwd_col_result = await tenant_db.execute(text("""
+                SELECT column_name FROM information_schema.columns
+                WHERE table_name = 'users'
+                AND column_name IN ('password', 'password_hash', 'hashed_password')
+                LIMIT 1
+            """))
+            pwd_col_row = pwd_col_result.fetchone()
+            pwd_col = pwd_col_row[0] if pwd_col_row else "password"
+
+            # Update password and clear flag
+            await tenant_db.execute(
+                text(f"UPDATE users SET {pwd_col} = :hash, must_reset_password = false WHERE id = :uid"),
+                {"hash": new_hash, "uid": current_user.id},
+            )
+            # Also update the other password column if it exists
+            try:
+                await tenant_db.execute(
+                    text("UPDATE users SET password_hash = :hash WHERE id = :uid"),
+                    {"hash": new_hash, "uid": current_user.id},
+                )
+            except Exception:
+                pass
+            try:
+                await tenant_db.execute(
+                    text("UPDATE users SET password = :hash WHERE id = :uid"),
+                    {"hash": new_hash, "uid": current_user.id},
+                )
+            except Exception:
+                pass
+
+            await tenant_db.commit()
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[SET-PASSWORD] Error: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update password. Please try again.",
+        )
+
+    return {"message": "Password updated successfully"}
 
 
 # ============================================
