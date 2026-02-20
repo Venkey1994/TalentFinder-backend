@@ -18,42 +18,29 @@ class MinIOService:
     """Service for interacting with MinIO object storage"""
 
     def __init__(self):
-        """Initialize MinIO client"""
+        """Initialize MinIO/S3 client"""
+        region = getattr(settings, 'MINIO_REGION', 'eu-north-1')
         self.client = Minio(
             endpoint=settings.MINIO_ENDPOINT,
             access_key=settings.MINIO_ACCESS_KEY,
             secret_key=settings.MINIO_SECRET_KEY,
             secure=settings.MINIO_SECURE,
+            region=region,
         )
         self.bucket_name = settings.MINIO_BUCKET
         self._ensure_bucket_exists()
 
     def _ensure_bucket_exists(self):
-        """Ensure the bucket exists, create if not"""
+        """Ensure the bucket exists, create if not (AWS S3 compatible)"""
         try:
             if not self.client.bucket_exists(self.bucket_name):
-                self.client.make_bucket(self.bucket_name)
-                logger.info(f"[MINIO] Created bucket: {self.bucket_name}")
-
-                # Set bucket policy for public read (optional - adjust as needed)
-                # For private buckets, remove this section
-                policy = {
-                    "Version": "2012-10-17",
-                    "Statement": [
-                        {
-                            "Effect": "Allow",
-                            "Principal": {"AWS": "*"},
-                            "Action": ["s3:GetObject"],
-                            "Resource": [f"arn:aws:s3:::{self.bucket_name}/*"]
-                        }
-                    ]
-                }
-                import json
-                self.client.set_bucket_policy(self.bucket_name, json.dumps(policy))
+                region = getattr(settings, 'MINIO_REGION', 'eu-north-1')
+                self.client.make_bucket(self.bucket_name, location=region)
+                logger.info(f"[S3] Created bucket: {self.bucket_name} in {region}")
             else:
-                logger.info(f"[MINIO] Bucket exists: {self.bucket_name}")
+                logger.info(f"[S3] Bucket exists: {self.bucket_name}")
         except S3Error as e:
-            logger.error(f"[MINIO] Error ensuring bucket exists: {e}")
+            logger.error(f"[S3] Error ensuring bucket exists: {e}")
             raise
 
     def upload_file(

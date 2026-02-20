@@ -81,13 +81,14 @@ class Settings(BaseSettings):
     MAX_FILE_SIZE_MB: int = 3
     ALLOWED_FILE_TYPES: str = "pdf,doc,docx,rtf,txt"
 
-    # MinIO S3 Object Storage
-    USE_MINIO: bool = False  # Set to True to use MinIO instead of local filesystem
-    MINIO_ENDPOINT: str = ""  # Required if USE_MINIO=True (e.g., "minio1.mo.vc")
-    MINIO_ACCESS_KEY: str = ""  # Required if USE_MINIO=True
-    MINIO_SECRET_KEY: str = ""  # Required if USE_MINIO=True
-    MINIO_BUCKET: str = "talentflow-resumes"  # Default bucket name
-    MINIO_SECURE: bool = True  # Use HTTPS (recommended)
+    # AWS S3 / MinIO Object Storage
+    USE_MINIO: bool = False  # Set to True to use S3/MinIO instead of local filesystem
+    MINIO_ENDPOINT: str = ""  # e.g., "s3.eu-north-1.amazonaws.com" for AWS S3
+    MINIO_ACCESS_KEY: str = ""  # AWS Access Key ID
+    MINIO_SECRET_KEY: str = ""  # AWS Secret Access Key
+    MINIO_BUCKET: str = "talentflow-resumes"  # S3 bucket name
+    MINIO_SECURE: bool = True  # Always True for AWS S3
+    MINIO_REGION: str = "eu-north-1"  # AWS region
 
     @property
     def ALLOWED_FILE_TYPES_LIST(self) -> list:
