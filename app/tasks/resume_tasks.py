@@ -21,6 +21,20 @@ from app.services.embedding_service import EmbeddingService
 from app.utils.storage_helper import get_storage_helper
 
 
+def delete_temp_file(file_path: str):
+    """Delete a file from S3/local storage after failed or duplicate processing.
+    Only call for error/duplicate outcomes — completed resumes must keep their file.
+    """
+    if not file_path:
+        return
+    try:
+        storage_helper = get_storage_helper()
+        storage_helper.delete_file(file_path)
+        print(f"[CELERY-CLEANUP] Deleted temp file from storage: {file_path}")
+    except Exception as e:
+        print(f"[CELERY-CLEANUP] Could not delete file {file_path}: {e}")
+
+
 def get_sync_session(database_name: str, schema_name: str = None) -> Session:
     """Create a synchronous database session for Celery tasks.
 
@@ -154,8 +168,7 @@ def process_resume_task(
                 candidate_email=candidate_email
             )
             update_batch_counts(db, batch_id)
-            # Don't delete file - let cleanup job handle it later
-            # This prevents "file not found" errors on retry
+            # Keep failed file in S3 — cleaned up when next batch starts
             return {"status": "error", "error": parsing_error}
 
         # VALIDATION: VERY LENIENT - Accept if document has ANY resume-like content
@@ -220,6 +233,7 @@ def process_resume_task(
                     candidate_email=candidate_email
                 )
                 update_batch_counts(db, batch_id)
+                # Keep failed file in S3 — cleaned up when next batch starts
                 return {"status": "error", "error": error_msg}
 
             # ==========================================
@@ -234,6 +248,7 @@ def process_resume_task(
                     candidate_email=None
                 )
                 update_batch_counts(db, batch_id)
+                # Keep failed file in S3 — cleaned up when next batch starts
                 return {"status": "error", "error": error_msg}
 
             print(f"[CELERY-RESUME] ✅ ACCEPTED - Valid resume with email ({candidate_email}): {file_name}")
@@ -323,8 +338,7 @@ def process_resume_task(
                     candidate_email=candidate_email
                 )
                 update_batch_counts(db, batch_id)
-                # Don't delete file - let cleanup job handle it later
-                # This prevents "file not found" errors on retry
+                delete_temp_file(file_path)
                 return {
                     "status": "duplicate_in_batch",
                     "message": "Email already exists in this batch upload",
@@ -380,8 +394,7 @@ def process_resume_task(
                                 candidate_email=None
                             )
                             update_batch_counts(db, batch_id)
-                            # Don't delete file - let cleanup job handle it later
-                            # This prevents "file not found" errors on retry
+                            delete_temp_file(file_path)
                             return {
                                 "status": "duplicate_in_batch",
                                 "message": "Candidate name already exists in this batch",
@@ -437,8 +450,6 @@ def process_resume_task(
                                           f"Duplicate resume detected. This resume already exists.",
                                           candidate_name=existing.candidate_name)
                         update_batch_counts(db, batch_id)
-                        # Don't delete file - let cleanup job handle it later
-                        # This prevents "file not found" errors on retry
                         # Release lock before returning
                         if advisory_lock_id:
                             try:
@@ -446,7 +457,7 @@ def process_resume_task(
                                 print(f"[CELERY-LOCK] Lock released (duplicate found)")
                             except:
                                 pass
-                        # Don't delete file - let cleanup job handle it later
+                        delete_temp_file(file_path)
                         return {
                             "status": "duplicate",
                             "existing_resume_id": str(existing.id),
@@ -564,8 +575,6 @@ def process_resume_task(
                     candidate_email=None
                 )
                 update_batch_counts(db, batch_id)
-                # Don't delete file - let cleanup job handle it later
-                # This prevents "file not found" errors on retry
 
                 # Release any acquired locks
                 if advisory_lock_id:
@@ -575,6 +584,7 @@ def process_resume_task(
                     except:
                         pass
 
+                delete_temp_file(file_path)
                 return {
                     "status": "duplicate",
                     "existing_resume_id": str(existing_by_hash.id),
@@ -608,8 +618,6 @@ def process_resume_task(
                                 candidate_email=None
                             )
                             update_batch_counts(db, batch_id)
-                            # Don't delete file - let cleanup job handle it later
-                            # This prevents "file not found" errors on retry
 
                             # Release any acquired locks
                             if advisory_lock_id:
@@ -619,6 +627,7 @@ def process_resume_task(
                                 except:
                                     pass
 
+                            delete_temp_file(file_path)
                             return {
                                 "status": "duplicate",
                                 "existing_resume_id": str(existing.id),
@@ -706,6 +715,7 @@ def process_resume_task(
                     print(f"[CELERY-LOCK] Lock released (parsing error)")
                 except:
                     pass
+            # Keep failed file in S3 — cleaned up when next batch starts
             return {"status": "error", "error": parsing_error}
 
         # Generate embedding
@@ -850,6 +860,10 @@ def process_resume_task(
             print(f"[CELERY-RESUME] Usage tracking error: {e}")
 
         print(f"[CELERY-RESUME] Completed: {file_name} (new, resume_id: {resume_id})")
+
+        # Delete S3 file after successful processing — data is now in DB
+        # (failed files are kept in S3 for reference; cleaned up when next batch starts)
+        delete_temp_file(file_path)
 
         return {
             "status": "success",
