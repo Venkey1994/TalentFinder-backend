@@ -2134,6 +2134,7 @@ async def invite_candidate(
             entity_id=invitation.id,
             details={
                 "assessment_id": str(assessment_id),
+                "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
                 "assessment_title": assessment.title,
                 "candidate_email": mask_email(invitation.candidate_email),  # ✅ GDPR: Masked
                 "candidate_name": mask_candidate_name(invitation.candidate_name),  # ✅ GDPR: Masked
@@ -2187,6 +2188,7 @@ async def invite_candidate(
 async def bulk_invite_candidates(
     assessment_id: UUID,
     request: BulkInvitationCreate,
+    http_request: Request,
     current_user: CurrentUser = Depends(require_rbac_permission("assessments:create")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -2257,6 +2259,37 @@ async def bulk_invite_candidates(
         custom_message=request.custom_message,
         expiry_days=request.expiry_days or 7,
     )
+
+    # AS-27: Log audit trail for bulk invitation
+    # GDPR/DPDP Compliance: Mask candidate PII in audit logs
+    try:
+        await log_audit(
+            db=db,
+            tenant_id=current_user.tenant_id,
+            user_id=current_user.id,
+            action=AuditAction.ASSESSMENT_INVITE,
+            entity_type="assessment_invitation_bulk",
+            entity_id=assessment_id,
+            details={
+                "assessment_id": str(assessment_id),
+                "jd_id": str(assessment.jd_id) if assessment.jd_id else None,
+                "assessment_title": assessment.title,
+                "candidate_count": len(invitations),
+                "candidates": [
+                    {
+                        "email": mask_email(inv.candidate_email),
+                        "name": mask_candidate_name(inv.candidate_name),
+                    }
+                    for inv in invitations
+                ],
+                "invited_by": str(current_user.id),
+            },
+            ip_address=get_client_ip(http_request),
+            user_agent=http_request.headers.get("user-agent"),
+            auto_commit=True,
+        )
+    except Exception as e:
+        print(f"[AUDIT] Failed to log bulk invite: {e}")
 
     # Build proper responses with assessment_title
     return [
@@ -4330,7 +4363,7 @@ async def complete_candidate_assessment(
             entity_id=assessment.id,
             details={
                 "attempt_id": str(attempt_id),
-                "candidate_email": getattr(attempt, 'candidate_email', 'unknown'),
+                "candidate_email": mask_email(getattr(attempt, 'candidate_email', '') or ''),  # ✅ GDPR: Masked
                 "completion_percentage": completion_percentage,
                 "overall_score": float(result.overall_score) if result.overall_score else None,
                 "passed": result.passed,
