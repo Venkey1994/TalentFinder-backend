@@ -180,10 +180,124 @@ async def get_addon(
     return result
 
 
+class CreateAddonOrderRequest(BaseModel):
+    addon_id: Optional[int] = None        # For general addon purchases
+    credit_type: Optional[str] = None     # For seat purchases ("max_seats")
+    quantity: int = 1
+    tenant_id: Optional[str] = None
+
+
+@router.post("/create-order")
+async def create_addon_order(
+    request: CreateAddonOrderRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    """
+    Create a Razorpay order for an addon purchase.
+    Returns order_id, amount, currency, and key_id for frontend checkout.
+    """
+    import uuid as uuid_module
+
+    tenant_id = request.tenant_id or str(current_user.tenant_id)
+
+    if not EXTERNAL_API_URL:
+        raise HTTPException(status_code=503, detail="Addon service not configured")
+
+    addon_name = "Addon"
+    total_price = 0
+
+    if request.addon_id:
+        # General addon purchase — fetch addon details
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                response = await client.get(f"{EXTERNAL_API_URL}/addons?active_only=true&public_only=true")
+                if response.status_code == 200:
+                    result = response.json()
+                    addons_list = result.get("data", result) if isinstance(result, dict) else result
+                    for a in addons_list:
+                        if a.get("id") == request.addon_id:
+                            addon_name = a.get("name", "Addon")
+                            price = a.get("price", a.get("unit_price", 0))
+                            total_price = price * request.quantity
+                            break
+                    else:
+                        raise HTTPException(status_code=404, detail=f"Addon {request.addon_id} not found")
+                else:
+                    raise HTTPException(status_code=503, detail="Failed to fetch addon details")
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"Failed to fetch addon details: {str(e)}")
+
+    elif request.credit_type == "max_seats":
+        # Seat purchase — fetch seat addon pricing
+        try:
+            async with httpx.AsyncClient(timeout=10.0, verify=False) as client:
+                response = await client.get(f"{EXTERNAL_API_URL}/addons?active_only=true&public_only=true")
+                if response.status_code == 200:
+                    result = response.json()
+                    addons_list = result.get("data", result) if isinstance(result, dict) else result
+                    for a in addons_list:
+                        name = (a.get("name") or "").lower()
+                        if "seat" in name or "max_seats" in name:
+                            addon_name = a.get("name", "User Seats")
+                            price_per_package = a.get("price", a.get("unit_price", 0))
+                            units_per_package = a.get("credit_amount", a.get("min_quantity", 1))
+                            # quantity = total seats requested; packages = seats / units_per_package
+                            packages = max(1, request.quantity // units_per_package) if units_per_package > 0 else request.quantity
+                            total_price = price_per_package * packages
+                            break
+                    else:
+                        raise HTTPException(status_code=404, detail="Seat addon not found")
+                else:
+                    raise HTTPException(status_code=503, detail="Failed to fetch seat pricing")
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"Failed to fetch seat pricing: {str(e)}")
+    else:
+        raise HTTPException(status_code=400, detail="Either addon_id or credit_type must be provided")
+
+    if total_price <= 0:
+        raise HTTPException(status_code=400, detail="Addon has no price set")
+
+    amount_paise = int(total_price * 100)
+    currency = "INR"
+    receipt = f"addon_{tenant_id[:8]}_{uuid_module.uuid4().hex[:6]}"
+
+    from app.services.razorpay_service import get_razorpay_service
+    rz = get_razorpay_service()
+    order = rz.create_order(
+        amount_paise=amount_paise,
+        currency=currency,
+        receipt=receipt,
+        notes={
+            "tenant_id": tenant_id,
+            "addon_id": str(request.addon_id) if request.addon_id else None,
+            "credit_type": request.credit_type,
+            "quantity": str(request.quantity),
+            "flow": "addon",
+        },
+    )
+
+    print(f"[ADDON-ORDER] Created order {order['id']} for {amount_paise} paise ({addon_name})")
+
+    return {
+        "order_id": order["id"],
+        "amount": amount_paise,
+        "currency": currency,
+        "key_id": rz.key_id,
+        "addon_name": addon_name,
+    }
+
+
 class AddonPurchaseRequest(BaseModel):
     addon_id: int
     quantity: int = 1
     tenant_id: Optional[str] = None
+    razorpay_payment_id: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
+    razorpay_signature: Optional[str] = None
 
 
 @router.post("/purchase")
@@ -305,9 +419,22 @@ async def purchase_addon(
     # Call Admin API batch purchase endpoint
     try:
         async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
-            # Generate payment reference
-            import uuid
-            payment_ref = f"pay_{uuid.uuid4().hex[:12]}"
+            # Verify Razorpay payment credentials
+            if not (request.razorpay_payment_id and request.razorpay_order_id and request.razorpay_signature):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment credentials required. Please complete payment via Razorpay."
+                )
+
+            from app.services.razorpay_service import get_razorpay_service
+            rz = get_razorpay_service()
+            if not rz.verify_payment_signature(request.razorpay_order_id, request.razorpay_payment_id, request.razorpay_signature):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment verification failed. Signature mismatch."
+                )
+
+            payment_ref = request.razorpay_payment_id
 
             purchase_payload = {
                 "purchases": [
@@ -763,6 +890,9 @@ async def get_seat_pricing(
 
 class SeatPurchaseRequest(BaseModel):
     quantity: int = 1
+    razorpay_payment_id: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
+    razorpay_signature: Optional[str] = None
 
 
 @router.post("/purchase-seats")
@@ -776,7 +906,6 @@ async def purchase_seats(
     Adds seat credits to tenant's max_seats quota via Admin API.
     """
     import httpx
-    import uuid
 
     tenant_id = str(current_user.tenant_id)
 
@@ -793,8 +922,22 @@ async def purchase_seats(
 
     try:
         async with httpx.AsyncClient(timeout=30.0, verify=False) as client:
-            # Generate payment reference
-            payment_ref = f"seat_{uuid.uuid4().hex[:12]}"
+            # Verify Razorpay payment credentials
+            if not (request.razorpay_payment_id and request.razorpay_order_id and request.razorpay_signature):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment credentials required. Please complete payment via Razorpay."
+                )
+
+            from app.services.razorpay_service import get_razorpay_service
+            rz = get_razorpay_service()
+            if not rz.verify_payment_signature(request.razorpay_order_id, request.razorpay_payment_id, request.razorpay_signature):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Payment verification failed. Signature mismatch."
+                )
+
+            payment_ref = request.razorpay_payment_id
 
             purchase_payload = {
                 "purchases": [
