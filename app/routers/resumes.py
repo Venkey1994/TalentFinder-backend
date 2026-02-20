@@ -1546,13 +1546,15 @@ async def upload_bulk_resumes(
             )
 
     # Log bulk upload batch creation to audit trail
+    # NOTE: units_consumed=0 here because individual Celery tasks log 1 RU each
+    # Setting units here too would cause double-counting in the audit trail UI
     from app.models.audit import AuditAction
     try:
         await log_audit(
             db=db,
             tenant_id=current_user.tenant_id,
             user_id=current_user.id,
-            action=AuditAction.RESUME_UPLOAD,
+            action=AuditAction.RESUME_BULK_UPLOADED,
             entity_type="resume_batch",
             entity_id=batch.id,
             details={
@@ -1564,8 +1566,8 @@ async def upload_bulk_resumes(
                 "batch_name": f"Bulk Upload - {len(valid_files)} files",
             },
             ip_address=get_client_ip(request),
-            units_consumed=len(valid_files),
-            unit_type="RU",
+            units_consumed=0,
+            unit_type=None,
             auto_commit=True,
         )
     except Exception as e:
