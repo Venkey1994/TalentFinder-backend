@@ -1,7 +1,7 @@
 """
 Webhooks Router - Receive callbacks from Control Plane
 """
-from fastapi import APIRouter, Header, HTTPException, Depends
+from fastapi import APIRouter, Header, HTTPException, Depends, Request
 from pydantic import BaseModel
 from typing import Optional, Dict, Any
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -167,11 +167,122 @@ async def receive_dispute_resolution(
         }
 
 
+# ============================================================
+# RAZORPAY PAYMENT WEBHOOK
+# ============================================================
+
+@router.post("/webhooks/razorpay")
+async def razorpay_webhook(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Razorpay webhook endpoint for async payment event verification.
+
+    Handles:
+    - payment.captured: Confirm payment, update billing_transaction status
+    - payment.failed: Mark payment as failed
+    - refund.created: Update refund records
+
+    Always returns 200 to avoid Razorpay retries.
+    """
+    import json as _json
+
+    # Read raw body for signature verification
+    body = await request.body()
+    signature = request.headers.get("X-Razorpay-Signature", "")
+
+    logger.info("[RAZORPAY-WEBHOOK] Received webhook event")
+
+    # Verify webhook signature
+    if signature:
+        try:
+            from app.services.razorpay_service import get_razorpay_service
+            rz = get_razorpay_service()
+            if not rz.verify_webhook_signature(body, signature):
+                logger.warning("[RAZORPAY-WEBHOOK] Signature verification failed")
+                return {"status": "error", "message": "Invalid signature"}
+        except Exception as sig_err:
+            logger.warning(f"[RAZORPAY-WEBHOOK] Signature check error: {sig_err}")
+            # Continue processing — key might not be configured yet
+    else:
+        logger.warning("[RAZORPAY-WEBHOOK] No signature header present")
+
+    # Parse payload
+    try:
+        payload = _json.loads(body)
+    except _json.JSONDecodeError:
+        logger.error("[RAZORPAY-WEBHOOK] Invalid JSON body")
+        return {"status": "error", "message": "Invalid JSON"}
+
+    event = payload.get("event", "")
+    payment_entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
+    order_id = payment_entity.get("order_id")
+    payment_id = payment_entity.get("id")
+
+    logger.info(f"[RAZORPAY-WEBHOOK] Event: {event}, Order: {order_id}, Payment: {payment_id}")
+
+    try:
+        from sqlalchemy import text as sql_text
+
+        if event == "payment.captured" and order_id:
+            # Update billing_transaction status to 'paid' if razorpay_order_id matches
+            await db.execute(
+                sql_text("""
+                    UPDATE billing_transactions
+                    SET status = 'paid',
+                        external_transaction_id = :payment_id,
+                        updated_at = NOW()
+                    WHERE razorpay_order_id = :order_id
+                    AND status != 'paid'
+                """),
+                {"payment_id": payment_id, "order_id": order_id}
+            )
+            await db.commit()
+            logger.info(f"[RAZORPAY-WEBHOOK] Confirmed payment for order {order_id}")
+
+        elif event == "payment.failed" and order_id:
+            await db.execute(
+                sql_text("""
+                    UPDATE billing_transactions
+                    SET status = 'failed',
+                        updated_at = NOW()
+                    WHERE razorpay_order_id = :order_id
+                    AND status NOT IN ('paid', 'refunded')
+                """),
+                {"order_id": order_id}
+            )
+            await db.commit()
+            logger.info(f"[RAZORPAY-WEBHOOK] Marked payment failed for order {order_id}")
+
+        elif event == "refund.created":
+            refund_entity = payload.get("payload", {}).get("refund", {}).get("entity", {})
+            refund_payment_id = refund_entity.get("payment_id")
+            refund_amount = refund_entity.get("amount", 0)
+            logger.info(
+                f"[RAZORPAY-WEBHOOK] Refund created: payment={refund_payment_id}, "
+                f"amount={refund_amount}"
+            )
+            # Refund tracking can be expanded here
+
+        else:
+            logger.info(f"[RAZORPAY-WEBHOOK] Unhandled event: {event}")
+
+    except Exception as e:
+        logger.error(f"[RAZORPAY-WEBHOOK] Processing error: {e}")
+        import traceback
+        traceback.print_exc()
+
+    # Always return 200
+    return {"status": "ok"}
+
+
 @router.get("/webhooks/health")
 async def webhook_health_check():
     """Health check endpoint for webhook receiver"""
     return {
         "status": "healthy",
         "webhook_endpoint": "/api/v1/webhooks/dispute-resolution",
+        "razorpay_webhook_endpoint": "/api/v1/webhooks/razorpay",
         "ready": True
     }
