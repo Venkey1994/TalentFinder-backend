@@ -11,7 +11,7 @@ from app.models.user import UserRole
 
 class UserCreate(BaseModel):
     email: EmailStr
-    password: str
+    password: Optional[str] = None  # If None, backend generates temp password and emails the user
     name: str
     role: str = "standard_user"  # RBAC04: Default to standard_user (zero implicit permissions)
     phone: Optional[str] = None
