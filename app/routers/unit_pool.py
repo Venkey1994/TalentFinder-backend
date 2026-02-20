@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db
 from app.services.unit_pool import UnitPoolService, UnitPoolError, InsufficientUnitsError
-from app.dependencies import get_current_user, get_client_ip, require_tenant_admin, CurrentUser, enforce_read_only_check
+from app.dependencies import get_current_user, get_client_ip, require_tenant_admin, CurrentUser, enforce_read_only_check, get_tenant_db
 from app.models.tenant import Tenant
 from app.models.unit_pool import UnitType
 from app.services.audit import log_audit
@@ -1969,6 +1969,7 @@ async def consume_units(
     data: ConsumeUnitsRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -1998,6 +1999,13 @@ async def consume_units(
 
     service = UnitPoolService(db)
 
+    # Team-Level Usage Visibility: Look up user's current team for consumption tracking
+    # Must use tenant_db since teams/team_members are in tenant schema
+    from app.middleware.unit_visibility import get_user_team
+    user_team = await get_user_team(tenant_db, UUID(tenant_id), UUID(str(current_user.id)))
+    team_id = user_team["team_id"] if user_team else None
+    team_name = user_team["team_name"] if user_team else None
+
     success, remaining, message = await service.consume_units(
         tenant_id=UUID(tenant_id),
         unit_type=data.unit_type,
@@ -2005,6 +2013,8 @@ async def consume_units(
         user_id=UUID(str(current_user.id)),
         user_email=current_user.email,
         user_name=current_user.name,
+        team_id=team_id,
+        team_name=team_name,
         entity_type=data.entity_type,
         entity_id=UUID(data.entity_id) if data.entity_id else None,
         entity_name=data.entity_name,
@@ -2236,6 +2246,7 @@ async def get_team_usage_summary(
     request: Request,
     days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -2283,9 +2294,9 @@ async def get_team_usage_summary(
             }
         )
 
-    # Check if user can view this team's data
+    # Check if user can view this team's data (teams are in tenant schema)
     can_view = await can_user_view_team(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
         user_role=current_user.role,
@@ -2311,6 +2322,7 @@ async def get_team_usage_summary(
         team_id=UUID(team_id),
         start_date=start_date,
         end_date=end_date,
+        tenant_db=tenant_db,
     )
 
     # Audit log
@@ -2333,6 +2345,7 @@ async def get_all_teams_usage_summary(
     request: Request,
     days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -2383,6 +2396,7 @@ async def get_all_teams_usage_summary(
         tenant_id=UUID(tenant_id),
         start_date=start_date,
         end_date=end_date,
+        tenant_db=tenant_db,
     )
 
     # Audit log
@@ -2414,6 +2428,7 @@ async def get_my_teams_usage_summary(
     request: Request,
     days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -2456,9 +2471,9 @@ async def get_my_teams_usage_summary(
             }
         )
 
-    # Get user's teams
+    # Get user's teams (teams are in tenant schema)
     user_teams = await get_user_teams(
-        db=db,
+        db=tenant_db,
         tenant_id=UUID(tenant_id),
         user_id=current_user.id,
     )
@@ -2523,6 +2538,7 @@ async def get_team_members_usage(
     request: Request,
     days: int = Query(30, ge=1, le=365, description="Number of days to summarize"),
     db: AsyncSession = Depends(get_db),
+    tenant_db: AsyncSession = Depends(get_tenant_db),
     current_user: CurrentUser = Depends(get_current_user),
 ):
     """
@@ -2574,93 +2590,142 @@ async def get_team_members_usage(
 
     from sqlalchemy import text
 
-    # Query to get ALL team members with their usage (including zero-usage users)
-    # LEFT JOIN ensures all team members appear, even those without consumption logs
-    query = text("""
-        WITH team_member_info AS (
-            SELECT DISTINCT
-                tm.user_id,
-                u.email as user_email,
-                u.full_name as user_name
+    # Step 1: Get team members from tenant DB (teams/users are in tenant schema)
+    team_members_result = await tenant_db.execute(
+        text("""
+            SELECT DISTINCT tm.user_id, u.email as user_email, u.full_name as user_name
             FROM team_members tm
             JOIN users u ON tm.user_id = u.id
             WHERE tm.team_id = :team_id
-        )
-        SELECT
-            tmi.user_id,
-            tmi.user_email,
-            tmi.user_name,
-            ucl.unit_type,
-            COUNT(ucl.id) as consumption_count,
-            COALESCE(SUM(CAST(ucl.units_consumed AS NUMERIC)), 0) as total_consumed,
-            MAX(ucl.created_at) as last_activity
-        FROM team_member_info tmi
-        LEFT JOIN unit_consumption_logs ucl ON
-            tmi.user_id = ucl.user_id
-            AND ucl.tenant_id = :tenant_id
-            AND ucl.team_id = :team_id
-            AND ucl.status = 'SUCCESS'
-            AND ucl.created_at >= :start_date
-            AND ucl.created_at <= :end_date
-        GROUP BY tmi.user_id, tmi.user_email, tmi.user_name, ucl.unit_type
-        ORDER BY total_consumed DESC
-    """)
+        """),
+        {"team_id": UUID(team_id)},
+    )
+    team_member_rows = team_members_result.fetchall()
 
-    result = await db.execute(query, {
-        "tenant_id": UUID(tenant_id),
-        "team_id": UUID(team_id),
-        "start_date": start_date,
-        "end_date": end_date,
-    })
-    rows = result.fetchall()
+    # Step 2: Get consumption data from landlord DB for these members
+    member_ids = [row[0] for row in team_member_rows]
+    member_info = {str(row[0]): {"email": row[1], "name": row[2]} for row in team_member_rows}
 
-    # Aggregate by user (includes zero-usage users from LEFT JOIN)
+    # Query consumption logs (landlord DB) for these team members
+    if member_ids:
+        query = text("""
+            SELECT
+                ucl.user_id,
+                ucl.unit_type,
+                COUNT(ucl.id) as consumption_count,
+                COALESCE(SUM(CAST(ucl.units_consumed AS NUMERIC)), 0) as total_consumed,
+                MAX(ucl.created_at) as last_activity
+            FROM unit_consumption_logs ucl
+            WHERE ucl.user_id = ANY(:member_ids)
+                AND ucl.tenant_id = :tenant_id
+                AND ucl.team_id = :team_id
+                AND ucl.status = 'SUCCESS'
+                AND ucl.created_at >= :start_date
+                AND ucl.created_at <= :end_date
+            GROUP BY ucl.user_id, ucl.unit_type
+            ORDER BY total_consumed DESC
+        """)
+
+    # Initialize all members (including zero-usage ones)
     members_usage = {}
-    for row in rows:
-        user_id = str(row[0])
-        if user_id not in members_usage:
-            members_usage[user_id] = {
-                "user_id": user_id,
-                "user_email": row[1],
-                "user_name": row[2] or "Unknown User",
-                "by_type": {},
-                "total_consumed": 0,
-                "total_actions": 0,
-                "last_activity": None,
-            }
+    for uid_str, info in member_info.items():
+        members_usage[uid_str] = {
+            "user_id": uid_str,
+            "user_email": info["email"],
+            "user_name": info["name"] or "Unknown User",
+            "by_type": {},
+            "total_consumed": 0,
+            "total_actions": 0,
+            "last_activity": None,
+            "jds_created": 0,
+            "assessments_created": 0,
+        }
 
-        unit_type = row[3]
-        consumption_count = row[4]
-        total_consumed = float(row[5])
-        last_activity = row[6]
+    if member_ids:
+        result = await db.execute(query, {
+            "member_ids": member_ids,
+            "tenant_id": UUID(tenant_id),
+            "team_id": UUID(team_id),
+            "start_date": start_date,
+            "end_date": end_date,
+        })
+        rows = result.fetchall()
 
-        # Only add unit_type data if unit_type is not NULL (NULL means no consumption for this user)
-        if unit_type:
-            members_usage[user_id]["by_type"][unit_type] = {
-                "consumption_count": consumption_count,
-                "total_consumed": total_consumed,
-            }
-            members_usage[user_id]["total_consumed"] += total_consumed
-            members_usage[user_id]["total_actions"] += consumption_count
+        for row in rows:
+            user_id = str(row[0])
+            unit_type = row[1]
+            consumption_count = row[2]
+            total_consumed = float(row[3])
+            last_activity = row[4]
 
-            if last_activity and (
-                members_usage[user_id]["last_activity"] is None or
-                last_activity > members_usage[user_id]["last_activity"]
-            ):
-                members_usage[user_id]["last_activity"] = last_activity
+            if user_id in members_usage and unit_type:
+                members_usage[user_id]["by_type"][unit_type] = {
+                    "consumption_count": consumption_count,
+                    "total_consumed": total_consumed,
+                }
+                members_usage[user_id]["total_consumed"] += total_consumed
+                members_usage[user_id]["total_actions"] += consumption_count
+
+                if last_activity and (
+                    members_usage[user_id]["last_activity"] is None or
+                    last_activity > members_usage[user_id]["last_activity"]
+                ):
+                    members_usage[user_id]["last_activity"] = last_activity
+
+    # Step 3: Get per-user JD and Assessment creation counts from tenant DB
+    if member_ids:
+        try:
+            # JDs created per user
+            jd_count_query = text("""
+                SELECT created_by, COUNT(*) as cnt
+                FROM job_descriptions
+                WHERE created_by = ANY(:member_ids)
+                    AND created_at >= :start_date
+                    AND created_at <= :end_date
+                GROUP BY created_by
+            """)
+            jd_rows = await tenant_db.execute(jd_count_query, {
+                "member_ids": member_ids,
+                "start_date": start_date,
+                "end_date": end_date,
+            })
+            for row in jd_rows.fetchall():
+                uid = str(row[0])
+                if uid in members_usage:
+                    members_usage[uid]["jds_created"] = row[1]
+
+            # Assessments created per user
+            as_count_query = text("""
+                SELECT created_by, COUNT(*) as cnt
+                FROM assessments
+                WHERE created_by = ANY(:member_ids)
+                    AND created_at >= :start_date
+                    AND created_at <= :end_date
+                GROUP BY created_by
+            """)
+            as_rows = await tenant_db.execute(as_count_query, {
+                "member_ids": member_ids,
+                "start_date": start_date,
+                "end_date": end_date,
+            })
+            for row in as_rows.fetchall():
+                uid = str(row[0])
+                if uid in members_usage:
+                    members_usage[uid]["assessments_created"] = row[1]
+        except Exception as e:
+            print(f"[TEAM-MEMBERS-USAGE] Warning: Failed to count JDs/Assessments: {e}")
 
     # Convert last_activity to ISO format
     for member in members_usage.values():
         if member["last_activity"]:
             member["last_activity"] = member["last_activity"].isoformat()
 
-    # Get team name
-    team_result = await db.execute(
-        text("SELECT name FROM teams WHERE id = :team_id AND tenant_id = :tenant_id"),
-        {"team_id": UUID(team_id), "tenant_id": UUID(tenant_id)}
+    # Get team name (teams are in tenant schema, use tenant_db)
+    from app.models.team import Team
+    team_name_result = await tenant_db.execute(
+        select(Team.name).where(Team.id == UUID(team_id))
     )
-    team_row = team_result.fetchone()
-    team_name = team_row[0] if team_row else "Unknown Team"
+    team_name = team_name_result.scalar_one_or_none() or "Unknown Team"
 
     # Audit log
     await log_data_access(

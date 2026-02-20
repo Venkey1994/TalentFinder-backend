@@ -91,6 +91,12 @@ async def retry_single_failed_scoring(
         log_scoring_attempt,
     )
     from app.services.resume_scoring import ResumeScoringService
+    from app.middleware.unit_visibility import get_user_team
+
+    # Look up user's team for consumption tracking (teams are in tenant schema)
+    user_team = await get_user_team(tenant_db, current_user.tenant_id, current_user.id)
+    _team_id = user_team["team_id"] if user_team else None
+    _team_name = user_team["team_name"] if user_team else None
 
     # Fetch the score to retry
     score_query = select(ResumeScore).where(
@@ -180,6 +186,8 @@ async def retry_single_failed_scoring(
             scoring_status="SUCCESS",
             score_id=new_score.id,
             overall_score=float(new_score.overall_score) if new_score.overall_score else None,
+            team_id=_team_id,
+            team_name=_team_name,
         )
 
         # Log successful retry
@@ -266,8 +274,14 @@ async def bulk_retry_failed_scoring(
         log_scoring_attempt,
     )
     from app.services.resume_scoring import ResumeScoringService
+    from app.middleware.unit_visibility import get_user_team
     import asyncio
     from app.agents.scoring_agent import SCORING_TIMEOUT_SECONDS
+
+    # Look up user's team for consumption tracking (teams are in tenant schema)
+    _bulk_user_team = await get_user_team(tenant_db, current_user.tenant_id, current_user.id)
+    _bulk_team_id = _bulk_user_team["team_id"] if _bulk_user_team else None
+    _bulk_team_name = _bulk_user_team["team_name"] if _bulk_user_team else None
 
     # Fetch scores to retry
     if request.score_ids:
@@ -369,6 +383,8 @@ async def bulk_retry_failed_scoring(
                 scoring_status="SUCCESS",
                 score_id=new_score.id,
                 overall_score=float(new_score.overall_score) if new_score.overall_score else None,
+                team_id=_bulk_team_id,
+                team_name=_bulk_team_name,
             )
 
             # Log success

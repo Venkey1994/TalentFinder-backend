@@ -3,11 +3,14 @@ Activity Log Router
 Provides endpoints for viewing and filtering activity logs
 """
 from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional, List
 from uuid import UUID
 from datetime import datetime
 import math
+import csv
+import io
 
 from app.dependencies import get_current_user, require_tenant_admin, get_tenant_db, CurrentUser
 from app.services.audit import AuditService
@@ -306,6 +309,93 @@ async def get_audit_log(
         unit_type=log.unit_type,
         created_at=log.created_at.isoformat() if log.created_at else None,
     )
+
+
+@router.get("/export")
+async def export_audit_logs(
+    action: Optional[AuditActionFilter] = Query(None, description="Filter by action type"),
+    entity_type: Optional[EntityTypeFilter] = Query(None, description="Filter by entity type"),
+    user_id: Optional[UUID] = Query(None, description="Filter by user who performed action"),
+    start_date: Optional[datetime] = Query(None, description="Filter by start date"),
+    end_date: Optional[datetime] = Query(None, description="Filter by end date"),
+    ip_address: Optional[str] = Query(None, description="Filter by IP address"),
+    search: Optional[str] = Query(None, description="Search in details"),
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Export audit logs as a CSV file with optional filters.
+    Only tenant admins can access this endpoint.
+    """
+    try:
+        audit_service = AuditService(db)
+
+        action_enum = None
+        if action:
+            try:
+                action_enum = AuditAction(action.value)
+            except ValueError:
+                pass
+
+        # Fetch up to 10,000 records for export
+        logs, total = await audit_service.get_audit_logs(
+            tenant_id=current_user.tenant_id,
+            action=action_enum,
+            entity_type=entity_type.value if entity_type else None,
+            user_id=user_id,
+            start_date=start_date,
+            end_date=end_date,
+            ip_address=ip_address,
+            search=search,
+            page=1,
+            page_size=10000,
+        )
+
+        # Build CSV in memory
+        output = io.StringIO()
+        writer = csv.writer(output)
+
+        # Header row
+        writer.writerow([
+            "ID", "Timestamp", "User Name", "User Email", "Action", "Action Label",
+            "Entity Type", "Entity ID", "IP Address", "Units Consumed", "Unit Type", "Details",
+        ])
+
+        # Data rows
+        for log in logs:
+            import json
+            details_str = json.dumps(log.get("details") or {})
+            writer.writerow([
+                log.get("id", ""),
+                log.get("created_at", ""),
+                log.get("user_name", ""),
+                log.get("user_email", ""),
+                log.get("action", ""),
+                log.get("action_label", ""),
+                log.get("entity_type", ""),
+                log.get("entity_id", ""),
+                log.get("ip_address", ""),
+                log.get("units_consumed", 0),
+                log.get("unit_type", ""),
+                details_str,
+            ])
+
+        output.seek(0)
+        filename = f"audit_logs_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.csv"
+
+        return StreamingResponse(
+            iter([output.getvalue()]),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+
+    except Exception as e:
+        import traceback
+        print(f"[AUDIT-EXPORT-ERROR] {e}\n{traceback.format_exc()}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to export audit logs: {str(e)}",
+        )
 
 
 @router.get("/actions/list")

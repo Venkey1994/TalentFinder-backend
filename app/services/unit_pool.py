@@ -1596,6 +1596,94 @@ class UnitPoolService:
         return pool.available_units
 
     # =========================================================================
+    # PLAN UPGRADE - RESET POOL
+    # =========================================================================
+
+    async def reset_pool_for_upgrade(
+        self,
+        tenant_id: UUID,
+        unit_type: str,
+        new_allocation: int,
+        actor_id: Optional[UUID] = None,
+        actor_email: Optional[str] = None,
+        reason: str = "Plan upgrade",
+        reference_id: Optional[str] = None,
+    ) -> Tuple[float, float]:
+        """
+        Reset a unit pool to a fresh allocation for plan upgrade.
+
+        RS, AS, AIU are consumable credits that RESET on plan change.
+        Old consumed units are discarded, new plan gets fresh allocation.
+
+        Returns:
+            Tuple of (balance_before, balance_after)
+        """
+        now = datetime.utcnow()
+        pool = await self._get_pool(tenant_id, unit_type, for_update=True)
+
+        if pool:
+            balance_before = float(pool.available_units)
+
+            # Reset to fresh allocation
+            pool.total_allocated = new_allocation
+            pool.total_consumed = 0
+            pool.total_adjusted = 0
+            pool.available_units = new_allocation
+            pool.allocation_type = UnitActionType.UPGRADE.value
+            pool.last_reset_at = now
+            pool.updated_at = now
+
+            # Log the reset
+            await self._log_adjustment(
+                tenant_id=tenant_id,
+                unit_type=unit_type,
+                action_type=UnitActionType.UPGRADE.value,
+                units_amount=new_allocation,
+                balance_before=balance_before,
+                balance_after=new_allocation,
+                actor_type="SYSTEM",
+                actor_id=actor_id,
+                actor_email=actor_email,
+                reason=reason,
+                notes=f"Pool reset for plan upgrade. Previous balance: {balance_before}. Fresh allocation: {new_allocation}.",
+                reference_type="plan_upgrade",
+                reference_id=reference_id,
+            )
+        else:
+            balance_before = 0
+            # Create new pool
+            pool = TenantUnitPool(
+                tenant_id=tenant_id,
+                unit_type=unit_type,
+                total_allocated=new_allocation,
+                total_consumed=0,
+                total_adjusted=0,
+                available_units=new_allocation,
+                allocation_type=UnitActionType.INIT.value,
+                created_at=now,
+                updated_at=now,
+            )
+            self.db.add(pool)
+
+            await self._log_adjustment(
+                tenant_id=tenant_id,
+                unit_type=unit_type,
+                action_type=UnitActionType.INIT.value,
+                units_amount=new_allocation,
+                balance_before=0,
+                balance_after=new_allocation,
+                actor_type="SYSTEM",
+                actor_id=actor_id,
+                actor_email=actor_email,
+                reason=reason,
+                reference_type="plan_upgrade",
+                reference_id=reference_id,
+            )
+
+        await self.db.commit()
+        return balance_before, float(pool.available_units)
+
+    # =========================================================================
     # SUPER ADMIN ADJUSTMENTS
     # =========================================================================
 
