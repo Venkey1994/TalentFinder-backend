@@ -249,6 +249,36 @@ async def get_user_activity(
     )
 
 
+@router.get("/ai-generation/{attempt_id}")
+async def get_ai_generation_audit(
+    attempt_id: UUID,
+    current_user: CurrentUser = Depends(require_tenant_admin),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """
+    Get AI generation audit data for an assessment attempt.
+    Returns model version, generation timestamp, and input parameters.
+    """
+    from sqlalchemy import select
+    from app.models.assessment import AssessmentAttempt
+
+    query = select(AssessmentAttempt).where(AssessmentAttempt.id == attempt_id)
+    result = await db.execute(query)
+    attempt = result.scalar_one_or_none()
+
+    if not attempt:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assessment attempt not found",
+        )
+
+    return {
+        "ai_model_version": attempt.ai_model_version,
+        "questions_generated_at": attempt.questions_generated_at.isoformat() if attempt.questions_generated_at else None,
+        "generation_params": attempt.ai_generation_params,
+    }
+
+
 @router.get("/{audit_id}", response_model=AuditLogResponse)
 async def get_audit_log(
     audit_id: UUID,
