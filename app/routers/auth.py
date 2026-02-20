@@ -929,11 +929,12 @@ async def get_current_user_info(
     suspension_reason = None
     suspension_notes = None
     suspended_at = None
+    tenant_subdomain = None
 
     try:
         result = await db.execute(
             text("""
-                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at
+                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain
                 FROM tenants WHERE id = :tenant_id
             """),
             {"tenant_id": current_user.tenant_id}
@@ -946,6 +947,7 @@ async def get_current_user_info(
             db_suspension_reason = row[2]
             suspension_notes = row[3]
             suspended_at = row[4]
+            tenant_subdomain = row[5]
 
             # Map suspension reason code to user-friendly message
             if tenant_status == "SUSPENDED" and db_suspension_reason:
@@ -1097,6 +1099,7 @@ async def get_current_user_info(
         suspension_reason=suspension_reason,
         suspension_notes=suspension_notes,
         suspended_at=suspended_at,
+        tenant_subdomain=tenant_subdomain,
     )
 
 

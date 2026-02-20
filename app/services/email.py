@@ -168,11 +168,11 @@ def send_user_invite_email(
     Send a workspace invite email to a newly created user.
     Contains their temporary password and a link to the workspace login.
     """
-    smtp_host = os.getenv("SMTP_HOST", "smtp.gmail.com")
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = os.getenv("SMTP_USER", "")
-    smtp_password = os.getenv("SMTP_PASSWORD", "")
-    from_email = os.getenv("FROM_EMAIL", smtp_user)
+    smtp_host = settings.SMTP_HOST or "smtp.gmail.com"
+    smtp_port = settings.SMTP_PORT or 587
+    smtp_user = settings.SMTP_USER or ""
+    smtp_password = settings.SMTP_PASSWORD or ""
+    from_email = settings.SMTP_FROM_EMAIL or smtp_user
 
     if not smtp_user or not smtp_password:
         logger.warning("SMTP credentials not configured — invite email not sent")

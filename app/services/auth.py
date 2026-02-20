@@ -817,6 +817,7 @@ class AuthService:
                         ),
                         last_login=user_last_login,
                         created_at=user_created_at,
+                        tenant_subdomain=tenant.subdomain,
                     ),
                     tenant_name=tenant.display_name or tenant.name,
                     tokens=TokenResponse(

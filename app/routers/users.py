@@ -2410,12 +2410,23 @@ async def create_user(
                 select(_Tenant).where(_Tenant.id == current_user.tenant_id)
             )
             _tenant = _tenant_result.scalar_one_or_none()
-            base_domain = settings.BASE_DOMAIN
-            workspace_url = (
-                f"https://{_tenant.subdomain}.{base_domain}/login"
-                if _tenant and _tenant.subdomain
-                else f"https://{base_domain}/login"
-            )
+            is_dev = settings.ENVIRONMENT == "development" or settings.ENVIRONMENT == "local" or "localhost" in (settings.FRONTEND_URL or "")
+            if is_dev:
+                # Local dev: use localhost with ?org= query param
+                frontend = (settings.FRONTEND_URL or "http://localhost:3000").rstrip("/")
+                workspace_url = (
+                    f"{frontend}/login?org={_tenant.subdomain}"
+                    if _tenant and _tenant.subdomain
+                    else f"{frontend}/login"
+                )
+            else:
+                # Production: use real subdomain URL
+                base_domain = settings.BASE_DOMAIN
+                workspace_url = (
+                    f"https://{_tenant.subdomain}.{base_domain}/login"
+                    if _tenant and _tenant.subdomain
+                    else f"https://{base_domain}/login"
+                )
             from app.services.email import send_user_invite_email
             send_user_invite_email(
                 to_email=request.email,
