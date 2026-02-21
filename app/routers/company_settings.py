@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, Union
 from pydantic import BaseModel
 from uuid import UUID
 import httpx
@@ -50,13 +50,13 @@ class CompanySettingsResponse(BaseModel):
     plan_expiry_date: Optional[datetime] = None
     last_synced_at: Optional[datetime] = None
     status: str = "trial"
-    max_seats: int = 5
-    max_jobs: int = 5
-    max_resume_uploads: int = 100
-    max_resume_searches: int = 100
-    max_assessments: int = 10
-    max_ai_interviews: int = 10
-    storage_limit_gb: int = 5
+    max_seats: Union[int, str] = 5
+    max_jobs: Union[int, str] = 5
+    max_resume_uploads: Union[int, str] = 100
+    max_resume_searches: Union[int, str] = 100
+    max_assessments: Union[int, str] = 10
+    max_ai_interviews: Union[int, str] = 10
+    storage_limit_gb: Union[int, str] = 5
     # Trial info
     trial_start_date: Optional[datetime] = None
     trial_end_date: Optional[datetime] = None
@@ -89,13 +89,13 @@ class CompanySettingsCreate(BaseModel):
     subscription_status: str = "trial"
     status: str = "trial"
     plan_expiry_date: Optional[datetime] = None
-    max_seats: int = 5
-    max_jobs: int = 5
-    max_resume_uploads: int = 100
-    max_resume_searches: int = 100
-    max_assessments: int = 10
-    max_ai_interviews: int = 10
-    storage_limit_gb: int = 5
+    max_seats: Union[int, str] = 5
+    max_jobs: Union[int, str] = 5
+    max_resume_uploads: Union[int, str] = 100
+    max_resume_searches: Union[int, str] = 100
+    max_assessments: Union[int, str] = 10
+    max_ai_interviews: Union[int, str] = 10
+    storage_limit_gb: Union[int, str] = 5
 
 
 class SelectPlanRequest(BaseModel):
@@ -437,16 +437,17 @@ async def get_company_settings(
                               billing_address, billing_city, billing_zip, billing_country,
                               created_at, updated_at
                 """)
+                from app.utils.quota_helpers import sanitize_quota_value
                 result = await tenant_db.execute(insert_sql, {
                     "tenant_id": current_user.tenant_id,
                     "trial_end_date": trial_end,
-                    "max_seats": features.get("MAX_SEATS", 5),
-                    "max_jobs": features.get("MAX_JOBS", 1),
-                    "max_resume_uploads": features.get("RESUME_UPLOAD", 10),
-                    "max_resume_searches": features.get("RESUME_SCORING", 10),
-                    "max_assessments": features.get("ASSESSMENTS", 5),
-                    "max_ai_interviews": features.get("AI_INTERVIEW", 2),
-                    "storage_limit_gb": features.get("TOTAL_RESUME_STORAGE", 5),
+                    "max_seats": sanitize_quota_value(features.get("MAX_SEATS", 5), "5"),
+                    "max_jobs": sanitize_quota_value(features.get("MAX_JOBS", 1), "1"),
+                    "max_resume_uploads": sanitize_quota_value(features.get("RESUME_UPLOAD", 10), "10"),
+                    "max_resume_searches": sanitize_quota_value(features.get("RESUME_SCORING", 10), "10"),
+                    "max_assessments": sanitize_quota_value(features.get("ASSESSMENTS", 5), "5"),
+                    "max_ai_interviews": sanitize_quota_value(features.get("AI_INTERVIEW", 2), "2"),
+                    "storage_limit_gb": sanitize_quota_value(features.get("TOTAL_RESUME_STORAGE", 5), "5"),
                 })
                 row = result.fetchone()
                 await tenant_db.commit()
