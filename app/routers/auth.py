@@ -925,6 +925,7 @@ async def get_current_user_info(
     # Get plan_id and tenant status info from tenant record
     plan_id = None
     is_trial = None
+    tenant_name = None
     tenant_status = None
     suspension_reason = None
     suspension_notes = None
@@ -934,7 +935,7 @@ async def get_current_user_info(
     try:
         result = await db.execute(
             text("""
-                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain
+                SELECT plan_id, status, suspension_reason, suspension_notes, suspended_at, subdomain, name
                 FROM tenants WHERE id = :tenant_id
             """),
             {"tenant_id": current_user.tenant_id}
@@ -948,6 +949,7 @@ async def get_current_user_info(
             suspension_notes = row[3]
             suspended_at = row[4]
             tenant_subdomain = row[5]
+            tenant_name = row[6]
 
             # Map suspension reason code to user-friendly message
             if tenant_status == "SUSPENDED" and db_suspension_reason:
@@ -1095,6 +1097,7 @@ async def get_current_user_info(
         can_upgrade_plan=can_upgrade_plan,
         can_manage_billing=can_manage_billing_flag,
         # Tenant status info for frontend display
+        tenant_name=tenant_name,
         tenant_status=tenant_status,
         suspension_reason=suspension_reason,
         suspension_notes=suspension_notes,

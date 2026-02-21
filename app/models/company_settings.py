@@ -76,14 +76,14 @@ class CompanySettings(TenantBase):
         nullable=False
     )
 
-    # Quotas (cached from plan)
-    max_seats = Column(Integer, default=5)
-    max_jobs = Column(Integer, default=5)
-    max_resume_uploads = Column(Integer, default=100)
-    max_resume_searches = Column(Integer, default=100)
-    max_assessments = Column(Integer, default=10)
-    max_ai_interviews = Column(Integer, default=10)
-    storage_limit_gb = Column(Integer, default=5)
+    # Quotas (cached from plan) - String to support "unlimited" values
+    max_seats = Column(String(20), default="5")
+    max_jobs = Column(String(20), default="5")
+    max_resume_uploads = Column(String(20), default="100")
+    max_resume_searches = Column(String(20), default="100")
+    max_assessments = Column(String(20), default="10")
+    max_ai_interviews = Column(String(20), default="10")
+    storage_limit_gb = Column(String(20), default="5")
 
     # Read-Only Mode (PS06 - Downgrade Enforcement)
     is_read_only = Column(String(10), default="false")  # "true" or "false"
