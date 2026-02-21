@@ -155,6 +155,8 @@ class UserResponse(BaseModel):
     # RBAC: Permission IDs assigned to user
     permission_ids: Optional[list[int]] = None  # List of permission IDs from user_permissions table
     can_manage_billing: bool = False  # Only tenant admins can manage billing
+    # Tenant info
+    tenant_name: Optional[str] = None
     # Tenant status info (for suspension/expiry display)
     tenant_status: Optional[str] = None
     suspension_reason: Optional[str] = None

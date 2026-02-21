@@ -20,17 +20,19 @@ from app.config import settings
 from app.services.audit import log_audit
 from app.models.audit import AuditAction
 from app.services.notification import notify_plan_downgrade
+from app.utils.quota_helpers import sanitize_quota_value, parse_quota_limit, is_unlimited
 
 logger = logging.getLogger(__name__)
 
 
 # Plan quotas mapping (same as plan_upgrade.py)
+# Use "unlimited" string for unlimited values (stored as String(20) in company_settings)
 PLAN_QUOTAS = {
     1: {"plan_name": "Free Trial", "RU": 100, "RS": 100, "AS": 10, "AIU": 10, "max_jobs": 5, "max_seats": 2, "storage_gb": 5},
     2: {"plan_name": "Starter", "RU": 500, "RS": 500, "AS": 50, "AIU": 25, "max_jobs": 25, "max_seats": 5, "storage_gb": 25},
     3: {"plan_name": "Professional", "RU": 2000, "RS": 2000, "AS": 200, "AIU": 100, "max_jobs": 100, "max_seats": 15, "storage_gb": 100},
     4: {"plan_name": "Enterprise", "RU": 10000, "RS": 10000, "AS": 1000, "AIU": 500, "max_jobs": 500, "max_seats": 50, "storage_gb": 500},
-    5: {"plan_name": "Custom", "RU": -1, "RS": -1, "AS": -1, "AIU": -1, "max_jobs": -1, "max_seats": 100, "storage_gb": -1},
+    5: {"plan_name": "Custom", "RU": "unlimited", "RS": "unlimited", "AS": "unlimited", "AIU": "unlimited", "max_jobs": "unlimited", "max_seats": 100, "storage_gb": "unlimited"},
 }
 
 
@@ -289,10 +291,10 @@ class PlanDowngradeService:
                 row = result.fetchone()
                 if row:
                     limits = {
-                        "max_resume_uploads": row[0] or 100,
-                        "max_seats": row[1] or 5,
-                        "max_jobs": row[2] or 10,
-                        "storage_gb": row[3] or 10,
+                        "max_resume_uploads": parse_quota_limit(row[0], 100),
+                        "max_seats": parse_quota_limit(row[1], 5),
+                        "max_jobs": parse_quota_limit(row[2], 10),
+                        "storage_gb": parse_quota_limit(row[3], 10),
                     }
                     current_usage = {
                         "resume_count": row[4] or 0,
@@ -418,9 +420,9 @@ class PlanDowngradeService:
         """
         violations = {}
 
-        # Check resume count
+        # Check resume count (parse limits that may be "unlimited" strings)
         resume_count = current_usage.get("resume_count", 0)
-        max_resumes = new_limits.get("max_resume_uploads", 100)
+        max_resumes = parse_quota_limit(new_limits.get("max_resume_uploads", 100), 100)
         if max_resumes != -1 and resume_count > max_resumes:
             violations["resumes"] = {
                 "current": resume_count,
@@ -431,7 +433,7 @@ class PlanDowngradeService:
 
         # Check seat count
         seat_count = current_usage.get("seat_count", 0)
-        max_seats = new_limits.get("max_seats", 5)
+        max_seats = parse_quota_limit(new_limits.get("max_seats", 5), 5)
         if max_seats != -1 and seat_count > max_seats:
             violations["seats"] = {
                 "current": seat_count,
@@ -442,7 +444,7 @@ class PlanDowngradeService:
 
         # Check job count
         job_count = current_usage.get("job_count", 0)
-        max_jobs = new_limits.get("max_jobs", 10)
+        max_jobs = parse_quota_limit(new_limits.get("max_jobs", 10), 10)
         if max_jobs != -1 and job_count > max_jobs:
             violations["jobs"] = {
                 "current": job_count,
@@ -453,7 +455,7 @@ class PlanDowngradeService:
 
         # Check storage
         storage_used = current_usage.get("storage_used_gb", 0)
-        storage_limit = new_limits.get("storage_gb", 10)
+        storage_limit = parse_quota_limit(new_limits.get("storage_gb", 10), 10)
         if storage_limit != -1 and storage_used > storage_limit:
             violations["storage"] = {
                 "current": storage_used,
@@ -601,13 +603,13 @@ class PlanDowngradeService:
                     "plan_name": new_plan_name,
                     "plan_start": plan_start,
                     "plan_end": plan_end,
-                    "max_seats": new_limits["max_seats"],
-                    "max_jobs": new_limits["max_jobs"],
-                    "max_ru": new_limits["max_resume_uploads"],
-                    "max_rs": new_limits["max_resume_searches"],
-                    "max_as": new_limits["max_assessments"],
-                    "max_aiu": new_limits["max_ai_interviews"],
-                    "storage_gb": new_limits["storage_gb"],
+                    "max_seats": sanitize_quota_value(new_limits["max_seats"], "5"),
+                    "max_jobs": sanitize_quota_value(new_limits["max_jobs"], "10"),
+                    "max_ru": sanitize_quota_value(new_limits["max_resume_uploads"], "100"),
+                    "max_rs": sanitize_quota_value(new_limits["max_resume_searches"], "100"),
+                    "max_as": sanitize_quota_value(new_limits["max_assessments"], "10"),
+                    "max_aiu": sanitize_quota_value(new_limits["max_ai_interviews"], "10"),
+                    "storage_gb": sanitize_quota_value(new_limits["storage_gb"], "10"),
                     "is_read_only": "true" if read_only_required else "false",
                     "read_only_reason": read_only_reason,
                     "read_only_since": now if read_only_required else None,

@@ -840,6 +840,14 @@ class TenantDatabaseManager:
         # Fix source column type if it's enum (convert to varchar)
         FIX_STATEMENTS = [
             "ALTER TABLE resumes ALTER COLUMN source TYPE VARCHAR(50) USING source::text",
+            # company_settings quota columns: INTEGER → VARCHAR(20) to support "unlimited" string
+            "ALTER TABLE company_settings ALTER COLUMN max_seats TYPE VARCHAR(20) USING max_seats::TEXT",
+            "ALTER TABLE company_settings ALTER COLUMN max_jobs TYPE VARCHAR(20) USING max_jobs::TEXT",
+            "ALTER TABLE company_settings ALTER COLUMN max_resume_uploads TYPE VARCHAR(20) USING max_resume_uploads::TEXT",
+            "ALTER TABLE company_settings ALTER COLUMN max_resume_searches TYPE VARCHAR(20) USING max_resume_searches::TEXT",
+            "ALTER TABLE company_settings ALTER COLUMN max_assessments TYPE VARCHAR(20) USING max_assessments::TEXT",
+            "ALTER TABLE company_settings ALTER COLUMN max_ai_interviews TYPE VARCHAR(20) USING max_ai_interviews::TEXT",
+            "ALTER TABLE company_settings ALTER COLUMN storage_limit_gb TYPE VARCHAR(20) USING storage_limit_gb::TEXT",
         ]
 
         # Index statements
@@ -2047,7 +2055,19 @@ class TenantDatabaseManager:
             f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_scoring BOOLEAN DEFAULT FALSE',
             f'ALTER TABLE "{schema_name}".users ADD COLUMN IF NOT EXISTS can_view_ai_match BOOLEAN DEFAULT FALSE',
         ]
-        
+
+        # Fix column types (e.g. INTEGER → VARCHAR) for existing tenants
+        FIX_STATEMENTS = [
+            # company_settings quota columns: INTEGER → VARCHAR(20) to support "unlimited" string
+            f'ALTER TABLE "{schema_name}".company_settings ALTER COLUMN max_seats TYPE VARCHAR(20) USING max_seats::TEXT',
+            f'ALTER TABLE "{schema_name}".company_settings ALTER COLUMN max_jobs TYPE VARCHAR(20) USING max_jobs::TEXT',
+            f'ALTER TABLE "{schema_name}".company_settings ALTER COLUMN max_resume_uploads TYPE VARCHAR(20) USING max_resume_uploads::TEXT',
+            f'ALTER TABLE "{schema_name}".company_settings ALTER COLUMN max_resume_searches TYPE VARCHAR(20) USING max_resume_searches::TEXT',
+            f'ALTER TABLE "{schema_name}".company_settings ALTER COLUMN max_assessments TYPE VARCHAR(20) USING max_assessments::TEXT',
+            f'ALTER TABLE "{schema_name}".company_settings ALTER COLUMN max_ai_interviews TYPE VARCHAR(20) USING max_ai_interviews::TEXT',
+            f'ALTER TABLE "{schema_name}".company_settings ALTER COLUMN storage_limit_gb TYPE VARCHAR(20) USING storage_limit_gb::TEXT',
+        ]
+
         try:
             engine = await cls.get_engine(database_name, database_host, database_port)
 
@@ -2093,6 +2113,14 @@ class TenantDatabaseManager:
 
                 if alter_success > 0:
                     print(f"[AUTO-MIGRATION] Applied {alter_success} column updates to schema {schema_name}")
+
+                # Run FIX statements (fix column types)
+                for stmt in FIX_STATEMENTS:
+                    try:
+                        async with conn.begin_nested():
+                            await conn.execute(text(stmt))
+                    except Exception:
+                        pass  # May fail if column doesn't exist or is already correct type
 
                 # DATA MIGRATION: Grant view permissions to tenant admins and users with RUN permissions
                 try:

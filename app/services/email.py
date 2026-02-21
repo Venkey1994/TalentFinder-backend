@@ -990,13 +990,17 @@ def send_subscription_activation_email(
     assessments = resources.get('max_assessments', 'Unlimited')
     ai_interviews = resources.get('max_ai_interviews', 'Unlimited')
 
-    # Handle unlimited (-1) values
-    if seats == -1: seats = 'Unlimited'
-    if storage == -1: storage = 'Unlimited'
-    if resume_uploads == -1: resume_uploads = 'Unlimited'
-    if resume_scoring == -1: resume_scoring = 'Unlimited'
-    if assessments == -1: assessments = 'Unlimited'
-    if ai_interviews == -1: ai_interviews = 'Unlimited'
+    # Handle unlimited values (-1 or "unlimited" string)
+    def _fmt_quota(val):
+        if val == -1 or (isinstance(val, str) and val.strip().lower() in ("unlimited", "-1")):
+            return 'Unlimited'
+        return val
+    seats = _fmt_quota(seats)
+    storage = _fmt_quota(storage)
+    resume_uploads = _fmt_quota(resume_uploads)
+    resume_scoring = _fmt_quota(resume_scoring)
+    assessments = _fmt_quota(assessments)
+    ai_interviews = _fmt_quota(ai_interviews)
 
     # Development mode
     if not settings.SMTP_USER or not settings.SMTP_PASSWORD or not settings.SMTP_FROM_EMAIL:
