@@ -98,6 +98,8 @@ class CandidateSystemCheckRequest(BaseModel):
     microphone: str
     network: str
     ai_engine: str
+    lighting: Optional[str] = None
+    noise: Optional[str] = None
 
 
 class AIInterviewProctorEventRequest(BaseModel):
@@ -339,8 +341,9 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
             high_severity = {
                 "camera_disabled", "microphone_disabled", "camera_obstructed",
                 "screenshot_attempt", "screen_recording_attempt", "multiple_voices",
+                "fullscreen_exit", "face_missing", "multiple_faces",
             }
-            medium_severity = {"copy_attempt", "paste_attempt", "voice_detected"}
+            medium_severity = {"copy_attempt", "paste_attempt", "voice_detected", "gaze_away"}
             event_type = data.event_type
             if event_type in high_severity:
                 severity = "high"
@@ -348,6 +351,14 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
                 severity = "medium"
             else:
                 severity = "low"
+
+            # Log the proctoring event
+            candidate_name = interview.candidate_name or "Unknown"
+            logger.info(
+                f"[PROCTOR-EVENT] {severity.upper()} | {event_type} | "
+                f"Candidate: {candidate_name} | Interview: {interview.id} | "
+                f"Details: {data.details or {}}"
+            )
 
             # Build violation record
             violation = {
@@ -364,8 +375,10 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
 
             if event_type in ("tab_switch", "window_blur"):
                 tab_switch_count += 1
+                logger.info(f"[PROCTOR-EVENT] Tab switch count: {tab_switch_count} | Candidate: {candidate_name}")
             elif event_type in ("copy_attempt", "paste_attempt"):
                 copy_paste_count += 1
+                logger.info(f"[PROCTOR-EVENT] Copy/paste count: {copy_paste_count} | Candidate: {candidate_name}")
 
             current_violations = list(current_violations) + [violation]
 
@@ -388,6 +401,12 @@ async def report_proctor_event(token: str, data: AIInterviewProctorEventRequest)
 
             violation_count = len(current_violations)
             warning_issued = severity in ("medium", "high")
+
+            if warning_issued:
+                logger.warning(
+                    f"[PROCTOR-EVENT] WARNING ISSUED | {event_type} ({severity}) | "
+                    f"Candidate: {candidate_name} | Total violations: {violation_count}"
+                )
 
             return JSONResponse(content={
                 "success": True,

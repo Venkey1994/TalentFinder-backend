@@ -196,6 +196,8 @@ class SystemCheckRequest(BaseModel):
     microphone: str
     network: str
     ai_engine: str
+    lighting: Optional[str] = None
+    noise: Optional[str] = None
 
 
 class CompleteInterviewRequest(BaseModel):

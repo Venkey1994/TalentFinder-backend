@@ -546,15 +546,24 @@ class AIInterviewService:
     ) -> Optional[AIInterviewSession]:
         interview = await self.get_by_id(interview_id, tenant_id)
         if not interview:
+            logger.warning(f"[SYSTEM-CHECK] Interview not found: {interview_id}")
             return None
 
         if interview.status != AIInterviewStatus.SYSTEM_CHECK:
+            logger.warning(f"[SYSTEM-CHECK] Interview {interview_id} in wrong state: {interview.status.value}")
             raise ValueError(f"Cannot record system check: interview is in '{interview.status.value}' state")
 
-        all_passed = all(
-            v in ("granted", "stable", "ready")
-            for v in check_data.values()
-        )
+        passed_values = ("granted", "stable", "ready", "good", "normal")
+        failed_checks = {k: v for k, v in check_data.items() if v not in passed_values}
+        all_passed = len(failed_checks) == 0
+
+        if all_passed:
+            logger.info(f"[SYSTEM-CHECK] Interview {interview_id} — ALL CHECKS PASSED: {check_data}")
+        else:
+            logger.warning(
+                f"[SYSTEM-CHECK] Interview {interview_id} — CHECKS FAILED: {failed_checks} | "
+                f"Full results: {check_data}"
+            )
 
         interview.system_check_passed = all_passed
         interview.system_check_results = check_data
@@ -570,11 +579,20 @@ class AIInterviewService:
     ) -> Optional[AIInterviewSession]:
         interview = await self.get_by_id(interview_id, tenant_id)
         if not interview:
+            logger.warning(f"[START-INTERVIEW] Interview not found: {interview_id}")
             return None
 
         if interview.status != AIInterviewStatus.SYSTEM_CHECK:
+            logger.warning(
+                f"[START-INTERVIEW] Interview {interview_id} in wrong state: {interview.status.value} "
+                f"(expected: system_check)"
+            )
             raise ValueError(f"Cannot start interview: interview is in '{interview.status.value}' state")
         if not interview.system_check_passed:
+            logger.warning(
+                f"[START-INTERVIEW] Interview {interview_id} — system check not passed. "
+                f"Check results: {interview.system_check_results}"
+            )
             raise ValueError("Cannot start interview: system check has not passed")
 
         interview.status = AIInterviewStatus.IN_PROGRESS
@@ -582,6 +600,7 @@ class AIInterviewService:
         interview.updated_at = datetime.utcnow()
 
         await self.db.commit()
+        logger.info(f"[START-INTERVIEW] Interview {interview_id} started successfully")
         return interview
 
     async def complete_interview(
