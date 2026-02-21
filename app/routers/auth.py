@@ -373,9 +373,9 @@ async def validate_subdomain(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Public endpoint: verify that a subdomain belongs to an active tenant.
+    Public endpoint: verify that a subdomain exists in the tenants table.
     Called by Next.js middleware on every subdomain request to gate access.
-    Returns 200 if valid and active, 404 if not found, 403 if inactive.
+    Returns 200 if the org exists, 404 if not found. No status check.
     """
     from app.models.tenant import Tenant
     from sqlalchemy import select
@@ -384,7 +384,7 @@ async def validate_subdomain(
         raise HTTPException(status_code=400, detail="Invalid subdomain")
 
     result = await db.execute(
-        select(Tenant.id, Tenant.name, Tenant.subdomain, Tenant.status).where(
+        select(Tenant.id, Tenant.name, Tenant.subdomain).where(
             Tenant.subdomain == subdomain.lower()
         )
     )
@@ -392,9 +392,6 @@ async def validate_subdomain(
 
     if not row:
         raise HTTPException(status_code=404, detail="Organization not found")
-
-    if row.status not in ("ACTIVE", "PROVISIONING"):
-        raise HTTPException(status_code=403, detail="Organization is not active")
 
     return {"valid": True, "tenant_name": row.name, "subdomain": row.subdomain}
 

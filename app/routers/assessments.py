@@ -3305,6 +3305,7 @@ async def get_result_details(
             "feedback": feedback_text,
             "strengths": feedback_strengths,
             "areas_for_improvement": feedback_improvements,
+            "question_status": q.status or "pending",  # pending | answered | skipped | scored
         })
 
     # Build round scores
@@ -3370,6 +3371,7 @@ async def get_result_details(
         "window_blur_count": 0,
         "video_violation_count": 0,
         "voice_violation_count": 0,
+        "multiple_faces_count": 0,
         "fullscreen_exit_count": 0,
         "other_violation_count": 0,
         "total_violations": 0,
@@ -3390,7 +3392,7 @@ async def get_result_details(
     known_event_types = [
         'tab_switch', 'copy_attempt', 'paste_attempt', 'window_blur',
         'camera_disabled', 'camera_obstructed', 'microphone_disabled',
-        'voice_detected', 'multiple_voices',
+        'voice_detected', 'multiple_voices', 'multiple_faces',
         'screenshot_attempt', 'screen_recording_attempt'
         # NOTE: fullscreen_exit removed - fullscreen mode is no longer required
     ]
@@ -3406,6 +3408,8 @@ async def get_result_details(
                 func.count().filter(ProctoringEvent.event_type.in_(['camera_disabled', 'camera_obstructed', 'microphone_disabled'])).label('video_violations'),
                 # Voice violations: voice_detected, multiple_voices
                 func.count().filter(ProctoringEvent.event_type.in_(['voice_detected', 'multiple_voices'])).label('voice_violations'),
+                # Face violations: multiple faces detected in camera
+                func.count().filter(ProctoringEvent.event_type == 'multiple_faces').label('face_violations'),
                 # Screen capture attempts (screenshot, screen recording)
                 # NOTE: fullscreen_exit removed from this count
                 func.count().filter(ProctoringEvent.event_type.in_(['screenshot_attempt', 'screen_recording_attempt'])).label('screen_capture_attempts'),
@@ -3423,6 +3427,7 @@ async def get_result_details(
         proctoring_stats["window_blur_count"] = v_counts.window_blurs or 0
         proctoring_stats["video_violation_count"] = v_counts.video_violations or 0
         proctoring_stats["voice_violation_count"] = v_counts.voice_violations or 0
+        proctoring_stats["multiple_faces_count"] = v_counts.face_violations or 0
         proctoring_stats["fullscreen_exit_count"] = 0  # Disabled - fullscreen no longer required
         proctoring_stats["screen_capture_count"] = v_counts.screen_capture_attempts or 0
         proctoring_stats["other_violation_count"] = v_counts.other_violations or 0
@@ -3435,6 +3440,7 @@ async def get_result_details(
             proctoring_stats["window_blur_count"] +
             proctoring_stats["video_violation_count"] +
             proctoring_stats["voice_violation_count"] +
+            proctoring_stats["multiple_faces_count"] +
             proctoring_stats["screen_capture_count"] +
             proctoring_stats["other_violation_count"]
         )
@@ -3504,6 +3510,12 @@ async def get_result_details(
         "candidate_insights": assessment_result.candidate_insights if assessment_result else None,
         "hiring_recommendation": assessment_result.hiring_recommendation if assessment_result else None,
         "proctoring_stats": proctoring_stats,  # Violation counts
+        # AS-09/AS-83: AI Generation Audit Trail
+        "ai_generation_audit": {
+            "ai_model_version": attempt.ai_model_version,
+            "questions_generated_at": attempt.questions_generated_at.isoformat() if attempt.questions_generated_at else None,
+            "generation_params": attempt.ai_generation_params,
+        },
     }
 
 

@@ -252,6 +252,7 @@ class PreviousAnswer(BaseModel):
     text_response: Optional[str] = None
     selected_options: Optional[List[str]] = None
     code_submission: Optional[str] = None
+    language: Optional[str] = None  # Coding language used (python, java, etc.)
     is_locked: bool = False  # True = submitted (not editable), False = draft (editable)
 
 
@@ -1108,6 +1109,11 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
             # If attempt is marked completed but candidate never answered any questions,
             # this was a false completion (e.g., from a bug or error during previous flow).
             # Auto-reset so the candidate can actually take the assessment.
+            #
+            # IMPORTANT: Only reset if questions were NEVER generated (has_questions=False).
+            # If questions were generated but none answered, the candidate opened the
+            # assessment and the timer expired — that is a LEGITIMATE completion and
+            # must NOT be reset.
             if attempt and attempt.completed_at and attempt_status == "completed":
                 answered_check = await db.execute(
                     select(AssessmentQuizAns)
@@ -1123,8 +1129,8 @@ async def get_assessment_info(token: str, request: Request, _: None = Depends(bl
                 )
                 has_any_answer = answered_check.scalar_one_or_none() is not None
 
-                if not has_any_answer:
-                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given, resetting")
+                if not has_any_answer and not has_questions:
+                    print(f"[DEBUG] FALSE COMPLETION DETECTED for attempt {attempt_id} - no answers given and no questions generated, resetting")
                     # Reset the attempt - clear completion and start markers
                     attempt.completed_at = None
                     attempt.time_spent_seconds = None
@@ -1785,12 +1791,20 @@ async def _generate_questions_background(
                     questions_generated_at=datetime.utcnow(),
                     ai_model_version=generated_data.get("ai_model_version"),
                     ai_generation_params={
+                        "jd_id": str(jd.id) if jd else None,
                         "jd_title": jd_input.get("title"),
+                        "experience_level": jd_input.get("job_level") or f"{jd_input.get('experience_min', 0)}-{jd_input.get('experience_max', 0)} years",
                         "duration_minutes": assessment_config_input.get("total_duration_minutes"),
+                        "total_questions_generated": stored_count,
                         "rounds_config": [
-                            {"type": r.get("type"), "weightage": r.get("weightage_percent")}
+                            {
+                                "type": r.get("type"),
+                                "weightage": r.get("weightage_percent"),
+                                "topics": r.get("suggested_topics", []),
+                            }
                             for r in assessment_config_input.get("rounds", [])
                         ],
+                        "generation_timestamp": datetime.utcnow().isoformat(),
                     }
                 )
             )
@@ -2702,18 +2716,39 @@ async def start_assessment(token: str, request: Request, _: None = Depends(block
                         db.add(quiz_ans)
                         total_questions += 1
 
-                # Update attempt with total questions using direct SQL to avoid stale data issues
+                # Update attempt with total questions and AI audit trail
                 attempt_id = attempt.id  # Save ID before any operations
                 print(f"[CANDIDATE] Updating attempt {attempt_id} with {total_questions} questions")
 
+                # AS-09/AS-83: Store AI model version and generation params for audit
                 await db.execute(
                     update(AssessmentAttempt)
                     .where(AssessmentAttempt.id == attempt_id)
-                    .values(total_questions=total_questions)
+                    .values(
+                        total_questions=total_questions,
+                        questions_generated_at=datetime.utcnow(),
+                        ai_model_version=generated_data.get("ai_model_version"),
+                        ai_generation_params={
+                            "jd_id": str(jd.id) if jd else None,
+                            "jd_title": jd_input.get("title"),
+                            "experience_level": jd_input.get("job_level") or f"{jd_input.get('experience_min', 0)}-{jd_input.get('experience_max', 0)} years",
+                            "duration_minutes": assessment_config_input.get("total_duration_minutes"),
+                            "total_questions_generated": total_questions,
+                            "rounds_config": [
+                                {
+                                    "type": r.get("type"),
+                                    "weightage": r.get("weightage_percent"),
+                                    "topics": r.get("suggested_topics", []),
+                                }
+                                for r in assessment_config_input.get("rounds", [])
+                            ],
+                            "generation_timestamp": datetime.utcnow().isoformat(),
+                        }
+                    )
                 )
                 await db.commit()
 
-                print(f"[CANDIDATE] Successfully stored {total_questions} questions for attempt {attempt_id}")
+                print(f"[CANDIDATE] Successfully stored {total_questions} questions for attempt {attempt_id} (model: {generated_data.get('ai_model_version')})")
 
             except Exception as agent_error:
                 import traceback
@@ -2883,6 +2918,11 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                 if requested_question_number <= len(all_questions):
                     question = all_questions[requested_question_number - 1]
                     overall_question_number = requested_question_number
+
+                    # Update attempt tracking so page refresh returns to this question
+                    attempt.current_question_index = question.question_order - 1
+                    attempt.current_round = question.round_type
+                    await db.commit()
                 else:
                     raise HTTPException(status_code=404, detail="Question not found")
             else:
@@ -2983,6 +3023,7 @@ async def get_current_question(token: str, request: Request, _: None = Depends(b
                     text_response=question.candidate_answer_text,
                     selected_options=question.candidate_selected_options,
                     code_submission=question.candidate_code_submission,
+                    language=question.candidate_code_language,
                     is_locked=question.is_locked or False,  # Include lock status
                 )
 
@@ -3161,8 +3202,10 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
             )
             next_question = next_question_result.scalar_one_or_none()
 
-            # Only update current tracking if answering a new question (not editing)
-            if not is_editing_previous:
+            # Only update current tracking if submitting (locking) a new answer, NOT on draft saves
+            # Draft auto-saves should not advance the tracking index, otherwise
+            # refreshing the page would skip to the next question
+            if not is_editing_previous and should_lock:
                 attempt.current_question_index = question.question_order
                 attempt.current_round = question.round_type
 
@@ -3199,8 +3242,8 @@ async def submit_answer(token: str, answer: AnswerSubmitRequest, request: Reques
                     )
                     next_question = next_question_result.scalar_one_or_none()
 
-                    # Only update tracking if this is a new answer (not editing previous)
-                    if not is_editing_previous:
+                    # Only update tracking if submitting (locking) a new answer, NOT on draft saves
+                    if not is_editing_previous and should_lock:
                         # Mark round end time
                         round_end_times = attempt.round_end_times or {}
                         round_end_times[question.round_type] = datetime.utcnow().isoformat()
@@ -4959,7 +5002,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 severity = "medium"
             elif event.event_type in ["camera_disabled", "microphone_disabled", "screen_share_stopped"]:
                 severity = "high"
-            elif event.event_type in ["camera_obstructed", "multiple_voices"]:
+            elif event.event_type in ["camera_obstructed", "multiple_voices", "multiple_faces"]:
                 severity = "high"
             elif event.event_type in ["screenshot_attempt", "screen_recording_attempt"]:
                 severity = "high"
@@ -5021,7 +5064,7 @@ async def log_proctor_event(token: str, event: ProctorEventRequest, request: Req
                 attempt.proctoring_violations = violations
 
             # New proctoring events
-            elif event.event_type in ["voice_detected", "multiple_voices"]:
+            elif event.event_type in ["voice_detected", "multiple_voices", "multiple_faces"]:
                 violations = attempt.proctoring_violations or []
                 violations.append({
                     "type": event.event_type,
