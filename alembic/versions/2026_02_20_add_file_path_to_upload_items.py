@@ -7,8 +7,8 @@ Create Date: 2026-02-20
 from alembic import op
 import sqlalchemy as sa
 
-revision = '2026_02_20_file_path_upload_items'
-down_revision = None
+revision = 'add_file_path_uploads'
+down_revision = 'add_razorpay_columns'
 branch_labels = None
 depends_on = None
 
